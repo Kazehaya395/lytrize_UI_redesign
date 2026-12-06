@@ -198,12 +198,38 @@ def load_dataset(uri: str) -> Optional[pd.DataFrame]:
         return None
 
 
+def load_frame(uri: str):
+    """Load *uri* as an eager Polars DataFrame, or None.
+
+    This is what the UI restore path needs: ``session_bundle`` used to hand
+    back a PANDAS frame from :func:`load_dataset`, which was then pushed into
+    ``bridge.set_df()`` -- whose consumers are written for Polars and call
+    ``.height``. That raised
+
+        AttributeError: 'DataFrame' object has no attribute 'height'
+
+    on every reopen of a saved session, which aborted the restore half-way (so
+    the board came back with charts but no live data). The portable snapshot is
+    already Parquet, so read it with Polars and never materialise pandas.
+    """
+    dataset = load_polars_dataset(uri)
+    if dataset is None:
+        return None
+    try:
+        frame = dataset.frame
+        if hasattr(frame, "collect"):
+            frame = frame.collect()
+        return frame
+    except Exception as exc:
+        log.warning("session_bundle: could not collect dataset %r: %s", uri, exc)
+        return None
+
+
 def load_polars_dataset(uri: str):
     """Load a portable Parquet snapshot as a lazy Polars dataset.
 
-    This is an opt-in reader for the migration path. Existing session callers
-    continue to receive pandas frames from :func:`load_dataset` until the UI
-    and table-model boundaries are converted.
+    :func:`load_frame` collects it for the UI restore path; :func:`load_dataset`
+    remains only for the pandas callers that genuinely still need it.
     """
     if not uri:
         return None

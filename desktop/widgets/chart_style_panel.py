@@ -173,3 +173,128 @@ class ChartStylePanel(QWidget):
 
     def current_style(self) -> dict:
         return dict(self._style)
+
+
+class NoteStylePanel(QWidget):
+    """Per-chart NOTE styling: background, transparency, ink, font.
+
+    Notes styling used to be a single board-wide pass over every ``.notes``
+    node, so changing one chart's note restyled all of them. This panel edits
+    ONE chart's note, and it is applied by uid AFTER the global pass, so the
+    two can differ. The transparency mode is the requested "background colour
+    mode & transparent background": with it on, the note paints nothing behind
+    the text and the card/canvas shows through.
+    """
+
+    note_style_changed = Signal(dict)
+
+    BACKGROUND_MODES = ("Inherit board", "Custom colour", "Transparent")
+    _MODE_KEYS = ("inherit", "custom", "none")
+
+    def __init__(self, style: Optional[dict] = None, parent=None) -> None:
+        super().__init__(parent)
+        self._style = dict(style or {})
+        self._updating = False
+        self._build_ui()
+
+    def _build_ui(self) -> None:
+        from PySide6.QtWidgets import (QComboBox, QFormLayout, QGroupBox,
+                                       QLineEdit, QPushButton, QSpinBox,
+                                       QVBoxLayout)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(4, 4, 4, 4)
+        root.setSpacing(8)
+
+        box = QGroupBox("This chart's note")
+        form = QFormLayout(box)
+
+        self.cb_mode = QComboBox()
+        self.cb_mode.addItems(list(self.BACKGROUND_MODES))
+        current = str(self._style.get("background_mode") or "inherit").lower()
+        mode_index = (self._MODE_KEYS.index(current)
+                      if current in self._MODE_KEYS else 0)
+        self.cb_mode.setCurrentIndex(mode_index)
+        self.cb_mode.setToolTip(
+            "Inherit board = use the Notes Typography colours. "
+            "Custom = pick this note's own colours. "
+            "Transparent = no background or border; the card shows through.")
+        form.addRow("Background", self.cb_mode)
+
+        self.ed_bg = QLineEdit(str(self._style.get("bg") or ""))
+        self.ed_bg.setPlaceholderText("#fffbeb (blank = inherit)")
+        form.addRow("Note background", self.ed_bg)
+
+        self.ed_border = QLineEdit(str(self._style.get("border") or ""))
+        self.ed_border.setPlaceholderText("#f59e0b (blank = inherit)")
+        form.addRow("Note border", self.ed_border)
+
+        self.ed_color = QLineEdit(str(self._style.get("color") or ""))
+        self.ed_color.setPlaceholderText("#0f172a (blank = inherit)")
+        form.addRow("Text colour", self.ed_color)
+
+        self.sp_size = QSpinBox()
+        self.sp_size.setRange(0, 72)
+        self.sp_size.setSpecialValueText("Inherit")
+        self.sp_size.setValue(int(self._style.get("size") or 0))
+        form.addRow("Text size", self.sp_size)
+
+        self.btn_clear = QPushButton("Reset this note")
+        form.addRow("", self.btn_clear)
+
+        root.addWidget(box)
+        root.addStretch(1)
+
+        self.cb_mode.currentIndexChanged.connect(self._on_mode)
+        for widget in (self.ed_bg, self.ed_border, self.ed_color):
+            widget.textChanged.connect(self._emit)
+        self.sp_size.valueChanged.connect(self._emit)
+        self.btn_clear.clicked.connect(self._on_clear)
+        self._sync_enabled()
+        self._emit()
+
+    # -- behaviour ---------------------------------------------------------
+    def _mode(self) -> str:
+        index = self.cb_mode.currentIndex()
+        return self._MODE_KEYS[index] if 0 <= index < len(self._MODE_KEYS) else "inherit"
+
+    def _sync_enabled(self) -> None:
+        custom = self._mode() == "custom"
+        self.ed_bg.setEnabled(custom)
+        self.ed_border.setEnabled(custom)
+
+    def _on_mode(self, *_args) -> None:
+        self._sync_enabled()
+        self._emit()
+
+    def _on_clear(self) -> None:
+        self._updating = True
+        try:
+            self.cb_mode.setCurrentIndex(0)
+            for widget in (self.ed_bg, self.ed_border, self.ed_color):
+                widget.setText("")
+            self.sp_size.setValue(0)
+        finally:
+            self._updating = False
+        self._sync_enabled()
+        self._emit()
+
+    def payload(self) -> dict:
+        """The override dict the exporter reads for this chart."""
+        mode = self._mode()
+        data = {"background_mode": mode}
+        if mode == "custom":
+            if self.ed_bg.text().strip():
+                data["bg"] = self.ed_bg.text().strip()
+            if self.ed_border.text().strip():
+                data["border"] = self.ed_border.text().strip()
+        if self.ed_color.text().strip():
+            data["color"] = self.ed_color.text().strip()
+        if self.sp_size.value() > 0:
+            data["size"] = int(self.sp_size.value())
+        return data
+
+    def _emit(self, *_args) -> None:
+        if getattr(self, "_updating", False):
+            return
+        self.note_style_changed.emit(self.payload())

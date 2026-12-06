@@ -3395,9 +3395,16 @@ def test_correlation_alignment_values_and_generation():
           str(_ho["heatmap_colors"]))
     check("layout: default annotation precision is 2",
           _ho["labels"]["precision"] == 2, str(_ho["labels"]))
-    check("layout: default colorbar tick colour is #94a3b8",
-          _ho["colorbar_tick_color"] == "#94a3b8",
+    # The ink default is "auto", not a fixed pale slate: #94a3b8 was a
+    # dark-board colour, so on a light card the colour bar's ticks and title
+    # were invisible ("no color bar"). "auto" defers to the ink the adapter
+    # computes for the card actually being drawn.
+    check("layout: default colorbar tick colour is auto",
+          _ho["colorbar_tick_color"] == "auto",
           str(_ho["colorbar_tick_color"]))
+    check("layout: default colorbar title colour is auto",
+          _ho["colorbar_title_color"] == "auto",
+          str(_ho["colorbar_title_color"]))
     # A stale colorscale / position snaps back to a real entry.
     b2.prefill_layout({"heatmap_colorscale": "NotAScale",
                        "colorbar_position": "Sideways"})
@@ -4505,10 +4512,14 @@ def test_masked_controls_stay_masked():
         # legend (the Secondary Y-Axis overlay is a second series) and the
         # legend / colour-bar settings are shared across the chart types that
         # draw a key. Typography is the shared tab, legend group included.
+        # Units / Decimals (number format for the hover annotation and the
+        # data-point values) are categorical-only; advanced.py masks them off
+        # the types that reuse this shell without honouring the setting.
         "categorical": (["Chart title", "X-axis", "Y-axis (left)",
                          "Y-axis (right)", "Legend title", "Legend position",
                          "Label pos", "Bar mode", "Bar gap", "Line width",
-                         "Value labels", "Secondary labels"] + _LEGEND_EXTRA,
+                         "Value labels", "Secondary labels",
+                         "Units", "Decimals"] + _LEGEND_EXTRA,
                         ["Primary Y-axis labels", "Secondary Y-axis labels",
                          "Show grid", "Show border"],
                         list(_TYPOTHREE) + ["Legend size", "Legend color"] + _TOOLTIP),
@@ -5822,7 +5833,7 @@ def test_dashboard_panel_widgets_survive_construction() -> None:
     # Belt and braces: the widgets read on every rebuild must be reachable
     # through the widget tree, which is only true if nothing was orphaned.
     names = ("session_name", "dash_title", "layout_mode", "preset_gallery",
-             "btn_add_kpi", "ex_kpi_val_size")
+             "btn_add_kpi", "btn_add_slicer")
     src2 = inspect.getsource(dp.DashboardPage.__init__)
     check("the panel's inputs are all created in the page builder",
           all(f"self.{n}" in src2 or f"self.{n} =" in inspect.getsource(dp.DashboardPage._build_left_panel)

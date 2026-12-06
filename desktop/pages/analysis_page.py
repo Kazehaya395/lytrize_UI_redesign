@@ -1306,7 +1306,10 @@ class AnalysisPage(QWidget):
         order = {u: i for i, (u, _t, _f) in enumerate(charts)}
         if all(u in order for u in self._tab_order):
             by_uid = {u: c for u, c in ((c[0], c) for c in charts)}
-            self.bridge.set("charts", [by_uid[u] for u in self._tab_order])
+            tab_set = set(self._tab_order)
+            reordered_iter = iter([by_uid[u] for u in self._tab_order])
+            merged = [next(reordered_iter) if c[0] in tab_set else c for c in charts]
+            self.bridge.set("charts", merged)
             self.bridge.save_draft()
 
         # uids follow their new indices: re-point the form at the chart that

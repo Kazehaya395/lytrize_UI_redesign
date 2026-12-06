@@ -17,6 +17,28 @@ log = logging.getLogger(__name__)
 
 # -- Export chart builder (headless, no session state) ----------------------
 
+def _derive_chart_spec_from_tuple(chart) -> Optional[dict]:
+    """Derive a ``chart_spec`` dict from an export chart tuple of any arity."""
+    try:
+        from modules.chartspec import chart_spec
+        uid = chart[0]
+        meta = chart[5] if len(chart) > 5 and isinstance(chart[5], dict) else {}
+        fig = chart[2] if len(chart) > 2 and isinstance(chart[2], dict) else {}
+        fig_recipe = fig.get("recipe") if isinstance(fig.get("recipe"), dict) else {}
+        recipe = dict(fig_recipe)
+        recipe.update({k: v for k, v in (meta or {}).items() if v is not None})
+        recipe.setdefault("uid", uid)
+        if not recipe.get("chart_type"):
+            ct = (chart[4] if len(chart) > 4 and isinstance(chart[4], str) and chart[4]
+                  else fig_recipe.get("chart_type") or fig.get("chart_type") or "")
+            if ct:
+                recipe["chart_type"] = ct
+        return chart_spec(recipe)
+    except Exception:
+        log.debug("export spec derivation failed", exc_info=True)
+        return None
+
+
 def build_export_charts(
     charts: list,
     meta_map: Optional[dict] = None,
@@ -66,6 +88,10 @@ EXPORT_DEFAULTS = {
     "ex_not_bg": "#1a1732", "ex_not_bd": "#8566fc",
     "ex_density": "Comfortable", "ex_radius": 12, "ex_chart_h": 400,
     "ex_width": "Auto", "ex_meta": True,
+    # `ex_meta` shows/hides the "N rows embedded" chip. `ex_timestamp` owns
+    # the report-timestamp CARD. They were the same switch, which meant the
+    # timestamp card could never be a date.
+    "ex_timestamp": True,
     "ex_kpi_text_color": "#f5f7ff", "ex_kpi_val_size": 26,
     # KPI customisation. ``ex_kpi_val_color`` empty means "use the accent",
     # which is what every report looked like before these existed.
@@ -310,6 +336,7 @@ def build_export_theme(state: dict) -> dict:
         "chart_height":   g("ex_chart_h"),
         "max_width":      width,
         "show_meta":      g("ex_meta"),
+        "show_timestamp": g("ex_timestamp"),
         "kpi_text_color": g("ex_kpi_text_color"),
         "kpi_val_size":   g("ex_kpi_val_size"),
         "kpi_val_color":  g("ex_kpi_val_color"),
@@ -371,8 +398,8 @@ def _native_board(*, charts, kpis, slicers, slicer_values,
     """
     board_w, board_h = 1600.0, 900.0
     from modules.canvas_geometry import (
-        TITLE_UID, GAP_PX, DEFAULT_H, MIN_W, DEFAULT_W, MIN_H,
-        auto_place, canvas_height, clamp_all, ensure_title_band,
+        TITLE_UID, GAP_PX, DEFAULT_H, MIN_W, DEFAULT_W, MIN_H, SLICER_MIN_H,
+        SLICER_DEFAULT_W, auto_place, canvas_height, clamp_all, ensure_title_band,
         from_grid, is_grid_shaped, title_band_height)
     from modules.board_model import make_board
 
@@ -435,7 +462,8 @@ def _native_board(*, charts, kpis, slicers, slicer_values,
     kpi_uids = [f"kpi-{i}" for i in range(len(kpis or []))]
     chart_uids = [str(chart[0]) for chart in charts]
     merged = auto_place([u for u in slicer_uids if u not in merged],
-                        existing=merged, gap_px=gap, h=max(MIN_H, 100.0),
+                        existing=merged, gap_px=gap, w=SLICER_DEFAULT_W,
+                        h=max(SLICER_MIN_H, 100.0),
                         floor_px=canvas_height(merged, gap))
     merged = auto_place([u for u in kpi_uids if u not in merged],
                         existing=merged, gap_px=gap, h=120.0,
@@ -547,7 +575,8 @@ def _native_board(*, charts, kpis, slicers, slicer_values,
 
 
 def _paged_report(*, pages, state, orientation, dash_title, grid_cols_n,
-                  extra_css, report_payload, report_specs, geometry_mode):
+                  extra_css, report_payload, report_specs, geometry_mode,
+                  timestamp=None):
     """Assemble the multi-page (tabbed) report as one document.
 
     ``pages`` is the snapshot payload built by the dashboard::
@@ -631,7 +660,11 @@ def _paged_report(*, pages, state, orientation, dash_title, grid_cols_n,
             state=state, orientation=orientation, grid_cols_n=grid_cols_n,
             dash_title=dash_title, geometry_mode=geometry_mode)
         per_page.append({"id": dom["id"], "name": dom["name"],
-                         "document": board})
+                         "document": board,
+                         # The timestamp is report-wide, so every page carries
+                         # its own copy of the card (same uid: geometry is
+                         # per-page, so each page remembers its own position).
+                         "timestamp": dict(timestamp) if timestamp else None})
 
     html = board_to_html(
         None, editor=False, grid_cols_n=grid_cols_n,
@@ -666,6 +699,7 @@ def build_export_report(
     report_specs: Optional[dict] = None,
     report_payload: Optional[dict] = None,
     pages: Optional[list] = None,
+    timestamp: Optional[dict] = None,
 ) -> tuple[str, str]:
     """Generate an export-ready HTML report and a safe file name.
 
@@ -768,7 +802,8 @@ def build_export_report(
                 pages=pages, state=state, orientation=orientation,
                 dash_title=dash_title, grid_cols_n=grid_cols_n,
                 extra_css=extra_css, report_payload=report_payload,
-                report_specs=report_specs, geometry_mode=geometry_mode)
+                report_specs=report_specs, geometry_mode=geometry_mode,
+                timestamp=timestamp)
 
         board = _native_board(
             charts=charts, kpis=kpis, slicers=slicers,
@@ -809,7 +844,8 @@ def build_export_report(
                              report_slicers=slicer_defs,
                              report_kpis=kpi_defs,
                              report_specs=specs,
-                             report_style=dict(state or {})), safe_file
+                             report_style=dict(state or {}),
+                             timestamp=dict(timestamp) if timestamp else None), safe_file
 
     raise ValueError("Dashboard export requires ECharts ChartModels")
 

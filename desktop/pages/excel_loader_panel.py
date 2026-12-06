@@ -406,9 +406,15 @@ class ExcelLoaderPanel(QWidget):
             self.lbl_sheet_info.setText("")
             return
         df = self._sheets[text]
-        n_num = len(df.select_dtypes(include="number").columns)
-        n_cat = len(df.select_dtypes(include="object").columns)
-        n_dt = len(df.select_dtypes(include="datetime").columns)
+        if hasattr(df, "schema") and not hasattr(df, "select_dtypes"):
+            import polars as pl
+            n_num = sum(1 for dt in df.schema.values() if dt.is_numeric())
+            n_dt = sum(1 for dt in df.schema.values() if dt in (pl.Date, pl.Datetime, pl.Duration, pl.Time))
+            n_cat = len(df.columns) - n_num - n_dt
+        else:
+            n_num = len(df.select_dtypes(include="number").columns)
+            n_cat = len(df.select_dtypes(include="object").columns)
+            n_dt = len(df.select_dtypes(include="datetime").columns)
         self.lbl_sheet_info.setText(
             f"{df.shape[0]:,} rows × {df.shape[1]} columns\n"
             f"🔢 {n_num} numeric  ·  🔤 {n_cat} text  ·  📅 {n_dt} datetime"

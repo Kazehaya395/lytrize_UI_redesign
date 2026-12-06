@@ -93,8 +93,48 @@ class SessionBridge(QObject):
         self._manager.df = value
 
     def set_df(self, df: Optional[pl.DataFrame]) -> None:
-        """Store a Polars DataFrame and emit df_changed."""
+        """Store a Polars DataFrame and emit df_changed.
+
+        The frame is coerced to Polars at this boundary. Every consumer of
+        ``bridge.df`` is written for Polars (``.height``, ``.columns``,
+        ``scan``), and a pandas frame reaching them raised
+
+            AttributeError: 'DataFrame' object has no attribute 'height'
+
+        which aborted a saved-session restore. The coercion is a safety net,
+        not the fix -- callers should hand over Polars -- but a boundary that
+        silently accepts the wrong type only moves the crash to a random later
+        point in the UI, where it is much harder to attribute.
+        """
+        df = self._coerce_polars(df)
         self._manager.set_df(df)
+
+    @staticmethod
+    def _coerce_polars(df):
+        """Return *df* as a Polars DataFrame, converting pandas if needed."""
+        if df is None or isinstance(df, pl.DataFrame):
+            return df
+        try:
+            import polars as _pl
+            if isinstance(df, _pl.LazyFrame):
+                return df.collect()
+            # A PolarsDataset wrapper is not a frame; unwrap it first. Its
+            # `.frame` is normally a LazyFrame (collect() it), but it may
+            # already be eager -- requiring collect() sent that case on to
+            # from_pandas(), which then failed and returned the wrapper itself,
+            # so every later .height raised exactly the error being fixed here.
+            inner = getattr(df, "frame", None)
+            if isinstance(inner, _pl.DataFrame):
+                return inner
+            if inner is not None and hasattr(inner, "collect"):
+                return inner.collect()
+            if hasattr(df, "collect"):
+                return df.collect()
+            return _pl.from_pandas(df, include_index=False)
+        except Exception as exc:
+            log.warning("set_df: could not coerce %s to Polars: %s",
+                        type(df).__name__, exc)
+        return df
 
     def set_polars_dataset(self, dataset) -> None:
         """Store the optional native query snapshot associated with this data."""
@@ -264,10 +304,19 @@ class SessionBridge(QObject):
         return self._manager.pop(key, default)
 
     def clear_session(self) -> None:
-        """Reset all session state to start a fresh analysis session."""
+        """Reset all session state to start a fresh analysis session while preserving user identity."""
+        preserved = {
+            k: self._manager._state[k]
+            for k in ("user_id", "username", "is_guest")
+            if k in self._manager._state
+        }
         self._manager._state.clear()
+        self._manager._state.update(preserved)
+        self._manager._df = None
         self._last_df = None
         self._polars_dataset = None
+        self.df_changed.emit(None)
+        self.charts_changed.emit([])
 
     # -- Persistence --
     def save_df_snapshot_async(self, user_id: int) -> None:

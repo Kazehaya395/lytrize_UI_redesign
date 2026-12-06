@@ -400,9 +400,6 @@ def build_analysis_config(aid: str, df: pd.DataFrame,
         kwargs.update(date_col=g("date_col", dt[0] if dt else None),
                       value_col=_single_choice_value(g("value_col", NONE), NONE),
                       agg=AGG_FUNCS.get(g("agg", "Sum"), "sum"))
-        kwargs.update(location_col=g("location_col", cat[0] if cat else None),
-                      value_col=_single_choice_value(g("value_col", NONE), NONE),
-                      map_style=g("map_style", "Local boundaries (Light)"))
 
     elif aid == "outlier":
         cols = g("columns", NONE)
@@ -616,11 +613,11 @@ def run_analysis(aid: str, df: pd.DataFrame, roles: Optional[dict] = None,
         ChartModel rendered by the bundled ECharts adapter.
     """
     try:
-        from services.polars_engine import PolarsDataset
+        from services.polars_engine import PolarsDataset, ensure_dataset
         import services.polars_chart_service as builders
 
         dataset = (df if isinstance(df, PolarsDataset) else
-                   PolarsDataset.from_pandas(df, source=f"analysis-{aid}"))
+                   ensure_dataset(df, source=f"analysis-{aid}"))
         config = dict(kwargs)
         layout = dict(config.pop("layout", {}) or {})
         typography = dict(config.pop("typography", {}) or {})

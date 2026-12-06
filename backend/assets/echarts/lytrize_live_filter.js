@@ -15,6 +15,94 @@ function numVal(v) {
   return isFinite(n) ? n : null;
 }
 function normStr(v) { return strVal(v).trim().toLowerCase(); }
+function compileSearchMatcher(rawQuery) {
+  var raw = strVal(rawQuery).trim();
+  if (!raw) return null;
+  var numOp = /^(>=|<=|!=|==|=|>|<)\s*([+-]?\d+(?:\.\d+)?)$/.exec(raw);
+  if (numOp) {
+    var op = numOp[1], rhs = Number(numOp[2]);
+    return function (cell) {
+      var q = numVal(cell);
+      if (q === null) return false;
+      if (op === ">") return q > rhs;
+      if (op === ">=") return q >= rhs;
+      if (op === "<") return q < rhs;
+      if (op === "<=") return q <= rhs;
+      if (op === "!=") return q !== rhs;
+      return q === rhs;
+    };
+  }
+  var numRng = /^([+-]?\d+(?:\.\d+)?)\s*\.\.\s*([+-]?\d+(?:\.\d+)?)$/.exec(raw);
+  if (numRng) {
+    var loV = Number(numRng[1]), hiV = Number(numRng[2]);
+    if (loV > hiV) { var tmpV = loV; loV = hiV; hiV = tmpV; }
+    return function (cell) {
+      var q = numVal(cell);
+      return q !== null && q >= loV && q <= hiV;
+    };
+  }
+  var slashRx = /^\/(.+)\/([a-zA-Z]*)$/.exec(raw);
+  if (slashRx) {
+    try {
+      var flags = slashRx[2] || "i";
+      var rx1 = new RegExp(slashRx[1], flags.replace(/[^gimsuy]/g, "") || "i");
+      return function (cell) {
+        if (cell === null || cell === undefined || cell === "") return false;
+        return rx1.test(strVal(cell));
+      };
+    } catch (e) {}
+  } else if (/[\^$|[\]\\]|(\.\*)|(\.\+)/.test(raw)) {
+    try {
+      var rx2 = new RegExp(raw, "i");
+      return function (cell) {
+        if (cell === null || cell === undefined || cell === "") return false;
+        return rx2.test(strVal(cell));
+      };
+    } catch (e) {}
+  }
+  var nd = raw.toLowerCase();
+  return function (cell) {
+    if (cell === null || cell === undefined || cell === "") return false;
+    return strVal(cell).toLowerCase().indexOf(nd) >= 0;
+  };
+}
+function fuzzySubseqScore(candidateLower, queryLower) {
+  var qi = 0, gaps = 0, lastMatch = -1;
+  for (var ci = 0; ci < candidateLower.length && qi < queryLower.length; ci++) {
+    if (candidateLower[ci] === queryLower[qi]) {
+      if (lastMatch >= 0) gaps += (ci - lastMatch - 1);
+      lastMatch = ci;
+      qi++;
+    }
+  }
+  return qi === queryLower.length ? Math.max(1, 50 - gaps) : 0;
+}
+function matchSearchSuggestions(values, rawQuery, limit) {
+  var cap = Math.max(1, parseInt(limit, 10) || 14);
+  var list = Array.isArray(values) ? values : [];
+  var raw = strVal(rawQuery).trim();
+  if (!raw) return list.slice(0, cap);
+  var matcher = compileSearchMatcher(raw);
+  var ql = raw.toLowerCase();
+  var exactPrefix = [], substrRx = [], similar = [];
+  for (var i = 0; i < list.length; i++) {
+    var v = strVal(list[i]);
+    if (!v) continue;
+    var vl = v.toLowerCase();
+    if (vl === ql || vl.indexOf(ql) === 0) {
+      exactPrefix.push(v);
+    } else if (matcher && matcher(v)) {
+      substrRx.push(v);
+    } else if (ql.length >= 2 && exactPrefix.length + substrRx.length < cap) {
+      var sc = fuzzySubseqScore(vl, ql);
+      if (sc > 0) similar.push({v: v, s: sc});
+    }
+  }
+  similar.sort(function (a, b) { return b.s - a.s; });
+  var out = exactPrefix.concat(substrRx);
+  for (var j = 0; j < similar.length && out.length < cap; j++) out.push(similar[j].v);
+  return out.slice(0, cap);
+}
 function getSpec(s) {
   if (!s || typeof s !== "object") return {};
   if (s.spec && typeof s.spec === "object") return s.spec;
@@ -23,6 +111,22 @@ function getSpec(s) {
     if (s[k] !== undefined) o[k] = s[k];
   });
   return o;
+}
+function sameBound(value, bound, spec) {
+  if (bound === undefined || bound === null || bound === "") return false;
+  var a = String(value), b = String(bound);
+  if (a === b) return true;
+  var isDate = (spec && (String(spec.bounds_kind || spec.kind_of_bounds || "")
+                .toLowerCase() === "datetime"));
+  var na = Number(a), nb = Number(b);
+  if (isFinite(na) && isFinite(nb) && a.trim() !== "" && b.trim() !== "") {
+    return Math.abs(na - nb) <= 86400000;
+  }
+  if (isDate) {
+    var pa = Date.parse(a.replace(" ", "T")), pb = Date.parse(b.replace(" ", "T"));
+    if (isFinite(pa) && isFinite(pb)) return Math.abs(pa - pb) <= 86400000;
+  }
+  return false;
 }
 function isActive(s, sel) {
   var spec = getSpec(s);
@@ -36,7 +140,18 @@ function isActive(s, sel) {
   if (kind === "range") {
     var lo = v && v.low !== undefined ? v.low : spec.low;
     var hi = v && v.high !== undefined ? v.high : spec.high;
-    return (lo !== null && lo !== undefined && lo !== "") || (hi !== null && hi !== undefined && hi !== "");
+    var hasLo = lo !== null && lo !== undefined && lo !== "";
+    var hasHi = hi !== null && hi !== undefined && hi !== "";
+    if (!hasLo && !hasHi) return false;
+    /* Compare by VALUE, not by string. A datetime bound arrives as "2019-01-01"
+     * in one place and "2019-01-01 00:00:18" in another, so string equality
+     * reported a slider sitting at its full span as an active filter -- which
+     * is why the banner read "1296675 / 1296675 rows in selection" while the
+     * map was unfiltered. A sub-day difference on a multi-year range is the
+     * same position, so datetimes get a one-day tolerance. */
+    var loNarrowed = hasLo && !sameBound(lo, spec.min, spec);
+    var hiNarrowed = hasHi && !sameBound(hi, spec.max, spec);
+    return (spec.min !== undefined || spec.max !== undefined) ? (loNarrowed || hiNarrowed) : true;
   }
   if (kind === "search") { var t = v !== null ? v : spec.value; return !!(t && String(t).trim()); }
   if (kind === "top_n") return true;
@@ -116,7 +231,8 @@ function filterIdx(payload, slicers, sel, uid, cache, page) {
       var lo0 = v && v.low !== undefined ? v.low : spec.low;
       var hi0 = v && v.high !== undefined ? v.high : spec.high;
       var lo = numVal(lo0), hi = numVal(hi0);
-      var isD = (payload.dtypes || {})[s.column] === "datetime";
+      var isD = (payload.dtypes || {})[s.column] === "datetime" ||
+                String(spec.bounds_kind || spec.kind_of_bounds || "").toLowerCase() === "datetime";
       for (j = 0; j < n; j++) {
         if (!keep[j]) continue;
         var cell = col[j];
@@ -126,6 +242,7 @@ function filterIdx(payload, slicers, sel, uid, cache, page) {
           if (!isFinite(t)) { keep[j] = false; continue; }
           var tL = (lo0 !== null && lo0 !== undefined && lo0 !== "") ? Date.parse(lo0) : NaN;
           var tH = (hi0 !== null && hi0 !== undefined && hi0 !== "") ? Date.parse(hi0) : NaN;
+          if (isFinite(tH) && String(hi0).trim().length === 10) tH += 86399999;
           if (isFinite(tL) && t < tL) keep[j] = false;
           if (isFinite(tH) && t > tH) keep[j] = false;
         } else {
@@ -136,9 +253,9 @@ function filterIdx(payload, slicers, sel, uid, cache, page) {
         }
       }
     } else if (kind === "search") {
-      var nd = normStr(v !== null ? v : spec.value);
-      if (!nd) return;
-      for (k = 0; k < n; k++) { if (keep[k] && normStr(col[k]).indexOf(nd) < 0) keep[k] = false; }
+      var matcher = compileSearchMatcher(v !== null ? v : spec.value);
+      if (!matcher) return;
+      for (k = 0; k < n; k++) { if (keep[k] && !matcher(col[k])) keep[k] = false; }
     }
   });
   var res = [];
@@ -207,42 +324,98 @@ function aggr(payload, idx, dim, met, op) {
 function sortP(pairs, sort, topN) {
   var m = String(sort || "value_desc").toLowerCase();
   var s = pairs.slice();
-  if (m.indexOf("category_asc") >= 0 || m.indexOf("a-z") >= 0) s.sort(function (a, b) { return String(a[0]).localeCompare(String(b[0])); });
-  else if (m.indexOf("category_desc") >= 0 || m.indexOf("z-a") >= 0) s.sort(function (a, b) { return String(b[0]).localeCompare(String(a[0])); });
-  else if (m.indexOf("value_asc") >= 0) s.sort(function (a, b) { return (a[1] || 0) - (b[1] || 0); });
-  else s.sort(function (a, b) { return (b[1] || 0) - (a[1] || 0); });
+  if (m.indexOf("cat_asc") >= 0 || m.indexOf("category_asc") >= 0 || m.indexOf("a-z") >= 0 || m.indexOf("a\u2192z") >= 0 || m.indexOf("alpha") >= 0) {
+    s.sort(function (a, b) { return String(a[0]).localeCompare(String(b[0])); });
+  } else if (m.indexOf("cat_desc") >= 0 || m.indexOf("category_desc") >= 0 || m.indexOf("z-a") >= 0 || m.indexOf("z\u2192a") >= 0) {
+    s.sort(function (a, b) { return String(b[0]).localeCompare(String(a[0])); });
+  } else if (m.indexOf("value_asc") >= 0 || m.indexOf("value (asc)") >= 0 || m.indexOf("\u2191") >= 0) {
+    s.sort(function (a, b) { return (a[1] || 0) - (b[1] || 0); });
+  } else {
+    s.sort(function (a, b) { return (b[1] || 0) - (a[1] || 0); });
+  }
   if (topN && topN > 0 && s.length > topN) s = s.slice(0, topN);
   return s;
 }
-function distinctSlicerOptions(payload, slicer, limit) {
+function distinctSlicerOptions(payload, slicer, limit, allowedIndexes, preserveSelected) {
   var column = String((slicer || {}).column || "");
   var ci = (payload.columns || []).indexOf(column);
   if (ci < 0) return [];
   var values = payload.rows[ci] || [], dtype = (payload.dtypes || {})[column] || "string";
   var cap = Math.max(1, parseInt(limit, 10) || 5000);
-  if (dtype === "boolean") return ["True", "False"];
+  if (dtype === "boolean" && !Array.isArray(allowedIndexes)) return ["True", "False"];
   var counts = Object.create(null), first = [], rawByKey = Object.create(null);
-  for (var i = 0; i < values.length; i++) {
-    var value = values[i];
-    if (value === null || value === undefined || value === "") continue;
-    var key = String(value);
-    if (!Object.prototype.hasOwnProperty.call(counts, key)) {
-      counts[key] = 0;
-      rawByKey[key] = value;
-      first.push(key);
+  if (Array.isArray(allowedIndexes)) {
+    for (var j = 0; j < allowedIndexes.length; j++) {
+      var rIdx = allowedIndexes[j];
+      var valA = values[rIdx];
+      if (valA === null || valA === undefined || valA === "") continue;
+      var keyA = String(valA);
+      if (!Object.prototype.hasOwnProperty.call(counts, keyA)) {
+        counts[keyA] = 0;
+        rawByKey[keyA] = valA;
+        first.push(keyA);
+      }
+      counts[keyA]++;
     }
-    counts[key]++;
+  } else {
+    for (var i = 0; i < values.length; i++) {
+      var value = values[i];
+      if (value === null || value === undefined || value === "") continue;
+      var key = String(value);
+      if (!Object.prototype.hasOwnProperty.call(counts, key)) {
+        counts[key] = 0;
+        rawByKey[key] = value;
+        first.push(key);
+      }
+      counts[key]++;
+    }
+  }
+  if (Array.isArray(preserveSelected)) {
+    preserveSelected.forEach(function (sv) {
+      if (sv === null || sv === undefined || sv === "") return;
+      var sk = String(sv);
+      if (!Object.prototype.hasOwnProperty.call(counts, sk)) {
+        counts[sk] = 0;
+        rawByKey[sk] = sv;
+        first.push(sk);
+      }
+    });
   }
   if (dtype === "number") {
     first.sort(function (a, b) { return Number(rawByKey[a]) - Number(rawByKey[b]); });
   } else if (dtype === "datetime") {
     first.sort(function (a, b) { return Date.parse(a) - Date.parse(b); });
   } else {
-    // Match the desktop slicer's established default: common text values
-    // first, preserving first-seen order for ties.
     first.sort(function (a, b) { return counts[b] - counts[a]; });
   }
   return first.slice(0, cap);
+}
+function cascadingSlicerOptions(payload, slicers, selection, limit, cache) {
+  var out = {};
+  var list = Array.isArray(slicers) ? slicers : [];
+  var sel = selection || {};
+  list.forEach(function (s) {
+    if (!s || !s.uid || !s.column) return;
+    var widget = String(s.widget || "").toLowerCase();
+    if (widget !== "list" && widget !== "dropdown" && widget !== "search") return;
+    var others = list.filter(function (x) {
+      return x && x.uid !== s.uid;
+    });
+    var page = slicerPage(s);
+    var targetUid = String(s.scope || "report").toLowerCase() === "chart"
+      ? String(s.target || getSpec(s).target || "__any__")
+      : "__any__";
+    var otherActive = activeFor(others, sel, targetUid, page);
+    var curSel = sel[s.uid];
+    var preserve = Array.isArray(curSel) ? curSel : (curSel ? [curSel] : []);
+    if (!otherActive.length) {
+      out[String(s.uid)] = distinctSlicerOptions(payload, s, limit || 5000, null, preserve);
+    } else {
+      var rows = filterIdx(payload, others, sel, targetUid, cache || null, page);
+      out[String(s.uid)] = distinctSlicerOptions(payload, s, limit || 5000, rows, preserve);
+    }
+  });
+  return out;
 }
 var OPMAP = {avg:"mean",average:"mean",mean:"mean",sum:"sum",median:"median",count:"count",min:"min",max:"max"};
 var DIMK = ["x","x_cols","index_col","columns_col","geo_col","location_col","color","x_col","source_col","target_col","path_cols","date_col"];
@@ -264,10 +437,81 @@ function allCols(cfg, keys) {
   });
   return o;
 }
+function calcList(vals, op) {
+  if (op === "count") return vals.length;
+  var ns = [];
+  for (var i = 0; i < vals.length; i++) if (vals[i] !== null && isFinite(vals[i])) ns.push(vals[i]);
+  if (!ns.length) return 0;
+  if (op === "sum") return ns.reduce(function (a, b) { return a + b; }, 0);
+  if (op === "min") return Math.min.apply(null, ns);
+  if (op === "max") return Math.max.apply(null, ns);
+  if (op === "median") {
+    var s = ns.slice().sort(function (a, b) { return a - b; }), m = Math.floor(s.length / 2);
+    return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
+  }
+  return ns.reduce(function (a, b) { return a + b; }, 0) / ns.length;
+}
+function dateBucket(raw, part) {
+  if (raw === null || raw === undefined || raw === "") return null;
+  var p = String(part || "None").trim().toLowerCase();
+  if (!p || p === "none") return {label: strVal(raw), order: isFinite(Date.parse(raw)) ? Date.parse(raw) : 0};
+  var t = Date.parse(raw);
+  if (!isFinite(t)) return {label: strVal(raw), order: 0};
+  var d = new Date(t), y = d.getFullYear(), mo = d.getMonth() + 1, da = d.getDate();
+  if (p === "year" || p === "y") return {label: String(y), order: y};
+  if (p.indexOf("quarter") >= 0 || p === "q") {
+    var qn = Math.floor((mo - 1) / 3) + 1;
+    return {label: y + " Q" + qn, order: y * 10 + qn};
+  }
+  if (p.indexOf("month name") >= 0 || p === "month_name") {
+    var mfull = ["January","February","March","April","May","June","July","August","September","October","November","December"];
+    return {label: mfull[mo - 1], order: mo};
+  }
+  if (p.indexOf("month") >= 0 || p === "m" || p === "m_num") {
+    return {label: y + "-" + String(mo).padStart(2, "0") + "-01", order: y * 100 + mo};
+  }
+  if (p.indexOf("weekday") >= 0 || p.indexOf("day of week") >= 0 || p === "dow") {
+    var dw = d.getDay() === 0 ? 7 : d.getDay();
+    var dfull = ["Monday","Tuesday","Wednesday","Thursday","Friday","Saturday","Sunday"];
+    return {label: dfull[dw - 1], order: dw};
+  }
+  if (p === "day" || p === "d" || p.indexOf("yyyy-mm-dd") >= 0) {
+    return {label: y + "-" + String(mo).padStart(2, "0") + "-" + String(da).padStart(2, "0"), order: y * 10000 + mo * 100 + da};
+  }
+  if (p.indexOf("hour") >= 0 || p === "h") {
+    var hr = d.getHours();
+    return {label: y + "-" + String(mo).padStart(2, "0") + "-" + String(da).padStart(2, "0") + "T" + String(hr).padStart(2, "0") + ":00:00", order: t};
+  }
+  return {label: strVal(raw), order: t};
+}
+function buildCrossTab(payload, idx, rowCol, colCol, valCol, op, sortRows, topNRows) {
+  var ri = payload.columns.indexOf(rowCol), ci = payload.columns.indexOf(colCol);
+  var vi = valCol ? payload.columns.indexOf(valCol) : -1;
+  if (ri < 0 || ci < 0) return null;
+  var rArr = payload.rows[ri] || [], cArr = payload.rows[ci] || [], vArr = vi >= 0 ? (payload.rows[vi] || []) : null;
+  var rowSet = [], colSet = [], rowSeen = Object.create(null), colSeen = Object.create(null);
+  var cells = Object.create(null), rowTotals = Object.create(null);
+  idx.forEach(function (r) {
+    var rv = rArr[r], cv = cArr[r];
+    if (rv === null || rv === undefined || String(rv) === "" || cv === null || cv === undefined || String(cv) === "") return;
+    var rk = strVal(rv), ck = strVal(cv);
+    if (!rowSeen[rk]) { rowSeen[rk] = true; rowSet.push(rk); rowTotals[rk] = []; }
+    if (!colSeen[ck]) { colSeen[ck] = true; colSet.push(ck); }
+    var cellKey = rk + "\u0000" + ck;
+    if (!cells[cellKey]) cells[cellKey] = [];
+    var nv = vArr ? numVal(vArr[r]) : 1;
+    cells[cellKey].push(nv);
+    rowTotals[rk].push(nv);
+  });
+  colSet.sort(function (a, b) { return String(a).localeCompare(String(b)); });
+  var rowPairs = rowSet.map(function (rk) { return [rk, calcList(rowTotals[rk], op)]; });
+  var sortedRows = sortP(rowPairs, sortRows || "value_desc", topNRows).map(function (p) { return p[0]; });
+  return {rows: sortedRows, cols: colSet, cells: cells, rowTotals: rowTotals};
+}
 function rebuild(model, payload, idx) {
   try {
     var recipe = model.recipe || {}, cfg = recipe.config || {};
-    var ct = model.chart_type || recipe.chart_type || "";
+    var ct = recipe.chart_type || model.chart_type || "";
     var opRaw = cfg.agg || cfg.agg_func || "mean";
     var op = OPMAP[String(opRaw).toLowerCase()] || "mean";
     var sort = cfg.sort || cfg.sort_by || "value_desc";
@@ -284,21 +528,358 @@ function rebuild(model, payload, idx) {
       out.data.series = [{id: s0.id || "main", name: s0.name || "value", type: "pie", values: pairs}];
       return out;
     }
-    if (ct === "categorical" || ct === "statistical" || ct === "distribution" || ct === "time_series" || ct === "waterfall" || ct === "funnel") {
+    if (ct === "statistical") {
+      var statDim = firstCol(cfg, ["x", "x_cols"]);
+      if (statDim && payload.columns.indexOf(statDim) < 0) statDim = null;
+      var statMets = allCols(cfg, ["y", "y_cols"]).filter(function (c) { return payload.columns.indexOf(c) >= 0; });
+      if (!statMets.length && model.data.dimensions) {
+        var dimTail = statDim && model.data.dimensions.length > 1 ? model.data.dimensions.slice(1) : model.data.dimensions;
+        statMets = dimTail.filter(function (c) { return payload.columns.indexOf(c) >= 0; });
+      }
+      var statFns = [
+        ["Mean", function (ns) { return ns.reduce(function (a, b) { return a + b; }, 0) / ns.length; }],
+        ["Min", function (ns) { return Math.min.apply(null, ns); }],
+        ["Max", function (ns) { return Math.max.apply(null, ns); }],
+        ["Std Dev", function (ns) { var mu = ns.reduce(function (a, b) { return a + b; }, 0) / ns.length; return Math.sqrt(ns.reduce(function (a, b) { return a + (b - mu) * (b - mu); }, 0) / Math.max(1, ns.length - 1)); }]
+      ];
+      if (statDim && statMets.length) {
+        var targetMet = (model.data.dimensions && model.data.dimensions[1] && payload.columns.indexOf(model.data.dimensions[1]) >= 0) ? model.data.dimensions[1] : statMets[0];
+        var sdi = payload.columns.indexOf(statDim), smi = payload.columns.indexOf(targetMet);
+        var gBuckets = Object.create(null), gOrder = [];
+        idx.forEach(function (r) {
+          var gk = strVal(payload.rows[sdi][r]), gv = numVal(payload.rows[smi][r]);
+          if (!gk || gv === null) return;
+          if (!gBuckets[gk]) { gBuckets[gk] = []; gOrder.push(gk); }
+          gBuckets[gk].push(gv);
+        });
+        out.data.series = statFns.map(function (pair, si) {
+          var og = (model.data.series || [])[si] || {};
+          return {id: og.id || pair[0].toLowerCase(), name: og.name || pair[0], type: og.type || "bar",
+            values: gOrder.map(function (gk) { return [gk, gBuckets[gk].length ? pair[1](gBuckets[gk]) : 0]; })};
+        });
+        return out;
+      }
+      if (statMets.length) {
+        var mNums = {};
+        statMets.forEach(function (mc) { mNums[mc] = kNums(payload, idx, mc); });
+        out.data.series = statFns.map(function (pair, si) {
+          var og = (model.data.series || [])[si] || {};
+          return {id: og.id || pair[0].toLowerCase(), name: og.name || pair[0], type: og.type || "bar",
+            values: statMets.map(function (mc) { return [mc, mNums[mc].length ? pair[1](mNums[mc]) : 0]; })};
+        });
+        return out;
+      }
+    }
+    if (ct === "distribution") {
+      var distMet = (model.data.dimensions && model.data.dimensions[0]) || firstCol(cfg, ["x", "x_cols"]);
+      var dmi = distMet ? payload.columns.indexOf(distMet) : -1;
+      if (dmi < 0) return null;
+      var colorCol = cfg.color || cfg.color_col || ((model.data.dimensions || [])[1]) || null;
+      if (colorCol === "None" || payload.columns.indexOf(colorCol) < 0) colorCol = null;
+      var dci2 = colorCol ? payload.columns.indexOf(colorCol) : -1;
+      var bins = Math.max(5, Math.min(200, parseInt((model.display && model.display.histogram_bins) || 35, 10) || 35));
+      var dVals = [], dMin = Infinity, dMax = -Infinity, dGroups = [], dSeen = Object.create(null);
+      idx.forEach(function (r) {
+        var nv = numVal(payload.rows[dmi][r]);
+        if (nv === null) return;
+        var grp = dci2 >= 0 ? (strVal(payload.rows[dci2][r]) || "(Missing)") : "__all__";
+        if (!dSeen[grp]) { dSeen[grp] = true; dGroups.push(grp); }
+        if (nv < dMin) dMin = nv;
+        if (nv > dMax) dMax = nv;
+        dVals.push([nv, grp]);
+      });
+      if (!dVals.length) { out.data.series = []; return out; }
+      var span = (dMax - dMin) || 1, bw = span / bins, labels = [], counts = Object.create(null);
+      for (var bi = 0; bi < bins; bi++) {
+        var blo = dMin + bw * bi, bhi = bi === bins - 1 ? dMax : dMin + bw * (bi + 1);
+        labels.push(Number(blo.toPrecision(4)) + "\u2013" + Number(bhi.toPrecision(4)));
+      }
+      dVals.forEach(function (pair) {
+        var bidx = span ? Math.min(bins - 1, Math.max(0, Math.floor((pair[0] - dMin) / bw))) : 0;
+        var ck = pair[1] + "\u0000" + bidx;
+        counts[ck] = (counts[ck] || 0) + 1;
+      });
+      out.data.series = dGroups.map(function (grp) {
+        return {id: grp, name: grp === "__all__" ? distMet : grp, type: "bar",
+          values: labels.map(function (lbl, bi2) { return [lbl, counts[grp + "\u0000" + bi2] || 0]; })};
+      });
+      return out;
+    }
+    if (ct === "time_series") {
+      dim = firstCol(cfg, ["x", "x_cols", "date_col"]) || ((model.data.dimensions || [])[0]);
+      var tsDidx = dim ? payload.columns.indexOf(dim) : -1;
+      if (tsDidx < 0) return null;
+      var tsMets = allCols(cfg, ["y", "y_cols"]).filter(function (c) { return payload.columns.indexOf(c) >= 0; });
+      var dpart = cfg.date_part || "None";
+      function tsAggr(mcol, mop) {
+        var mi2 = mcol ? payload.columns.indexOf(mcol) : -1;
+        var bk = Object.create(null), ord = [], sortKey = Object.create(null);
+        idx.forEach(function (r) {
+          var rawD = payload.rows[tsDidx][r];
+          if (rawD === null || rawD === undefined || String(rawD) === "") return;
+          var db = dateBucket(rawD, dpart);
+          if (!db || !db.label) return;
+          var lbl = db.label;
+          if (!bk[lbl]) { bk[lbl] = []; ord.push(lbl); sortKey[lbl] = db.order; }
+          bk[lbl].push(mi2 >= 0 ? numVal(payload.rows[mi2][r]) : 1);
+        });
+        ord.sort(function (a, b) { return sortKey[a] - sortKey[b]; });
+        return ord.map(function (k) { return [k, calcList(bk[k], mcol ? mop : "count")]; });
+      }
+      var tsList = tsMets.length ? tsMets : [null];
+      var tsSer = [];
+      tsList.forEach(function (m, si) {
+        var og = (model.data.series || [])[si] || {};
+        tsSer.push({id: og.id || ("series-" + si), name: og.name || (m || "Count"),
+          type: og.type || "line", y_axis_index: og.y_axis_index || 0, values: tsAggr(m, op)});
+      });
+      var tsSec = cfg.dual_y_ts || cfg.dual_y || cfg.dual_y_col || null;
+      if (tsSec && tsSec !== "None" && payload.columns.indexOf(tsSec) >= 0) {
+        var tsSecOp = OPMAP[String(cfg.dual_y_agg || cfg.dual_agg || "mean").toLowerCase()] || "mean";
+        var sp = tsAggr(tsSec, tsSecOp), smap = Object.create(null);
+        sp.forEach(function (p) { smap[String(p[0])] = p[1]; });
+        var bc = (tsSer[0] && tsSer[0].values) ? tsSer[0].values.map(function (p) { return p[0]; }) : sp.map(function (p) { return p[0]; });
+        var ogTs2 = (model.data.series || [])[tsSer.length] || {};
+        tsSer.push({id: ogTs2.id || "secondary", name: ogTs2.name || tsSec,
+          type: ogTs2.type || "line", y_axis_index: 1,
+          values: bc.map(function (c) { return [c, smap[String(c)] !== undefined ? smap[String(c)] : 0]; })});
+      }
+      out.data.series = tsSer;
+      return out;
+    }
+    if (ct === "categorical" || ct === "waterfall" || ct === "funnel") {
       var dims = allCols(cfg, DIMK);
       if (!dims.length && model.data.dimensions && model.data.dimensions.length) dims = [String(model.data.dimensions[0])];
       var mets = allCols(cfg, METK);
-      dim = dims[0] || null;
+      dim = (model.data.dimensions && model.data.dimensions[0] && payload.columns.indexOf(model.data.dimensions[0]) >= 0) ? model.data.dimensions[0] : (dims[0] || null);
       var list = mets.length ? mets : [null];
+      if (ct === "categorical" && model.data.series && model.data.series.length === 1 && mets.length > 1 && model.data.dimensions && model.data.dimensions[1] && payload.columns.indexOf(model.data.dimensions[1]) >= 0) {
+        list = [model.data.dimensions[1]];
+      }
       var ser = [];
       list.forEach(function (m, si) {
         var pr = sortP(aggr(payload, idx, dim, m, m ? op : "count"), sort, topN);
         var og = (model.data.series || [])[si] || {};
         ser.push({id: og.id || ("series-" + si), name: og.name || (m || "Count"),
-          type: og.type || (ct === "distribution" ? "line" : "bar"), values: pr});
+          type: og.type || "bar", y_axis_index: og.y_axis_index || 0, values: pr});
       });
+      var secCol = cfg.dual_y || cfg.dual_y_ts || cfg.dual_y_col || cfg.secondary_y_col || cfg.secondary_y || cfg.secondary_metric || null;
+      if (secCol && secCol !== "None" && payload.columns.indexOf(secCol) >= 0) {
+        var secOp = OPMAP[String(cfg.dual_y_agg || cfg.dual_agg || cfg.secondary_agg || "mean").toLowerCase()] || "mean";
+        var secPairs = aggr(payload, idx, dim, secCol, secOp);
+        var secMap = Object.create(null);
+        secPairs.forEach(function (p) { secMap[String(p[0])] = p[1]; });
+        var baseCats = (ser[0] && ser[0].values) ? ser[0].values.map(function (p) { return p[0]; }) : secPairs.map(function (p) { return p[0]; });
+        var aligned = baseCats.map(function (c) { return [c, secMap[String(c)] !== undefined ? secMap[String(c)] : 0]; });
+        var og2 = (model.data.series || [])[ser.length] || {};
+        ser.push({id: og2.id || "secondary", name: og2.name || secCol,
+          type: og2.type || "line", y_axis_index: 1, values: aligned});
+      }
       out.data.series = ser;
       return out;
+    }
+    if (ct === "correlation") {
+      var corrCols = (model.data.dimensions || allCols(cfg, ["x", "x_cols"])).filter(function (c) { return payload.columns.indexOf(c) >= 0; });
+      if (corrCols.length < 2) return null;
+      var cIdxs = corrCols.map(function (c) { return payload.columns.indexOf(c); });
+      var cPts = [];
+      for (var r0 = 0; r0 < corrCols.length; r0++) {
+        for (var c0 = 0; c0 < corrCols.length; c0++) {
+          if (r0 === c0) { cPts.push([corrCols[c0], corrCols[r0], 1]); continue; }
+          var xs = [], ys = [], ax = payload.rows[cIdxs[r0]] || [], ay = payload.rows[cIdxs[c0]] || [];
+          idx.forEach(function (ri2) { var vx = numVal(ax[ri2]), vy = numVal(ay[ri2]); if (vx !== null && vy !== null) { xs.push(vx); ys.push(vy); } });
+          if (xs.length < 2) { cPts.push([corrCols[c0], corrCols[r0], null]); continue; }
+          var mx = xs.reduce(function (a, b) { return a + b; }, 0) / xs.length, my = ys.reduce(function (a, b) { return a + b; }, 0) / ys.length;
+          var num = 0, dx2 = 0, dy2 = 0;
+          for (var pi = 0; pi < xs.length; pi++) { var dx = xs[pi] - mx, dy = ys[pi] - my; num += dx * dy; dx2 += dx * dx; dy2 += dy * dy; }
+          var den = Math.sqrt(dx2 * dy2);
+          cPts.push([corrCols[c0], corrCols[r0], den > 0 ? Number((num / den).toFixed(4)) : 0]);
+        }
+      }
+      out.data.series = [{id: "correlation", name: "Correlation", type: "heatmap", values: cPts}];
+      out.display = out.display || {};
+      out.display.heatmap_rows = corrCols;
+      out.display.heatmap_columns = corrCols;
+      return out;
+    }
+    if (ct === "matrix_heatmap" || ct === "matrix_table" || model.chart_type === "data_table") {
+      var rCol = cfg.index_col || ((model.data.dimensions || [])[0]), cCol = cfg.columns_col || ((model.data.dimensions || [])[1]);
+      var vCol = cfg.values_col || ((model.data.dimensions || [])[2]);
+      if (!rCol || !cCol || payload.columns.indexOf(rCol) < 0 || payload.columns.indexOf(cCol) < 0) return null;
+      var topR = parseInt(cfg.top_n_rows, 10);
+      if (!isFinite(topR) || topR < 1) topR = 0;
+      var effOp = vCol && payload.columns.indexOf(vCol) >= 0 ? op : "count";
+      var xt = buildCrossTab(payload, idx, rCol, cCol, vCol, effOp, cfg.sort_rows || "value_desc", topR);
+      if (!xt) return null;
+      if (ct === "matrix_table" || model.chart_type === "data_table") {
+        var totHdr = ({sum:"Overall Total",mean:"Overall Average",median:"Overall Median",min:"Overall Minimum",max:"Overall Maximum",count:"Overall Count"})[effOp] || "Overall Total";
+        out.data.dimensions = [rCol].concat(xt.cols).concat([totHdr]);
+        out.data.series = [{id: "pivot", name: "Pivot Table", type: "table",
+          values: xt.rows.map(function (rk) {
+            return [rk].concat(xt.cols.map(function (ck) {
+              var bucket = xt.cells[rk + "\u0000" + ck];
+              return bucket && bucket.length ? calcList(bucket, effOp) : null;
+            })).concat([xt.rowTotals[rk] && xt.rowTotals[rk].length ? calcList(xt.rowTotals[rk], effOp) : null]);
+          })}];
+        if (out.display) out.display.table_hierarchy = [];
+        return out;
+      }
+      var hPts = [], hVals = [];
+      xt.rows.forEach(function (rk) {
+        xt.cols.forEach(function (ck) {
+          var bucket = xt.cells[rk + "\u0000" + ck];
+          var val2 = bucket && bucket.length ? calcList(bucket, vCol && payload.columns.indexOf(vCol) >= 0 ? op : "count") : null;
+          if (val2 !== null && isFinite(val2)) hVals.push(val2);
+          hPts.push([ck, rk, val2]);
+        });
+      });
+      out.data.series = [{id: "matrix", name: ((model.data.series && model.data.series[0] && model.data.series[0].name) || "Matrix"), type: "heatmap", values: hPts}];
+      out.display = out.display || {};
+      out.display.heatmap_rows = xt.rows;
+      out.display.heatmap_columns = xt.cols;
+      if (hVals.length) {
+        var hmin = Math.min.apply(null, hVals), hmax = Math.max.apply(null, hVals);
+        if (hmin === hmax) { hmin -= 0.5; hmax += 0.5; }
+        out.display.heatmap_min = hmin;
+        out.display.heatmap_max = hmax;
+      }
+      return out;
+    }
+    if (ct === "scatter_plot") {
+      var sxCol = cfg.x_col || ((model.data.dimensions || [])[0]), syCol = cfg.y_col || ((model.data.dimensions || [])[1]);
+      var sxi = sxCol ? payload.columns.indexOf(sxCol) : -1, syi = syCol ? payload.columns.indexOf(syCol) : -1;
+      if (sxi < 0 || syi < 0) return null;
+      var scCol = cfg.color_col && cfg.color_col !== "None" && payload.columns.indexOf(cfg.color_col) >= 0 ? cfg.color_col : null;
+      var ssCol = cfg.size_col && cfg.size_col !== "None" && payload.columns.indexOf(cfg.size_col) >= 0 ? cfg.size_col : null;
+      var sci = scCol ? payload.columns.indexOf(scCol) : -1, ssi = ssCol ? payload.columns.indexOf(ssCol) : -1;
+      var step = idx.length > 3500 ? Math.ceil(idx.length / 3500) : 1;
+      var sGroups = Object.create(null), sRaw = [], szList = [];
+      for (var ii = 0; ii < idx.length; ii += step) {
+        var rr = idx[ii], vx2 = numVal(payload.rows[sxi][rr]), vy2 = numVal(payload.rows[syi][rr]);
+        if (vx2 === null || vy2 === null) continue;
+        var sgrp = sci >= 0 ? (strVal(payload.rows[sci][rr]) || "(Missing)") : "__all__";
+        var vsz = ssi >= 0 ? numVal(payload.rows[ssi][rr]) : null;
+        if (vsz !== null) szList.push(vsz);
+        sRaw.push([sgrp, vx2, vy2, vsz]);
+      }
+      var szMin = szList.length ? Math.min.apply(null, szList) : 0, szMax = szList.length ? Math.max.apply(null, szList) : 0;
+      sRaw.forEach(function (item) {
+        var pt = [item[1], item[2]];
+        if (ssi >= 0 && szList.length) {
+          var sv = item[3] !== null ? item[3] : szMin;
+          pt.push(szMax > szMin ? 4 + ((sv - szMin) / (szMax - szMin)) * 24 : 12);
+        }
+        if (!sGroups[item[0]]) sGroups[item[0]] = [];
+        sGroups[item[0]].push(pt);
+      });
+      var sOut = Object.keys(sGroups).sort().map(function (gn) {
+        return {id: gn, name: gn === "__all__" ? syCol : gn, type: "scatter", values: sGroups[gn]};
+      });
+      var trMode = String(cfg.trendline || "None").toLowerCase();
+      if (trMode && trMode !== "none" && sRaw.length >= 3) {
+        var nPts = sRaw.length, sumX = 0, sumY = 0, sumXY = 0, sumX2 = 0, minX = Infinity, maxX = -Infinity;
+        sRaw.forEach(function (it) { sumX += it[1]; sumY += it[2]; sumXY += it[1] * it[2]; sumX2 += it[1] * it[1]; if (it[1] < minX) minX = it[1]; if (it[1] > maxX) maxX = it[1]; });
+        var denom = nPts * sumX2 - sumX * sumX;
+        if (denom !== 0 && maxX > minX) {
+          var slope = (nPts * sumXY - sumX * sumY) / denom, intercept = (sumY - slope * sumX) / nPts;
+          sOut.push({id: "trendline", name: "Trend", type: "line", values: [[minX, slope * minX + intercept], [maxX, slope * maxX + intercept]]});
+        }
+      }
+      out.data.series = sOut;
+      return out;
+    }
+    if (ct === "outlier") {
+      var oCol = cfg.column || firstCol(cfg, ["columns", "cols"]) || ((model.data.dimensions || [])[1]);
+      var oci = oCol ? payload.columns.indexOf(oCol) : -1;
+      if (oci < 0) return null;
+      var mult = parseFloat(cfg.multiplier);
+      if (!isFinite(mult) || mult < 0) mult = 1.5;
+      var oPairs = [];
+      idx.forEach(function (r) { var nv2 = numVal(payload.rows[oci][r]); if (nv2 !== null) oPairs.push([r, nv2]); });
+      if (!oPairs.length) { out.data.series = []; return out; }
+      var sortedV = oPairs.map(function (p) { return p[1]; }).sort(function (a, b) { return a - b; });
+      function qtile(arr, q) { var pos = (arr.length - 1) * q, b = Math.floor(pos), rest = pos - b; return arr[b + 1] !== undefined ? arr[b] + rest * (arr[b + 1] - arr[b]) : arr[b]; }
+      var q1 = qtile(sortedV, 0.25), q3 = qtile(sortedV, 0.75), iqr = q3 - q1, loB = q1 - mult * iqr, hiB = q3 + mult * iqr;
+      var normPts = [], outPts = [];
+      oPairs.forEach(function (p) { if (p[1] < loB || p[1] > hiB) outPts.push(p); else normPts.push(p); });
+      out.data.series = [
+        {id: "normal", name: "Normal", type: "scatter", values: normPts},
+        {id: "outliers", name: "Outliers", type: "scatter", values: outPts}
+      ];
+      return out;
+    }
+    if (ct === "map_plot") {
+      var mapMeta = (model.data && model.data.map) || {};
+      if (mapMeta.mode === "choropleth" && mapMeta.key_map) {
+        var gCol = cfg.geo_col || cfg.location_col || ((model.data.dimensions || [])[0]);
+        var gci = gCol ? payload.columns.indexOf(gCol) : -1;
+        if (gci < 0) return null;
+        var mvCol = cfg.value_col && cfg.value_col !== "None" && payload.columns.indexOf(cfg.value_col) >= 0 ? cfg.value_col : null;
+        var mvi = mvCol ? payload.columns.indexOf(mvCol) : -1;
+        var mop = OPMAP[String(cfg.agg_func || cfg.agg || "sum").toLowerCase()] || "sum";
+        if (!mvCol) mop = "count";
+        var mBuckets = Object.create(null);
+        idx.forEach(function (r) {
+          var rawG = payload.rows[gci][r];
+          if (rawG === null || rawG === undefined) return;
+          var iso = mapMeta.key_map[String(rawG)];
+          if (!iso) return;
+          if (!mBuckets[iso]) mBuckets[iso] = [];
+          mBuckets[iso].push(mvi >= 0 ? numVal(payload.rows[mvi][r]) : 1);
+        });
+        var mRows = [], mVals = [], nmap = mapMeta.name_map || {};
+        Object.keys(mBuckets).forEach(function (iso) {
+          var v3 = calcList(mBuckets[iso], mop);
+          if (isFinite(v3)) { mVals.push(v3); mRows.push([iso, v3, nmap[iso] || iso, {}]); }
+        });
+        var ms0 = (model.data.series || [])[0] || {};
+        out.data.series = [{id: ms0.id || "choropleth", name: ms0.name || model.title, type: "map", values: mRows}];
+        if (mVals.length && out.display) {
+          var mlo = Math.min.apply(null, mVals), mhi = Math.max.apply(null, mVals);
+          out.display.heatmap_min = mlo;
+          out.display.heatmap_max = mhi === mlo ? mlo + 1 : mhi;
+        }
+        return out;
+      }
+      var latC = cfg.lat_col, lonC = cfg.lon_col, locC = cfg.location_col || cfg.geo_col;
+      var lati = latC ? payload.columns.indexOf(latC) : -1, loni = lonC ? payload.columns.indexOf(lonC) : -1;
+      var loci = locC ? payload.columns.indexOf(locC) : -1;
+      var cmap = mapMeta.center_map || null;
+      if ((lati >= 0 && loni >= 0) || (loci >= 0 && cmap)) {
+        var mvCol2 = cfg.value_col && cfg.value_col !== "None" && payload.columns.indexOf(cfg.value_col) >= 0 ? cfg.value_col : null;
+        var mvi2 = mvCol2 ? payload.columns.indexOf(mvCol2) : -1;
+        var mop2 = OPMAP[String(cfg.agg_func || cfg.agg || "mean").toLowerCase()] || "mean";
+        if (loci >= 0 && mvCol2) {
+          var locBk = Object.create(null);
+          idx.forEach(function (r) {
+            var lv = strVal(payload.rows[loci][r]);
+            if (!lv) return;
+            var lonLat = (lati >= 0 && loni >= 0) ? [numVal(payload.rows[loni][r]), numVal(payload.rows[lati][r])] : (cmap ? cmap[lv] : null);
+            if (!lonLat || lonLat[0] === null || lonLat[1] === null) return;
+            if (!locBk[lv]) locBk[lv] = {pt: lonLat, vals: []};
+            locBk[lv].vals.push(numVal(payload.rows[mvi2][r]));
+          });
+          var gPts = Object.keys(locBk).map(function (lv) {
+            return [locBk[lv].pt[0], locBk[lv].pt[1], calcList(locBk[lv].vals, mop2), lv, {}];
+          });
+          var gms0 = (model.data.series || [])[0] || {};
+          out.data.series = [{id: gms0.id || "locations", name: gms0.name || "Locations", type: gms0.type || "scatter", values: gPts}];
+          return out;
+        }
+        if (lati >= 0 && loni >= 0) {
+          var mStep = idx.length > 3500 ? Math.ceil(idx.length / 3500) : 1, rawPts = [];
+          for (var mi3 = 0; mi3 < idx.length; mi3 += mStep) {
+            var mr = idx[mi3], mlon = numVal(payload.rows[loni][mr]), mlat = numVal(payload.rows[lati][mr]);
+            if (mlon === null || mlat === null) continue;
+            var mval = mvi2 >= 0 ? (numVal(payload.rows[mvi2][mr]) || 1) : 1;
+            var mlbl = loci >= 0 ? strVal(payload.rows[loci][mr]) : "";
+            rawPts.push([mlon, mlat, mval, mlbl, {}]);
+          }
+          var gms1 = (model.data.series || [])[0] || {};
+          out.data.series = [{id: gms1.id || "points", name: gms1.name || "Locations", type: gms1.type || "scatter", values: rawPts}];
+          return out;
+        }
+      }
     }
     if (ct === "sankey") {
       var src = cfg.source_col, dst = cfg.target_col, val = cfg.value_col;
@@ -488,62 +1069,198 @@ function kpiSimple(t, list) {
   }
   return {value: fN(s), delta: null};
 }
+function evalRowFormula(formula, payload, idx) {
+  /* Safe recursive-descent arithmetic evaluator matching
+   * polars_engine.compile_numeric_formula(...).sum() -- no eval/Function. */
+  var colMap = Object.create(null);
+  var exprStr = String(formula || "").replace(/`([^`]+)`/g, function (_, cname) {
+    var ci = payload.columns.indexOf(cname);
+    if (ci < 0) throw new Error("Unknown column");
+    var tok = "__c" + ci + "__";
+    colMap[tok] = ci;
+    return tok;
+  });
+  // Also match bare column names (longest first so multi-word/prefix cols win)
+  var sortedCols = (payload.columns || []).slice().sort(function (a, b) { return b.length - a.length; });
+  sortedCols.forEach(function (cname) {
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(cname)) return;
+    var ci = payload.columns.indexOf(cname), tok = "__c" + ci + "__";
+    exprStr = exprStr.replace(new RegExp("\\b" + cname + "\\b", "g"), function () { colMap[tok] = ci; return tok; });
+  });
+  var tokens = exprStr.match(/__c\d+__|(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?|[+\-*/()]|\S+/g) || [];
+  if (!tokens.length) return null;
+  function evalOneRow(r) {
+    var pos = 0;
+    function parseExpr() {
+      var left = parseTerm();
+      while (pos < tokens.length && (tokens[pos] === "+" || tokens[pos] === "-")) {
+        var op = tokens[pos++], right = parseTerm();
+        if (left === null || right === null) left = null;
+        else left = op === "+" ? left + right : left - right;
+      }
+      return left;
+    }
+    function parseTerm() {
+      var left = parseFactor();
+      while (pos < tokens.length && (tokens[pos] === "*" || tokens[pos] === "/")) {
+        var op = tokens[pos++], right = parseFactor();
+        if (left === null || right === null || (op === "/" && right === 0)) left = null;
+        else left = op === "*" ? left * right : left / right;
+      }
+      return left;
+    }
+    function parseFactor() {
+      var t = tokens[pos++];
+      if (t === "+") return parseFactor();
+      if (t === "-") { var v = parseFactor(); return v === null ? null : -v; }
+      if (t === "(") { var e = parseExpr(); if (tokens[pos] === ")") pos++; return e; }
+      if (Object.prototype.hasOwnProperty.call(colMap, t)) return numVal(payload.rows[colMap[t]][r]);
+      var n = Number(t);
+      if (!isFinite(n)) throw new Error("Invalid token");
+      return n;
+    }
+    var val = parseExpr();
+    if (pos !== tokens.length) throw new Error("Trailing token");
+    return val !== null && isFinite(val) ? val : null;
+  }
+  var total = 0, any = false;
+  for (var i = 0; i < idx.length; i++) {
+    var rv = evalOneRow(idx[i]);
+    if (rv !== null) { total += rv; any = true; }
+  }
+  return any ? total : 0;
+}
+function kpiKeyOf(recipe) {
+  var raw = String((recipe && (recipe.kpi_key || recipe.kpi_type || recipe.type)) || "sum").trim().toLowerCase();
+  if (raw === "vs_mean" || raw.indexOf("vs column average") >= 0 || raw.indexOf("vs mean") >= 0 || raw.indexOf("vs avg") >= 0 || raw.indexOf("vs. mean") >= 0) return "vs_mean";
+  if (raw === "share" || raw.indexOf("category share") >= 0 || raw.indexOf("% of total") >= 0 || raw.indexOf("share") >= 0) return "share";
+  if (raw === "top_cat" || raw.indexOf("top category") >= 0) return "top_cat";
+  if (raw === "bottom_cat" || raw.indexOf("bottom category") >= 0) return "bottom_cat";
+  if (raw === "mom_given" || raw.indexOf("chosen month") >= 0 || raw.indexOf("given month") >= 0 || (raw.indexOf("month") >= 0 && recipe && recipe.baseline_period)) return "mom_given";
+  if (raw === "mom" || raw.indexOf("latest month") >= 0 || raw.indexOf("month") >= 0) return "mom";
+  if (raw === "yoy" || raw.indexOf("latest year") >= 0 || raw.indexOf("year") >= 0) return "yoy";
+  if (raw === "running" || raw.indexOf("running") >= 0) return "running";
+  if (raw === "custom" || raw.indexOf("custom") >= 0) return "custom";
+  if (raw === "date_range" || raw.indexOf("date range") >= 0) return "date_range";
+  if (raw === "count_nonnull" || raw.indexOf("non-empty") >= 0) return "count_nonnull";
+  if (raw === "count" || raw.indexOf("count (rows)") >= 0 || (raw.indexOf("count") >= 0 && raw.indexOf("row") >= 0)) return "count";
+  if (raw === "nunique" || raw.indexOf("unique") >= 0) return "nunique";
+  if (raw === "missing" || raw.indexOf("missing") >= 0) return "missing";
+  if (raw === "mean" || raw.indexOf("average") >= 0 || raw === "avg") return "mean";
+  if (raw === "median" || raw.indexOf("median") >= 0) return "median";
+  if (raw === "min" || raw.indexOf("minimum") >= 0) return "min";
+  if (raw === "max" || raw.indexOf("maximum") >= 0) return "max";
+  if (raw === "std" || raw.indexOf("deviation") >= 0) return "std";
+  return "sum";
+}
 function kpiMain(recipe, payload, idx) {
   recipe = recipe || {};
-  var t = String(recipe.kpi_type || recipe.type || "sum").toLowerCase();
+  var t = kpiKeyOf(recipe);
   var emp = {value: "--", delta: null};
   var col = recipe.col || null;
-  if (t.indexOf("count") >= 0 && t.indexOf("row") >= 0) return {value: String(idx.length), delta: null};
-  /* Plain "count" is the row count (kpi_service._kpi_count returns df.height);
-   * without this it fell through to kpiSimple's sum fallback. */
-  if (t === "count") return {value: String(idx.length), delta: null};
-  if (t === "count_nonnull" || t.indexOf("non-empty") >= 0) return {value: String(nnCount(payload, idx, col)), delta: null};
-  if (t === "nunique" || t.indexOf("unique") >= 0) {
+  if (t === "count") return {value: fN(idx.length, 0), delta: null};
+  if (t === "count_nonnull") return {value: fN(nnCount(payload, idx, col), 0), delta: null};
+  if (t === "nunique") {
     var ci = payload.columns.indexOf(col);
     if (ci < 0) return emp;
     var arr = payload.rows[ci] || [], seen = {};
     idx.forEach(function (r) { var v = arr[r]; if (v !== null && v !== undefined && String(v) !== "") seen[normStr(v)] = true; });
-    return {value: String(Object.keys(seen).length), delta: null};
+    return {value: fN(Object.keys(seen).length, 0), delta: null};
   }
-  if (t === "missing" || t.indexOf("missing") >= 0) {
+  if (t === "missing") {
     var cm = payload.columns.indexOf(col);
     if (cm < 0) return emp;
     var am = payload.rows[cm] || [], n = 0;
     idx.forEach(function (r) { var v = am[r]; if (v === null || v === undefined || String(v) === "") n++; });
-    return {value: String(n), delta: null};
+    var mpct = (n / Math.max(1, idx.length)) * 100;
+    return {value: fN(n, 0), delta: null, suffix: " (" + mpct.toFixed(1) + "%)"};
   }
-  if (t === "date_range" || t.indexOf("date range") >= 0) {
+  if (t === "date_range") {
     var cd = payload.columns.indexOf(col);
     if (cd < 0) return emp;
-    var ad = payload.rows[cd] || [], ts = [];
-    idx.forEach(function (r) { var x = Date.parse(ad[r]); if (isFinite(x)) ts.push(x); });
-    if (!ts.length) return emp;
-    return {value: Math.round((Math.max.apply(null, ts) - Math.min.apply(null, ts)) / 86400000) + " days", delta: null};
+    var ad = payload.rows[cd] || [], minT = Infinity, maxT = -Infinity, minRaw = "", maxRaw = "";
+    idx.forEach(function (r) {
+      var x = Date.parse(ad[r]);
+      if (isFinite(x)) {
+        if (x < minT) { minT = x; minRaw = String(ad[r]).slice(0, 10); }
+        if (x > maxT) { maxT = x; maxRaw = String(ad[r]).slice(0, 10); }
+      }
+    });
+    if (!isFinite(minT)) return emp;
+    return {value: minRaw + " \u2192 " + maxRaw, delta: null};
   }
   var nums = col ? kNums(payload, idx, col) : [];
-  if (t === "sum" || t === "mean" || t === "median" || t === "min" || t === "max" || t === "std" ||
-      t.indexOf("total (sum)") >= 0 || t.indexOf("average") >= 0) return kpiSimple(t, nums);
-  if (t === "share" || t.indexOf("share") >= 0 || t.indexOf("% of total") >= 0) return kpiShare(recipe, payload, idx, col);
-  if (t === "top_cat" || t === "bottom_cat" || t.indexOf("top category") >= 0 || t.indexOf("bottom category") >= 0) {
+  if (t === "sum" || t === "mean" || t === "median" || t === "min" || t === "max" || t === "std") return kpiSimple(t, nums);
+  if (t === "share") return kpiShare(recipe, payload, idx, col);
+  if (t === "vs_mean") {
+    if (!nums.length) return emp;
+    var allAvg = nums.reduce(function (a, b) { return a + b; }, 0) / nums.length;
+    if (!allAvg) return emp;
+    var gci2 = recipe.group_col ? payload.columns.indexOf(recipe.group_col) : -1, mci2 = col ? payload.columns.indexOf(col) : -1;
+    if (gci2 < 0 || mci2 < 0) return emp;
+    var wantG = String(recipe.filter_val === undefined || recipe.filter_val === null ? "" : recipe.filter_val);
+    var subNums = [];
+    idx.forEach(function (r) {
+      if (String(payload.rows[gci2][r]) === wantG) {
+        var nv = numVal(payload.rows[mci2][r]);
+        if (nv !== null) subNums.push(nv);
+      }
+    });
+    if (!subNums.length) return emp;
+    var subAvg = subNums.reduce(function (a, b) { return a + b; }, 0) / subNums.length;
+    var vpct = ((subAvg - allAvg) / Math.abs(allAvg)) * 100;
+    return {value: fPct(vpct), delta: fPct(vpct) + "%"};
+  }
+  if (t === "top_cat" || t === "bottom_cat") {
     return kpiTopBot(recipe, payload, idx, t);
+  }
+  if (t === "mom_given") {
+    var bp = String(recipe.baseline_period || "").trim();
+    var parts = bp.split("-");
+    if (parts.length >= 2) {
+      var by = parseInt(parts[0], 10), bm = parseInt(parts[1], 10);
+      if (isFinite(by) && bm >= 1 && bm <= 12) {
+        var ny = bm === 12 ? by + 1 : by, nm = bm === 12 ? 1 : bm + 1;
+        var bKey = by + "-" + String(bm).padStart(2, "0"), nKey = ny + "-" + String(nm).padStart(2, "0");
+        var perMap = kPer(payload, idx, recipe.filter_col, col);
+        var bVal = perMap[bKey], aVal = perMap[nKey];
+        if (bVal === undefined || aVal === undefined || bVal === 0) return emp;
+        var gpct = ((aVal - bVal) / Math.abs(bVal)) * 100;
+        return {value: fPct(gpct), delta: fPct(gpct) + "%"};
+      }
+    }
+    return emp;
   }
   if (t === "mom" || t === "yoy" || t.indexOf("month") >= 0 || t.indexOf("year") >= 0) {
     return kpiPeriod(recipe, payload, idx, t, col);
   }
   if (t === "running" || t.indexOf("running") >= 0) {
-    var pr = kPer(payload, idx, recipe.filter_col, col);
-    var kk = Object.keys(pr).sort();
-    if (!kk.length) return emp;
-    return {value: fN(kk.reduce(function (a, k) { return a + pr[k]; }, 0)), delta: null};
+    var dciR = payload.columns.indexOf(recipe.filter_col), vciR = payload.columns.indexOf(col);
+    if (dciR < 0 || vciR < 0) return emp;
+    var rSum = 0, rAny = false, rMaxT = -Infinity;
+    idx.forEach(function (r) {
+      var rt = Date.parse(payload.rows[dciR][r]);
+      if (!isFinite(rt)) return;
+      if (rt > rMaxT) rMaxT = rt;
+      var rq = numVal(payload.rows[vciR][r]);
+      if (rq !== null) { rSum += rq; rAny = true; }
+    });
+    if (!rAny && !isFinite(rMaxT)) return emp;
+    var rSuffix = "";
+    if (isFinite(rMaxT)) {
+      var rd = new Date(rMaxT), rMonths = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
+      rSuffix = " to " + String(rd.getDate()).padStart(2, "0") + " " + rMonths[rd.getMonth()] + " " + String(rd.getFullYear()).slice(-2);
+    }
+    return {value: fN(rSum), delta: null, suffix: rSuffix};
   }
   if (t === "custom" || t.indexOf("custom") >= 0) {
-    var f = String(recipe.formula || "");
+    var f = String(recipe.formula || "").trim();
     var mm = f.match(/^(SUM|AVG|MEAN|MIN|MAX|COUNT)\s*\(\s*([^)]+)\s*\)$/i);
     if (mm) {
       var fn = mm[1].toUpperCase();
-      var tg = mm[2].trim().replace(/^["']|["']$/g, "");
+      var tg = mm[2].trim().replace(/^[`"']|[`"']$/g, "");
       var li = kNums(payload, idx, tg);
-      if (fn === "COUNT") return {value: String(li.length), delta: null};
+      if (fn === "COUNT") return {value: fN(li.length, 0), delta: null};
       if (!li.length) return emp;
       var s3 = li.reduce(function (a, b) { return a + b; }, 0);
       if (fn === "SUM") return {value: fN(s3), delta: null};
@@ -551,53 +1268,192 @@ function kpiMain(recipe, payload, idx) {
       if (fn === "MIN") return {value: fN(Math.min.apply(null, li)), delta: null};
       if (fn === "MAX") return {value: fN(Math.max.apply(null, li)), delta: null};
     }
+    try {
+      var customVal = evalRowFormula(f, payload, idx);
+      if (customVal !== null) return {value: fN(customVal), delta: null};
+    } catch (err) {}
     return {value: "n/a", delta: null};
   }
   return kpiSimple(t, nums);
 }
-function kpiTrend(recipe, payload, idx) {
+function bucketKeyForTime(time, gran) {
+  var d = new Date(time), y = d.getUTCFullYear(), m = d.getUTCMonth() + 1, day = d.getUTCDate();
+  if (gran === "year") return String(y);
+  if (gran === "quarter") return y + "-Q" + Math.ceil(m / 3);
+  if (gran === "day") return y + "-" + String(m).padStart(2, "0") + "-" + String(day).padStart(2, "0");
+  if (gran === "week") {
+    var jan1 = Date.UTC(y, 0, 1);
+    var wk = Math.max(1, Math.ceil((((time - jan1) / 86400000) + 1) / 7));
+    return y + "-W" + String(wk).padStart(2, "0");
+  }
+  return y + "-" + String(m).padStart(2, "0");
+}
+function kpiTrend(recipe, payload, idx, mainResult) {
   recipe = recipe || {};
-  var dateCol = recipe.trend_date_col || recipe.filter_col || null;
-  if (!dateCol) dateCol = (payload.columns || []).filter(function (name) {
-    return (payload.dtypes || {})[name] === "datetime";
-  })[0] || null;
+  var spark = (recipe.sparkline && typeof recipe.sparkline === "object") ? recipe.sparkline : {};
+  if (spark.enabled === false) return null;
+  var t = kpiKeyOf(recipe);
+  if (t === "date_range") return null;
+  var dateCol = spark.date_col || recipe.trend_date_col || recipe.filter_col || null;
+  if (!dateCol) {
+    dateCol = (payload.columns || []).filter(function (name) {
+      return (payload.dtypes || {})[name] === "datetime";
+    })[0] || (payload.columns || []).filter(function (name) {
+      var nl = String(name || "").toLowerCase();
+      return nl.indexOf("date") >= 0 || nl.indexOf("time") >= 0;
+    })[0] || null;
+  }
+  var di = (payload.columns || []).indexOf(dateCol);
+  if (di < 0 || idx.length < 2) return null;
+  var isCount = (t === "count" || t.indexOf("count (rows)") >= 0);
   var valueCol = recipe.col || recipe.metric_col || null;
-  var di = (payload.columns || []).indexOf(dateCol), vi = (payload.columns || []).indexOf(valueCol);
-  if (di < 0 || vi < 0 || idx.length < 2) return null;
-  var dates = payload.rows[di] || [], values = payload.rows[vi] || [], grouped = Object.create(null);
+  var vi = valueCol ? (payload.columns || []).indexOf(valueCol) : -1;
+  if (!isCount && vi < 0) return null;
+  var gran = String(spark.granularity || "auto").toLowerCase();
+  if (gran === "auto") gran = (t === "yoy" || t.indexOf("year") >= 0) ? "year" : "month";
+  var cap = gran === "day" ? 60 : (gran === "week" ? 52 : (gran === "quarter" ? 16 : (gran === "year" ? 15 : 24)));
+
+  var groupCol = recipe.group_col || null;
+  var gi = groupCol ? (payload.columns || []).indexOf(groupCol) : -1;
+  var winningCat = null;
+  var isTopBot = (t === "top_cat" || t === "bottom_cat" || t.indexOf("top category") >= 0 || t.indexOf("bottom category") >= 0);
+  if (isTopBot) {
+    var valTxt = mainResult && mainResult.value != null ? String(mainResult.value) : "";
+    if (gi < 0 || valTxt.indexOf(": ") < 0 || valTxt === "--") return null;
+    winningCat = valTxt.split(": ")[0];
+  }
+  var isShare = (t === "share" || t.indexOf("share") >= 0 || t.indexOf("% of total") >= 0);
+  var isVsMean = (t === "vs_mean" || t.indexOf("vs mean") >= 0 || t.indexOf("vs avg") >= 0 || t.indexOf("vs. mean") >= 0);
+  var wantCat = String(recipe.filter_val === undefined || recipe.filter_val === null ? "" : recipe.filter_val);
+  if ((isShare || isVsMean) && (gi < 0 || !wantCat)) return null;
+
+  var dates = payload.rows[di] || [];
+  var values = vi >= 0 ? (payload.rows[vi] || []) : null;
+  var groups = gi >= 0 ? (payload.rows[gi] || []) : null;
+  var grouped = Object.create(null);
+
   idx.forEach(function (row) {
-    var time = Date.parse(dates[row]), value = numVal(values[row]);
-    if (!isFinite(time) || value === null) return;
-    var d = new Date(time), key = d.getUTCFullYear() + "-" + String(d.getUTCMonth() + 1).padStart(2, "0");
-    if (!grouped[key]) grouped[key] = {sum: 0, n: 0};
-    grouped[key].sum += value; grouped[key].n++;
+    var time = Date.parse(dates[row]);
+    if (!isFinite(time)) return;
+    if (isTopBot && String(groups[row]) !== winningCat) return;
+    var key = bucketKeyForTime(time, gran);
+    var b = grouped[key];
+    if (!b) b = grouped[key] = {sum: 0, n: 0, rows: 0, nonnull: 0, missing: 0, min: Infinity, max: -Infinity, vals: [], subSum: 0, subN: 0, uniq: Object.create(null)};
+    b.rows++;
+    if (isCount) return;
+    var rawCell = values[row];
+    if (rawCell === null || rawCell === undefined || rawCell === "" || (typeof rawCell === "number" && !isFinite(rawCell))) {
+      b.missing++;
+      return;
+    }
+    b.nonnull++;
+    b.uniq[String(rawCell)] = 1;
+    var num = numVal(rawCell);
+    if (num === null) return;
+    b.sum += num;
+    b.n++;
+    if (num < b.min) b.min = num;
+    if (num > b.max) b.max = num;
+    if (t === "median" || t === "std") b.vals.push(num);
+    if ((isShare || isVsMean) && String(groups[row]) === wantCat) {
+      b.subSum += num;
+      b.subN++;
+    }
   });
+
   var keys = Object.keys(grouped).sort();
   if (keys.length < 2) return null;
-  var mean = String(recipe.kpi_key || recipe.kpi_type || "").toLowerCase().indexOf("mean") >= 0;
-  var trend = keys.slice(-24).map(function (key) {
-    var bucket = grouped[key]; return [key, mean ? bucket.sum / bucket.n : bucket.sum];
+  var isPeriodPct = (t === "mom" || t === "yoy" || (t.indexOf("month") >= 0 && !recipe.baseline_period) || t.indexOf("year") >= 0);
+  var rawPts = [];
+  keys.forEach(function (k) {
+    var b = grouped[k], v = null;
+    if (isCount) v = b.rows;
+    else if (t === "count_nonnull" || t.indexOf("non-empty") >= 0) v = b.nonnull;
+    else if (t === "missing" || t.indexOf("missing") >= 0) v = b.missing;
+    else if (t === "nunique" || t.indexOf("unique") >= 0) v = Object.keys(b.uniq).length;
+    else if (isShare) v = b.sum ? (b.subSum / b.sum) * 100 : null;
+    else if (isVsMean) {
+      var totAvg = b.n ? b.sum / b.n : 0;
+      var catAvg = b.subN ? b.subSum / b.subN : null;
+      v = (totAvg && catAvg !== null) ? ((catAvg - totAvg) / Math.abs(totAvg)) * 100 : null;
+    } else if (t === "mean" || t.indexOf("average") >= 0) v = b.n ? b.sum / b.n : null;
+    else if (t === "min" || t.indexOf("minimum") >= 0) v = b.n ? b.min : null;
+    else if (t === "max" || t.indexOf("maximum") >= 0) v = b.n ? b.max : null;
+    else if (t === "median") {
+      if (b.vals.length) {
+        var sv = b.vals.slice().sort(function (x, y) { return x - y; }), mid = Math.floor(sv.length / 2);
+        v = sv.length % 2 ? sv[mid] : (sv[mid - 1] + sv[mid]) / 2;
+      }
+    } else v = b.sum;
+    if (v !== null && isFinite(v)) rawPts.push([k, v]);
   });
+
+  var trend = [];
+  if (t === "running" || t.indexOf("running") >= 0) {
+    var acc = 0;
+    rawPts.forEach(function (pt) { acc += pt[1]; trend.push([pt[0], acc]); });
+    trend = trend.slice(-cap);
+  } else if (isPeriodPct && rawPts.length >= 3) {
+    for (var pi = 1; pi < rawPts.length; pi++) {
+      var pv = rawPts[pi - 1][1], cv = rawPts[pi][1];
+      if (pv !== 0) trend.push([rawPts[pi][0], ((cv - pv) / Math.abs(pv)) * 100]);
+    }
+    trend = trend.slice(-cap);
+  } else {
+    trend = rawPts.slice(-cap);
+  }
+  if (trend.length < 2) return null;
   var first = trend[0][1], last = trend[trend.length - 1][1];
-  return {trend: trend, trend_direction: last >= first ? "up" : "down",
-    trend_change_pct: first ? ((last - first) / Math.abs(first)) * 100 : null};
+  var pct = first ? ((last - first) / Math.abs(first)) * 100 : null;
+  var valStr = mainResult && mainResult.value != null ? String(mainResult.value).trim() : "";
+  var headlineNeg = valStr.indexOf("-") === 0 || valStr.indexOf("\u2212") === 0;
+  var numericUp = pct !== null ? pct >= 0 : last >= first;
+  var effectiveUp = (!headlineNeg) && numericUp;
+  var cMode = String(spark.color_mode || "auto").toLowerCase();
+  if (cMode === "invert" || spark.invert_polarity) effectiveUp = !effectiveUp;
+  return {
+    trend: trend,
+    trend_direction: effectiveUp ? "up" : "down",
+    trend_change_pct: pct,
+    numeric_up: numericUp
+  };
 }
 function recomputeKpi(recipe, payload, idx) {
-  var result = kpiMain(recipe, payload, idx), trend = kpiTrend(recipe, payload, idx);
+  var result = kpiMain(recipe, payload, idx);
+  var spark = (recipe && recipe.sparkline && typeof recipe.sparkline === "object") ? recipe.sparkline : {};
+  var trend = kpiTrend(recipe, payload, idx, result);
   if (trend) {
     result.trend = trend.trend;
     result.trend_direction = trend.trend_direction;
     result.trend_change_pct = trend.trend_change_pct;
-    if (result.delta === null || result.delta === undefined) {
-      var tdir = trend.trend_direction === "down" ? "down" : "up";
+    if (spark.show_delta === false) {
+      result.delta = "";
+    } else if (result.delta !== null && result.delta !== undefined && String(result.delta) !== "") {
+      // Signed KPIs (mom, yoy, vs_mean, mom_given) already computed their exact delta
+      var dStr = String(result.delta).trim();
+      var dNeg = dStr.indexOf("-") === 0 || dStr.indexOf("\u25bc") === 0;
+      if (dStr.indexOf("\u25b2") !== 0 && dStr.indexOf("\u25bc") !== 0) {
+        result.delta = (dNeg ? "\u25bc " : "\u25b2 ") + dStr.replace(/^[+-]/, "");
+      }
+      var effNeg = dNeg;
+      if (String(spark.color_mode || "auto").toLowerCase() === "invert" || spark.invert_polarity) effNeg = !effNeg;
+      result.trend_direction = effNeg ? "down" : "up";
+    } else {
+      var nUp = trend.numeric_up !== false;
       result.delta = trend.trend_change_pct === null || trend.trend_change_pct === undefined
-        ? (tdir === "up" ? "\u25b2" : "\u25bc")
-        : ((tdir === "up" ? "\u25b2 " : "\u25bc ") + Math.abs(trend.trend_change_pct).toFixed(1) + "%");
+        ? (nUp ? "\u25b2" : "\u25bc")
+        : ((nUp ? "\u25b2 " : "\u25bc ") + Math.abs(trend.trend_change_pct).toFixed(1) + "%");
     }
+  } else {
+    var vTxt = result && result.value != null ? String(result.value).trim() : "";
+    if (vTxt.indexOf("-") === 0 || vTxt.indexOf("\u2212") === 0) result.trend_direction = "down";
+    if (spark.show_delta === false) result.delta = "";
   }
   return result;
 }
 global.LytrizeLiveFilter = {filterRowIndexes: filterIdx, activeSlicersForChart: activeFor,
   hasActiveSlicers: hasActive, aggregate: aggr, sortPairs: sortP, rebuildModel: rebuild,
-  recomputeKpi: recomputeKpi, distinctSlicerOptions: distinctSlicerOptions};
+  recomputeKpi: recomputeKpi, distinctSlicerOptions: distinctSlicerOptions,
+  cascadingSlicerOptions: cascadingSlicerOptions, matchSearchSuggestions: matchSearchSuggestions,
+  compileSearchMatcher: compileSearchMatcher};
 })(typeof self !== "undefined" ? self : window);

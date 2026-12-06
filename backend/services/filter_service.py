@@ -65,13 +65,52 @@ def _normalise_values(values: Any) -> list:
     return [values]
 
 
+def _coerce_df(df: Any) -> Optional[pl.DataFrame]:
+    """Coerce a PolarsDataset or pandas DataFrame into a ``pl.DataFrame``."""
+    if df is None or isinstance(df, pl.DataFrame):
+        return df
+    if isinstance(df, pl.LazyFrame):
+        return df.collect()
+    frame_attr = getattr(df, "frame", None)
+    if isinstance(frame_attr, pl.LazyFrame):
+        return frame_attr.collect()
+    if isinstance(frame_attr, pl.DataFrame):
+        return frame_attr
+    try:
+        return pl.from_pandas(df)
+    except Exception:
+        return None
+
+
 def _as_series(df: pl.DataFrame, column: str) -> Optional[pl.Series]:
     """Return *column* as a Series, or None when it is not in *df*."""
-    if column is None:
+    df = _coerce_df(df)
+    if df is None or column is None:
         return None
     if column not in df.columns:
         return None
     return df[column]
+
+
+# 1990-01-01 .. 2100-01-01 in epoch milliseconds. A number inside this window
+# is far more likely to be a slider position than a genuine measure.
+_EPOCH_MS_RANGE = (631152000000, 4102444800000)
+
+
+def _from_epoch_number(value):
+    """Epoch milliseconds -> datetime, or None when *value* is not one."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not _EPOCH_MS_RANGE[0] <= number <= _EPOCH_MS_RANGE[1]:
+        return None
+    try:
+        return datetime.datetime.fromtimestamp(number / 1000.0,
+                                              datetime.timezone.utc
+                                              ).replace(tzinfo=None)
+    except (OverflowError, OSError, ValueError):
+        return None
 
 
 def _to_datetime_safe(value):
@@ -88,6 +127,17 @@ def _to_datetime_safe(value):
         return value
     if isinstance(value, datetime.date):
         return datetime.datetime(value.year, value.month, value.day)
+    # A TEMPORAL SLIDER sends epoch milliseconds, because an <input
+    # type="range"> can only travel over numbers. Without this the bound came
+    # back unchanged and was compared to real datetimes, so the slider moved
+    # and filtered nothing. Anything in the plausible epoch range (1990..2100
+    # in ms) is read as an instant; smaller integers stay untouched so a
+    # genuine numeric slice is never mistaken for a date.
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        moment = _from_epoch_number(value)
+        return moment if moment is not None else value
     if isinstance(value, str):
         text = value.strip()
         if not text:
@@ -100,7 +150,14 @@ def _to_datetime_safe(value):
         try:
             return datetime.datetime.fromisoformat(text)
         except ValueError:
-            return value
+            pass
+        # An epoch arriving as a numeric STRING (the browser's input.value is
+        # always a string, even for type="range").
+        if text.replace("-", "", 1).replace(".", "", 1).isdigit():
+            moment = _from_epoch_number(float(text))
+            if moment is not None:
+                return moment
+        return value
     return value
 
 
@@ -176,7 +233,12 @@ def _mask_in(df: pl.DataFrame, spec: dict, *, negate: bool = False) -> pl.DataFr
     if not values:
         return df
     column = spec.get("column")
-    expr = pl.col(column).is_in(values)
+    dtype = df[column].dtype
+    if dtype == pl.Utf8 and all(isinstance(v, str) for v in values):
+        expr = pl.col(column).is_in(values)
+    else:
+        str_values = [str(v) for v in values if v is not None]
+        expr = pl.col(column).cast(pl.Utf8).is_in(str_values)
     if negate:
         expr = ~expr
     return df.filter(expr.fill_null(False))
@@ -193,37 +255,54 @@ def _mask_range(df: pl.DataFrame, spec: dict) -> pl.DataFrame:
     s = df[column]
     dtype = s.dtype
 
-    if dtype in (pl.Date, pl.Datetime):
-        expr = pl.col(column)
+    if dtype == pl.Date or (hasattr(dtype, "is_temporal") and dtype.is_temporal() and dtype not in (pl.Time, pl.Duration)):
+        col_expr = pl.col(column).cast(pl.Datetime) if dtype == pl.Date else pl.col(column).dt.replace_time_zone(None)
+        conds = []
         if low not in (None, ""):
             lo = _to_datetime_safe(low)
             if not isinstance(lo, datetime.datetime):
                 return df
-            expr = expr >= pl.lit(lo)
+            conds.append(col_expr >= pl.lit(lo))
         if high not in (None, ""):
             hi = _to_datetime_safe(high)
             if not isinstance(hi, datetime.datetime):
                 return df
-            expr = expr <= pl.lit(hi)
-        return df.filter(expr.fill_null(False))
+            # Date-only upper bound (YYYY-MM-DD, midnight) includes the whole day
+            if isinstance(high, str) and len(high.strip()) == 10 and hi.hour == 0 and hi.minute == 0 and hi.second == 0:
+                hi = hi.replace(hour=23, minute=59, second=59, microsecond=999999)
+            conds.append(col_expr <= pl.lit(hi))
+        if not conds:
+            return df
+        mask = conds[0]
+        for c in conds[1:]:
+            mask = mask & c
+        return df.filter(mask.fill_null(False))
 
-    if dtype == pl.Utf8 and _series_is_datetime_text(s):
+    if dtype in (pl.Utf8, pl.String) and _series_is_datetime_text(s):
         # Date-as-TEXT column: coerce the column AND the bounds to timestamps
         # so a range slicer over it actually filters. Falling through to a
         # numeric cast would coerce every date string to null and keep
         # (or drop) every row.
         col_expr = _datetime_expr(column)
+        conds = []
         if low not in (None, ""):
             lo = _to_datetime_safe(low)
             if not isinstance(lo, datetime.datetime):
                 return df
-            df = df.filter(col_expr.is_not_null() & (col_expr >= pl.lit(lo)))
+            conds.append(col_expr >= pl.lit(lo))
         if high not in (None, ""):
             hi = _to_datetime_safe(high)
             if not isinstance(hi, datetime.datetime):
                 return df
-            df = df.filter(col_expr.is_not_null() & (col_expr <= pl.lit(hi)))
-        return df
+            if isinstance(high, str) and len(high.strip()) == 10 and hi.hour == 0 and hi.minute == 0 and hi.second == 0:
+                hi = hi.replace(hour=23, minute=59, second=59, microsecond=999999)
+            conds.append(col_expr <= pl.lit(hi))
+        if not conds:
+            return df
+        mask = col_expr.is_not_null()
+        for c in conds:
+            mask = mask & c
+        return df.filter(mask)
 
     # Numeric (or coercible-to-numeric) column.
     expr = pl.col(column)
@@ -248,7 +327,9 @@ def _mask_range(df: pl.DataFrame, spec: dict) -> pl.DataFrame:
 
 
 def _mask_search(df: pl.DataFrame, spec: dict) -> pl.DataFrame:
-    """Case-insensitive substring match over the stringified column."""
+    """Flexible search match: substring, ``/regex/[i]`` or regex tokens, and numeric ops/ranges."""
+    import re as _re
+
     needle = spec.get("value")
     if needle in (None, ""):
         needle = spec.get("values")
@@ -256,10 +337,63 @@ def _mask_search(df: pl.DataFrame, spec: dict) -> pl.DataFrame:
             needle = needle[0] if needle else None
     if needle in (None, ""):
         return df
+    raw = str(needle).strip()
+    if not raw:
+        return df
     column = spec.get("column")
-    # Case-insensitive substring match, literal (not regex) -- the pandas
-    # original used ``case=False, regex=False``.
-    needle_l = str(needle).lower()
+    if column not in df.columns:
+        return df
+
+    # 1. Explicit numeric operator / range syntax: ">=100", "<50", "=42", "10..50"
+    num_op = _re.match(r"^(>=|<=|!=|==|=|>|<)\s*([+-]?\d+(?:\.\d+)?)$", raw)
+    num_rng = _re.match(r"^([+-]?\d+(?:\.\d+)?)\s*\.\.\s*([+-]?\d+(?:\.\d+)?)$", raw)
+    if num_op or num_rng:
+        num_expr = pl.col(column).cast(pl.Float64, strict=False)
+        if num_op:
+            op_sym, rhs_s = num_op.group(1), num_op.group(2)
+            rhs = float(rhs_s)
+            cond = {
+                ">": num_expr > rhs,
+                ">=": num_expr >= rhs,
+                "<": num_expr < rhs,
+                "<=": num_expr <= rhs,
+                "=": num_expr == rhs,
+                "==": num_expr == rhs,
+                "!=": num_expr != rhs,
+            }[op_sym]
+            return df.filter(num_expr.is_not_null() & cond)
+        lo_v, hi_v = float(num_rng.group(1)), float(num_rng.group(2))
+        if lo_v > hi_v:
+            lo_v, hi_v = hi_v, lo_v
+        return df.filter(num_expr.is_not_null() & (num_expr >= lo_v) & (num_expr <= hi_v))
+
+    # 2. Explicit /pattern/flags or regex metacharacter pattern (with safe fallback)
+    slash_rx = _re.match(r"^/(.+)/([a-zA-Z]*)$", raw)
+    if slash_rx:
+        pat, flags = slash_rx.group(1), slash_rx.group(2).lower()
+        prefix = "(?i)" if ("i" in flags or not flags) else ""
+        try:
+            _re.compile(pat)
+            return df.filter(
+                pl.col(column).cast(pl.Utf8)
+                .str.contains(prefix + pat, literal=False)
+                .fill_null(False)
+            )
+        except Exception:
+            pass
+    elif any(tok in raw for tok in ("^", "$", ".*", ".+", "\\d", "\\w", "|", "[")):
+        try:
+            _re.compile(raw)
+            return df.filter(
+                pl.col(column).cast(pl.Utf8)
+                .str.contains("(?i)" + raw, literal=False)
+                .fill_null(False)
+            )
+        except Exception:
+            pass
+
+    # 3. Default: fast case-insensitive literal substring match (works for strings & numbers)
+    needle_l = raw.lower()
     return df.filter(
         pl.col(column).cast(pl.Utf8)
         .str.to_lowercase()
@@ -304,6 +438,7 @@ def apply_spec(df: pl.DataFrame, spec: dict) -> pl.DataFrame:
     must not empty the whole dashboard; the caller reports it via
     :func:`describe_spec` and shows "column missing" instead.
     """
+    df = _coerce_df(df)
     if df is None or df.height == 0 or not spec:
         return df
 
@@ -346,6 +481,7 @@ def apply_specs(df: pl.DataFrame, specs: Optional[Sequence[dict]]) -> pl.DataFra
     whole-report slicer re-aggregates EVERY chart, and a geometry drag or a
     preview+export pair re-runs the SAME filter set again.
     """
+    df = _coerce_df(df)
     if df is None:
         return df
     if df.height == 0:
@@ -427,6 +563,7 @@ def filterable_columns(df: pl.DataFrame,
     *roles* may be supplied when the caller already resolved them; otherwise
     the families are derived from the frame itself.
     """
+    df = _coerce_df(df)
     if df is None:
         return []
     from services.column_roles import (dimension_columns, metric_columns,
@@ -465,6 +602,7 @@ def numeric_bounds(df: pl.DataFrame, column: str) -> dict:
     Datetime columns report ISO strings, because the bound travels through the
     slicer's JSON and a Python ``datetime`` does not survive that round-trip.
     """
+    df = _coerce_df(df)
     s = _as_series(df, column)
     if s is None:
         return {}
@@ -515,7 +653,8 @@ def describe_spec(spec: dict, df: Optional[pl.DataFrame] = None) -> dict:
     if kind not in KINDS:
         out.update(ok=False, reason=f"unknown filter kind '{kind}'")
         return out
-    if df is not None and column not in df.columns:
+    coerced = _coerce_df(df) if df is not None else None
+    if coerced is not None and column not in coerced.columns:
         out.update(ok=False, reason=f"column '{column}' is missing")
     return out
 

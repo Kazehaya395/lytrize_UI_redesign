@@ -136,6 +136,14 @@ EDITOR_CSS = """
   border-radius: 5px; background: __ACCENT__; color: #fff;
   font-size: 12px; line-height: 1; padding: 0; }
 .ly-btn:hover { filter: brightness(1.15); }
+/* Destructive vs. non-destructive actions on the same bar must not look
+   identical. "Remove" is red and "Clear" is a neutral slate: the two used to
+   be the same accent swatch with near-identical glyphs, so clearing a slicer
+   and deleting it were one mis-click apart. */
+.ly-btn.ly-btn-danger { background: #dc2626; }
+.ly-btn.ly-btn-danger:hover { background: #ef4444; }
+.ly-btn.ly-btn-clear { background: #64748b; }
+.ly-btn.ly-btn-clear:hover { background: #94a3b8; }
 
 /* A card being dragged must not also interact with the ECharts canvas. */
 .ly-dragging { user-select: none; }
@@ -591,10 +599,11 @@ EDITOR_JS = r"""
     var stepX = FREE ? (canvasSize(el).w > 0 ? stepPx / canvasSize(el).w : 0)
                      : (ev.shiftKey ? 2 : 1);
     var step = FREE ? stepPx : (ev.shiftKey ? 2 : 1);
-    if (ev.key === 'ArrowLeft') g.x -= stepX;
-    else if (ev.key === 'ArrowRight') g.w += stepX;
-    else if (ev.key === 'ArrowUp') g.y -= step;
-    else if (ev.key === 'ArrowDown') { if (ev.shiftKey) g.h += step; else g.y += step; }
+    var resize = !!(ev.altKey || ev.ctrlKey || ev.metaKey);
+    if (ev.key === 'ArrowLeft') { if (resize) g.w -= stepX; else g.x -= stepX; }
+    else if (ev.key === 'ArrowRight') { if (resize) g.w += stepX; else g.x += stepX; }
+    else if (ev.key === 'ArrowUp') { if (resize) g.h -= step; else g.y -= step; }
+    else if (ev.key === 'ArrowDown') { if (resize) g.h += step; else g.y += step; }
     else hit = false;
     if (!hit) return;
     ev.preventDefault();
@@ -622,9 +631,9 @@ EDITOR_JS = r"""
     if (bridge) bridge.geometryChanged(uidOf(el), JSON.stringify(g));
   }
   /* ---- chrome --------------------------------------------------------- */
-  function btn(label, title, fn) {
+  function btn(label, title, fn, kind) {
     var b = document.createElement('button');
-    b.className = 'ly-btn';
+    b.className = 'ly-btn' + (kind ? (' ly-btn-' + kind) : '');
     b.textContent = label;
     b.title = title;
     b.type = 'button';
@@ -668,7 +677,7 @@ EDITOR_JS = r"""
       /* Free canvas: position IS the order, so up/down reordering is
        * meaningless here (it meant something on the old grid). Edit +
        * remove only. */
-      bar.appendChild(btn('\u2715', 'Remove KPI', act('kpi-delete')));
+      bar.appendChild(btn('\u2715', 'Remove KPI', act('kpi-delete'), 'danger'));
     } else if (el.classList.contains('slicer-card')) {
       /* Its own operations, for the same reason the KPI has its own: "notes"
          and "style" name chart concepts that mean nothing for a slicer, and
@@ -677,11 +686,40 @@ EDITOR_JS = r"""
        * on a free canvas (see the KPI note above). Clear empties the
        * selection without removing the card. */
       bar.appendChild(btn('\u270E', 'Edit slicer', act('slicer-edit')));
-      bar.appendChild(btn('\u2715', 'Remove slicer', act('slicer-delete')));
-      /* Clearing is destructive enough to deserve its own button rather than
-         living in the edit dialog: it is the one thing a user reaches for
-         when a slicer combination returns nothing useful. */
-      bar.appendChild(btn('\u2716', 'Clear selection', act('slicer-clear')));
+      bar.appendChild(btn('\u2715', 'Remove slicer', act('slicer-delete'), 'danger'));
+      /* Clearing sits next to Remove, so the two must not be confusable: the
+         glyph is an eraser (not another x) and the swatch is neutral slate
+         rather than the accent, which is what Remove wears. */
+      bar.appendChild(btn('\u21BA', 'Clear selection \u2014 keep the slicer', function () {
+        Array.prototype.forEach.call(el.querySelectorAll('input[type="text"], input.slicer-search'), function (inp) {
+          inp.value = '';
+          inp.dispatchEvent(new Event('input', {bubbles: true}));
+          inp.dispatchEvent(new Event('change', {bubbles: true}));
+        });
+        Array.prototype.forEach.call(el.querySelectorAll('input[type="range"], input[type="date"]'), function (inp) {
+          var role = inp.getAttribute('data-ly-role');
+          if (inp.type === 'date') inp.value = '';
+          else if (role === 'low' && inp.min !== '') inp.value = inp.min;
+          else if (role === 'high' && inp.max !== '') inp.value = inp.max;
+          inp.dispatchEvent(new Event('input', {bubbles: true}));
+          inp.dispatchEvent(new Event('change', {bubbles: true}));
+        });
+        Array.prototype.forEach.call(el.querySelectorAll('select'), function (sel) {
+          if (sel.getAttribute('data-ly-role') === 'mode') return;
+          sel.selectedIndex = 0;
+          if (sel.multiple) {
+            Array.prototype.forEach.call(sel.options, function (opt) { opt.selected = false; });
+          }
+          sel.dispatchEvent(new Event('change', {bubbles: true}));
+        });
+        Array.prototype.forEach.call(el.querySelectorAll('input[type="checkbox"]'), function (cb) {
+          if (cb.checked) {
+            cb.checked = false;
+            cb.dispatchEvent(new Event('change', {bubbles: true}));
+          }
+        });
+        if (bridge) bridge.actionRequested(uid, 'slicer-clear');
+      }, 'clear'));
     } else if (el.classList.contains('title-card')) {
       /* No bar at all. Every button here is an operation ON a chart or a KPI --
          edit its notes, restyle it, reorder it, delete it -- and the heading has
@@ -700,7 +738,11 @@ EDITOR_JS = r"""
          belongs on the board. */
       bar.appendChild(btn('\u270E', 'Edit chart in Analysis', act('open-analysis')));
       bar.appendChild(btn('\u229E', 'Add slicer for this chart', act('slicer-add')));
-      bar.appendChild(btn('\u2715', 'Remove chart', act('delete')));
+      /* Note styling is per-card, so it needs a home on the card. Editing the
+         text was already possible by clicking it; what had no surface at all
+         was styling THIS note -- background colour, transparency, ink. */
+      bar.appendChild(btn('\u25A4', "Style this chart's note", act('note-style')));
+      bar.appendChild(btn('\u2715', 'Remove chart', act('delete'), 'danger'));
     }
     el.appendChild(bar);
 
@@ -779,44 +821,114 @@ EDITOR_JS = r"""
       card.style.top = Number(geom.y || 0) + 'px';
       card.style.width = (Number(geom.w || 0.3) * 100) + '%';
       card.style.height = Number(geom.h || 120) + 'px';
+      var kpiBox = card.querySelector('.kpi');
       var labelNode = card.querySelector('.kpi-label');
       var valueNode = card.querySelector('.kpi-value');
       var deltaNode = card.querySelector('.kpi-delta');
       var sparkNode = card.querySelector('.kpi-sparkline');
-      /* Per-card appearance overrides ride on kpi.style; a card carrying one
-       * opts itself out of the theme patcher via data-ly-nostyle. Missing
-       * keys fall back to theme values, exactly as a fresh render emits. */
+      /* Per-card appearance overrides ride on kpi.style; each overridden
+       * property sets its matching data-ly-nostyle-* attribute so global
+       * style refreshes leave this card's overrides completely intact. */
       var kpiStyle = kpi.style || {};
       var kpiValueColor = kpiStyle.value_color || '';
       var kpiLabelColor = kpiStyle.label_color || '';
       var kpiCardBg = kpiStyle.card_bg || '';
-      if (kpiCardBg) { card.style.background = kpiCardBg; card.setAttribute('data-ly-nostyle', '1'); }
-      else { card.style.background = ''; card.removeAttribute('data-ly-nostyle'); }
-      if (labelNode) { if (kpiLabelColor) { labelNode.style.color = kpiLabelColor; labelNode.setAttribute('data-ly-nostyle', '1'); } else { labelNode.style.color = ''; labelNode.removeAttribute('data-ly-nostyle'); } }
-      if (valueNode) { if (kpiValueColor) { valueNode.style.color = kpiValueColor; valueNode.setAttribute('data-ly-nostyle', '1'); } else { valueNode.style.color = ''; valueNode.removeAttribute('data-ly-nostyle'); } }
-      if (labelNode) labelNode.textContent = String(kpi.label || kpi.name || 'KPI');
-      if (valueNode) valueNode.textContent = String(kpi.prefix || '') +
-        String(kpi.value == null ? '--' : kpi.value) + String(kpi.suffix || '');
+      var kpiBorderColor = kpiStyle.border_color || '';
+      var kpiRadius = kpiStyle.border_radius;
+      var kpiValSize = kpiStyle.val_size;
+      var kpiLabelSize = kpiStyle.label_size;
+      var kpiLabelUpper = kpiStyle.label_upper;
+      var kpiValAlign = String(kpiStyle.val_align || '').toLowerCase();
+      var kpiLabelAlign = String(kpiStyle.label_align || '').toLowerCase();
+      var kpiGap = kpiStyle.gap;
+      var kpiPad = kpiStyle.pad;
+
+      if (kpiCardBg) { card.style.background = kpiCardBg; card.setAttribute('data-ly-nostyle', '1'); card.setAttribute('data-ly-nostyle-bg', '1'); }
+      else { card.style.background = ''; card.removeAttribute('data-ly-nostyle'); card.removeAttribute('data-ly-nostyle-bg'); }
+      if (kpiBorderColor) { card.style.borderColor = kpiBorderColor; card.setAttribute('data-ly-nostyle-bd', '1'); }
+      else { card.style.borderColor = ''; card.removeAttribute('data-ly-nostyle-bd'); }
+      if (kpiRadius !== undefined && kpiRadius !== null && kpiRadius !== '') { card.style.borderRadius = Math.max(0, parseInt(kpiRadius, 10) || 0) + 'px'; card.setAttribute('data-ly-nostyle-radius', '1'); }
+      else { card.style.borderRadius = ''; card.removeAttribute('data-ly-nostyle-radius'); }
+
+      if (kpiBox) {
+        if (kpiPad !== undefined && kpiPad !== null && kpiPad !== '') { kpiBox.style.padding = Math.max(0, parseInt(kpiPad, 10) || 0) + 'px'; kpiBox.setAttribute('data-ly-nostyle-pad', '1'); }
+        else { kpiBox.style.padding = ''; kpiBox.removeAttribute('data-ly-nostyle-pad'); }
+        if (kpiGap !== undefined && kpiGap !== null && kpiGap !== '') { kpiBox.style.rowGap = Math.max(0, parseInt(kpiGap, 10) || 0) + 'px'; kpiBox.setAttribute('data-ly-nostyle-gap', '1'); }
+        else { kpiBox.style.rowGap = ''; kpiBox.removeAttribute('data-ly-nostyle-gap'); }
+      }
+
+      if (labelNode) {
+        if (kpiLabelColor) { labelNode.style.color = kpiLabelColor; labelNode.setAttribute('data-ly-nostyle-color', '1'); }
+        else { labelNode.style.color = ''; labelNode.removeAttribute('data-ly-nostyle-color'); }
+        if (kpiLabelSize !== undefined && kpiLabelSize !== null && kpiLabelSize !== '') { labelNode.style.fontSize = Math.max(7, parseInt(kpiLabelSize, 10) || 13) + 'px'; labelNode.setAttribute('data-ly-nostyle-size', '1'); }
+        else { labelNode.style.fontSize = ''; labelNode.removeAttribute('data-ly-nostyle-size'); }
+        if (kpiLabelUpper !== undefined && kpiLabelUpper !== null && kpiLabelUpper !== '') {
+          var isUp = (kpiLabelUpper === true || kpiLabelUpper === 'uppercase' || kpiLabelUpper === 'true');
+          labelNode.style.textTransform = isUp ? 'uppercase' : 'none';
+          labelNode.setAttribute('data-ly-nostyle-upper', '1');
+        } else { labelNode.style.textTransform = ''; labelNode.removeAttribute('data-ly-nostyle-upper'); }
+        if (['left', 'center', 'right'].indexOf(kpiLabelAlign) >= 0) { labelNode.style.textAlign = kpiLabelAlign; labelNode.setAttribute('data-ly-nostyle-align', '1'); }
+        else { labelNode.style.textAlign = ''; labelNode.removeAttribute('data-ly-nostyle-align'); }
+      }
+
+      if (valueNode) {
+        if (kpiValueColor) { valueNode.style.color = kpiValueColor; valueNode.setAttribute('data-ly-nostyle-color', '1'); }
+        else { valueNode.style.color = ''; valueNode.removeAttribute('data-ly-nostyle-color'); }
+        if (kpiValSize !== undefined && kpiValSize !== null && kpiValSize !== '') { valueNode.style.fontSize = Math.max(10, parseInt(kpiValSize, 10) || 32) + 'px'; valueNode.setAttribute('data-ly-nostyle-size', '1'); }
+        else { valueNode.style.fontSize = ''; valueNode.removeAttribute('data-ly-nostyle-size'); }
+        if (['left', 'center', 'right'].indexOf(kpiValAlign) >= 0) { valueNode.style.textAlign = kpiValAlign; valueNode.setAttribute('data-ly-nostyle-align', '1'); }
+        else { valueNode.style.textAlign = ''; valueNode.removeAttribute('data-ly-nostyle-align'); }
+      }
+
       if (deltaNode) {
-        var delta = kpi.trend_change_pct;
-        deltaNode.textContent = delta == null ? '' : ((delta >= 0 ? '+' : '') + Number(delta).toFixed(1) + '%');
-        deltaNode.style.color = delta == null ? '' : (delta >= 0 ? '#22c55e' : '#ef4444');
-        if (delta != null) deltaNode.title = delta >= 0 ? 'Positive trend' : 'Negative trend';
+        if (['left', 'center', 'right'].indexOf(kpiValAlign) >= 0) { deltaNode.style.textAlign = kpiValAlign; deltaNode.setAttribute('data-ly-nostyle-align', '1'); }
+        else { deltaNode.style.textAlign = ''; deltaNode.removeAttribute('data-ly-nostyle-align'); }
       }
       if (sparkNode) {
-        while (sparkNode.firstChild) sparkNode.removeChild(sparkNode.firstChild);
-        var trend = Array.isArray(kpi.trend) ? kpi.trend : [];
-        if (trend.length > 1) {
-          var vals = trend.map(function (p) { return Number(p[1]); });
-          var low = Math.min.apply(null, vals), high = Math.max.apply(null, vals), span = high - low || 1;
-          var points = vals.map(function (v, i) { return (4 + i * 112 / (vals.length - 1)) + ',' + (28 - (v - low) * 22 / span); }).join(' ');
-          var line = document.createElementNS('http://www.w3.org/2000/svg', 'polyline');
-          line.setAttribute('points', points); line.setAttribute('fill', 'none');
-          line.setAttribute('stroke', kpi.trend_change_pct < 0 ? '#ef4444' : '#22c55e');
-          line.setAttribute('stroke-width', '2.5'); line.setAttribute('stroke-linecap', 'round');
-          sparkNode.appendChild(line); sparkNode.style.display = 'block';
-          sparkNode.setAttribute('aria-label', kpi.trend_change_pct < 0 ? 'Negative trend' : 'Positive trend');
-        } else sparkNode.style.display = 'none';
+        if (['left', 'center', 'right'].indexOf(kpiValAlign) >= 0) {
+          sparkNode.style.marginLeft = kpiValAlign === 'left' ? '0' : 'auto';
+          sparkNode.style.marginRight = kpiValAlign === 'right' ? '0' : 'auto';
+          sparkNode.setAttribute('data-ly-nostyle-align', '1');
+        } else {
+          sparkNode.style.marginLeft = ''; sparkNode.style.marginRight = '';
+          sparkNode.removeAttribute('data-ly-nostyle-align');
+        }
+      }
+
+      var fullVal = String(kpi.prefix || '') + String(kpi.value == null ? '--' : kpi.value) + String(kpi.suffix || '');
+      if (labelNode) labelNode.textContent = String(kpi.label || kpi.name || 'KPI');
+      if (valueNode) valueNode.textContent = fullVal;
+      var sparkCfg = (kpi.sparkline && typeof kpi.sparkline === 'object') ? kpi.sparkline : null;
+      var headNeg = String(kpi.value == null ? '' : kpi.value).trim().indexOf('-') === 0;
+      if (deltaNode) {
+        var hideDelta = sparkCfg && sparkCfg.show_delta === false;
+        var deltaTxt = hideDelta ? '' : (kpi.delta != null ? String(kpi.delta) : (kpi.trend_change_pct == null ? '' : ((kpi.trend_change_pct >= 0 ? '\u25b2 ' : '\u25bc ') + Math.abs(Number(kpi.trend_change_pct)).toFixed(1) + '%')));
+        deltaNode.textContent = deltaTxt;
+        var isDown = kpi.trend_direction === 'down' || headNeg || (deltaTxt && (deltaTxt.indexOf('\u25bc') === 0 || deltaTxt.indexOf('-') === 0));
+        deltaNode.style.color = !deltaTxt ? '' : (isDown ? '#f87171' : '#34d399');
+        if (deltaTxt) deltaNode.title = isDown ? 'Negative trend' : 'Positive trend';
+      }
+      if (sparkNode) {
+        if (sparkCfg) sparkNode.setAttribute('data-ly-sparkline', JSON.stringify(sparkCfg));
+        else sparkNode.removeAttribute('data-ly-sparkline');
+        if (window.__lytrizePaintKpiTrend) {
+          window.__lytrizePaintKpiTrend(card, kpi.trend, kpi.trend_change_pct, kpi.trend_direction, sparkCfg, fullVal);
+        } else {
+          while (sparkNode.firstChild) sparkNode.removeChild(sparkNode.firstChild);
+          var trend = Array.isArray(kpi.trend) ? kpi.trend : [];
+          if (trend.length > 1 && !(sparkCfg && sparkCfg.enabled === false)) {
+            var vals = trend.map(function (p) { return Number(p[1]); });
+            var low = Math.min.apply(null, vals), high = Math.max.apply(null, vals), span = high - low || 1;
+            var points = vals.map(function (v, i) { return (4 + i * 112 / (vals.length - 1)) + ',' + (27 - (v - low) * 21 / span); }).join(' ');
+            var line = document.createElementNS('http://www.w3.org/2000/svg', 'polyline');
+            var effDown = kpi.trend_direction === 'down' || headNeg || Number(kpi.trend_change_pct) < 0;
+            var sCol = (sparkCfg && sparkCfg.color_mode === 'custom' && sparkCfg.line_color) ? sparkCfg.line_color : (effDown ? '#ef4444' : '#22c55e');
+            line.setAttribute('points', points); line.setAttribute('fill', 'none');
+            line.setAttribute('stroke', sCol);
+            line.setAttribute('stroke-width', '2.3'); line.setAttribute('stroke-linecap', 'round');
+            sparkNode.appendChild(line); sparkNode.style.display = 'block';
+          } else sparkNode.style.display = 'none';
+        }
       }
     });
     Array.prototype.forEach.call(host.querySelectorAll('.kpi-card[data-kpi]'),
@@ -853,22 +965,27 @@ EDITOR_JS = r"""
 
     function controlFor(slicer, spec, selected, key) {
       var widget = String(slicer.widget || 'list').toLowerCase();
+      var uidStr = String(slicer.uid || ('slicer-' + key));
       var body = document.createElement('div');
       body.className = 'slicer-controls';
       if (widget === 'list') {
         var list = document.createElement('div');
         list.className = 'slicer-list';
+        list.setAttribute('data-ly-uid', uidStr);
+        list.setAttribute('data-ly-slicer-idx', key);
         (spec.options || []).forEach(function (opt) {
+          var valStr = (opt && typeof opt === 'object' && opt.value !== undefined) ? String(opt.value) : String(opt);
+          var lblStr = (opt && typeof opt === 'object' && opt.label != null) ? String(opt.label) : valStr;
           var label = document.createElement('label');
           var cb = document.createElement('input');
           cb.type = 'checkbox';
-          cb.value = String(opt.value);
+          cb.value = valStr;
           cb.setAttribute('data-ly-role', 'value');
           cb.dataset.lySlicer = key;
-          cb.dataset.lyUid = String(slicer.uid || ('slicer-' + key));
-          if (selected.indexOf(String(opt.value)) >= 0) cb.checked = true;
+          cb.dataset.lyUid = uidStr;
+          if (selected.indexOf(valStr) >= 0) cb.checked = true;
           var txt = document.createElement('span');
-          txt.textContent = (opt.label != null ? String(opt.label) : String(opt.value));
+          txt.textContent = lblStr;
           label.appendChild(cb); label.appendChild(txt);
           list.appendChild(label);
         });
@@ -878,42 +995,131 @@ EDITOR_JS = r"""
         sel.className = 'slicer-select';
         sel.setAttribute('data-ly-role', 'values');
         sel.setAttribute('data-ly-slicer', key);
-        sel.setAttribute('data-ly-uid', String(slicer.uid || ('slicer-' + key)));
+        sel.setAttribute('data-ly-uid', uidStr);
         var all = document.createElement('option');
         all.value = ''; all.textContent = 'All';
         sel.appendChild(all);
         (spec.options || []).forEach(function (opt) {
+          var valStr = (opt && typeof opt === 'object' && opt.value !== undefined) ? String(opt.value) : String(opt);
+          var lblStr = (opt && typeof opt === 'object' && opt.label != null) ? String(opt.label) : valStr;
           var o = document.createElement('option');
-          o.value = String(opt.value);
-          o.textContent = (opt.label != null ? String(opt.label) : String(opt.value));
-          if (selected.indexOf(String(opt.value)) >= 0) o.selected = true;
+          o.value = valStr;
+          o.textContent = lblStr;
+          if (selected.indexOf(valStr) >= 0) o.selected = true;
           sel.appendChild(o);
         });
         body.appendChild(sel);
       } else if (widget === 'slider') {
+        /* A SLIDER IS ALWAYS <input type="range"> -- including for datetimes.
+         *
+         * This branch used to switch to type='date' whenever bounds_kind was
+         * 'datetime', which is how a Control=slider over trans_date_trans_time
+         * came out as two mm/dd/yyyy pickers: not draggable, not a slider, and
+         * visually nothing like what "Control: slider" promises. The export
+         * renderer was fixed for this; the canvas builds its own DOM in
+         * JavaScript and still had the old behaviour.
+         *
+         * range only understands numbers, so a temporal slider runs on EPOCH
+         * MILLISECONDS (the same trick the exporter uses) and echoes the two
+         * ends as readable dates underneath. The value sent back to Python
+         * stays ISO, so apply_selection needs no new date handling.
+         */
         var dateRange = String(spec.bounds_kind || spec.kind_of_bounds || '').toLowerCase() === 'datetime';
+        var loMin = spec.min, loMax = spec.max, loStep = spec.step, loVal = spec.low;
+        var hiVal = spec.high, hiStep = spec.step;
+        if (dateRange) {
+          loMin = (spec.min_ms != null) ? spec.min_ms : Date.parse(String(spec.min || '').replace(' ', 'T'));
+          loMax = (spec.max_ms != null) ? spec.max_ms : Date.parse(String(spec.max || '').replace(' ', 'T'));
+          loStep = (spec.step_ms != null) ? spec.step_ms : 86400000;
+          hiStep = loStep;
+          var loMs = spec.low_ms != null ? spec.low_ms : Date.parse(String(spec.low || '').replace(' ', 'T'));
+          var hiMs = spec.high_ms != null ? spec.high_ms : Date.parse(String(spec.high || '').replace(' ', 'T'));
+          loVal = (loMs === loMs) ? loMs : loMin;   /* NaN check */
+          hiVal = (hiMs === hiMs) ? hiMs : loMax;
+        }
+        if (loMin == null) loMin = 0;
+        if (loMax == null) loMax = 100;
+        if (loStep == null) loStep = 1;
         var lo = document.createElement('input');
-        lo.type = dateRange ? 'date' : 'range'; lo.min = String(spec.min != null ? spec.min : 0); lo.max = String(spec.max != null ? spec.max : 100); lo.step = Number(spec.step != null ? spec.step : 1);
-        lo.setAttribute('data-ly-role', 'low'); lo.dataset.lySlicer = key;
-        if (typeof spec.low !== 'undefined' && spec.low !== null && spec.low !== '') lo.value = String(spec.low);
+        lo.className = 'slicer-select';
+        lo.type = 'range'; lo.min = String(loMin); lo.max = String(loMax); lo.step = Number(loStep);
+        lo.setAttribute('data-ly-role', 'low'); lo.dataset.lySlicer = key; lo.dataset.lyUid = uidStr;
+        if (dateRange) lo.dataset.lyEpoch = '1';
+        if (loVal != null && loVal !== '') lo.value = String(loVal);
         var hi = document.createElement('input');
-        hi.type = dateRange ? 'date' : 'range'; hi.min = String(spec.min != null ? spec.min : 0); hi.max = String(spec.max != null ? spec.max : 100); hi.step = Number(spec.step != null ? spec.step : 1);
-        hi.setAttribute('data-ly-role', 'high'); hi.dataset.lySlicer = key;
-        if (typeof spec.high !== 'undefined' && spec.high !== null && spec.high !== '') hi.value = String(spec.high);
+        hi.className = 'slicer-select';
+        hi.type = 'range'; hi.min = String(loMin); hi.max = String(loMax); hi.step = Number(hiStep);
+        hi.setAttribute('data-ly-role', 'high'); hi.dataset.lySlicer = key; hi.dataset.lyUid = uidStr;
+        if (dateRange) hi.dataset.lyEpoch = '1';
+        if (hiVal != null && hiVal !== '') hi.value = String(hiVal);
+        /* ONE echo line for both ends ("2019-01-01 \u2192 2020-06-21"), matching
+         * the exporter. Two stacked sliders plus two separate labels needed
+         * ~150px of card height, so on a normally-sized card the second handle
+         * and its date were clipped out of view -- which reads as "there is
+         * only one slider here" all over again. */
+        function lyFmt(inp) {
+          if (!inp.dataset.lyEpoch) return inp.value || '';
+          var d = new Date(Number(inp.value));
+          return isNaN(d.getTime()) ? String(inp.value) : d.toISOString().slice(0, 10);
+        }
         var loL = document.createElement('output');
         loL.setAttribute('data-ly-role', 'low');
         var hiL = document.createElement('output');
         hiL.setAttribute('data-ly-role', 'high');
-        body.appendChild(lo); body.appendChild(loL); body.appendChild(hi); body.appendChild(hiL);
+        var dates = document.createElement('div');
+        dates.className = 'ly-range-dates';
+        dates.setAttribute('data-ly-range-dates', uidStr);
+        function lySync() {
+          loL.textContent = lyFmt(lo);
+          hiL.textContent = lyFmt(hi);
+          dates.textContent = lyFmt(lo) + ' \u2192 ' + lyFmt(hi);
+        }
+        var rangeBox = document.createElement('div');
+        rangeBox.className = 'ly-range';
+        rangeBox.setAttribute('data-ly-range', uidStr);
+        rangeBox.appendChild(lo); rangeBox.appendChild(hi);
+        function lyClamp(which) {
+          /* The handles are independent inputs, so dragging one past the other
+           * produced an inverted window that every downstream comparison then
+           * rejected -- silently selecting nothing. */
+          if (Number(lo.value) > Number(hi.value)) {
+            if (which === 'lo') lo.value = hi.value; else hi.value = lo.value;
+          }
+        }
+        lo.addEventListener('input', function () { lyClamp('lo'); lySync(); });
+        hi.addEventListener('input', function () { lyClamp('hi'); lySync(); });
+        lySync();
+        body.appendChild(rangeBox);
+        body.appendChild(dates);
+        /* The individual values stay in the DOM for tests and for anything
+         * reading the card, but they are not laid out twice. */
+        loL.style.display = 'none'; hiL.style.display = 'none';
+        body.appendChild(loL); body.appendChild(hiL);
       } else if (widget === 'search') {
         var t = document.createElement('input');
         t.type = 'text'; t.className = 'slicer-search';
-        t.setAttribute('data-ly-role', 'value'); t.dataset.lySlicer = key;
+        t.placeholder = 'Search text, /regex/, or >100\u2026';
+        t.autocomplete = 'off';
+        t.setAttribute('data-ly-role', 'value');
+        t.dataset.lySlicer = key;
+        t.setAttribute('data-ly-uid', uidStr);
         t.value = spec.value || '';
+        var dl = document.createElement('datalist');
+        dl.id = 'ly-dl-' + uidStr;
+        dl.setAttribute('data-ly-uid', uidStr);
+        t.setAttribute('list', dl.id);
+        (spec.options || []).forEach(function (opt) {
+          var valStr = (opt && typeof opt === 'object' && opt.value !== undefined) ? String(opt.value) : String(opt);
+          var doEl = document.createElement('option');
+          doEl.value = valStr;
+          dl.appendChild(doEl);
+        });
         body.appendChild(t);
+        body.appendChild(dl);
       } else if (widget === 'top_n') {
         var mode = document.createElement('select');
-        mode.setAttribute('data-ly-role', 'mode'); mode.dataset.lySlicer = key;
+        mode.className = 'slicer-select';
+        mode.setAttribute('data-ly-role', 'mode'); mode.dataset.lySlicer = key; mode.dataset.lyUid = uidStr;
         [['largest', 'Largest'], ['smallest', 'Smallest']].forEach(function (m) {
           var o = document.createElement('option');
           o.value = m[0]; o.textContent = m[1];
@@ -921,8 +1127,9 @@ EDITOR_JS = r"""
           mode.appendChild(o);
         });
         var n = document.createElement('input');
-        n.type = 'number'; n.min = 1; n.max = 100;
-        n.setAttribute('data-ly-role', 'n'); n.dataset.lySlicer = key;
+        n.className = 'slicer-select';
+        n.type = 'number'; n.min = 1; n.max = 1000;
+        n.setAttribute('data-ly-role', 'n'); n.dataset.lySlicer = key; n.dataset.lyUid = uidStr;
         n.value = String(spec.n != null ? spec.n : 5);
         body.appendChild(mode); body.appendChild(n);
       }
@@ -935,6 +1142,7 @@ EDITOR_JS = r"""
       var geom = geometry[key] || {}, card = host.querySelector(
         '.slicer-card[data-slicer="' + key + '"]');
       keep[key] = true;
+      var defH = String(slicer.widget || 'list').toLowerCase() === 'list' ? 180 : 96;
       if (!card) {
         card = document.createElement('section');
         card.className = 'tile slicer-card';
@@ -945,17 +1153,19 @@ EDITOR_JS = r"""
         title.className = 'slicer-title';
         var body = document.createElement('div');
         body.className = 'slicer-body';
-        var spec = slicer.spec && typeof slicer.spec === 'object' ? slicer.spec : {};
-        var selected = Array.isArray(spec.values) ? spec.values : [];
-        body.appendChild(controlFor(slicer, spec, selected, key));
+        var spec0 = slicer.spec && typeof slicer.spec === 'object' ? slicer.spec : {};
+        var selected0 = Array.isArray(spec0.values) ? spec0.values : [];
+        body.appendChild(controlFor(slicer, spec0, selected0, key));
         content.appendChild(title); content.appendChild(body);
         card.appendChild(content); host.appendChild(card);
         decorate(card);
       }
       var spec = slicer.spec && typeof slicer.spec === 'object' ? slicer.spec : {};
       var widgetSignature = JSON.stringify([slicer.widget || 'list', slicer.column || '',
-        spec.options || [], spec.min, spec.max, spec.step, spec.bounds_kind]);
-      if (card.dataset.lyWidgetSignature !== widgetSignature) {
+        uid, (spec.options || []).length, spec.min, spec.max, spec.step, spec.bounds_kind,
+        spec.values || [], spec.low, spec.high, spec.value, spec.n, spec.mode, spec.least]);
+      var focusedInside = document.activeElement && card.contains(document.activeElement);
+      if (card.dataset.lyWidgetSignature !== widgetSignature && !focusedInside) {
         var existingBody = card.querySelector('.slicer-body');
         if (existingBody) {
           while (existingBody.firstChild) existingBody.removeChild(existingBody.firstChild);
@@ -964,28 +1174,78 @@ EDITOR_JS = r"""
         }
         card.dataset.lyWidgetSignature = widgetSignature;
       }
-      card.style.left = (Number(geom.x || 0) * 100) + '%';
-      card.style.top = Number(geom.y || 0) + 'px';
-      card.style.width = (Number(geom.w || 0.24) * 100) + '%';
-      card.style.height = Number(geom.h || 180) + 'px';
+      if (geom.x !== undefined) card.style.left = (Number(geom.x) * 100) + '%';
+      if (geom.y !== undefined) card.style.top = Number(geom.y) + 'px';
+      if (geom.w !== undefined) card.style.width = (Number(geom.w) * 100) + '%';
+      if (geom.h !== undefined) card.style.height = Math.max(SLICER_MIN_H, Number(geom.h)) + 'px';
+      else if (!card.style.height) card.style.height = defH + 'px';
+
+      /* GROW TO FIT. A slicer body is not always one short control: a
+       * two-handle range slider plus its date echo needs ~90px, and a card
+       * pinned at 96px clipped the second handle and the dates -- which looked
+       * exactly like "the slider is missing". Measure the real content and
+       * take the larger of it and the requested geometry. */
+      (function fitSlicerCard() {
+        try {
+          var need = 0;
+          Array.prototype.forEach.call(card.children, function (child) {
+            need += child.getBoundingClientRect().height;
+          });
+          var styled = parseFloat(getComputedStyle(card).paddingTop || 0) +
+                       parseFloat(getComputedStyle(card).paddingBottom || 0);
+          need += styled + 10;
+          var current = card.getBoundingClientRect().height;
+          if (need > current) {
+            card.style.height = Math.ceil(need) + 'px';
+            card.setAttribute('data-ly-selfsize', '1');
+          }
+        } catch (e) {}
+      })();
+
       var titleNode = card.querySelector('.slicer-title');
       var bodyNode = card.querySelector('.slicer-body');
-      /* Per-card appearance overrides ride on slicer.style (label_color,
-       * value_color, card_bg). Card opts out of the theme patcher via
-       * data-ly-nostyle, exactly like KPI cards. */
+      /* Per-slicer isolated appearance overrides (slicer.style). */
       var slicerStyle = slicer.style || {};
       var sLabelColor = slicerStyle.label_color || '';
       var sValueColor = slicerStyle.value_color || '';
       var sCardBg = slicerStyle.card_bg || '';
-      if (sCardBg) { card.style.background = sCardBg; card.setAttribute('data-ly-nostyle', '1'); }
-      else { card.style.background = ''; card.removeAttribute('data-ly-nostyle'); }
-      if (titleNode) { if (sLabelColor) { titleNode.style.color = sLabelColor; titleNode.setAttribute('data-ly-nostyle', '1'); } else { titleNode.style.color = ''; titleNode.removeAttribute('data-ly-nostyle'); } }
-      if (bodyNode) bodyNode.style.color = sValueColor || '';
+      var sBorderColor = slicerStyle.border_color || '';
+      var sAccentColor = slicerStyle.accent_color || '';
+      var sLabelSize = slicerStyle.label_size;
+      var sValueSize = slicerStyle.value_size;
+      var sRadius = slicerStyle.border_radius;
+
+      if (sCardBg) { card.style.background = sCardBg; card.setAttribute('data-ly-nostyle', '1'); card.setAttribute('data-ly-nostyle-bg', '1'); }
+      else { card.style.background = ''; card.removeAttribute('data-ly-nostyle'); card.removeAttribute('data-ly-nostyle-bg'); }
+      if (sBorderColor) { card.style.borderColor = sBorderColor; card.setAttribute('data-ly-nostyle-bd', '1'); }
+      else { card.style.borderColor = ''; card.removeAttribute('data-ly-nostyle-bd'); }
+      if (sRadius !== undefined && sRadius !== null && sRadius !== '') { card.style.borderRadius = Math.max(0, parseInt(sRadius, 10) || 0) + 'px'; card.setAttribute('data-ly-nostyle-radius', '1'); }
+      else { card.style.borderRadius = ''; card.removeAttribute('data-ly-nostyle-radius'); }
+      if (sValueColor) { card.style.color = sValueColor; card.setAttribute('data-ly-nostyle-color', '1'); }
+      else { card.style.color = ''; card.removeAttribute('data-ly-nostyle-color'); }
+
+      if (titleNode) {
+        if (sLabelColor) { titleNode.style.color = sLabelColor; titleNode.setAttribute('data-ly-nostyle-color', '1'); }
+        else { titleNode.style.color = ''; titleNode.removeAttribute('data-ly-nostyle-color'); }
+        if (sLabelSize !== undefined && sLabelSize !== null && sLabelSize !== '') { titleNode.style.fontSize = Math.max(7, parseInt(sLabelSize, 10) || 13) + 'px'; titleNode.setAttribute('data-ly-nostyle-size', '1'); }
+        else { titleNode.style.fontSize = ''; titleNode.removeAttribute('data-ly-nostyle-size'); }
+        titleNode.textContent = String(slicer.label || slicer.column || 'Filter');
+      }
+      if (bodyNode) {
+        bodyNode.style.color = sValueColor || '';
+        if (sValueSize !== undefined && sValueSize !== null && sValueSize !== '') { bodyNode.style.fontSize = Math.max(7, parseInt(sValueSize, 10) || 13) + 'px'; bodyNode.setAttribute('data-ly-nostyle-size', '1'); }
+        else { bodyNode.style.fontSize = ''; bodyNode.removeAttribute('data-ly-nostyle-size'); }
+        if (sAccentColor) { bodyNode.style.accentColor = sAccentColor; bodyNode.setAttribute('data-ly-nostyle-accent', '1'); }
+        else { bodyNode.style.accentColor = ''; bodyNode.removeAttribute('data-ly-nostyle-accent'); }
+      }
       Array.prototype.forEach.call(card.querySelectorAll('.slicer-select, .slicer-search'), function (ctrl) {
-        if (sValueColor) { ctrl.style.color = sValueColor; ctrl.setAttribute('data-ly-nostyle', '1'); }
-        else { ctrl.style.color = ''; ctrl.removeAttribute('data-ly-nostyle'); }
+        if (sValueColor) { ctrl.style.color = sValueColor; ctrl.setAttribute('data-ly-nostyle-color', '1'); }
+        else { ctrl.style.color = ''; ctrl.removeAttribute('data-ly-nostyle-color'); }
+        if (sValueSize !== undefined && sValueSize !== null && sValueSize !== '') { ctrl.style.fontSize = Math.max(7, parseInt(sValueSize, 10) || 13) + 'px'; ctrl.setAttribute('data-ly-nostyle-size', '1'); }
+        else { ctrl.style.fontSize = ''; ctrl.removeAttribute('data-ly-nostyle-size'); }
+        if (sAccentColor) { ctrl.style.accentColor = sAccentColor; ctrl.setAttribute('data-ly-nostyle-accent', '1'); }
+        else { ctrl.style.accentColor = ''; ctrl.removeAttribute('data-ly-nostyle-accent'); }
       });
-      if (titleNode) titleNode.textContent = String(slicer.label || slicer.column || 'Filter');
       Array.prototype.forEach.call(card.querySelectorAll('[data-ly-slicer="' + key + '"]'), function (ctrl) {
         ctrl.setAttribute('data-ly-uid', uid);
       });
@@ -1055,6 +1315,14 @@ EDITOR_JS = r"""
               var picked = [];
               if (c.value !== '' && c.value !== undefined) picked = [c.value];
               payload[role] = picked;
+            } else if (c.dataset.lyEpoch) {
+              /* Temporal slider: the handle carries epoch ms (the only thing
+               * range can hold) but Python filters on the column's real
+               * values, so convert straight back to an ISO timestamp. */
+              var d = new Date(Number(c.value));
+              payload[role] = isNaN(d.getTime())
+                ? c.value
+                : d.toISOString().slice(0, 19).replace('T', ' ');
             } else {
               payload[role] = c.value;
             }
@@ -1268,6 +1536,17 @@ def _accent_variants(accent: str) -> dict[str, str]:
     }
 
 
+# The two-handle range block on a slicer card. The exporter's stylesheet has
+# these classes; the canvas did not, so the handles stacked with no spacing and
+# the date echo had no room. Kept here so the preview and the file match.
+_EDITOR_RANGE_CSS = """
+.ly-range { display: flex; flex-direction: column; gap: 2px; }
+.ly-range input[type="range"] { width: 100%; margin: 0; }
+.ly-range-dates { font-size: 11px; opacity: 0.78; margin-top: 2px;
+  font-variant-numeric: tabular-nums; white-space: nowrap; }
+"""
+
+
 def editor_css(accent: str = "#6163df") -> str:
     """The overlay CSS, with the accent substituted in.
 
@@ -1275,7 +1554,7 @@ def editor_css(accent: str = "#6163df") -> str:
     and selection outline belong to the report the user actually chose.
     """
     safe = str(accent or "#6163df").strip() or "#6163df"
-    css = EDITOR_CSS.replace("__ACCENT__", safe)
+    css = EDITOR_CSS.replace("__ACCENT__", safe) + _EDITOR_RANGE_CSS
     for token, value in _accent_variants(safe).items():
         css = css.replace(token, value)
     return css
@@ -1371,3 +1650,109 @@ def injection_js(fragments) -> str:
         "  }\n"
         "})(" + payload + ");"
     )
+
+
+def removal_js(uids: list[str]) -> str:
+    """JavaScript that removes deleted chart cards from the live canvas in-place.
+
+    Disposes ECharts instances, disconnects ResizeObservers, removes the DOM
+    nodes, drops the models from the live-filter worker, and re-syncs the
+    canvas height -- all in <5ms without reloading the QWebEngineView.
+    """
+    payload = _json.dumps([str(u) for u in (uids or []) if u], ensure_ascii=False)
+    return (
+        "(function(uids){\n"
+        "  try {\n"
+        "    var board=document.getElementById('board');\n"
+        "    if(!board) return 0;\n"
+        "    var removedKeys=[], removedCount=0;\n"
+        "    uids.forEach(function(uid){\n"
+        "      Array.prototype.slice.call(board.querySelectorAll('.chart-card[data-uid]')).forEach(function(card){\n"
+        "        if(card.getAttribute('data-uid') !== String(uid)) return;\n"
+        "        var ch=card.querySelector('.chart[id^=\"chart-\"], .table-wrap[id^=\"table-\"]');\n"
+        "        if(ch && ch.id){\n"
+        "          var k=ch.id.replace(/^(chart-|table-)/, '');\n"
+        "          if(k){\n"
+        "            removedKeys.push(k);\n"
+        "            if(window.__lytrizeRemoveChart) window.__lytrizeRemoveChart(k);\n"
+        "          }\n"
+        "        }\n"
+        "        if(card.parentNode) card.parentNode.removeChild(card);\n"
+        "        removedCount++;\n"
+        "      });\n"
+        "    });\n"
+        "    if(removedKeys.length && window.__lytrizeRemoveWorkerModels){\n"
+        "      window.__lytrizeRemoveWorkerModels(removedKeys);\n"
+        "    }\n"
+        "    if(window.__lytrizeSyncHeight) window.__lytrizeSyncHeight();\n"
+        "    return removedCount;\n"
+        "  } catch(e) { return -1; }\n"
+        "})(" + payload + ");"
+    )
+
+
+def update_charts_js(fragments: list[dict]) -> str:
+    """JavaScript that updates modified chart cards in-place without reloading.
+
+    Preserves the live card geometry on screen, disposes the old ECharts
+    instance, swaps the card DOM + model, re-decorates editor handles, and
+    re-applies any active slicer filter.
+    """
+    payload = _json.dumps(fragments or [], ensure_ascii=False)
+    return (
+        "(function(fragments){\n"
+        "  try {\n"
+        "    var board=document.getElementById('board');\n"
+        "    if(!board) throw new Error('board missing');\n"
+        "    var oldKeys=[], updatedCards=[];\n"
+        "    fragments.forEach(function(f){\n"
+        "      var existing=null;\n"
+        "      Array.prototype.slice.call(board.querySelectorAll('.chart-card[data-uid]')).forEach(function(c){\n"
+        "        if(c.getAttribute('data-uid') === String(f.uid)) existing=c;\n"
+        "      });\n"
+        "      var tmp=document.createElement('div');\n"
+        "      tmp.innerHTML=f.html;\n"
+        "      var nextCard=tmp.firstElementChild;\n"
+        "      if(!nextCard) return;\n"
+        "      if(existing){\n"
+        "        if(existing.style.left) nextCard.style.left=existing.style.left;\n"
+        "        if(existing.style.top) nextCard.style.top=existing.style.top;\n"
+        "        if(existing.style.width) nextCard.style.width=existing.style.width;\n"
+        "        if(existing.style.height) nextCard.style.height=existing.style.height;\n"
+        "        var oldCh=existing.querySelector('.chart[id^=\"chart-\"], .table-wrap[id^=\"table-\"]');\n"
+        "        if(oldCh && oldCh.id){\n"
+        "          var ok=oldCh.id.replace(/^(chart-|table-)/, '');\n"
+        "          if(ok){\n"
+        "            if(window.__lytrizeRemoveChart) window.__lytrizeRemoveChart(ok);\n"
+        "            if(ok !== f.key) oldKeys.push(ok);\n"
+        "          }\n"
+        "        }\n"
+        "        board.replaceChild(nextCard, existing);\n"
+        "      } else {\n"
+        "        board.appendChild(nextCard);\n"
+        "      }\n"
+        "      updatedCards.push(nextCard);\n"
+        "      if(f.model){\n"
+        "        if(window.__lytrizeRegisterModel) window.__lytrizeRegisterModel(f.key, f.model);\n"
+        "        if(window.__lytrizeAddModel) window.__lytrizeAddModel(f.key, f.model);\n"
+        "        if(window.__lytrizeDrawChart) window.__lytrizeDrawChart(f.key);\n"
+        "      }\n"
+        "    });\n"
+        "    if(oldKeys.length && window.__lytrizeRemoveWorkerModels){\n"
+        "      window.__lytrizeRemoveWorkerModels(oldKeys);\n"
+        "    }\n"
+        "    updatedCards.forEach(function(card){\n"
+        "      if(window.__lytrizeDecorateCard) window.__lytrizeDecorateCard(card);\n"
+        "    });\n"
+        "    if(window.__lytrizeWireNotes) window.__lytrizeWireNotes();\n"
+        "    if(window.__lytrizeSyncHeight) window.__lytrizeSyncHeight();\n"
+        "    if(window.__lytrizeDrawAll) window.__lytrizeDrawAll();\n"
+        "    return updatedCards.length;\n"
+        "  } catch(error) {\n"
+        "    try { if(window.bridge && window.bridge.actionRequested)\n"
+        "      window.bridge.actionRequested('__injection__', 'failed'); } catch (e) {}\n"
+        "    return -1;\n"
+        "  }\n"
+        "})(" + payload + ");"
+    )
+

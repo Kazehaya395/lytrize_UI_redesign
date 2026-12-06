@@ -229,15 +229,18 @@ $pyiArgs = @(
     # Bundled assets: charts (echarts + maps), fonts, icons. Everything the app
     # opens from the filesystem lives under backend\assets.
     '--add-data', "$Assets;backend\assets",
-    # Heavy native stacks that PyInstaller's hooks do not fully scrape:
+    # Heavy native stacks and lazy Excel reader that PyInstaller's hooks do not fully scrape:
     '--collect-all', 'PySide6',
     '--collect-all', 'polars',
     '--collect-all', 'pyarrow',
+    '--collect-submodules', 'openpyxl',
     # Trim things the app never uses:
     '--exclude-module', 'tkinter',
     '--exclude-module', 'pytest',
     '--exclude-module', '_pytest'
 )
+$Plugins = Join-Path $RepoRoot 'plugins'
+if (Test-Path $Plugins) { $pyiArgs += @('--add-data', "$Plugins;plugins") }
 if ($Icon) { $pyiArgs += @('--icon', $Icon) }
 if (-not $KeepConsole) { $pyiArgs += '--windowed' }
 if ($OneFile) { $pyiArgs += '--onefile' } else { $pyiArgs += '--onedir' }

@@ -18,7 +18,12 @@ import math
 from typing import Any, Iterable, Optional
 
 BOARD_VERSION = 1
-OBJECT_KINDS = frozenset({"chart", "kpi", "slicer", "text", "image"})
+# ``timestamp`` is a first-class object kind rather than a special case in the
+# renderer: the report timestamp is a CARD (it takes a geometry, it can be
+# dragged, it is auto-placed and tidied) and treating it as anything else is
+# what left it as a fixed-position badge in the corner.
+OBJECT_KINDS = frozenset({"chart", "kpi", "slicer", "text", "image",
+                          "timestamp"})
 _GEOMETRY_KEYS = ("x", "y", "w", "h")
 
 

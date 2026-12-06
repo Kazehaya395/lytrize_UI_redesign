@@ -416,7 +416,6 @@ def open_csv(path: str | Path, *, separator: str = ",",
         infer_schema_length=10_000,
         schema_overrides=schema_overrides,
         low_memory=True,
-        rechunk=False,
     )
     row_id = ROW_ID
     names = set(lazy.collect_schema().names())
@@ -526,12 +525,13 @@ def period_change(dataset: PolarsDataset, date_column: str, value_column: str,
     latest_date = valid.select(pl.col("__ly_date").max()).collect().item()
     if latest_date is None:
         return None
-    latest_period = _dt.datetime(latest_date.year, latest_date.month, 1)
     if period == "month":
+        latest_period = _dt.datetime(latest_date.year, latest_date.month, 1)
         previous_period = (_dt.datetime(latest_date.year - 1, 12, 1)
                            if latest_date.month == 1 else
                            _dt.datetime(latest_date.year, latest_date.month - 1, 1))
     else:
+        latest_period = _dt.datetime(latest_date.year, 1, 1)
         previous_period = _dt.datetime(latest_date.year - 1, 1, 1)
     values = pl.col(value_column).cast(pl.Float64, strict=False)
     if schema[value_column].is_float():
@@ -568,7 +568,7 @@ def calc_polars_kpi(dataset: PolarsDataset, kpi_type: str, col: Optional[str] = 
                     group_col: Optional[str] = None, metric_col: Optional[str] = None,
                     filter_col: Optional[str] = None, filter_val: Any = None,
                     label: Optional[str] = None, formula: str = "",
-                    baseline_period: str = "") -> dict:
+                    baseline_period: str = "", **_extra: Any) -> dict:
     """Compute KPI values with Polars, matching ``kpi_service.calc_kpi``'s result shape."""
     _require_polars()
     from services.kpi_service import fmt_num, fmt_pct, kpi_spec
@@ -702,12 +702,12 @@ def calc_polars_kpi(dataset: PolarsDataset, kpi_type: str, col: Optional[str] = 
                     (pl.col("__date").dt.year() == y) &
                     (pl.col("__date").dt.month() == m)
                 ).select(number_expr(metric).sum()).collect().item()
-            current, previous = month_sum(year, month), month_sum(next_year, next_month)
+            baseline_val, after_val = month_sum(year, month), month_sum(next_year, next_month)
             output_label = label or f"{baseline_period} vs {metric}"
-            if current is None or previous is None or previous == 0:
+            if baseline_val is None or after_val is None or baseline_val == 0:
                 result = ("--", output_label, "", "%", None)
             else:
-                change_pct = (current - previous) / abs(previous) * 100
+                change_pct = (after_val - baseline_val) / abs(baseline_val) * 100
                 result = (fmt_pct(change_pct), output_label, "", "%", float(change_pct))
         elif key == "running":
             date = require(filter_col, "Pick a date column")

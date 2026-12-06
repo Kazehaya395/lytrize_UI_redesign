@@ -410,6 +410,16 @@ class MapPlotSettings(CorrelationSettings):
                 w.blockSignals(False)
             except Exception:
                 pass
+        for attr, key, dflt in (('_chk_invert', 'invert_colorscale', False),
+                                ('_chk_borders', 'show_borders', True)):
+            cb = getattr(self, attr, None)
+            if cb is not None:
+                try:
+                    cb.blockSignals(True)
+                    cb.setChecked(bool(p.get(key, dflt)))
+                    cb.blockSignals(False)
+                except Exception:
+                    pass
         # The mode combo above is set with signals blocked, so _on_mode never
         # fires here -- re-gate the sections explicitly or a restored
         # choropleth would come back showing the scatter-only fields.

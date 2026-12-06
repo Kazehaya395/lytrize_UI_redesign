@@ -393,6 +393,15 @@ def _cards_qss(mode=None):
     chart_canvas = CHART_CANVAS[t["chart_canvas_key"]]
     return f"""
 QFrame#kpi_card, QFrame#stat_card {{ background: palette(alternate-base); border: 1px solid palette(midlight); border-radius: 10px; }}
+/* The KPI dialog's live preview card, and the inline notice that replaces it
+   when the chosen metric cannot be calculated. The notice is a calm warning
+   surface -- a muted amber fill with an amber hairline -- not a red error
+   banner: an unfilled column is a step still to take, not a failure. */
+QFrame#kpi_preview {{ background: palette(alternate-base); border: 1px solid palette(midlight); border-radius: 10px; }}
+QFrame#kpi_preview_error {{ background: {WARNING_RGBA}; border: 1px solid {WARNING_RGBA_BORDER}; border-radius: 8px; }}
+QLabel#kpi_preview_error_icon {{ color: #f59e0b; font-size: 15pt; background: transparent; border: none; }}
+QLabel#kpi_preview_error_title {{ color: palette(window-text); font-size: 10.5pt; font-weight: 700; background: transparent; border: none; }}
+QLabel#kpi_preview_error_detail {{ color: palette(window-text); opacity: 0.72; font-size: 9.5pt; background: transparent; border: none; }}
 QFrame#chart_card {{ background: {chart_canvas}; border: 1px solid palette(midlight); border-radius: 10px; }}
 QLabel#welcome_banner {{ background: palette(alternate-base); border: 1px solid palette(midlight); border-radius: 8px; padding: 16px; color: palette(window-text); }}
 QFrame#welcome_banner {{ background: palette(alternate-base); border: 1px solid palette(midlight); border-radius: 8px; }}

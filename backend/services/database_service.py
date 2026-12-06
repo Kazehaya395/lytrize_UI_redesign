@@ -32,28 +32,39 @@ log = logging.getLogger(__name__)
 
 # -- Re-export all pure database functions ----------------------------------
 
+def _invalidating(fn):
+    """Wrap a DB write function so ``get_user_sessions`` cache clears after it."""
+    @functools.wraps(fn)
+    def _wrapped(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            get_user_sessions.cache_clear()
+    return _wrapped
+
+
 init_db = _db.init_db
 log_activity = _db.log_activity
 get_or_create_guest_user = _db.get_or_create_guest_user
-merge_user_data = _db.merge_user_data
+merge_user_data = _invalidating(_db.merge_user_data)
 save_draft = _db.save_draft
 get_draft = _db.get_draft
 clear_draft = _db.clear_draft
-save_session_db = _db.save_session_db
+save_session_db = _invalidating(_db.save_session_db)
 get_session_uuid = _db.get_session_uuid
-rename_session_db = _db.rename_session_db
+rename_session_db = _invalidating(_db.rename_session_db)
 sanitize_restored_session = _db.sanitize_restored_session
-delete_session_db = _db.delete_session_db
-update_session_db = _db.update_session_db
+delete_session_db = _invalidating(_db.delete_session_db)
+update_session_db = _invalidating(_db.update_session_db)
 get_session_meta = _db.get_session_meta
 get_session_charts = _db.get_session_charts
 get_user_stats = _db.get_user_stats
 count_datasets_analysed = _db.count_datasets_analysed
 record_dataset_analysed = _db.record_dataset_analysed
 record_report_built = _db.record_report_built
-delete_user_db = _db.delete_user_db
+delete_user_db = _invalidating(_db.delete_user_db)
 export_sessions_to_dict = _db.export_sessions_to_dict
-import_sessions_from_dict = _db.import_sessions_from_dict
+import_sessions_from_dict = _invalidating(_db.import_sessions_from_dict)
 
 # Schema / constant helpers
 DB_PATH = _db.DB_PATH

@@ -146,7 +146,14 @@ class PluginLoadResult:
 
 def plugin_dirs() -> list[Path]:
     """Discovery directories, lowest to highest precedence."""
-    dirs: list[Path] = [_REPO_ROOT / "plugins"]
+    dirs: list[Path] = []
+    if getattr(sys, "frozen", False):
+        frozen_root = Path(getattr(sys, "_MEIPASS", Path(sys.executable).resolve().parent))
+        dirs.append(frozen_root / "plugins")
+        exe_plugins = Path(sys.executable).resolve().parent / "plugins"
+        if exe_plugins != frozen_root / "plugins":
+            dirs.append(exe_plugins)
+    dirs.append(_REPO_ROOT / "plugins")
     dirs.append(_DEFAULT_USER_DIR)
     env = os.environ.get(_ENV_VAR) or ""
     for raw in env.split(os.pathsep):
@@ -173,9 +180,10 @@ def compose_uri(spec: ConnectorSpec, *, host: str, port: int,
         return spec.compose_uri(host=host, port=int(port), database=database,
                                 user=user, password=password,
                                 sslmode=sslmode)
-    from urllib.parse import quote_plus
-    user_enc = quote_plus(user) if user else ""
-    pass_enc = quote_plus(password) if password else ""
+    from urllib.parse import quote
+    user_enc = quote(user, safe="") if user else ""
+    pass_enc = quote(password, safe="") if password else ""
+    db_enc = quote(database, safe="/") if database else ""
     if user_enc and pass_enc:
         auth = f"{user_enc}:{pass_enc}@"
     elif user_enc:
@@ -184,7 +192,7 @@ def compose_uri(spec: ConnectorSpec, *, host: str, port: int,
         auth = ""
     effective_ssl = sslmode or spec.default_ssl or ""
     return spec.uri_template.format(
-        auth=auth, host=host, port=int(port), database=database,
+        auth=auth, host=host, port=int(port), database=db_enc,
         sslmode=effective_ssl)
 
 
@@ -245,7 +253,7 @@ def load_connector_plugins() -> PluginLoadResult:
     """
     from services import data_source as ds
 
-    specs: list[ConnectorSpec] = []
+    by_kind: dict[str, ConnectorSpec] = {}
     failures: list[tuple[str, str]] = []
     scanned: list[str] = []
 
@@ -270,5 +278,8 @@ def load_connector_plugins() -> PluginLoadResult:
                 continue
             log.info("connector plugin registered kind=%r from %s",
                      spec.kind, path)
-            specs.append(spec)
-    return PluginLoadResult(specs=specs, failures=failures, scanned=scanned)
+            # Higher-precedence directory overrides earlier registration of same kind
+            if spec.kind in by_kind:
+                del by_kind[spec.kind]
+            by_kind[spec.kind] = spec
+    return PluginLoadResult(specs=list(by_kind.values()), failures=failures, scanned=scanned)

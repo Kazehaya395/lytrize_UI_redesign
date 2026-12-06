@@ -2,12 +2,18 @@
 # /usr/local/bin/lytrize — Lytrize launcher stub
 
 VENV=/opt/lytrize/venv
-LOG=/tmp/lytrize-launch.log
+LOG_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/lytrize"
+mkdir -p "$LOG_DIR" 2>/dev/null || true
+if [ -d "$LOG_DIR" ] && [ -w "$LOG_DIR" ]; then
+    LOG="$LOG_DIR/launch.log"
+else
+    LOG="/tmp/lytrize-launch-${UID:-$(id -u)}.log"
+fi
 
 # ── Sanity checks ─────────────────────────────────────────────────────────────
 if [ ! -d "$VENV" ]; then
     echo "ERROR: Lytrize installation not found at /opt/lytrize" >&2
-    echo "Try reinstalling: sudo dpkg -i lytrize_*.deb" >&2
+    echo "Try reinstalling: sudo rpm -Uvh lytrize-*.rpm" >&2
     exit 1
 fi
 

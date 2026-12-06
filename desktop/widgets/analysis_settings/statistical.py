@@ -152,7 +152,8 @@ class StatisticalSettings(AnalysisSettingsBase):
                     want = str(self._layout_opts.get(key, dflt) or dflt)
                     friendly = {"toggle": "Toggle item",
                                 "toggleothers": "Toggle others",
-                                "false": "Do nothing"}
+                                "false": "Do nothing",
+                                "none": "Do nothing"}
                     if key == "legend_itemclick":
                         want = friendly.get(want, "")
                         if want not in [w.itemText(i) for i in range(w.count())]:
@@ -743,7 +744,7 @@ class StatisticalSettings(AnalysisSettingsBase):
         if w is not None:
             try:
                 txt = str(w.currentText() or "").lower()
-                opts["legend_itemclick"] = "toggleothers" if "others" in txt else ("none" if "nothing" in txt or "false" in txt else "toggle")
+                opts["legend_itemclick"] = "toggleothers" if "others" in txt else ("false" if "nothing" in txt or "false" in txt or "none" in txt else "toggle")
             except Exception:
                 pass
         for attr, key in (("_gap_spin", "bar_gap"), ("_lw_spin", "line_width"),

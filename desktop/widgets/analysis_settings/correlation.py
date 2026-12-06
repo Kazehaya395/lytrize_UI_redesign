@@ -307,6 +307,7 @@ class CorrelationSettings(StatisticalSettings):
         return root
 
     def prefill_layout(self, values):
+        super().prefill_layout(values)
         try:
             from chart_display import default_layout_opts
             base = default_layout_opts()

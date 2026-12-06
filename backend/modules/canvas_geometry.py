@@ -52,6 +52,12 @@ MIN_H = 120.0
 # the TITLE_MIN_H mirror in ``report_editor``'s clampGeom.
 TITLE_MIN_H = 24.0
 
+# Floor for SLICER cards. Compact controls (dropdown, search, slider, top_n)
+# only need a single control row; clamping them back up to MIN_H (120px)
+# snapped user-resized slicer cards back to 120px on every add/remove. Keep in
+# sync with SLICER_MIN_H in ``report_editor``'s clampGeom.
+SLICER_MIN_H = 56.0
+
 # What a card gets when it has never been placed. Half the canvas wide reads as
 # a deliberate two-up board rather than one lonely full-bleed chart.
 DEFAULT_W = 0.5
@@ -138,13 +144,23 @@ def clamp(g: dict, min_h: float = MIN_H) -> dict:
     }
 
 
-def clamp_all(geom: Optional[dict]) -> dict:
+def min_h_for_uid(uid: object) -> float:
+    """Minimum pixel height allowed for *uid*."""
+    if uid == TITLE_UID:
+        return TITLE_MIN_H
+    if isinstance(uid, str) and (uid.startswith("slicer:") or uid.startswith("slicer-")
+                                 or uid.startswith("s_")):
+        return SLICER_MIN_H
+    return MIN_H
+
+
+def clamp_all(geom: Optional[dict], min_h: Optional[float] = None) -> dict:
     """Clamp a whole arrangement, dropping entries that are not placements."""
     out: dict = {}
     for uid, g in (geom or {}).items():
         if isinstance(g, dict):
-            # The title band carries its own, smaller floor: see TITLE_MIN_H.
-            out[uid] = clamp(g, min_h=(TITLE_MIN_H if uid == TITLE_UID else MIN_H))
+            floor_h = min_h if min_h is not None else min_h_for_uid(uid)
+            out[uid] = clamp(g, min_h=floor_h)
     return out
 
 
@@ -227,7 +243,9 @@ def tidy(geom: dict, gap_px: float = GAP_PX, gap_frac: float = GAP_FRAC) -> dict
 def auto_place(uids: Iterable[str], existing: Optional[dict] = None,
                gap_px: float = GAP_PX, gap_frac: float = GAP_FRAC,
                w: float = DEFAULT_W, h: float = DEFAULT_H,
-               floor_px: float = 0.0) -> dict:
+               floor_px: float = 0.0,
+               min_h: Optional[float] = None,
+               avoid_overlap: bool = True) -> dict:
     """Place *uids* that have no geometry yet, below whatever is already there.
 
     Scanned left-to-right then top-to-bottom, so a fresh board fills two across
@@ -242,13 +260,22 @@ def auto_place(uids: Iterable[str], existing: Optional[dict] = None,
     own first card at y=0 and the KPI row would end up underneath the chart row,
     invisible. Passing the other group's height as the floor keeps the two bands
     stacked instead of coincident.
+
+    ``avoid_overlap`` (the default) makes each NEW card skip past anything it
+    would land on. Without it a new card could be dropped straight on top of an
+    existing one -- the board only stacked by group, so a new KPI could appear
+    underneath a chart the user had already dragged up there, and the card was
+    simply unfindable ("cards overlap, hard to find"). Only the cards being
+    placed are moved: a user's deliberate overlap between two already-placed
+    cards is still allowed and still round-trips through the saved session.
     """
-    out = clamp_all(existing)
+    out = clamp_all(existing, min_h=min_h)
     missing = [u for u in uids if u not in out]
     if not missing:
         return out
     w = max(MIN_W, min(1.0, _num(w, DEFAULT_W)))
-    h = max(MIN_H, _num(h, DEFAULT_H))
+    floor_h = min_h if min_h is not None else MIN_H
+    h = max(floor_h, _num(h, DEFAULT_H))
     floor = _num(floor_px, 0.0)
     y = canvas_height(out, gap_px) if out else floor
     if out:
@@ -256,6 +283,17 @@ def auto_place(uids: Iterable[str], existing: Optional[dict] = None,
     x = 0.0
     lead = 0.0
     row_bottom = y
+    occupied = [g for g in out.values()] if avoid_overlap else []
+
+    def hits(candidate: dict) -> bool:
+        cx, cw = candidate["x"], candidate["w"]
+        cy, ch = candidate["y"], candidate["h"]
+        for g in occupied:
+            if (cx < g["x"] + g["w"] - EPS and g["x"] < cx + cw - EPS
+                    and cy < g["y"] + g["h"] - EPS and g["y"] < cy + ch - EPS):
+                return True
+        return False
+
     for uid in missing:
         # Same gutter accounting as tidy(): a gutter sits between cards, so the
         # last card in a row is not charged for one it would never show.
@@ -263,12 +301,25 @@ def auto_place(uids: Iterable[str], existing: Optional[dict] = None,
             y = row_bottom + gap_px
             x = 0.0
             lead = 0.0
-        out[uid] = {"x": round(x, 5), "y": round(y, 2),
-                    "w": round(w, 5), "h": round(h, 2)}
-        row_bottom = max(row_bottom, y + h)
+        candidate = {"x": round(x, 5), "y": round(y, 2),
+                     "w": round(w, 5), "h": round(h, 2)}
+        # Step down past whatever is already occupying this slot, then retry the
+        # row fit at the new y. Bounded: the canvas is finite and each step
+        # strictly increases y, so this terminates.
+        guard = 0
+        while avoid_overlap and hits(candidate) and guard < 400:
+            y = max(g["y"] + g["h"] for g in occupied
+                    if candidate["x"] < g["x"] + g["w"] - EPS
+                    and g["x"] < candidate["x"] + candidate["w"] - EPS
+                    and g["y"] + g["h"] > candidate["y"] - EPS) + gap_px
+            candidate["y"] = round(y, 2)
+            row_bottom = max(row_bottom, y)
+            guard += 1
+        out[uid] = candidate
+        row_bottom = max(row_bottom, candidate["y"] + h)
         x += w + gap_frac
         lead = gap_frac
-    return clamp_all(out)
+    return clamp_all(out, min_h=min_h)
 
 
 def ensure_title_band(geom: Optional[dict], height: float = DEFAULT_TITLE_H,

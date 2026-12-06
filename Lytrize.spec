@@ -1,9 +1,18 @@
 # -*- mode: python ; coding: utf-8 -*-
-from PyInstaller.utils.hooks import collect_all
+import os
+from pathlib import Path
+from PyInstaller.utils.hooks import collect_all, collect_submodules
 
-datas = [('backend/assets', 'backend/assets')]
+_SPEC_ROOT = Path(SPECPATH).resolve()
+_ENTRY = _SPEC_ROOT / 'build' / '_lytrize_entry.py'
+if not _ENTRY.exists():
+    _ENTRY = _SPEC_ROOT / 'desktop' / 'app.py'
+
+datas = [(str(_SPEC_ROOT / 'backend' / 'assets'), 'backend/assets')]
+if (_SPEC_ROOT / 'plugins').is_dir():
+    datas.append((str(_SPEC_ROOT / 'plugins'), 'plugins'))
 binaries = []
-hiddenimports = []
+hiddenimports = collect_submodules('openpyxl')
 tmp_ret = collect_all('PySide6')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 tmp_ret = collect_all('polars')
@@ -13,8 +22,8 @@ datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 
 
 a = Analysis(
-    ['build/_lytrize_entry.py'],
-    pathex=['/home/user/lytrize_redesign', '/home/user/lytrize_redesign/backend'],
+    [str(_ENTRY)],
+    pathex=[str(_SPEC_ROOT), str(_SPEC_ROOT / 'backend')],
     binaries=binaries,
     datas=datas,
     hiddenimports=hiddenimports,

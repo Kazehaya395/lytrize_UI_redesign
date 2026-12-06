@@ -232,16 +232,17 @@ class DtypeTransformerPanel(QWidget):
         if self._df is None or not text:
             return
         current_dtype = str(self._df[text].dtype)
+        dt_low = current_dtype.lower()
         # Try to set a sensible default target
-        if "int" in current_dtype:
+        if "int" in dt_low or "uint" in dt_low:
             idx = self.cmb_target_dtype.findText("int64")
-        elif "float" in current_dtype:
+        elif "float" in dt_low or "decimal" in dt_low:
             idx = self.cmb_target_dtype.findText("float64")
-        elif "datetime" in current_dtype:
+        elif "datetime" in dt_low or dt_low == "date":
             idx = self.cmb_target_dtype.findText("datetime64[ns]")
-        elif "bool" in current_dtype:
+        elif "bool" in dt_low:
             idx = self.cmb_target_dtype.findText("bool")
-        elif "category" in current_dtype:
+        elif "categor" in dt_low:
             idx = self.cmb_target_dtype.findText("category")
         else:
             idx = self.cmb_target_dtype.findText("string")
@@ -262,8 +263,11 @@ class DtypeTransformerPanel(QWidget):
         produces garbage silently (e.g. a naive ``astype(float)`` of a
         datetime object), so we pre-screen and refuse with a clear message.
         """
-        source_is_temporal = any(k in current_dtype
-                                 for k in ("datetime", "timedelta", "time"))
+        dt_low = str(current_dtype or "").lower()
+        source_is_temporal = (
+            dt_low == "date"
+            or any(k in dt_low for k in ("datetime", "timedelta", "duration", "time"))
+        )
         if source_is_temporal and target in ("int64", "float64"):
             return (
                 f"Converting {current_dtype} to {target} is not meaningful. "

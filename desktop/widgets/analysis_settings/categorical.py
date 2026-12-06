@@ -383,6 +383,40 @@ class CategoricalSettings(StatisticalSettings):
         self._ck_secondary_values.toggled.connect(lambda value: self._set_layout(
             secondary_show_value_labels=bool(value)))
         lay_r.addWidget(grid_row('Value labels', self._ck_primary_values))
+
+        # -- Number format ------------------------------------------------
+        # Units (K/M/B) and decimal places for the printed numbers. These are
+        # DISPLAY settings only: the underlying values are untouched. One pair
+        # of controls governs every surface that prints a number on this
+        # chart -- the hover annotation and the data-point labels -- because
+        # letting the two drift apart is what produced "59.29274509803921"
+        # in the tooltip beside a rounded bar label. Both are emitted as the
+        # shared `number_format` layout key the adapter resolves first.
+        _fmt = dict(self._layout_opts.get('number_format') or {})
+        self._cb_num_units = QComboBox()
+        cap_widget(self._cb_num_units, 160)
+        self._cb_num_units.addItems(NUMBER_UNITS)
+        self._cb_num_units.setCurrentText(_number_unit_label(_fmt.get('units')))
+        self._cb_num_units.setToolTip(
+            'K/M/B scaling for the hover annotation and the data-point values')
+        self._cb_num_units.currentTextChanged.connect(
+            lambda t: self._set_number_format(units=t))
+        lay_r.addWidget(grid_row('Units', self._cb_num_units))
+        self._sb_decimals = QSpinBox()
+        cap_widget(self._sb_decimals, 160)
+        self._sb_decimals.setRange(NUMBER_DECIMALS[0], NUMBER_DECIMALS[1])
+        raw_decimals = _fmt.get('decimals')
+        self._sb_decimals.setValue(
+            NUMBER_DECIMALS_AUTO if raw_decimals in (None, '', 'auto')
+            else int(raw_decimals))
+        self._sb_decimals.setSpecialValueText('Auto')
+        self._sb_decimals.setToolTip(
+            'Decimal places shown on the hover annotation and data-point '
+            'values. Auto keeps the short form. A non-zero value is never '
+            'rounded down to 0.')
+        self._sb_decimals.valueChanged.connect(
+            lambda v: self._set_number_format(decimals=v))
+        lay_r.addWidget(grid_row('Decimals', self._sb_decimals))
         self._row_secondary_labels = grid_row('Secondary labels', self._ck_secondary_values)
         self._row_secondary_labels.setVisible(bool(self._pending.get('dual_y')))
         lay_r.addWidget(self._row_secondary_labels)
@@ -406,6 +440,25 @@ class CategoricalSettings(StatisticalSettings):
                 # A rebuilt settings page may leave Python's reference to the
                 # prior Qt widget alive after its C++ object has been deleted.
                 pass
+        fmt = dict(self._layout_opts.get('number_format') or {})
+        try:
+            units = getattr(self, '_cb_num_units', None)
+            if units is not None:
+                units.blockSignals(True)
+                units.setCurrentText(_number_unit_label(fmt.get('units')))
+                units.blockSignals(False)
+        except Exception:
+            pass
+        try:
+            decimals = getattr(self, '_sb_decimals', None)
+            if decimals is not None:
+                raw = fmt.get('decimals')
+                decimals.blockSignals(True)
+                decimals.setValue(NUMBER_DECIMALS_AUTO if raw in (None, '', 'auto')
+                                  else int(raw))
+                decimals.blockSignals(False)
+        except Exception:
+            pass
         for attr, key, dflt in (('_le_y2', 'y2_label', ''),
                                 ('_lw_spin', 'line_width', LINE_WIDTH_DEFAULT)):
             try:
@@ -436,7 +489,57 @@ class CategoricalSettings(StatisticalSettings):
                 opts['secondary_show_value_labels'] = bool(secondary.isChecked())
         except RuntimeError:
             pass
+        fmt = self._collect_number_format()
+        if fmt:
+            opts['number_format'] = fmt
         return opts
+
+    def _collect_number_format(self):
+        """The Units/Decimals pair as the shared ``number_format`` layout key."""
+        units = getattr(self, '_cb_num_units', None)
+        decimals = getattr(self, '_sb_decimals', None)
+        try:
+            if units is None or decimals is None:
+                return None
+            place = int(decimals.value())
+            label = str(units.currentText() or NUMBER_UNITS[0])
+            return {'units': NUMBER_UNIT_KEYS.get(label.strip().lower(), 'auto'),
+                    'decimals': 'auto' if place == NUMBER_DECIMALS_AUTO else place}
+        except RuntimeError:
+            return None
+        except Exception:
+            return None
+
+    def _set_number_format(self, **kw):
+        """Merge one field into ``number_format`` and live-apply it."""
+        current = dict(self._layout_opts.get('number_format') or {})
+        current.update({k: v for k, v in kw.items() if v is not None})
+        self._set_layout(number_format=current)
+
+# Number format (K/M/B units + decimal places) for printed chart numbers.
+# "Auto" is the old short form; the explicit units force one scale. The
+# spinbox's special value is -1 so "Auto" is its own position rather than
+# masquerading as "0 decimals" -- those two are different requests.
+NUMBER_UNITS = ['Auto', 'Plain', 'Thousands (K)', 'Millions (M)', 'Billions (B)']
+NUMBER_UNIT_KEYS = {'auto': 'auto', 'plain': 'none', 'thousands (k)': 'thousands',
+                    'millions (m)': 'millions', 'billions (b)': 'billions'}
+# label <-> stored key, so a saved chart reopens on the option it was saved
+# with. Without the inverse map a chart saved as "millions" reopened showing
+# "Plain", because setCurrentText() was handed the stored key, not the label.
+NUMBER_UNIT_LABELS = {key: label for label, key in NUMBER_UNIT_KEYS.items()}
+
+
+def _number_unit_label(stored) -> str:
+    """Stored 'millions' -> display label 'Millions (M)'."""
+    key = str(stored or 'auto').strip().lower()
+    if key in NUMBER_UNIT_LABELS:
+        return NUMBER_UNIT_LABELS[key]
+    for label in NUMBER_UNITS:              # tolerate a label already
+        if label.strip().lower() == key:
+            return label
+    return NUMBER_UNITS[0]
+NUMBER_DECIMALS = (-1, 6)
+NUMBER_DECIMALS_AUTO = -1
 
 # line_width range/default from the old _CONTROL_META (slider 1..10, d=2).
 LINE_WIDTH_RANGE = (1, 10)

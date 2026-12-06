@@ -627,6 +627,20 @@ def log_activity(
 
 
 
+def _invalidate_headless_caches() -> None:
+    """Clear both legacy and headless ``database_service`` session caches."""
+    try:
+        get_user_sessions.clear()
+        get_user_stats.clear()
+    except Exception:
+        pass
+    try:
+        from services import database_service as _dbsvc
+        _dbsvc.invalidate_all_caches()
+    except Exception:
+        pass
+
+
 def get_or_create_guest_user() -> dict:
     """Return the permanent local guest user row, creating it if needed."""
     import sqlite3
@@ -667,13 +681,16 @@ def get_or_create_guest_user() -> dict:
         row = c.fetchone()
         if row:
             # Update the username to the current OS username if it still says __lytrize_guest__
-            if row[1] == _GUEST_USERNAME:
+            uname = row[1]
+            if uname == _GUEST_USERNAME:
+                new_name = _os_username()
                 try:
-                    c.execute(_ph("UPDATE users SET username=? WHERE id=?"), (_os_username(), row[0]))
+                    c.execute(_ph("UPDATE users SET username=? WHERE id=?"), (new_name, row[0]))
                     conn.commit()
+                    uname = new_name
                 except Exception:
                     pass
-            return {"id": row[0], "username": row[1], "is_guest": True}
+            return {"id": row[0], "username": uname, "is_guest": True}
 
         cols = {"username": _os_username(), "email": _GUEST_EMAIL,
                 "password_hash": _hash(uuid.uuid4().hex)}
@@ -774,12 +791,7 @@ def merge_user_data(source_user_id: int, target_user_id: int) -> None:
                 raise
 
 
-        try:
-            get_user_sessions.clear()
-            get_user_stats.clear()
-        except Exception as exc:
-            logging.getLogger(__name__).debug("Suppressed error: %s", exc, exc_info=True)
-            pass
+        _invalidate_headless_caches()
     except Exception as e:
         log.warning("merge_user_data: %s", e)
 
@@ -896,8 +908,7 @@ def save_session_db(
         sid = _last_id(c)
     log_activity(user_id, "dashboard_saved",
                  f"session='{session_name}' file='{file_name}'", sid)
-    get_user_sessions.clear()
-    get_user_stats.clear()
+    _invalidate_headless_caches()
     return sid
 
 
@@ -934,8 +945,7 @@ def rename_session_db(session_id: int, new_name: str, user_id=None) -> None:
             _execute(conn,
                      _ph("UPDATE sessions SET session_name=?, updated_at=CURRENT_TIMESTAMP WHERE id=? AND user_id=?"),
                      (new_name, session_id, user_id))
-    get_user_sessions.clear()
-    get_user_stats.clear()
+    _invalidate_headless_caches()
 
 
 
@@ -1003,20 +1013,14 @@ def delete_session_db(session_id: int, user_id: int) -> bool:
                             (sess_uuid, user_id))
                 deleted = getattr(cur, "rowcount", 0) > 0
 
-
-            if not deleted:
+            if not deleted and user_id is None:
                 cur.execute(_ph("DELETE FROM sessions WHERE id=?"), (session_id,))
                 deleted = getattr(cur, "rowcount", 0) > 0
 
 
 
 
-    try:
-        get_user_sessions.clear()
-        get_user_stats.clear()
-    except Exception as exc:
-        logging.getLogger(__name__).debug("Suppressed error: %s", exc, exc_info=True)
-        pass
+    _invalidate_headless_caches()
 
 
 
@@ -1076,8 +1080,7 @@ def update_session_db(
         )
     log_activity(user_id, "session_updated",
                  f"session_id={session_id} name='{session_name}'")
-    get_user_sessions.clear()
-    get_user_stats.clear()
+    _invalidate_headless_caches()
 
 
 
@@ -1375,9 +1378,13 @@ def delete_user_db(user_id: int) -> bool:
     """Permanently delete a user account and all associated data."""
     try:
         with _db() as conn:
-
-            _execute(conn, _ph("DELETE FROM sessions        WHERE user_id=?"), (user_id,))
-            _execute(conn, _ph("DELETE FROM users           WHERE id=?"),      (user_id,))
+            for tbl in ("user_activity", "analysed_datasets", "draft_sessions", "sessions"):
+                try:
+                    _execute(conn, _ph(f"DELETE FROM {tbl} WHERE user_id=?"), (user_id,))
+                except Exception:
+                    pass
+            _execute(conn, _ph("DELETE FROM users WHERE id=?"), (user_id,))
+        _invalidate_headless_caches()
         return True
     except Exception as e:
         log.error("delete_user_db: %s", e)
@@ -1624,12 +1631,7 @@ def import_sessions_from_dict(
                         skipped.append(sname)
 
 
-        try:
-            get_user_sessions.clear()
-            get_user_stats.clear()
-        except Exception as exc:
-            logging.getLogger(__name__).debug("Suppressed error: %s", exc, exc_info=True)
-            pass
+        _invalidate_headless_caches()
 
 
     except Exception as e:

@@ -176,28 +176,33 @@ class AdvancedChartSettings(CategoricalSettings):
         _AXIS_FAMILY = {"Y-axis (left)", "Y-axis (right)",
                         "Value labels", "Secondary labels",
                         "Primary Y-axis labels", "Secondary Y-axis labels"}
+        # Units / Decimals are the categorical family's number-format pair. It
+        # is wired through the categorical builder's display dict only, so on
+        # these reused-shell types the controls would appear to work and change
+        # nothing -- mask them rather than ship a dead row.
+        _NUMFMT = {"Units", "Decimals"}
         irrelevant = {
             "sankey": {"X-axis", "Legend title", "Legend position",
                        "Legend layout", "Click", "Label pos",
                        "Bar mode", "Bar gap", "Show grid", "Show border",
-                       "Line width"} | _AXIS_FAMILY,
+                       "Line width"} | _AXIS_FAMILY | _NUMFMT,
             "sunburst": {"X-axis", "Legend title", "Legend position",
                          "Legend layout", "Click", "Label pos",
                          "Bar mode", "Bar gap", "Show grid", "Show border",
-                         "Line width"} | _AXIS_FAMILY,
+                         "Line width"} | _AXIS_FAMILY | _NUMFMT,
             "calendar_heatmap": {"X-axis", "Legend title", "Legend position",
                                  "Legend layout", "Click", "Label pos",
                                  "Bar mode", "Bar gap", "Show grid", "Show border",
-                                 "Line width"} | _AXIS_FAMILY,
+                                 "Line width"} | _AXIS_FAMILY | _NUMFMT,
             "waterfall": {"Legend title", "Legend position", "Legend layout",
                           "Click", "Label pos", "Bar mode", "Bar gap",
                           "Show border", "Line width",
                           "Y-axis (right)", "Secondary labels",
                           "Secondary Y-axis labels",
-                          "Value labels", "Primary Y-axis labels"},
+                          "Value labels", "Primary Y-axis labels"} | _NUMFMT,
             "funnel": {"X-axis", "Legend title", "Legend position",
                        "Legend layout", "Click", "Label pos", "Bar mode", "Bar gap",
-                       "Show grid", "Show border", "Line width"} | _AXIS_FAMILY,
+                       "Show grid", "Show border", "Line width"} | _AXIS_FAMILY | _NUMFMT,
         }
         self._mask_rows(root, irrelevant.get(self.family, set()))
         extras = {

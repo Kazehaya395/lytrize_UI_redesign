@@ -73,6 +73,12 @@ WIDGET_KINDS = {
     "list":     "in",        # checkbox list
     "dropdown": "in",        # single/multi select combo
     "slider":   "range",     # continuous, numeric/date
+    # A temporal column gets BOTH controls, and they are different tools:
+    # `slider` is a draggable two-handle range over epochs (fast, coarse),
+    # `date_range` is a pair of date pickers (exact days). Offering only one
+    # of them forced the wrong compromise -- the old build emitted two
+    # `<input type="date">` boxes for "slider", which is not a slider at all.
+    "date_range": "range",
     "search":   "search",    # free text
     "top_n":    "top_n",     # N largest/smallest
 }
@@ -156,6 +162,8 @@ def available_widgets(df, column: str, roles: Optional[dict] = None) -> list:
     """
     if df is None or column not in list(df.columns):
         return []
+    from services.filter_service import _coerce_df, numeric_bounds, _series_is_datetime_text
+    df = _coerce_df(df)
     try:
         # num_cols / dim_cols are the SEPARATE pools, not filterable_columns:
         # the latter deliberately returns dimensions *and* measures in one
@@ -177,19 +185,33 @@ def available_widgets(df, column: str, roles: Optional[dict] = None) -> list:
     # CSV's "2019-04-22 16:02:01" before the Dtype Transformer runs): it is a
     # dimension by dtype but has a real temporal range, so it must also offer
     # the slider -- the "slicer missing slider for continuous & date" report.
-    from services.filter_service import numeric_bounds, _series_is_datetime_text
     series = df[column]
-    is_datetime = (series.dtype in (pl.Date, pl.Datetime, pl.Time)
-                   or _series_is_datetime_text(series))
+    is_temporal = (
+        series.dtype.is_temporal()
+        if hasattr(series.dtype, "is_temporal")
+        else series.dtype in (pl.Date, pl.Datetime, pl.Time)
+    )
+    is_datetime = is_temporal or _series_is_datetime_text(series)
     is_measure = str(column) in measures or is_datetime
 
     kinds = list(_WIDGETS_FOR_MEASURE if is_measure
                  else _WIDGETS_FOR_DIMENSION)
+    bounds = numeric_bounds(df, column)
     if "slider" in kinds:
         # A slider needs a RANGE, not just bounds: a constant column reports
         # min == max, and a handle that cannot move is not a control.
-        if bounds_are_degenerate(numeric_bounds(df, column)):
+        if bounds_are_degenerate(bounds):
             kinds.remove("slider")
+    # Temporal columns get BOTH temporal controls (decision Q2c). `slider` is
+    # a draggable epoch range; `date_range` is a pair of date pickers for
+    # exact days. Only offered when the column really is temporal -- a date
+    # picker over numbers cannot work.
+    if is_datetime and not bounds_are_degenerate(bounds):
+        if "date_range" not in kinds:
+            kinds.insert(kinds.index("slider") + 1 if "slider" in kinds
+                         else len(kinds), "date_range")
+    elif "date_range" in kinds:
+        kinds.remove("date_range")
     return kinds
 
 
@@ -208,7 +230,8 @@ def make_slicer(column: str, *, widget_kind: str = "list",
     if kind is None:
         raise ValueError(f"unknown slicer widget kind: {widget_kind!r}")
 
-    scope = "chart" if str(scope).lower() == "chart" else "report"
+    scope_l = str(scope).lower()
+    scope = scope_l if scope_l in ("chart", "column") else "report"
     if scope == "chart" and not target:
         raise ValueError("a chart-scoped slicer needs a target chart uid")
 
@@ -318,6 +341,7 @@ def affected_charts(recipes: dict, slicers: Optional[list],
 
     universal = False
     targets: set = set()
+    col_slicers: list = []
     for slicer in slicers:
         scope = str(slicer.get("scope") or "report").lower()
         if report_only and scope != "report":
@@ -327,19 +351,34 @@ def affected_charts(recipes: dict, slicers: Optional[list],
             # No column test any more: a report slicer constrains the whole
             # row set, so it reaches every chart regardless of what it plots.
             continue
+        if scope == "column":
+            if slicer.get("column"):
+                col_slicers.append(str(slicer["column"]))
+            continue
         # chart scope: the target IS the whole of its reach. A malformed
         # definition (no target) adds nothing -- "some chart, unspecified" is
         # not a filter anyone can reason about.
         if slicer.get("target"):
             targets.add(str(slicer["target"]))
 
+    from services.chart_service import recipe_columns
     out = []
     for uid, recipe in recipes.items():
         if not isinstance(recipe, dict):
             continue
         if universal or uid in targets:
             out.append(uid)
+        elif col_slicers:
+            rcols = recipe_columns(recipe)
+            if any(c in rcols for c in col_slicers):
+                out.append(uid)
     return out
+
+
+def slicers_for_kpi(slicers: Optional[list]) -> list:
+    """Active report-scoped slicers that constrain report-level KPI cards."""
+    return [s for s in active_slicers(slicers)
+            if str(s.get("scope") or "report").lower() == "report"]
 
 
 def slicers_for_chart(slicers: Optional[list], uid: str) -> list:
@@ -442,10 +481,28 @@ def apply_selection(slicer: dict, role: str, raw: Any) -> dict:
         text = str(raw or "").strip()
         spec["value"] = text or None
     elif role in ("low", "high") and kind == "range":
-        number = _selection_number(raw)
-        if number is None and str(raw or "").strip() not in ("", "None"):
-            return slicer  # unparseable: keep the old bound, not a guess
-        spec[role] = number
+        raw_text = str(raw).strip() if raw is not None else ""
+        if raw_text in ("", "None"):
+            spec[role] = None
+        elif str(spec.get("bounds_kind") or spec.get("kind_of_bounds") or "").lower() == "datetime":
+            from services.filter_service import _to_datetime_safe
+            import datetime as _dt
+            parsed = _to_datetime_safe(raw_text)
+            if not isinstance(parsed, _dt.datetime):
+                return slicer
+            spec[role] = raw_text
+        else:
+            number = _selection_number(raw)
+            if number is None:
+                from services.filter_service import _to_datetime_safe
+                import datetime as _dt
+                parsed = _to_datetime_safe(raw_text)
+                if isinstance(parsed, _dt.datetime):
+                    spec[role] = raw_text
+                else:
+                    return slicer  # unparseable: keep the old bound, not a guess
+            else:
+                spec[role] = number
     elif role == "n" and kind == "top_n":
         try:
             number = int(float(str(raw).strip()))

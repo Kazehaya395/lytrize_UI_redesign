@@ -100,7 +100,14 @@ class ColumnManagerTab(_BaseToolTab):
         self._clear_form()
         df = self.df
         cols = list(df.columns) if df is not None else []
-        num_cols = list(df.select_dtypes("number").columns) if df is not None else []
+        if df is not None:
+            num_cols = (
+                [c for c, dt in df.schema.items() if dt.is_numeric()]
+                if isinstance(df, pl.DataFrame)
+                else list(df.select_dtypes("number").columns)
+            )
+        else:
+            num_cols = []
         mode = self.action.currentText()
 
         if mode == "Add derived column":
@@ -349,11 +356,19 @@ class DataCleanerTab(_BaseToolTab):
 
     def _str_cols(self):
         df = self.df
-        return list(df.select_dtypes(include=["object", "string", "category"]).columns) if df is not None else []
+        if df is None:
+            return []
+        if isinstance(df, pl.DataFrame):
+            return [c for c, dt in df.schema.items() if not dt.is_numeric()]
+        return list(df.select_dtypes(include=["object", "string", "category"]).columns)
 
     def _num_cols(self):
         df = self.df
-        return list(df.select_dtypes("number").columns) if df is not None else []
+        if df is None:
+            return []
+        if isinstance(df, pl.DataFrame):
+            return [c for c, dt in df.schema.items() if dt.is_numeric()]
+        return list(df.select_dtypes("number").columns)
 
     def _rebuild_form(self) -> None:
         self._clear_form()
@@ -540,22 +555,27 @@ class DataCleanerTab(_BaseToolTab):
                     new_series = series.str.slice(0, self.so_len.value())
                     new_col_name = None
                 elif m == "Extract substring (start, end)":
+                    start = self.so_start.value()
                     end = self.so_end.value()
-                    new_series = series.str.slice(self.so_start.value(),
-                                                   None if end <= 0 else end)
+                    new_series = series.str.slice(start, None if end <= start else end - start)
                 elif m == "Split column by delimiter":
-                    new_series = series.str.split(self.so_delim.text()).list.get(0)
+                    new_series = series.str.split(self.so_delim.text() or ",").list.get(0, null_on_oob=True)
                 elif m == "Concatenate two columns":
-                    new_series = pl.concat_str([
-                        series,
-                        df[self.so_col2.currentText()].cast(pl.Utf8)
-                    ], separator=self.so_sep.text())
+                    col2_name = self.so_col2.currentText()
+                    new_series = df.select(
+                        pl.concat_str(
+                            [pl.col(col).cast(pl.Utf8).fill_null(""),
+                             pl.col(col2_name).cast(pl.Utf8).fill_null("")],
+                            separator=self.so_sep.text(),
+                        ).alias(col)
+                    ).to_series()
                 else:  # regex extract
                     pattern = self.so_regex.text().strip()
                     if not pattern:
                         self._error("Enter a regex pattern.")
                         return
-                    new_series = series.str.extract(pattern.strip("()"))
+                    group_idx = 1 if ("(" in pattern and ")" in pattern) else 0
+                    new_series = series.str.extract(pattern, group_idx)
 
                 target = new_col_name or col
                 self.lbl_result.setText(f"Preview -> {'new column ' + target if new_col_name else 'column ' + target}")
@@ -727,7 +747,11 @@ class OutlierTab(_BaseToolTab):
         self._results = None
         if df is None:
             return
-        num_cols = list(df.select_dtypes("number").columns)
+        num_cols = (
+            [c for c, dt in df.schema.items() if dt.is_numeric()]
+            if isinstance(df, pl.DataFrame)
+            else list(df.select_dtypes("number").columns)
+        )
         for c in num_cols[:12]:
             item = QListWidgetItem(c)
             item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
@@ -749,11 +773,11 @@ class OutlierTab(_BaseToolTab):
             self._error("Select at least one numeric column.")
             return
         self._clear_outlier_charts()
-        from services.polars_engine import PolarsDataset
+        from services.polars_engine import ensure_dataset
         from services.polars_chart_service import (
             build_outlier_charts, detect_outliers_polars,
         )
-        dataset = PolarsDataset.from_pandas(df, source="outlier-tool")
+        dataset = ensure_dataset(df, source="outlier-tool")
         results = detect_outliers_polars(dataset, cols, self.mult.value())
         results = {c: v for c, v in results.items() if v["out_count"] > 0}
         self._results = results

@@ -10,7 +10,7 @@ from collections import OrderedDict
 from html import escape
 from pathlib import Path
 
-from modules.board_model import validate_board
+from modules.board_model import BOARD_VERSION, validate_board
 from modules.chart_model import validate_chart_model
 from modules.runtime_paths import assets_root
 
@@ -107,17 +107,51 @@ def _notices_cached(source, map_notice):
 
 
 
+# ---------------------------------------------------------------------------
+# One image contract, shared by the picker, the validator and the messages.
+#
+# These three used to disagree, which is how the reported failure happened:
+#   * the picker's filter offered *.bmp and accepted files up to 4 MiB,
+#   * this validator accepted only png/jpeg/webp/gif,
+#   * and its error message said "under 12 MiB" while the code checked 16.
+# Choosing a BMP therefore aborted the ENTIRE export (and the live preview)
+# with a message about megabytes that had nothing to do with the problem.
+#
+# The payload limit applies to the BASE64 text, because that is what is
+# embedded; 12 MiB of base64 is ~9 MiB of image. It is stated once and used
+# everywhere.
+IMAGE_MAX_BASE64_BYTES = 12 * 1024 * 1024
+IMAGE_FORMATS = ("png", "jpeg", "jpg", "webp", "gif", "bmp")
+IMAGE_MAX_RAW_BYTES = 4 * 1024 * 1024
+
+
 def _portable_image_uri(value: object) -> str:
-    """Validate bounded base64 raster data for fully portable HTML exports."""
+    """Validate bounded base64 raster data for fully portable HTML exports.
+
+    Raises ValueError with a message that names the ACTUAL problem (format vs
+    size vs corrupt data) instead of blaming the size for everything.
+    """
     if not isinstance(value, str):
         raise ValueError("Portable images must be embedded as data:image URIs")
     match = re.fullmatch(
-        r"data:image/(?:png|jpeg|webp|gif);base64,([A-Za-z0-9+/=]+)", value,
+        r"data:image/([A-Za-z0-9.+\-]+);base64,([A-Za-z0-9+/=]+)", value,
         re.I)
-    if not match or len(match.group(1)) > 16 * 1024 * 1024:
-        raise ValueError("Image must be a supported base64 raster under 12 MiB")
+    if not match:
+        raise ValueError(
+            "Image must be embedded as a data:image URI (a file path or "
+            "file:// URL cannot travel inside an exported report)")
+    fmt = match.group(1).lower().split("+")[0]
+    if fmt not in IMAGE_FORMATS:
+        raise ValueError(
+            f"Unsupported image format '{fmt}' (supported: "
+            f"{', '.join(IMAGE_FORMATS)})")
+    payload = match.group(2)
+    if len(payload) > IMAGE_MAX_BASE64_BYTES:
+        raise ValueError(
+            f"Image is too large to embed: {len(payload) / (1024 * 1024):.1f} MB "
+            f"of base64, limit {IMAGE_MAX_BASE64_BYTES // (1024 * 1024)} MB")
     try:
-        base64.b64decode(match.group(1), validate=True)
+        base64.b64decode(payload, validate=True)
     except Exception as exc:
         raise ValueError("Image data is not valid base64") from exc
     return value
@@ -184,15 +218,33 @@ def _map_dataset_notice() -> str:
         return "Natural Earth Vector; generalized cartographic boundaries; public domain"
 
 
+def _smooth_svg_path(coords: list[tuple[float, float]]) -> str:
+    """Smooth monotone-friendly cubic Bezier path across (x, y) coords."""
+    if not coords:
+        return ""
+    if len(coords) == 1:
+        return f"M {coords[0][0]:.1f} {coords[0][1]:.1f}"
+    parts = [f"M {coords[0][0]:.1f} {coords[0][1]:.1f}"]
+    for i in range(len(coords) - 1):
+        x0, y0 = coords[i]
+        x1, y1 = coords[i + 1]
+        cx = (x0 + x1) * 0.5
+        parts.append(f"C {cx:.1f} {y0:.1f}, {cx:.1f} {y1:.1f}, {x1:.1f} {y1:.1f}")
+    return " ".join(parts)
+
+
 def _kpi_trend_fragment(trend, direction, props):
     """Pre-render a KPI's trend sparkline and +/- delta for the static file.
 
-    The live-filter worker repaints both from the same fields on every
-    selection change, so a static export and an interactive one agree.
-    Returns ``(sparkline_inner_svg, delta_html, delta_css_class, aria_label)``;
-    callers keep the card readable when there is nothing to draw.
+    Honours ``props["sparkline"]`` (type: line/area/column, smooth, line_width,
+    color_mode: auto/invert/custom, line_color, marker_high/low/last, enabled,
+    show_delta) and KPI headline sign polarity.
     """
     try:
+        spark_cfg = props.get("sparkline") if isinstance(props.get("sparkline"), dict) else {}
+        if spark_cfg.get("enabled") is False:
+            return "", "", "", "KPI trend hidden"
+
         values = []
         for pair in list(trend or []):
             try:
@@ -201,40 +253,118 @@ def _kpi_trend_fragment(trend, direction, props):
                 continue
             if math.isfinite(v):
                 values.append(v)
+
+        raw_val_str = str(props.get("value") or "").strip()
+        headline_neg = raw_val_str.startswith("-") or raw_val_str.startswith("\u2212")
         direction = str(direction or "").lower()
+        color_mode = str(spark_cfg.get("color_mode") or "auto").strip().lower()
+        show_delta = spark_cfg.get("show_delta", True) is not False
+
         if len(values) < 2:
-            delta = str(props.get("delta") or "")
-            cls = "up" if (direction == "up" or (delta and delta[0] == "\u25b2")) else (
-                "down" if (direction == "down" or (delta and delta[0] == "\u25bc")) else "")
+            delta = str(props.get("delta") or "") if show_delta else ""
+            is_down = headline_neg or direction == "down" or (delta and delta[0] in ("\u25bc", "-"))
+            cls = "down" if is_down else ("up" if (direction == "up" or (delta and delta[0] == "\u25b2")) else "")
             return "", escape(delta), cls, "KPI trend"
+
         lo, hi = min(values), max(values)
         span = (hi - lo) or 1.0
         n = len(values)
-        pts = " ".join(
-            f"{4 + i * 112 / (n - 1):.1f},{28 - (v - lo) * 22 / span:.1f}"
-            for i, v in enumerate(values))
-        up = (direction == "up") if direction in {"up", "down"} else values[-1] >= values[0]
-        color = "#22c55e" if up else "#ef4444"
-        spark = (f'<polyline points="{pts}" fill="none" stroke="{color}" '
-                 f'stroke-width="2.5" stroke-linecap="round" '
-                 f'stroke-linejoin="round"/>')
+        coords = [(4.0 + i * 112.0 / (n - 1), 27.0 - (v - lo) * 21.0 / span)
+                  for i, v in enumerate(values)]
+
         pct = props.get("trend_change_pct")
-        arrow = "\u25b2" if up else "\u25bc"
-        pct_f = None
+        pct_num = None
         try:
-            pct_f = abs(float(pct)) if pct is not None else None
+            pct_num = float(pct) if pct is not None else None
         except (TypeError, ValueError):
-            pct_f = None
-        delta_text = f"{arrow} {pct_f:.1f}%" if pct_f is not None else arrow
-        aria = "Positive trend" if up else "Negative trend"
-        if pct_f is not None:
-            aria += f": {pct_f:.1f} percent"
-        return spark, escape(delta_text), ("up" if up else "down"), aria
+            pct_num = None
+        numeric_up = (pct_num >= 0) if pct_num is not None else (values[-1] >= values[0])
+        effective_up = (not headline_neg) and numeric_up
+        if color_mode == "invert" or spark_cfg.get("invert_polarity"):
+            effective_up = not effective_up
+        if direction in {"up", "down"}:
+            effective_up = (direction == "up")
+
+        custom_col = _safe_color(spark_cfg.get("line_color"), "")
+        if color_mode == "custom" and custom_col:
+            color = custom_col
+        else:
+            color = "#22c55e" if effective_up else "#ef4444"
+
+        spark_type = str(spark_cfg.get("type") or "line").strip().lower()
+        smooth = bool(spark_cfg.get("smooth", False))
+        try:
+            lw = max(1.0, min(5.0, float(spark_cfg.get("line_width", 2.3))))
+        except (TypeError, ValueError):
+            lw = 2.3
+
+        svg_parts = []
+        if spark_type == "column":
+            bar_slot = 112.0 / max(1, n)
+            bar_w = max(1.5, min(10.0, bar_slot * 0.72))
+            hi_idx = values.index(hi)
+            lo_idx = values.index(lo)
+            for i, v in enumerate(values):
+                bx = 4.0 + i * bar_slot + (bar_slot - bar_w) * 0.5
+                bh = max(2.5, ((v - lo) / span) * 23.0) if hi != lo else 12.0
+                by = 29.0 - bh
+                bcol = color
+                if spark_cfg.get("marker_high") and i == hi_idx:
+                    bcol = "#22c55e"
+                elif spark_cfg.get("marker_low") and i == lo_idx:
+                    bcol = "#ef4444"
+                svg_parts.append(
+                    f'<rect x="{bx:.1f}" y="{by:.1f}" width="{bar_w:.1f}" '
+                    f'height="{bh:.1f}" rx="1.2" fill="{bcol}" fill-opacity="0.88"/>'
+                )
+        else:
+            if smooth:
+                line_d = _smooth_svg_path(coords)
+                if spark_type == "area":
+                    area_d = f"{line_d} L {coords[-1][0]:.1f} 30.0 L {coords[0][0]:.1f} 30.0 Z"
+                    svg_parts.append(f'<path d="{area_d}" fill="{color}" fill-opacity="0.20" stroke="none"/>')
+                svg_parts.append(
+                    f'<path d="{line_d}" fill="none" stroke="{color}" '
+                    f'stroke-width="{lw:.1f}" stroke-linecap="round" stroke-linejoin="round"/>'
+                )
+            else:
+                pts = " ".join(f"{x:.1f},{y:.1f}" for x, y in coords)
+                if spark_type == "area":
+                    area_pts = f"{coords[0][0]:.1f},30.0 {pts} {coords[-1][0]:.1f},30.0"
+                    svg_parts.append(f'<polygon points="{area_pts}" fill="{color}" fill-opacity="0.20" stroke="none"/>')
+                svg_parts.append(
+                    f'<polyline points="{pts}" fill="none" stroke="{color}" '
+                    f'stroke-width="{lw:.1f}" stroke-linecap="round" stroke-linejoin="round"/>'
+                )
+            if spark_cfg.get("marker_high"):
+                hi_i = values.index(hi)
+                hx, hy = coords[hi_i]
+                svg_parts.append(f'<circle cx="{hx:.1f}" cy="{hy:.1f}" r="2.8" fill="#22c55e" stroke="#0f172a" stroke-width="0.8"/>')
+            if spark_cfg.get("marker_low"):
+                lo_i = values.index(lo)
+                lx, ly = coords[lo_i]
+                svg_parts.append(f'<circle cx="{lx:.1f}" cy="{ly:.1f}" r="2.8" fill="#ef4444" stroke="#0f172a" stroke-width="0.8"/>')
+            if spark_cfg.get("marker_last"):
+                ex, ey = coords[-1]
+                svg_parts.append(f'<circle cx="{ex:.1f}" cy="{ey:.1f}" r="2.8" fill="{color}" stroke="#ffffff" stroke-width="0.9"/>')
+
+        spark = "".join(svg_parts)
+        if not show_delta:
+            delta_text = ""
+        elif props.get("delta") not in (None, ""):
+            delta_text = str(props.get("delta"))
+        else:
+            arrow = "\u25b2" if numeric_up else "\u25bc"
+            pct_abs = abs(pct_num) if pct_num is not None else None
+            delta_text = f"{arrow} {pct_abs:.1f}%" if pct_abs is not None else arrow
+        aria = ("Positive trend" if effective_up else "Negative trend") + (
+            f": {abs(pct_num):.1f} percent" if pct_num is not None else "")
+        return spark, escape(delta_text), ("up" if effective_up else "down"), aria
     except Exception:
         return "", escape(str(props.get("delta") or "")), "", "KPI trend"
 
 
-def _table_model_fragment(model: dict) -> str:
+def _table_model_fragment(model: dict, *, key: Optional[str] = None) -> str:
     """Render a validated native table model as safe, scrollable HTML."""
     data = model.get("data") or {}
     headers = list(data.get("dimensions") or [])
@@ -347,8 +477,11 @@ def _table_model_fragment(model: dict) -> str:
         depth = int(hierarchy[index].get("depth", 0)) if index < len(hierarchy) else 0
         hidden = ' hidden' if hierarchy and depth > 0 else ''
         body_rows.append(f'<tr data-row="{index}" data-depth="{depth}"{hidden}>' + "".join(cells) + "</tr>")
+    table_id_attr = f' id="table-{escape(str(key))}"' if key is not None else ""
+    num_fmt_attr = f' data-numfmt="{escape(number_format)}"'
+    stripe_attr = f' data-even="{even_color}" data-odd="{odd_color}" data-ialign="{align_first}" data-dalign="{align_data}"'
     return (
-        f'<div class="table-model" style="color:{font_color};font-size:{font_size}px;font-family:\'{table_font}\',sans-serif">'
+        f'<div class="table-model"{table_id_attr}{num_fmt_attr}{stripe_attr} style="color:{font_color};font-size:{font_size}px;font-family:\'{table_font}\',sans-serif">'
         f'<h2 style="font-size:{safe_size("title_size", 20, 8, 48)}px;text-align:{title_align};color:{title_color};font-family:\'{table_header_font}\',sans-serif;font-weight:{title_weight};font-style:{title_font_style}">{title}</h2>'
         '<div class="table-scroll"><table aria-label="Sortable pivot table"><thead><tr>'
         f'{head}</tr></thead><tbody>{"".join(body_rows)}</tbody></table></div>'
@@ -397,6 +530,54 @@ def _tile_style_attr(geom, width, z_index):
     )
 
 
+def _optional_image_uri(value: object, what: str) -> str:
+    """A DECORATIVE image that fails validation must not abort the export.
+
+    A background or card image is a flourish. Aborting a whole report -- or a
+    live board preview -- because one picture could not be embedded is a far
+    worse outcome than exporting without it, which is what used to happen:
+    `_portable_image_uri` raised and the exception escaped the export builder.
+    The failure is recorded in ``_IMAGE_WARNINGS`` so the caller can tell the
+    user plainly what was dropped, instead of silently losing it.
+    """
+    if not value:
+        return ""
+    try:
+        return _portable_image_uri(value)
+    except ValueError as exc:
+        _IMAGE_WARNINGS.append(f"{what}: {exc}")
+        return ""
+
+
+def _iso_to_epoch_ms(value) -> int:
+    """ISO date/datetime -> epoch milliseconds (0 when unparseable)."""
+    import datetime as _dt
+    text = str(value or "").strip().replace("Z", "+00:00")
+    if not text:
+        return 0
+    try:
+        try:
+            moment = _dt.datetime.fromisoformat(text)
+        except ValueError:
+            moment = _dt.datetime.strptime(text[:10], "%Y-%m-%d")
+        if moment.tzinfo is not None:
+            moment = moment.astimezone(_dt.timezone.utc).replace(tzinfo=None)
+        return int(moment.replace(tzinfo=_dt.timezone.utc).timestamp() * 1000)
+    except Exception:
+        return 0
+
+
+# Cleared by the caller before a build so it never leaks between exports.
+_IMAGE_WARNINGS: list = []
+
+
+def take_image_warnings() -> list:
+    """Return and clear the images that could not be embedded."""
+    global _IMAGE_WARNINGS
+    found, _IMAGE_WARNINGS = _IMAGE_WARNINGS, []
+    return found
+
+
 def _chart_image_config(override):
     """Resolve a chart-specific image override.
 
@@ -414,7 +595,7 @@ def _chart_image_config(override):
         opacity = 0.35
     blend = str(override.get("blend", "normal"))
     return {
-        "image": _portable_image_uri(image) if image else "",
+        "image": _optional_image_uri(image, "Card background") if image else "",
         "opacity": opacity,
         "blend": blend if blend in {"normal", "multiply", "screen", "overlay",
                                     "soft-light", "luminosity", "darken",
@@ -467,15 +648,20 @@ def chart_tile_html(obj, key, width, z_index=None):
         style_attr += _tile_image_css_vars(image_style)
     model = validate_chart_model(props.get("chart_model"))
     if model.get("chart_type") == "data_table":
-        content = _table_model_fragment(model)
-        rendered = None
+        content = _table_model_fragment(model, key=key)
+        rendered = model
     else:
         content = (f'<div class="chart" id="chart-{key}" role="img" '
                    f'aria-label="{escape(model["title"])}"></div>')
         rendered = model
     note = str(props.get("notes") or "").strip()
     if note:
-        content += f'<div class="notes">{escape(note)}</div>'
+        # data-uid makes the note addressable on its own: notes styling used to
+        # be one global pass over every .notes node, so styling one chart's note
+        # restyled the whole board. The uid is what lets the per-card override
+        # below find THIS note and nothing else.
+        content += (f'<div class="notes" data-note-uid="{escape(str(obj["id"]))}">'
+                    f'{escape(note)}</div>')
     override_attr = ' data-ly-image-override="true"' if overridden else ""
     return (f'<section class="tile chart-card" data-uid="{escape(str(obj["id"]))}"'
             f'{override_attr} style="{style_attr}">{content}</section>'), rendered
@@ -628,7 +814,13 @@ def _live_update_script(livefilter_source: str) -> str:
     """Bind dashboard slicers to a local worker for filter and KPI work."""
     worker_code = livefilter_source + "\n" + _LIVE_FILTER_WORKER
     worker_literal = json.dumps(worker_code).replace("</", "<\\/")
-    return _LIVE_UPDATE_JS.replace("__WORKER_SOURCE__", worker_literal)
+    # The search-suggest popup is emitted FIRST and as its own script: it has
+    # no dependency on the worker, and a page whose worker cannot start (a
+    # saved report reopened from file://) still needs a working, themed
+    # search dropdown. It was previously nested inside this IIFE and silently
+    # never ran whenever the worker bootstrap bailed out.
+    return (_SEARCH_SUGGEST_JS +
+            _LIVE_UPDATE_JS.replace("__WORKER_SOURCE__", worker_literal))
 
 
 _LIVE_FILTER_WORKER = r"""
@@ -640,16 +832,27 @@ self.onmessage=function(event){
     catch(error){self.postMessage({type:'error',message:'Dashboard data could not be read.'});return;}
     self.postMessage({type:'ready',total:lyPayload.total_rows||0});return;
   }
+  if(message.type==='append-columns'&&lyPayload){
+    var cols=Array.isArray(message.columns)?message.columns:[],rows=Array.isArray(message.rows)?message.rows:[],dtypes=message.dtypes||{};
+    if(!Array.isArray(lyPayload.columns))lyPayload.columns=[];
+    if(!Array.isArray(lyPayload.rows))lyPayload.rows=[];
+    if(!lyPayload.dtypes)lyPayload.dtypes={};
+    if(message.total_rows&&!lyPayload.total_rows)lyPayload.total_rows=message.total_rows;
+    for(var ci=0;ci<cols.length;ci++){
+      var cname=String(cols[ci]),crow=rows[ci]||[],pos=lyPayload.columns.indexOf(cname);
+      if(pos>=0){lyPayload.rows[pos]=crow;}else{lyPayload.columns.push(cname);lyPayload.rows.push(crow);}
+      if(dtypes[cname])lyPayload.dtypes[cname]=dtypes[cname];
+    }
+    var LFc=self.LytrizeLiveFilter,optsC=(lyMeta&&LFc&&LFc.cascadingSlicerOptions)?LFc.cascadingSlicerOptions(lyPayload,lyMeta.slicers||[],message.selection||{},5000):{};
+    self.postMessage({type:'columns-ready',options:optsC,total:lyPayload.total_rows||0});return;
+  }
   if(message.type==='kpis'&&lyMeta){lyMeta.kpis=Array.isArray(message.kpis)?message.kpis:[];self.postMessage({type:'kpis-ready'});return;}
   if(message.type==='models'&&lyModels){var extra=message.models||{};Object.keys(extra).forEach(function(key){lyModels[key]=extra[key];});self.postMessage({type:'models-ready'});return;}
+  if(message.type==='remove-models'&&lyModels){(message.keys||[]).forEach(function(key){delete lyModels[key];});self.postMessage({type:'models-removed'});return;}
   if(message.type==='slicers'&&lyMeta&&lyPayload){
     lyMeta.slicers=Array.isArray(message.slicers)?message.slicers:[];
-    var options={},LF=self.LytrizeLiveFilter;
-    lyMeta.slicers.forEach(function(s){
-      if(!s||!s.uid||!s.column)return;
-      var widget=String(s.widget||'').toLowerCase();
-      if(widget==='list'||widget==='dropdown')options[String(s.uid)]=LF.distinctSlicerOptions(lyPayload,s,5000);
-    });
+    var LF=self.LytrizeLiveFilter;
+    var options=LF.cascadingSlicerOptions?LF.cascadingSlicerOptions(lyPayload,lyMeta.slicers,message.selection||{},5000):{};
     self.postMessage({type:'slicers-ready',revision:message.revision,options:options});return;
   }
   if(message.type!=='filter'||!lyPayload||!lyMeta||!lyModels)return;
@@ -660,7 +863,7 @@ self.onmessage=function(event){
     var page=(lyMeta.pages||{})[uid]||null;
     var chartActive=LF.activeSlicersForChart(lyMeta.slicers,selection,uid,page).length>0;
     if(!anyActive){charts[key]=original;return;}
-    if(!chartActive)return;
+    if(!chartActive){charts[key]=original;return;}
     try{indexes=LF.filterRowIndexes(lyPayload,lyMeta.slicers,selection,uid,cache,page);}
     catch(error){indexes=[];}
     try{charts[key]=LF.rebuildModel(original,lyPayload,indexes)||original;}
@@ -669,24 +872,33 @@ self.onmessage=function(event){
   (lyMeta.kpis||[]).forEach(function(kpi,index){
     var result=null;
     var kpiPage=kpi.page||null;
+    var recipeObj=Object.assign({},kpi._recipe||kpi);
+    if(kpi.sparkline&&!recipeObj.sparkline)recipeObj.sparkline=kpi.sparkline;
     if(LF.activeSlicersForChart(lyMeta.slicers,selection,'__kpi__',kpiPage).length){
-      try{var indexes=LF.filterRowIndexes(lyPayload,lyMeta.slicers,selection,'__kpi__',cache,kpiPage);result=LF.recomputeKpi(kpi._recipe||kpi,lyPayload,indexes);}
+      try{var indexes=LF.filterRowIndexes(lyPayload,lyMeta.slicers,selection,'__kpi__',cache,kpiPage);result=LF.recomputeKpi(recipeObj,lyPayload,indexes);}
       catch(error){}
     }else result={value:kpi.value==null?'--':kpi.value,delta:kpi.delta==null?null:kpi.delta,
       trend:kpi.trend==null?null:kpi.trend,trend_direction:kpi.trend_direction||null,
       trend_change_pct:kpi.trend_change_pct==null?null:kpi.trend_change_pct};
     kpis.push({index:kpi.index!==undefined&&kpi.index!==null?String(kpi.index):String(index),
       value:result?result.value:'—',delta:result?result.delta:null,
-      prefix:kpi.prefix||'',suffix:kpi.suffix||'',
+      prefix:(result&&result.prefix!==undefined)?result.prefix:(kpi.prefix||''),
+      suffix:(result&&result.suffix!==undefined)?result.suffix:(kpi.suffix||''),
       trend:result&&result.trend?result.trend:null,
       trend_direction:result?result.trend_direction||null:null,
-      trend_change_pct:result&&result.trend_change_pct!=null?result.trend_change_pct:null});
+      trend_change_pct:result&&result.trend_change_pct!=null?result.trend_change_pct:null,
+      sparkline:kpi.sparkline||null});
   });
   var count=0;
   try{count=LF.filterRowIndexes(lyPayload,lyMeta.slicers,selection,'__any__',cache,null).length;}catch(error){}
+  var slicerOptions=LF.cascadingSlicerOptions?LF.cascadingSlicerOptions(lyPayload,lyMeta.slicers,selection,5000,cache):null;
   self.postMessage({type:'result',request:message.request,charts:charts,kpis:kpis,
-    selected:count,total:lyPayload.total_rows||0});
+    slicerOptions:slicerOptions,selected:count,total:lyPayload.total_rows||0});
 };
+"""
+
+
+_SEARCH_SUGGEST_JS = """<script>(function(){if(window.__lySearchSuggestInit)return;window.__lySearchSuggestInit=true;var box=document.createElement('div');box.className='ly-search-suggest';box.style.cssText='position:fixed;z-index:9999;display:none;max-height:200px;overflow-y:auto;font-size:12px;border-radius:8px;box-shadow:0 10px 24px rgba(2,6,23,.45);';document.addEventListener('DOMContentLoaded',function(){document.body.appendChild(box);});if(document.body)document.body.appendChild(box);function lyrgb(el,prop){try{var v=getComputedStyle(el)[prop];return v&&v!=='rgba(0, 0, 0, 0)'?v:'';}catch(e){return '';}}function applySuggestTheme(box){try{var host=box.__lyHost||document.getElementById('board')||document.body;var bg=lyrgb(host,'backgroundColor')||lyrgb(document.body,'backgroundColor');var fg=lyrgb(host,'color')||'#0f172a';box.style.background=bg||'#ffffff';box.style.color=fg;box.style.border='1px solid '+(lyrgb(host,'borderTopColor')||'rgba(148,163,184,.45)');var light=function(c){var nums=String(c||'').replace(/[^0-9.,]/g,'').split(',');if(nums.length<3)return true;return (0.299*(+nums[0])+0.587*(+nums[1])+0.114*(+nums[2]))>150;};var sep=light(box.style.background)?'rgba(15,23,42,.08)':'rgba(148,163,184,.18)';Array.prototype.forEach.call(box.children,function(it){it.style.borderBottom='1px solid '+sep;});}catch(e){}}var activeInp=null;function hide(){box.style.display='none';activeInp=null;}function showFor(inp){var uid=inp.getAttribute('data-ly-uid')||inp.dataset.lyUid;if(!uid)return hide();try{if(inp.hasAttribute('list'))inp.removeAttribute('list');}catch(e){}var dl=document.querySelector('datalist[data-ly-uid="'+uid+'"]');if(!dl)return hide();var raw=(inp.value||'').trim();var pool=[];Array.prototype.forEach.call(dl.options,function(o){if(o.value)pool.push(o.value);});var LF=window.LytrizeLiveFilter;var vals=(LF&&LF.matchSearchSuggestions)?LF.matchSearchSuggestions(pool,raw,14):pool.filter(function(v){return !raw||v.toLowerCase().indexOf(raw.toLowerCase())!==-1;}).slice(0,14);if(!vals.length)return hide();while(box.firstChild)box.removeChild(box.firstChild);vals.forEach(function(v){var item=document.createElement('div');item.className='ly-suggest-item';item.textContent=v;item.style.cssText='padding:6px 10px;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;';item.addEventListener('mouseenter',function(){item.style.background='rgba(99,102,241,.28)';});item.addEventListener('mouseleave',function(){item.style.background='transparent';});item.addEventListener('pointerdown',function(ev){ev.preventDefault();ev.stopPropagation();inp.value=v;inp.dispatchEvent(new Event('input',{bubbles:true}));inp.dispatchEvent(new Event('change',{bubbles:true}));hide();});box.appendChild(item);});applySuggestTheme(box);var r=inp.getBoundingClientRect();box.style.left=r.left+'px';box.style.top=(r.bottom+3)+'px';box.style.width=Math.max(r.width,160)+'px';box.style.display='block';activeInp=inp;}window.__lyRefreshSearchSuggest=function(uid){if(activeInp&&(activeInp.getAttribute('data-ly-uid')||activeInp.dataset.lyUid)===uid&&document.activeElement===activeInp)showFor(activeInp);};document.addEventListener('input',function(ev){if(ev.target&&ev.target.classList&&ev.target.classList.contains('slicer-search'))showFor(ev.target);});document.addEventListener('focusin',function(ev){if(ev.target&&ev.target.classList&&ev.target.classList.contains('slicer-search'))showFor(ev.target);});document.addEventListener('keydown',function(ev){if(ev.key==='Escape'&&activeInp)hide();});document.addEventListener('pointerdown',function(ev){if(activeInp&&ev.target!==activeInp&&!box.contains(ev.target))hide();});})();</script>
 """
 
 
@@ -697,25 +909,57 @@ var banner=document.getElementById('ly-live-banner');
 if(typeof Worker==='undefined'){if(banner)banner.textContent='Interactive filtering is unavailable in this browser.';return;}
 var source=__WORKER_SOURCE__,worker;
 try{worker=new Worker(URL.createObjectURL(new Blob([source],{type:'text/javascript'})));}catch(error){if(banner)banner.textContent='Interactive filtering is unavailable in this browser.';return;}
-var uidByIndex={},ready=false,request=0,timer=0,pendingSelection=null,pendingKpis=null,pendingSlicers=null,pendingModels=null,slicerSyncRevision=0,hadActiveSelection=false;
+var uidByIndex={},ready=false,request=0,timer=0,pendingSelection=null,pendingKpis=null,pendingSlicers=null,pendingModels=null,pendingCols=[],slicerSyncRevision=0,hadActiveSelection=false;
 var metaData;try{metaData=JSON.parse(meta.textContent);}catch(error){return;}
-(metaData.slicers||[]).forEach(function(s){var i=s.index!==undefined&&s.index!==null?s.index:String(s.uid||'').replace(/^s_/,'').replace(/^slicer-/,'');if(s.uid)uidByIndex[String(i)]=s.uid;});
-function selection(){var out={},groups={};document.querySelectorAll('[data-ly-slicer]').forEach(function(el){var idx=el.getAttribute('data-ly-slicer'),uid=el.getAttribute('data-ly-uid')||el.dataset.lyUid||uidByIndex[String(idx)]||('slicer-'+idx),g=groups[uid]||(groups[uid]={values:[],low:null,high:null,mode:'largest',n:5,value:''}),role=el.getAttribute('data-ly-role')||'values';if(el.type==='checkbox'){if(el.checked)g.values.push(el.value);}else if(role==='values'){if(el.multiple){for(var i=0;i<el.options.length;i++)if(el.options[i].selected&&el.options[i].value!=='')g.values.push(el.options[i].value);}else if(el.value!=='')g.values=[el.value];}else if(role==='low'||role==='high')g[role]=el.value===''?null:el.value;else if(role==='mode')g.mode=el.value;else if(role==='n')g.n=Math.max(1,parseInt(el.value,10)||5);else if(role==='value')g.value=el.value;});Object.keys(groups).forEach(function(uid){var s=(metaData.slicers||[]).filter(function(x){return String(x.uid)===String(uid);})[0]||{},w=String(s.widget||'dropdown').toLowerCase();if(w==='slider')out[uid]={low:groups[uid].low,high:groups[uid].high};else if(w==='search')out[uid]=groups[uid].value;else if(w==='top_n')out[uid]={mode:groups[uid].mode,n:groups[uid].n};else out[uid]=groups[uid].values;});return out;}
-function update(){pendingSelection=selection();clearTimeout(timer);timer=setTimeout(function(){if(!ready)return;var active=window.LytrizeLiveFilter&&window.LytrizeLiveFilter.hasActiveSlicers(metaData.slicers||[],pendingSelection);if(!active&&!hadActiveSelection){var banner=document.getElementById('ly-live-banner');if(banner)banner.textContent='Interactive: '+(metaData.total_rows||0)+' / '+(metaData.total_rows||0)+' rows in selection';return;}hadActiveSelection=!!active;request++;worker.postMessage({type:'filter',request:request,selection:pendingSelection});},70);}
-function applySlicerOptions(options){Object.keys(options||{}).forEach(function(uid){document.querySelectorAll('select[data-ly-uid]').forEach(function(select){if(select.getAttribute('data-ly-uid')!==uid)return;var selected=[];try{selected=JSON.parse(select.getAttribute('data-ly-selected')||'[]');}catch(error){}if(select.multiple)Array.prototype.forEach.call(select.options,function(o){if(o.selected&&o.value!=='')selected.push(o.value);});else if(select.value)selected=[select.value];var allow=Object.create(null);selected.forEach(function(value){allow[String(value)]=true;});while(select.options.length>1)select.remove(1);(options[uid]||[]).forEach(function(item){var value=item&&item.value!==undefined?item.value:item,option=document.createElement('option');option.value=String(value);option.textContent=String(item&&item.label!==undefined?item.label:value);option.selected=!!allow[String(value)];select.appendChild(option);});select.removeAttribute('data-ly-selected');});document.querySelectorAll('.slicer-list[data-ly-uid]').forEach(function(list){if(list.getAttribute('data-ly-uid')!==uid)return;var sIdx=list.getAttribute('data-ly-slicer')||'';var selected=[];list.querySelectorAll('input:checked').forEach(function(cb){selected.push(cb.value);});var allow=Object.create(null);selected.forEach(function(v){allow[String(v)]=true;});while(list.firstChild)list.removeChild(list.firstChild);(options[uid]||[]).forEach(function(item){var value=item&&item.value!==undefined?item.value:item,label=item&&item.label!==undefined?item.label:value,row=document.createElement('label'),cb=document.createElement('input'),text=document.createElement('span');cb.type='checkbox';cb.value=String(value);cb.setAttribute('data-ly-slicer',sIdx);cb.setAttribute('data-ly-uid',uid);cb.setAttribute('data-ly-role','value');cb.checked=!!allow[String(value)];text.textContent=String(label);row.appendChild(cb);row.appendChild(text);list.appendChild(row);});});document.querySelectorAll('datalist[data-ly-uid]').forEach(function(dl){if(dl.getAttribute('data-ly-uid')!==uid)return;while(dl.firstChild)dl.removeChild(dl.firstChild);(options[uid]||[]).forEach(function(item){var value=item&&item.value!==undefined?item.value:item,opt=document.createElement('option');opt.value=String(value);dl.appendChild(opt);});});});}
-function paintKpiTrend(card,trend,delta,direction){var svg=card.querySelector('.kpi-sparkline');if(!svg)return;while(svg.firstChild)svg.removeChild(svg.firstChild);if(!Array.isArray(trend)||trend.length<2){svg.style.display='none';return;}svg.style.display='block';var vals=trend.map(function(p){return Number(p[1]);}),lo=Math.min.apply(null,vals),hi=Math.max.apply(null,vals),span=hi-lo||1;var points=vals.map(function(v,i){return (4+i*112/(vals.length-1))+','+(28-(v-lo)*22/span);}).join(' ');var up=(direction==='up'||direction==='down')?direction==='up':(delta===null||delta===undefined?vals[vals.length-1]>=vals[0]:Number(delta)>=0);var color=up?'#22c55e':'#ef4444';var line=document.createElementNS('http://www.w3.org/2000/svg','polyline');line.setAttribute('points',points);line.setAttribute('fill','none');line.setAttribute('stroke',color);line.setAttribute('stroke-width','2.5');line.setAttribute('stroke-linecap','round');line.setAttribute('stroke-linejoin','round');svg.appendChild(line);svg.setAttribute('aria-label',(up?'Positive':'Negative')+' trend'+(delta==null?'':': '+Number(delta).toFixed(1)+' percent'));}
-function paint(result){var keys=Object.keys(result.charts||{});requestAnimationFrame(function(){keys.forEach(function(key){var model=result.charts[key],root=document.getElementById('chart-'+key);if(!root||!window.LytrizeEChartsAdapter)return;var view=String((model.display&&model.display.map_visualization)||'').toLowerCase();if(view==='globe'||view==='extruded'){root.__lytrize3dModel=model;var old=echarts.getInstanceByDom(root);if(old)old.dispose();var registered=echarts.getMap(model.data.map.id);if(registered&&window.Lytrize3DMap)Lytrize3DMap.render(root,model,registered.geoJSON||registered.geoJson||registered);return;}var oldCanvas=root.querySelector('canvas.lytrize-map-3d');if(oldCanvas){oldCanvas.remove();var oldTip=root.querySelector('.lytrize-map-3d-tip');if(oldTip)oldTip.remove();}var chart=echarts.getInstanceByDom(root);if(!chart){var renderer=model.display&&model.display.renderer==='svg'?'svg':'canvas';try{chart=echarts.init(root,null,{renderer:renderer});}catch(error){return;}}chart.__lytrizeModel=model;try{chart.setOption(window.LytrizeEChartsAdapter.buildOption(model,root.clientWidth||600,root.clientHeight||320,root),{notMerge:true,lazyUpdate:true});chart.resize();window.LytrizeEChartsAdapter.applySatelliteBasemap(chart,model,root);}catch(error){}});(result.kpis||[]).forEach(function(kpi){var card=document.querySelector('[data-ly-kpi="'+kpi.index+'"]');if(!card)return;var value=card.querySelector('.kpi-value');if(value)value.textContent=kpi.prefix+kpi.value+kpi.suffix;var delta=card.querySelector('[data-ly-kpi-delta]');if(delta){delta.textContent=kpi.delta||'';delta.style.color=(kpi.trend_direction==='down'||(kpi.delta&&(String(kpi.delta).indexOf('\u25bc')===0||kpi.delta[0]==='-')))?'#f87171':'#34d399';delta.title=kpi.trend_direction==='down'?'Negative trend':'Positive trend';}paintKpiTrend(card,kpi.trend,kpi.trend_change_pct,kpi.trend_direction);});var banner=document.getElementById('ly-live-banner');if(banner)banner.textContent='Interactive: '+result.selected+' / '+result.total+' rows in selection';});}
-worker.onmessage=function(event){var message=event.data||{};if(message.type==='ready'){ready=true;var hadPending=false;if(pendingModels){worker.postMessage({type:'models',models:pendingModels});pendingModels=null;}if(pendingSlicers){worker.postMessage({type:'slicers',revision:pendingSlicers.revision,slicers:pendingSlicers.slicers});pendingSlicers=null;hadPending=true;}if(pendingKpis){worker.postMessage({type:'kpis',kpis:pendingKpis});pendingKpis=null;hadPending=true;}if(!hadPending)update();}else if(message.type==='slicers-ready'){if(message.revision===slicerSyncRevision){applySlicerOptions(message.options);update();}}else if(message.type==='kpis-ready'){update();}else if(message.type==='result'&&message.request===request)paint(message);else if(message.type==='error'){var banner=document.getElementById('ly-live-banner');if(banner)banner.textContent=message.message;}};
+function rebuildUidMap(){uidByIndex={};(metaData.slicers||[]).forEach(function(s,idx){var i=s.index!==undefined&&s.index!==null?s.index:idx;if(s.uid)uidByIndex[String(i)]=s.uid;});}
+rebuildUidMap();
+function selection(){var out={},groups={};document.querySelectorAll('[data-ly-slicer]').forEach(function(el){var idx=el.getAttribute('data-ly-slicer'),uid=el.getAttribute('data-ly-uid')||el.dataset.lyUid||uidByIndex[String(idx)]||('slicer-'+idx),g=groups[uid]||(groups[uid]={values:[],low:null,high:null,mode:'largest',n:5,value:''}),role=el.getAttribute('data-ly-role')||'values';if(el.type==='checkbox'){if(el.checked)g.values.push(el.value);}else if(role==='values'){if(el.multiple){for(var i=0;i<el.options.length;i++)if(el.options[i].selected&&el.options[i].value!=='')g.values.push(el.options[i].value);}else if(el.value!=='')g.values=[el.value];}else if(role==='low'||role==='high'){var rv=el.value===''?null:el.value;
+      /* A temporal slider travels over EPOCH MILLISECONDS (range cannot hold a
+         date) but the filter engine compares real timestamps: Date.parse() of
+         "1567209600000" is NaN, so the window was silently ignored and every
+         row stayed selected. Hand the engine an ISO timestamp. */
+      if(rv!==null&&el.getAttribute('data-ly-epoch')==='1'){var dd=new Date(Number(rv));
+        if(!isNaN(dd.getTime()))rv=dd.toISOString().slice(0,19).replace('T',' ');}
+      g[role]=rv;}else if(role==='mode')g.mode=el.value;else if(role==='n')g.n=Math.max(1,parseInt(el.value,10)||5);else if(role==='value')g.value=el.value;});Object.keys(groups).forEach(function(uid){var s=(metaData.slicers||[]).filter(function(x){return String(x.uid)===String(uid);})[0]||{},w=String(s.widget||'dropdown').toLowerCase();if(w==='slider')out[uid]={low:groups[uid].low,high:groups[uid].high};else if(w==='search')out[uid]=groups[uid].value;else if(w==='top_n')out[uid]={mode:groups[uid].mode,n:groups[uid].n};else out[uid]=groups[uid].values;});return out;}
+function update(delayMs){pendingSelection=selection();clearTimeout(timer);timer=setTimeout(function(){if(!ready)return;var active=window.LytrizeLiveFilter&&window.LytrizeLiveFilter.hasActiveSlicers(metaData.slicers||[],pendingSelection);if(!active&&!hadActiveSelection){var banner=document.getElementById('ly-live-banner');if(banner)banner.textContent='Interactive: '+(metaData.total_rows||0)+' / '+(metaData.total_rows||0)+' rows in selection';return;}hadActiveSelection=!!active;request++;worker.postMessage({type:'filter',request:request,selection:pendingSelection});},delayMs==null?70:delayMs);}
+function applySlicerOptions(options){Object.keys(options||{}).forEach(function(uid){document.querySelectorAll('select[data-ly-uid]').forEach(function(select){if(select.getAttribute('data-ly-uid')!==uid)return;var selected=[];try{selected=JSON.parse(select.getAttribute('data-ly-selected')||'[]');}catch(error){}if(select.multiple)Array.prototype.forEach.call(select.options,function(o){if(o.selected&&o.value!=='')selected.push(o.value);});else if(select.value)selected=[select.value];var allow=Object.create(null);selected.forEach(function(value){allow[String(value)]=true;});while(select.options.length>1)select.remove(1);(options[uid]||[]).forEach(function(item){var value=item&&item.value!==undefined?item.value:item,option=document.createElement('option');option.value=String(value);option.textContent=String(item&&item.label!==undefined?item.label:value);option.selected=!!allow[String(value)];select.appendChild(option);});select.removeAttribute('data-ly-selected');});document.querySelectorAll('.slicer-list[data-ly-uid]').forEach(function(list){if(list.getAttribute('data-ly-uid')!==uid)return;var sIdx=list.getAttribute('data-ly-slicer-idx')||'';if(!sIdx){var firstCb=list.querySelector('[data-ly-slicer]');if(firstCb)sIdx=firstCb.getAttribute('data-ly-slicer')||'';}var selected=[];list.querySelectorAll('input:checked').forEach(function(cb){selected.push(cb.value);});var allow=Object.create(null);selected.forEach(function(v){allow[String(v)]=true;});while(list.firstChild)list.removeChild(list.firstChild);(options[uid]||[]).forEach(function(item){var value=item&&item.value!==undefined?item.value:item,label=item&&item.label!==undefined?item.label:value,row=document.createElement('label'),cb=document.createElement('input'),text=document.createElement('span');cb.type='checkbox';cb.value=String(value);cb.setAttribute('data-ly-slicer',sIdx);cb.setAttribute('data-ly-uid',uid);cb.setAttribute('data-ly-role','value');cb.checked=!!allow[String(value)];text.textContent=String(label);row.appendChild(cb);row.appendChild(text);list.appendChild(row);});});document.querySelectorAll('datalist[data-ly-uid]').forEach(function(dl){if(dl.getAttribute('data-ly-uid')!==uid)return;while(dl.firstChild)dl.removeChild(dl.firstChild);(options[uid]||[]).forEach(function(item){var value=item&&item.value!==undefined?item.value:item,opt=document.createElement('option');opt.value=String(value);dl.appendChild(opt);});});if(window.__lyRefreshSearchSuggest)window.__lyRefreshSearchSuggest(uid);});}
+
+function smoothSvgPath(coords){if(!coords.length)return '';var d='M '+coords[0][0].toFixed(1)+' '+coords[0][1].toFixed(1);for(var i=0;i<coords.length-1;i++){var x0=coords[i][0],y0=coords[i][1],x1=coords[i+1][0],y1=coords[i+1][1],cx=(x0+x1)*0.5;d+=' C '+cx.toFixed(1)+' '+y0.toFixed(1)+', '+cx.toFixed(1)+' '+y1.toFixed(1)+', '+x1.toFixed(1)+' '+y1.toFixed(1);}return d;}
+function paintKpiTrend(card,trend,delta,direction,sparkCfg,valText){var svg=card.querySelector('.kpi-sparkline');if(!svg)return;while(svg.firstChild)svg.removeChild(svg.firstChild);var cfg=sparkCfg;if(!cfg){try{cfg=JSON.parse(svg.getAttribute('data-ly-sparkline')||'{}');}catch(e){cfg={};}}cfg=cfg||{};if(cfg.enabled===false||!Array.isArray(trend)||trend.length<2){svg.style.display='none';return;}svg.style.display='block';var vals=trend.map(function(p){return Number(p[1]);}).filter(function(n){return isFinite(n);});if(vals.length<2){svg.style.display='none';return;}var lo=Math.min.apply(null,vals),hi=Math.max.apply(null,vals),span=hi-lo||1,n=vals.length;var coords=vals.map(function(v,i){return [4+i*112/(n-1),27-(v-lo)*21/span];});var vStr=String(valText||(card.querySelector('.kpi-value')&&card.querySelector('.kpi-value').textContent)||'').trim();var headNeg=vStr.indexOf('-')===0||vStr.indexOf('\u2212')===0;var numUp=(delta===null||delta===undefined)?vals[n-1]>=vals[0]:Number(delta)>=0;var effUp=(direction==='up'||direction==='down')?direction==='up':((!headNeg)&&numUp);var cMode=String(cfg.color_mode||'auto').toLowerCase();var color=(cMode==='custom'&&cfg.line_color)?String(cfg.line_color):(effUp?'#22c55e':'#ef4444');var sType=String(cfg.type||'line').toLowerCase(),lw=Math.max(1,Math.min(5,Number(cfg.line_width||2.3)));var ns='http://www.w3.org/2000/svg';if(sType==='column'){var slot=112/Math.max(1,n),bw=Math.max(1.5,Math.min(10,slot*0.72)),hiI=vals.indexOf(hi),loI=vals.indexOf(lo);vals.forEach(function(v,i){var bx=4+i*slot+(slot-bw)*0.5,bh=hi!==lo?Math.max(2.5,((v-lo)/span)*23):12,by=29-bh,bc=color;if(cfg.marker_high&&i===hiI)bc='#22c55e';else if(cfg.marker_low&&i===loI)bc='#ef4444';var r=document.createElementNS(ns,'rect');r.setAttribute('x',bx.toFixed(1));r.setAttribute('y',by.toFixed(1));r.setAttribute('width',bw.toFixed(1));r.setAttribute('height',bh.toFixed(1));r.setAttribute('rx','1.2');r.setAttribute('fill',bc);r.setAttribute('fill-opacity','0.88');svg.appendChild(r);});}else{if(cfg.smooth){var d=smoothSvgPath(coords);if(sType==='area'){var ap=document.createElementNS(ns,'path');ap.setAttribute('d',d+' L '+coords[n-1][0].toFixed(1)+' 30.0 L '+coords[0][0].toFixed(1)+' 30.0 Z');ap.setAttribute('fill',color);ap.setAttribute('fill-opacity','0.20');svg.appendChild(ap);}var lp=document.createElementNS(ns,'path');lp.setAttribute('d',d);lp.setAttribute('fill','none');lp.setAttribute('stroke',color);lp.setAttribute('stroke-width',String(lw));lp.setAttribute('stroke-linecap','round');lp.setAttribute('stroke-linejoin','round');svg.appendChild(lp);}else{var pts=coords.map(function(c){return c[0].toFixed(1)+','+c[1].toFixed(1);}).join(' ');if(sType==='area'){var poly=document.createElementNS(ns,'polygon');poly.setAttribute('points',coords[0][0].toFixed(1)+',30.0 '+pts+' '+coords[n-1][0].toFixed(1)+',30.0');poly.setAttribute('fill',color);poly.setAttribute('fill-opacity','0.20');svg.appendChild(poly);}var line=document.createElementNS(ns,'polyline');line.setAttribute('points',pts);line.setAttribute('fill','none');line.setAttribute('stroke',color);line.setAttribute('stroke-width',String(lw));line.setAttribute('stroke-linecap','round');line.setAttribute('stroke-linejoin','round');svg.appendChild(line);}if(cfg.marker_high){var hiIdx=vals.indexOf(hi),hc=document.createElementNS(ns,'circle');hc.setAttribute('cx',coords[hiIdx][0].toFixed(1));hc.setAttribute('cy',coords[hiIdx][1].toFixed(1));hc.setAttribute('r','2.8');hc.setAttribute('fill','#22c55e');hc.setAttribute('stroke','#0f172a');hc.setAttribute('stroke-width','0.8');svg.appendChild(hc);}if(cfg.marker_low){var loIdx=vals.indexOf(lo),lc=document.createElementNS(ns,'circle');lc.setAttribute('cx',coords[loIdx][0].toFixed(1));lc.setAttribute('cy',coords[loIdx][1].toFixed(1));lc.setAttribute('r','2.8');lc.setAttribute('fill','#ef4444');lc.setAttribute('stroke','#0f172a');lc.setAttribute('stroke-width','0.8');svg.appendChild(lc);}if(cfg.marker_last){var ec=document.createElementNS(ns,'circle');ec.setAttribute('cx',coords[n-1][0].toFixed(1));ec.setAttribute('cy',coords[n-1][1].toFixed(1));ec.setAttribute('r','2.8');ec.setAttribute('fill',color);ec.setAttribute('stroke','#ffffff');ec.setAttribute('stroke-width','0.9');svg.appendChild(ec);}}svg.setAttribute('aria-label',(effUp?'Positive':'Negative')+' trend'+(delta==null?'':': '+Math.abs(Number(delta)).toFixed(1)+' percent'));}
+window.__lytrizePaintKpiTrend=paintKpiTrend;
+function fmtTableCell(v,fmt){if(v===null||v===undefined)return '—';if(typeof v==='boolean')return String(v);if(typeof v==='number'&&isFinite(v)){var m=/(,)?\\.(\\d+)f/.exec(String(fmt||',.2f'));var dec=m?parseInt(m[2],10):2,comma=!!(m&&m[1]);if(Number.isInteger(v)&&String(fmt||'').indexOf('.0f')>=0)dec=0;return comma?v.toLocaleString('en-US',{minimumFractionDigits:dec,maximumFractionDigits:dec}):v.toFixed(dec);}return String(v);}
+function paintTable(troot,model){var tbl=troot.querySelector('table');if(!tbl)return;var headers=(model.data&&model.data.dimensions)||[],s0=(model.data&&model.data.series&&model.data.series[0])||{},rows=s0.values||[];var fmt=troot.getAttribute('data-numfmt')||',.2f',even=troot.getAttribute('data-even')||'transparent',odd=troot.getAttribute('data-odd')||'transparent',ia=troot.getAttribute('data-ialign')||'left',da=troot.getAttribute('data-dalign')||'right';var thead=tbl.tHead||tbl.querySelector('thead'),tbody=tbl.tBodies[0]||tbl.querySelector('tbody');if(thead){var tr=thead.rows[0]||thead.appendChild(document.createElement('tr'));while(tr.firstChild)tr.removeChild(tr.firstChild);headers.forEach(function(h,i){var th=document.createElement('th');th.scope='col';th.tabIndex=0;th.setAttribute('data-sort-column',String(i));th.setAttribute('aria-sort','none');th.textContent=String(h);var sp=document.createElement('span');sp.className='sort-indicator';sp.setAttribute('aria-hidden','true');th.appendChild(sp);tr.appendChild(th);});}if(tbody){while(tbody.firstChild)tbody.removeChild(tbody.firstChild);rows.forEach(function(r,ri){var tr=document.createElement('tr');tr.setAttribute('data-row',String(ri));tr.setAttribute('data-depth','0');var bg=(ri%2===0)?even:odd;(r||[]).forEach(function(cell,ci){var td=document.createElement('td');td.style.textAlign=(ci===0)?ia:da;td.style.background=bg;td.textContent=fmtTableCell(cell,fmt);tr.appendChild(td);});tbody.appendChild(tr);});}}
+function paint(result){if(result.slicerOptions)applySlicerOptions(result.slicerOptions);var keys=Object.keys(result.charts||{});requestAnimationFrame(function(){keys.forEach(function(key){var model=result.charts[key];if(model&&model.chart_type==='data_table'){var troot=document.getElementById('table-'+key);if(troot)paintTable(troot,model);return;}var root=document.getElementById('chart-'+key);if(!root||!window.LytrizeEChartsAdapter)return;var view=String((model.display&&model.display.map_visualization)||'').toLowerCase();if(view==='globe'||view==='extruded'){root.__lytrize3dModel=model;var old=echarts.getInstanceByDom(root);if(old)old.dispose();var registered=echarts.getMap(model.data.map.id);if(registered&&window.Lytrize3DMap)Lytrize3DMap.render(root,model,registered.geoJSON||registered.geoJson||registered);return;}var oldCanvas=root.querySelector('canvas.lytrize-map-3d');if(oldCanvas){oldCanvas.remove();var oldTip=root.querySelector('.lytrize-map-3d-tip');if(oldTip)oldTip.remove();}var chart=echarts.getInstanceByDom(root);if(!chart){var renderer=model.display&&model.display.renderer==='svg'?'svg':'canvas';try{chart=echarts.init(root,null,{renderer:renderer});}catch(error){return;}}chart.__lytrizeModel=model;try{chart.setOption(window.LytrizeEChartsAdapter.buildOption(model,root.clientWidth||600,root.clientHeight||320,root),{notMerge:true,lazyUpdate:true});chart.resize();window.LytrizeEChartsAdapter.applySatelliteBasemap(chart,model,root);}catch(error){}});(result.kpis||[]).forEach(function(kpi){var card=document.querySelector('[data-ly-kpi="'+kpi.index+'"]');if(!card)return;var value=card.querySelector('.kpi-value');var fullVal=kpi.prefix+kpi.value+kpi.suffix;if(value)value.textContent=fullVal;var sCfg=kpi.sparkline||null;var delta=card.querySelector('[data-ly-kpi-delta]');if(delta){var hideD=sCfg&&sCfg.show_delta===false;delta.textContent=hideD?'':(kpi.delta||'');var isDown=(kpi.trend_direction==='down'||String(kpi.value||'').trim().indexOf('-')===0||(kpi.delta&&(String(kpi.delta).indexOf('\u25bc')===0||kpi.delta[0]==='-')));delta.style.color=isDown?'#f87171':'#34d399';delta.title=isDown?'Negative trend':'Positive trend';}paintKpiTrend(card,kpi.trend,kpi.trend_change_pct,kpi.trend_direction,sCfg,fullVal);});var banner=document.getElementById('ly-live-banner');if(banner)banner.textContent='Interactive: '+result.selected+' / '+result.total+' rows in selection';});}
+worker.onmessage=function(event){var message=event.data||{};if(message.type==='ready'){ready=true;var hadPending=false;if(pendingCols.length){pendingCols.forEach(function(c){worker.postMessage({type:'append-columns',columns:c.columns,rows:c.rows,dtypes:c.dtypes,total_rows:c.total_rows,selection:selection()});});pendingCols=[];hadPending=true;}if(pendingModels){worker.postMessage({type:'models',models:pendingModels});pendingModels=null;}if(pendingSlicers){worker.postMessage({type:'slicers',revision:pendingSlicers.revision,slicers:pendingSlicers.slicers,selection:selection()});pendingSlicers=null;hadPending=true;}if(pendingKpis){worker.postMessage({type:'kpis',kpis:pendingKpis});pendingKpis=null;hadPending=true;}if(!hadPending)update();}else if(message.type==='columns-ready'){if(message.total)metaData.total_rows=message.total;if(message.options)applySlicerOptions(message.options);hadActiveSelection=true;update(10);}else if(message.type==='slicers-ready'){if(message.revision===slicerSyncRevision){applySlicerOptions(message.options);hadActiveSelection=true;update(10);}}else if(message.type==='kpis-ready'){hadActiveSelection=true;update(10);}else if(message.type==='result'&&message.request===request)paint(message);else if(message.type==='error'){var banner=document.getElementById('ly-live-banner');if(banner)banner.textContent=message.message;}};
 worker.onerror=function(){var banner=document.getElementById('ly-live-banner');if(banner)banner.textContent='Interactive filtering is unavailable in this browser.';};
 function syncSlicerWidgets(src){var uid=src.getAttribute('data-ly-uid');if(!uid)return;var srole=src.getAttribute('data-ly-role')||'values';var srcSel=null;if(src.tagName==='SELECT'&&src.multiple){srcSel=[];for(var i0=0;i0<src.options.length;i0++)if(src.options[i0].selected)srcSel.push(src.options[i0].value);}document.querySelectorAll('[data-ly-slicer]').forEach(function(el){if(el===src)return;if(el.getAttribute('data-ly-uid')!==uid)return;var role=el.getAttribute('data-ly-role')||'values';if(role!==srole)return;if(el.type==='checkbox'){if(el.value===src.value)el.checked=src.checked;return;}if(el.tagName==='SELECT'&&el.multiple&&srcSel){var want={};srcSel.forEach(function(v){want[v]=1;});for(var i=0;i<el.options.length;i++)el.options[i].selected=!!want[el.options[i].value];return;}el.value=src.value;});}
-document.addEventListener('change',function(event){var el=event.target;if(!el||!el.matches||!el.matches('[data-ly-slicer]'))return;syncSlicerWidgets(el);update();});
-window.__lytrizeDrawAll=update;
+document.addEventListener('change',function(event){var el=event.target;if(!el||!el.matches||!el.matches('[data-ly-slicer]'))return;syncSlicerWidgets(el);update(30);});
+/* A two-handle range must not let low pass high. The handles are independent
+   inputs, so dragging one past the other used to produce an inverted window
+   (low > high) that every downstream comparison then silently rejected. */
+function lyClampRange(el){
+  var uid=el.getAttribute('data-ly-uid');if(!uid)return;
+  var low=document.querySelector('[data-ly-uid="'+uid+'"][data-ly-role="low"]');
+  var high=document.querySelector('[data-ly-uid="'+uid+'"][data-ly-role="high"]');
+  if(!low||!high)return;
+  if(Number(low.value)>Number(high.value)){
+    if(el===low){low.value=high.value;}else{high.value=low.value;}
+  }
+  /* Echo the window as readable dates for an epoch slider, so the user can
+     see WHICH days they selected instead of raw milliseconds. */
+  var dates=document.querySelector('[data-ly-range-dates="'+uid+'"]');
+  if(dates&&low.getAttribute('data-ly-epoch')==='1'){
+    var fmt=function(ms){try{return new Date(Number(ms)).toISOString().slice(0,10);}catch(e){return String(ms);}};
+    dates.textContent=fmt(low.value)+' \u2192 '+fmt(high.value);
+  }
+}
+document.addEventListener('input',function(event){var el=event.target;if(!el||!el.matches||!el.matches('[data-ly-slicer]'))return;if(el.classList&&el.classList.contains('slicer-search')){syncSlicerWidgets(el);update(110);}else if(el.type==='range'){lyClampRange(el);syncSlicerWidgets(el);update(60);}});
+window.__lytrizeDrawAll=function(){hadActiveSelection=true;update(20);};
 window.__lytrizeUpdateKpis=function(kpis){if(ready)worker.postMessage({type:'kpis',kpis:kpis||[]});else pendingKpis=kpis||[];};
-/* Called by the in-app canvas injector when a chart generated while the board
-   is on screen is inserted without a document reload. Keeps the worker's
-   model map in step so slicer rebuilds repaint the new card too. */
 window.__lytrizeAddModel=function(key,model){if(!key||!model)return;var models={};models[key]=model;if(ready)worker.postMessage({type:'models',models:models});else{pendingModels=pendingModels||{};pendingModels[key]=model;}};
-window.__lytrizeUpdateSlicers=function(slicers){slicerSyncRevision++;metaData.slicers=slicers||[];var payload={revision:slicerSyncRevision,slicers:slicers||[]};if(ready)worker.postMessage({type:'slicers',revision:payload.revision,slicers:payload.slicers});else pendingSlicers=payload;};
+window.__lytrizeRemoveWorkerModels=function(keys){if(!Array.isArray(keys)||!keys.length)return;if(ready)worker.postMessage({type:'remove-models',keys:keys});};
+window.__lytrizeAppendPayloadColumns=function(colPayload){if(!colPayload||!Array.isArray(colPayload.columns)||!colPayload.columns.length)return;if(ready)worker.postMessage({type:'append-columns',columns:colPayload.columns,rows:colPayload.rows||[],dtypes:colPayload.dtypes||{},total_rows:colPayload.total_rows||0,selection:selection()});else pendingCols.push(colPayload);};
+window.__lytrizeUpdateSlicers=function(slicers){slicerSyncRevision++;metaData.slicers=slicers||[];rebuildUidMap();var payload={revision:slicerSyncRevision,slicers:slicers||[]};if(ready)worker.postMessage({type:'slicers',revision:payload.revision,slicers:payload.slicers,selection:selection()});else pendingSlicers=payload;};
 worker.postMessage({type:'init',payload:data.textContent,meta:meta.textContent,models:models.textContent});
 })();</script>
 """
@@ -780,6 +1024,9 @@ function drawOne(key){
         LytrizeEChartsAdapter.applySatelliteBasemap(chart,chart.__lytrizeModel||models[key],root);
       });
     }
+    if(chart){
+      chart.__lytrizeModel=models[key];
+    }
     var model=chart.__lytrizeModel||models[key];
     try{chart.setOption(LytrizeEChartsAdapter.buildOption(model,root.clientWidth,root.clientHeight,root),{notMerge:true,lazyUpdate:true});}
     catch(error){}
@@ -804,8 +1051,27 @@ window.__lytrizeRegisterModel=function(key,model){
     if(modelsHolder)modelsHolder.textContent=JSON.stringify(models);
   }catch(error){}
 };
+window.__lytrizeRemoveChart=function(key){
+  if(!key)return;
+  var old=charts[key];
+  if(old){
+    try{if(old.__lytrizeResizeObserver)old.__lytrizeResizeObserver.disconnect();}catch(e){}
+    try{clearTimeout(old.__lytrizeFitTimer);}catch(e){}
+    try{old.dispose();}catch(e){}
+    delete charts[key];
+  }
+  var root=document.getElementById('chart-'+key);
+  if(root){
+    try{var inst=window.echarts&&window.echarts.getInstanceByDom(root);if(inst)inst.dispose();}catch(e){}
+    try{if(root.__lytrize3dObserver)root.__lytrize3dObserver.disconnect();}catch(e){}
+  }
+  delete models[key];
+  try{
+    if(modelsHolder)modelsHolder.textContent=JSON.stringify(models);
+  }catch(error){}
+};
 draw();
-window.addEventListener('beforeunload',function(){charts.forEach(function(chart){if(chart){if(chart.__lytrizeResizeObserver)chart.__lytrizeResizeObserver.disconnect();chart.dispose();}});});
+window.addEventListener('beforeunload',function(){Object.keys(charts).forEach(function(k){var chart=charts[k];if(chart){if(chart.__lytrizeResizeObserver)chart.__lytrizeResizeObserver.disconnect();chart.dispose();}});});
 })();</script>"""
 
 
@@ -830,25 +1096,56 @@ window.__lytrizeApplyDashboardStyle=function(s,changed){
   document.querySelectorAll('.tile').forEach(function(el){
     var bg=s.ex_card,bd=s.ex_border,ink=s.ex_text;
     if(el.classList.contains('kpi-card'))bg=s.ex_kpi;
-    /* Per-element card override wins: background stays inline/custom. */
-    if(el.hasAttribute('data-ly-nostyle'))bg=null;
     if(el.classList.contains('slicer-card')){bg=s.ex_slicer_bg||s.ex_kpi;bd=s.ex_slicer_bd||s.ex_border;ink=s.ex_slicer_text||s.ex_kpi_text_color||s.ex_text;}
     if(el.classList.contains('text-card')){bg=s.ex_not_bg||s.ex_card;bd=s.ex_not_bd||s.ex_border;ink=s.ex_notes_color||s.ex_text;}
-    put(el,'backgroundColor',bg);put(el,'borderColor',lyContrastBorder(bd,s.ex_bg));put(el,'color',ink);
-    el.style.borderRadius=radius+'px';
+    if(el.hasAttribute('data-ly-nostyle'))bg=null;
+    if(el.hasAttribute('data-ly-nostyle-bg'))bg=null;
+    if(!el.hasAttribute('data-ly-nostyle-bd'))put(el,'borderColor',lyContrastBorder(bd,s.ex_bg));
+    put(el,'backgroundColor',bg);
+    if(!el.hasAttribute('data-ly-nostyle-color'))put(el,'color',ink);
+    if(!el.hasAttribute('data-ly-nostyle-radius'))el.style.borderRadius=radius+'px';
   });
   var kpiPad=Math.max(0,Number(s.ex_kpi_pad==null?8:s.ex_kpi_pad));
   var kpiGap=Math.max(0,Number(s.ex_kpi_gap||0));
   var kpiValAlign=['left','center','right'].indexOf(String(s.ex_kpi_val_align||'left'))>=0?String(s.ex_kpi_val_align||'left'):'left';
   var kpiLabelAlign=['left','center','right'].indexOf(String(s.ex_kpi_label_align||'left'))>=0?String(s.ex_kpi_label_align||'left'):'left';
-  document.querySelectorAll('.kpi').forEach(function(el){el.style.padding=kpiPad+'px';el.style.rowGap=kpiGap+'px';});
-  document.querySelectorAll('.kpi-label').forEach(function(el){if(!el.hasAttribute('data-ly-nostyle-color'))put(el,'color',s.ex_kpi_text_color||s.ex_text);put(el,'fontSize',Number(s.ex_kpi_label_size||13)+'px');el.style.textTransform=s.ex_kpi_label_upper?'uppercase':'none';put(el,'textAlign',kpiLabelAlign);});
-  document.querySelectorAll('.kpi-value').forEach(function(el){if(!el.hasAttribute('data-ly-nostyle-color'))put(el,'color',s.ex_kpi_val_color||s.ex_accent);put(el,'fontSize',Number(s.ex_kpi_val_size||32)+'px');put(el,'textAlign',kpiValAlign);});
-  document.querySelectorAll('.kpi-delta').forEach(function(el){put(el,'textAlign',kpiValAlign);});
-  document.querySelectorAll('.kpi-sparkline').forEach(function(el){el.style.marginLeft=kpiValAlign==='left'?'0':'auto';el.style.marginRight=kpiValAlign==='right'?'0':'auto';});
-  document.querySelectorAll('.slicer-title').forEach(function(el){if(!el.hasAttribute('data-ly-nostyle-color'))put(el,'color',s.ex_slicer_label_color||s.ex_slicer_text||s.ex_text);put(el,'fontSize',Number(s.ex_slicer_label_size||13)+'px');});
-  document.querySelectorAll('.slicer-select').forEach(function(el){if(!el.hasAttribute('data-ly-nostyle-color'))put(el,'color',s.ex_slicer_value_color||s.ex_slicer_text||s.ex_text);put(el,'fontSize',Number(s.ex_slicer_value_size||13)+'px');el.style.accentColor=s.ex_slicer_accent||s.ex_accent;});
+  document.querySelectorAll('.kpi').forEach(function(el){if(!el.hasAttribute('data-ly-nostyle-pad'))el.style.padding=kpiPad+'px';if(!el.hasAttribute('data-ly-nostyle-gap'))el.style.rowGap=kpiGap+'px';});
+  document.querySelectorAll('.kpi-label').forEach(function(el){if(!el.hasAttribute('data-ly-nostyle-color'))put(el,'color',s.ex_kpi_text_color||s.ex_text);if(!el.hasAttribute('data-ly-nostyle-size'))put(el,'fontSize',Number(s.ex_kpi_label_size||13)+'px');if(!el.hasAttribute('data-ly-nostyle-upper'))el.style.textTransform=s.ex_kpi_label_upper?'uppercase':'none';if(!el.hasAttribute('data-ly-nostyle-align'))put(el,'textAlign',kpiLabelAlign);});
+  document.querySelectorAll('.kpi-value').forEach(function(el){if(!el.hasAttribute('data-ly-nostyle-color'))put(el,'color',s.ex_kpi_val_color||s.ex_accent);if(!el.hasAttribute('data-ly-nostyle-size'))put(el,'fontSize',Number(s.ex_kpi_val_size||32)+'px');if(!el.hasAttribute('data-ly-nostyle-align'))put(el,'textAlign',kpiValAlign);});
+  document.querySelectorAll('.kpi-delta').forEach(function(el){if(!el.hasAttribute('data-ly-nostyle-align'))put(el,'textAlign',kpiValAlign);});
+  document.querySelectorAll('.kpi-sparkline').forEach(function(el){if(!el.hasAttribute('data-ly-nostyle-align')){el.style.marginLeft=kpiValAlign==='left'?'0':'auto';el.style.marginRight=kpiValAlign==='right'?'0':'auto';}});
+  document.querySelectorAll('.slicer-title').forEach(function(el){if(!el.hasAttribute('data-ly-nostyle-color'))put(el,'color',s.ex_slicer_label_color||s.ex_slicer_text||s.ex_text);if(!el.hasAttribute('data-ly-nostyle-size'))put(el,'fontSize',Number(s.ex_slicer_label_size||13)+'px');});
+  document.querySelectorAll('.slicer-select').forEach(function(el){if(!el.hasAttribute('data-ly-nostyle-color'))put(el,'color',s.ex_slicer_value_color||s.ex_slicer_text||s.ex_text);if(!el.hasAttribute('data-ly-nostyle-size'))put(el,'fontSize',Number(s.ex_slicer_value_size||13)+'px');if(!el.hasAttribute('data-ly-nostyle-accent'))el.style.accentColor=s.ex_slicer_accent||s.ex_accent;});
+  document.querySelectorAll('.slicer-search').forEach(function(el){if(!el.hasAttribute('data-ly-nostyle-color'))put(el,'color',s.ex_slicer_value_color||s.ex_slicer_text||s.ex_text);if(!el.hasAttribute('data-ly-nostyle-size'))put(el,'fontSize',Number(s.ex_slicer_value_size||13)+'px');if(!el.hasAttribute('data-ly-nostyle-accent'))el.style.accentColor=s.ex_slicer_accent||s.ex_accent;});
+  document.querySelectorAll('.slicer-body').forEach(function(el){if(!el.hasAttribute('data-ly-nostyle-size'))put(el,'fontSize',Number(s.ex_slicer_value_size||13)+'px');if(!el.hasAttribute('data-ly-nostyle-accent'))el.style.accentColor=s.ex_slicer_accent||s.ex_accent;});
   document.querySelectorAll('.notes').forEach(function(el){put(el,'backgroundColor',s.ex_not_bg);put(el,'borderColor',s.ex_not_bd);put(el,'color',s.ex_notes_color||s.ex_text);put(el,'fontSize',Number(s.ex_notes_size||12)+'px');put(el,'fontFamily',s.ex_notes_font);var st=String(s.ex_notes_style||'').toLowerCase();el.style.fontWeight=st.indexOf('bold')>=0?'700':'400';el.style.fontStyle=st.indexOf('italic')>=0?'italic':'normal';});
+  /* Per-card note overrides run AFTER the global pass, by uid, so one card's
+     note can differ (its own background, its own colour, or no background at
+     all so the card/canvas shows through). Before this, every .notes node was
+     restyled together and "style this chart's note" was impossible. */
+  (function(){
+    var overrides=s.chart_note_styles||{};
+    Object.keys(overrides).forEach(function(uid){
+      var cfg=overrides[uid]||{};
+      /* Match by ATTRIBUTE VALUE, not by building a selector out of the uid:
+         a uid containing a quote or backslash would make the selector throw and
+         silently drop every override. */
+      Array.prototype.slice.call(document.querySelectorAll('.notes'))
+        .filter(function(el){return el.getAttribute('data-note-uid')===uid;})
+        .forEach(function(el){
+        var mode=String(cfg.background_mode||(cfg.bg? 'custom':'inherit')).toLowerCase();
+        if(mode==='none'||mode==='transparent'){el.style.backgroundColor='transparent';el.style.borderColor='transparent';el.style.boxShadow='none';}
+        else if(mode==='custom'){
+          if(cfg.bg)el.style.backgroundColor=cfg.bg;
+          if(cfg.border)el.style.borderColor=cfg.border;
+        }
+        if(cfg.color)el.style.color=cfg.color;
+        if(cfg.size)el.style.fontSize=Number(cfg.size)+'px';
+        if(cfg.font)el.style.fontFamily=cfg.font;
+        if(cfg.style){var st2=String(cfg.style).toLowerCase();el.style.fontWeight=st2.indexOf('bold')>=0?'700':'400';el.style.fontStyle=st2.indexOf('italic')>=0?'italic':'normal';}
+      });
+    });
+  })();
   var titleAlign=['left','center','right'].indexOf(String(s.ex_title_align||'left'))>=0?String(s.ex_title_align||'left'):'left';
   var titleGap=Math.max(0,Number(s.ex_title_gap||0));
   var titlePad=Math.max(0,Number(s.ex_title_pad==null?8:s.ex_title_pad));
@@ -861,7 +1158,7 @@ window.__lytrizeApplyDashboardStyle=function(s,changed){
   if(changedSet.ex_chart_image_overrides||changedSet.ex_chart_image_override_appearance){var target=String(s.ex_chart_image_target||''),override=s.ex_chart_image_override||{};if(chartOverrideIds[target])document.querySelectorAll('.chart-card[data-uid]').forEach(function(el){if(String(el.getAttribute('data-uid'))!==target)return;el.setAttribute('data-ly-image-override','true');if(changedSet.ex_chart_image_overrides){var uri=override.image||'';el.style.setProperty('--tile-image',uri?'url("'+uri+'")':'none');}put(el,'--tile-image-opacity',Number(override.opacity==null?35:override.opacity)/100);put(el,'--tile-image-blend',override.blend||'normal');put(el,'--tile-image-fit',override.fit==='tile'?'auto':(override.fit||'cover'));put(el,'--tile-image-repeat',override.fit==='tile'?'repeat':'no-repeat');put(el,'--tile-image-position',String(override.position||'center').replace(/-/g,' '));});}
   document.querySelectorAll('.ly-bg-layer').forEach(function(bgLayer){
     if(changedSet.ex_bg_image_opacity)put(bgLayer,'opacity',Number(s.ex_bg_image_opacity||0)/100);
-    if(changedSet.ex_bg_image_blend)put(bgLayer,'mixBlendMode',s.ex_bg_blend||'normal');
+    if(changedSet.ex_bg_blend||changedSet.ex_bg_image_blend)put(bgLayer,'mixBlendMode',s.ex_bg_blend||'normal');
   });
   var banner=document.getElementById('ly-live-banner');if(banner)banner.hidden=!s.ex_meta;
 };
@@ -962,6 +1259,17 @@ def _safe_color(value, fallback):
         value) else fallback
 
 
+def _timestamp_board(timestamp: dict) -> dict:
+    """Wrap the export-time timestamp card in a valid one-object board.
+
+    ``validate_board`` needs a versioned document, not a bare object list, and
+    the timestamp is not stored in the session at all -- it is stamped when the
+    file is built -- so it has to be wrapped here rather than read from a page.
+    """
+    return validate_board({"version": BOARD_VERSION,
+                           "objects": [dict(timestamp)]})
+
+
 def _page_tiles(board, *, width, text_color, index_offset=0, page_id=None,
                 color=lambda v, fb: _safe_color(v, fb), live=False):
     """Render one board's object list to tile markup.
@@ -1015,38 +1323,159 @@ def _page_tiles(board, *, width, text_color, index_offset=0, page_id=None,
             return f"{page_id}:{raw}" if page_id is not None else raw
 
         style_attr = _tile_style_attr(geom, width, z_index)
-        # Per-element KPI appearance (value colour, label colour, card
-        # background) rides on the KPI dict itself, so a single card can be
-        # restyled without touching the board-wide ex_kpi_* keys. The card
-        # carries data-ly-nostyle so the live style patcher leaves its
-        # inline overrides alone instead of overwriting them with theme
-        # values on the next global change.
         kpi_style = props.get("style") if isinstance(props.get("style"), dict) else {}
         kpi_value_color = str(kpi_style.get("value_color") or "").strip()
         kpi_label_color = str(kpi_style.get("label_color") or "").strip()
         kpi_card_bg = str(kpi_style.get("card_bg") or "").strip()
-        kpi_nostyle = (' data-ly-nostyle="1"'
-                       if (kpi_value_color or kpi_label_color or kpi_card_bg) else "")
-        # Slicer per-card appearance: same contract, separate keys.
+        kpi_border_color = str(kpi_style.get("border_color") or "").strip()
+        kpi_radius = kpi_style.get("border_radius")
+        kpi_val_size = kpi_style.get("val_size")
+        kpi_label_size = kpi_style.get("label_size")
+        kpi_label_upper = kpi_style.get("label_upper")
+        kpi_val_align = str(kpi_style.get("val_align") or "").strip().lower()
+        kpi_label_align = str(kpi_style.get("label_align") or "").strip().lower()
+        kpi_gap = kpi_style.get("gap")
+        kpi_pad = kpi_style.get("pad")
+
+        kpi_nostyle = ""
+        if kpi_card_bg:
+            style_attr += f"background:{escape(kpi_card_bg)};"
+            kpi_nostyle += ' data-ly-nostyle="1" data-ly-nostyle-bg="1"'
+        if kpi_border_color:
+            style_attr += f"border-color:{escape(kpi_border_color)};"
+            kpi_nostyle += ' data-ly-nostyle-bd="1"'
+        if kpi_radius not in (None, ""):
+            try:
+                style_attr += f"border-radius:{max(0, int(float(kpi_radius)))}px;"
+                kpi_nostyle += ' data-ly-nostyle-radius="1"'
+            except (TypeError, ValueError):
+                pass
+
+        # Slicer per-card appearance: isolated per slicer card.
         slicer_style = props.get("style") if isinstance(props.get("style"), dict) else {}
         slicer_label_color = str(slicer_style.get("label_color") or "").strip()
         slicer_value_color = str(slicer_style.get("value_color") or "").strip()
         slicer_card_bg = str(slicer_style.get("card_bg") or "").strip()
-        slicer_title_attrs = (f' style="color:{escape(slicer_label_color)}" data-ly-nostyle-color="1"'
-                              if slicer_label_color else "")
-        slicer_ctrl_attrs = (f' style="color:{escape(slicer_value_color)}" data-ly-nostyle-color="1"'
-                             if slicer_value_color else "")
-        slicer_body_attrs = (f' style="color:{escape(slicer_value_color)}"'
-                             if slicer_value_color else "")
-        slicer_nostyle = ' data-ly-nostyle="1"' if slicer_card_bg else ""
+        slicer_border_color = str(slicer_style.get("border_color") or "").strip()
+        slicer_accent_color = str(slicer_style.get("accent_color") or "").strip()
+        slicer_label_size = slicer_style.get("label_size")
+        slicer_value_size = slicer_style.get("value_size")
+        slicer_radius = slicer_style.get("border_radius")
+
+        slicer_nostyle = ""
         if slicer_card_bg:
             style_attr += f"background:{escape(slicer_card_bg)};"
+            slicer_nostyle += ' data-ly-nostyle="1" data-ly-nostyle-bg="1"'
+        if slicer_border_color:
+            style_attr += f"border-color:{escape(slicer_border_color)};"
+            slicer_nostyle += ' data-ly-nostyle-bd="1"'
+        if slicer_radius not in (None, ""):
+            try:
+                style_attr += f"border-radius:{max(0, int(float(slicer_radius)))}px;"
+                slicer_nostyle += ' data-ly-nostyle-radius="1"'
+            except (TypeError, ValueError):
+                pass
+        if slicer_value_color:
+            style_attr += f"color:{escape(slicer_value_color)};"
+            slicer_nostyle += ' data-ly-nostyle-color="1"'
+
+        st_css, st_flags = [], ""
+        if slicer_label_color:
+            st_css.append(f"color:{escape(slicer_label_color)}")
+            st_flags += ' data-ly-nostyle-color="1"'
+        if slicer_label_size not in (None, ""):
+            try:
+                st_css.append(f"font-size:{max(7, int(float(slicer_label_size)))}px")
+                st_flags += ' data-ly-nostyle-size="1"'
+            except (TypeError, ValueError):
+                pass
+        slicer_title_attrs = (f' style="{";".join(st_css)}"' if st_css else "") + st_flags
+
+        sc_css, sc_flags = [], ""
+        sb_css, sb_flags = [], ""
+        if slicer_value_color:
+            sc_css.append(f"color:{escape(slicer_value_color)}")
+            sb_css.append(f"color:{escape(slicer_value_color)}")
+            sc_flags += ' data-ly-nostyle-color="1"'
+            sb_flags += ' data-ly-nostyle-color="1"'
+        if slicer_value_size not in (None, ""):
+            try:
+                vsz = max(7, int(float(slicer_value_size)))
+                sc_css.append(f"font-size:{vsz}px")
+                sb_css.append(f"font-size:{vsz}px")
+                sc_flags += ' data-ly-nostyle-size="1"'
+                sb_flags += ' data-ly-nostyle-size="1"'
+            except (TypeError, ValueError):
+                pass
+        if slicer_accent_color:
+            sc_css.append(f"accent-color:{escape(slicer_accent_color)}")
+            sb_css.append(f"accent-color:{escape(slicer_accent_color)}")
+            sc_flags += ' data-ly-nostyle-accent="1"'
+            sb_flags += ' data-ly-nostyle-accent="1"'
+        slicer_ctrl_attrs = (f' style="{";".join(sc_css)}"' if sc_css else "") + sc_flags
+        slicer_body_attrs = (f' style="{";".join(sb_css)}"' if sb_css else "") + sb_flags
         slicer_title_open = '<b class="slicer-title"' + slicer_title_attrs + '>'
         slicer_body_open = '<div class="slicer-body"' + slicer_body_attrs + '>'
-        if kpi_card_bg:
-            style_attr += f"background:{escape(kpi_card_bg)};"
-        value_attrs = f' style="color:{escape(kpi_value_color)}" data-ly-nostyle-color="1"' if kpi_value_color else ""
-        label_attrs = f' style="color:{escape(kpi_label_color)}" data-ly-nostyle-color="1"' if kpi_label_color else ""
+
+        kv_css, kv_flags = [], ""
+        if kpi_value_color:
+            kv_css.append(f"color:{escape(kpi_value_color)}")
+            kv_flags += ' data-ly-nostyle-color="1"'
+        if kpi_val_size not in (None, ""):
+            try:
+                kv_css.append(f"font-size:{max(10, int(float(kpi_val_size)))}px")
+                kv_flags += ' data-ly-nostyle-size="1"'
+            except (TypeError, ValueError):
+                pass
+        if kpi_val_align in ("left", "center", "right"):
+            kv_css.append(f"text-align:{kpi_val_align}")
+            kv_flags += ' data-ly-nostyle-align="1"'
+        value_attrs = (f' style="{";".join(kv_css)}"' if kv_css else "") + kv_flags
+
+        kl_css, kl_flags = [], ""
+        if kpi_label_color:
+            kl_css.append(f"color:{escape(kpi_label_color)}")
+            kl_flags += ' data-ly-nostyle-color="1"'
+        if kpi_label_size not in (None, ""):
+            try:
+                kl_css.append(f"font-size:{max(7, int(float(kpi_label_size)))}px")
+                kl_flags += ' data-ly-nostyle-size="1"'
+            except (TypeError, ValueError):
+                pass
+        if kpi_label_upper in (True, False, "uppercase", "none", "true", "false"):
+            up_on = kpi_label_upper in (True, "uppercase", "true")
+            kl_css.append(f"text-transform:{'uppercase' if up_on else 'none'}")
+            kl_flags += ' data-ly-nostyle-upper="1"'
+        if kpi_label_align in ("left", "center", "right"):
+            kl_css.append(f"text-align:{kpi_label_align}")
+            kl_flags += ' data-ly-nostyle-align="1"'
+        label_attrs = (f' style="{";".join(kl_css)}"' if kl_css else "") + kl_flags
+
+        kpi_box_css, kpi_box_flags = [], ""
+        if kpi_pad not in (None, ""):
+            try:
+                kpi_box_css.append(f"padding:{max(0, int(float(kpi_pad)))}px")
+                kpi_box_flags += ' data-ly-nostyle-pad="1"'
+            except (TypeError, ValueError):
+                pass
+        if kpi_gap not in (None, ""):
+            try:
+                kpi_box_css.append(f"row-gap:{max(0, int(float(kpi_gap)))}px")
+                kpi_box_flags += ' data-ly-nostyle-gap="1"'
+            except (TypeError, ValueError):
+                pass
+        kpi_box_attrs = (f' style="{";".join(kpi_box_css)}"' if kpi_box_css else "") + kpi_box_flags
+
+        delta_attrs = (f' style="text-align:{kpi_val_align}" data-ly-nostyle-align="1"'
+                       if kpi_val_align in ("left", "center", "right") else "")
+        spark_align_css = ""
+        spark_align_flag = ""
+        if kpi_val_align in ("left", "center", "right"):
+            ml = "0" if kpi_val_align == "left" else "auto"
+            mr = "0" if kpi_val_align == "right" else "auto"
+            spark_align_css = f"margin-left:{ml};margin-right:{mr};"
+            spark_align_flag = ' data-ly-nostyle-align="1"'
+
         edit_attrs = (f' data-uid="{escape(str(obj["id"]))}"'
                       if kind == "chart" else
                       f' data-kpi="{escape(str(_idx()))}"' + kpi_nostyle
@@ -1060,13 +1489,19 @@ def _page_tiles(board, *, width, text_color, index_offset=0, page_id=None,
             trend = props.get("trend")
             direction = str(props.get("trend_direction") or "")
             spark_inner, delta_html, delta_cls, aria = _kpi_trend_fragment(trend, direction, props)
-            content = (f'<div class="kpi" data-ly-kpi="{kpi_idx}">'
+            spark_cfg_obj = props.get("sparkline") if isinstance(props.get("sparkline"), dict) else {}
+            spark_json_attr = (f' data-ly-sparkline="{escape(json.dumps(spark_cfg_obj, separators=(",", ":")))}"'
+                               if spark_cfg_obj else "")
+            spark_disp = "display:none;" if (not spark_inner or spark_cfg_obj.get("enabled") is False) else ""
+            spark_style = f' style="{spark_disp}{spark_align_css}"' if (spark_disp or spark_align_css) else ""
+            content = (f'<div class="kpi" data-ly-kpi="{kpi_idx}"{kpi_box_attrs}>'
                        f'<div class="kpi-label"{label_attrs}>{escape(str(props.get("label", "")))}</div>'
                        f'<strong class="kpi-value"{value_attrs}>{escape(str(props.get("prefix", "")))}'
                        f'{escape(str(props.get("value", "--")))}'
                        f'{escape(str(props.get("suffix", "")))}</strong>'
-                       f'<svg class="kpi-sparkline" viewBox="0 0 120 32" role="img" aria-label="{escape(aria)}">{spark_inner}</svg>'
-                       f'<div class="kpi-delta {delta_cls}" data-ly-kpi-delta="{kpi_idx}">{delta_html}</div></div>')
+                       f'<svg class="kpi-sparkline" viewBox="0 0 120 32" role="img" aria-label="{escape(aria)}"'
+                       f'{spark_json_attr}{spark_align_flag}{spark_style}>{spark_inner}</svg>'
+                       f'<div class="kpi-delta {delta_cls}" data-ly-kpi-delta="{kpi_idx}"{delta_attrs}>{delta_html}</div></div>')
             class_name = "kpi-card"
         elif kind == "slicer":
             selected = props.get("selected", [])
@@ -1077,16 +1512,17 @@ def _page_tiles(board, *, width, text_color, index_offset=0, page_id=None,
             widget = str(props.get("widget", "dropdown") or "dropdown").lower()
             slicer_uid = escape(str(props.get("uid", "slicer-" + str(props.get("index", local_index)))))
             spec = props.get("spec") or {}
-            choices = spec.get("options") or props.get("values") or []
-            if not isinstance(choices, list):
-                choices = []
+            raw_choices = spec.get("options") or props.get("values") or []
+            if not isinstance(raw_choices, list):
+                raw_choices = []
+            choices = [c.get("value", "") if isinstance(c, dict) else c for c in raw_choices]
             if widget == "list":
                 selected_set = {str(v) for v in selected}
                 options = "".join(
                     '<label><input type="checkbox" data-ly-slicer="' + idx + '" data-ly-uid="' + slicer_uid + '" data-ly-role="value" value="' + escape(str(value)) + '"' + (' checked' if str(value) in selected_set else '') + '><span>' + escape(str(value)) + '</span></label>'
                     for value in choices)
                 content = ('<div class="slicer">' + slicer_title_open + label + '</b>'
-                           + slicer_body_open + '<div class="slicer-list" data-ly-slicer="' + idx + '" data-ly-uid="' + slicer_uid + '">' + options + '</div>'
+                           + slicer_body_open + '<div class="slicer-list" data-ly-slicer-idx="' + idx + '" data-ly-uid="' + slicer_uid + '">' + options + '</div>'
                            + '</div></div>')
                 class_name = "slicer-card"
             elif widget == "dropdown":
@@ -1102,18 +1538,51 @@ def _page_tiles(board, *, width, text_color, index_offset=0, page_id=None,
             elif widget == "slider":
                 low = spec.get("low", selected[0] if isinstance(selected, list) and len(selected) > 0 else spec.get("min", ""))
                 high = spec.get("high", selected[1] if isinstance(selected, list) and len(selected) > 1 else spec.get("max", ""))
-                range_type = "date" if str(spec.get("bounds_kind", "")).lower() == "datetime" else "range"
+                temporal = str(spec.get("bounds_kind", "")).lower() == "datetime"
+                if temporal:
+                    # A TEMPORAL slider is a real draggable two-handle range.
+                    # The old code emitted type="date" here, i.e. two date
+                    # pickers -- which is not a slider and cannot be dragged.
+                    # The range travels over epoch milliseconds (the only
+                    # thing <input type="range"> can do) and the chosen window
+                    # is echoed as readable dates beside it.
+                    lo_ms = spec.get("min_ms")
+                    hi_ms = spec.get("max_ms")
+                    low_ms = _iso_to_epoch_ms(low) if low not in (None, "") else lo_ms
+                    high_ms = _iso_to_epoch_ms(high) if high not in (None, "") else hi_ms
+                    content = ('<div class="slicer">' + slicer_title_open + label + '</b>'
+                               + slicer_body_open
+                               + '<div class="ly-range" data-ly-range="' + slicer_uid + '">'
+                               + '<input class="slicer-select" ' + slicer_ctrl_attrs + ' data-ly-slicer="' + idx + '" data-ly-uid="' + slicer_uid + '" data-ly-role="low" data-ly-epoch="1" type="range" min="' + escape(str(lo_ms)) + '" max="' + escape(str(hi_ms)) + '" step="' + escape(str(spec.get("step", 86400000))) + '" value="' + escape(str(low_ms)) + '">'
+                               + '<input class="slicer-select" ' + slicer_ctrl_attrs + ' data-ly-slicer="' + idx + '" data-ly-uid="' + slicer_uid + '" data-ly-role="high" data-ly-epoch="1" type="range" min="' + escape(str(lo_ms)) + '" max="' + escape(str(hi_ms)) + '" step="' + escape(str(spec.get("step", 86400000))) + '" value="' + escape(str(high_ms)) + '">'
+                               + '</div>'
+                               + '<div class="ly-range-dates" data-ly-range-dates="' + slicer_uid + '">' + escape(str(spec.get("min", ""))) + ' \u2192 ' + escape(str(spec.get("max", ""))) + '</div>'
+                               + '</div></div>')
+                else:
+                    content = ('<div class="slicer">' + slicer_title_open + label + '</b>'
+                               + slicer_body_open + '<input class="slicer-select"' + slicer_ctrl_attrs + ' data-ly-slicer="' + idx + '" data-ly-uid="' + slicer_uid + '" data-ly-role="low" type="range" min="' + escape(str(spec.get("min", 0))) + '" max="' + escape(str(spec.get("max", 100))) + '" step="' + escape(str(spec.get("step", 1))) + '" value="' + escape(str(low if low not in (None, "") else spec.get("min", 0))) + '">'
+                               + '<input class="slicer-select"' + slicer_ctrl_attrs + ' data-ly-slicer="' + idx + '" data-ly-uid="' + slicer_uid + '" data-ly-role="high" type="range" min="' + escape(str(spec.get("min", 0))) + '" max="' + escape(str(spec.get("max", 100))) + '" step="' + escape(str(spec.get("step", 1))) + '" value="' + escape(str(high if high not in (None, "") else spec.get("max", 100))) + '">'
+                               + '</div></div>')
+                class_name = "slicer-card"
+            elif widget == "date_range":
+                # Exact days, deliberately a DIFFERENT control: two date
+                # pickers labelled as a date range, not dressed up as a slider.
+                low = spec.get("low", selected[0] if isinstance(selected, list) and len(selected) > 0 else spec.get("min", ""))
+                high = spec.get("high", selected[1] if isinstance(selected, list) and len(selected) > 1 else spec.get("max", ""))
                 content = ('<div class="slicer">' + slicer_title_open + label + '</b>'
-                           + slicer_body_open + '<input class="slicer-select"' + slicer_ctrl_attrs + ' data-ly-slicer="' + idx + '" data-ly-uid="' + slicer_uid + '" data-ly-role="low" type="' + range_type + '" min="' + escape(str(spec.get("min", 0))) + '" max="' + escape(str(spec.get("max", 100))) + '" value="' + escape(str(low if low not in (None, "") else spec.get("min", 0))) + '">'
-                           + '<input class="slicer-select"' + slicer_ctrl_attrs + ' data-ly-slicer="' + idx + '" data-ly-uid="' + slicer_uid + '" data-ly-role="high" type="' + range_type + '" min="' + escape(str(spec.get("min", 0))) + '" max="' + escape(str(spec.get("max", 100))) + '" value="' + escape(str(high if high not in (None, "") else spec.get("max", 100))) + '">'
+                           + slicer_body_open + '<div class="ly-daterange">'
+                           + '<input class="slicer-select" ' + slicer_ctrl_attrs + ' data-ly-slicer="' + idx + '" data-ly-uid="' + slicer_uid + '" data-ly-role="low" type="date" min="' + escape(str(spec.get("min", ""))) + '" max="' + escape(str(spec.get("max", ""))) + '" value="' + escape(str(low if low not in (None, "") else spec.get("min", ""))[:10]) + '">'
+                           + '<span class="ly-daterange-sep">\u2192</span>'
+                           + '<input class="slicer-select" ' + slicer_ctrl_attrs + ' data-ly-slicer="' + idx + '" data-ly-uid="' + slicer_uid + '" data-ly-role="high" type="date" min="' + escape(str(spec.get("min", ""))) + '" max="' + escape(str(spec.get("max", ""))) + '" value="' + escape(str(high if high not in (None, "") else spec.get("max", ""))[:10]) + '">'
                            + '</div></div>')
                 class_name = "slicer-card"
             elif widget == "search":
-                value = selected[0] if isinstance(selected, list) and len(selected) > 0 else ""
+                value = spec.get("value") if spec.get("value") not in (None, "") else (
+                    selected[0] if isinstance(selected, list) and len(selected) > 0 else "")
                 dl_id = "ly-dl-" + slicer_uid
                 dl_opts = "".join(f'<option value="{escape(str(v))}">' for v in choices)
                 content = ('<div class="slicer">' + slicer_title_open + label + '</b>'
-                           + slicer_body_open + '<input class="slicer-search"' + slicer_ctrl_attrs + ' list="' + dl_id + '" data-ly-slicer="' + idx + '" data-ly-uid="' + slicer_uid + '" data-ly-role="value" type="text" value="' + escape(str(value)) + '">'
+                           + slicer_body_open + '<input class="slicer-search"' + slicer_ctrl_attrs + ' list="' + dl_id + '" placeholder="Search text, /regex/, or >100…" autocomplete="off" data-ly-slicer="' + idx + '" data-ly-uid="' + slicer_uid + '" data-ly-role="value" type="text" value="' + escape(str(value)) + '">'
                            + '<datalist id="' + dl_id + '" data-ly-uid="' + slicer_uid + '">' + dl_opts + '</datalist>'
                            + '</div></div>')
                 class_name = "slicer-card"
@@ -1149,9 +1618,18 @@ def _page_tiles(board, *, width, text_color, index_offset=0, page_id=None,
             body = escape(str(props.get("text", ""))).replace("\n", "<br>")
             content = f'<div class="text-object" style="font-size:{size}px;color:{foreground}">{body}</div>'
             class_name = "title-card" if props.get("role") == "title" else "text-card"
+        elif kind == "timestamp":
+            # The report timestamp is a CARD, not a corner badge. It used to be
+            # a position:fixed chip showing a ROW COUNT and nothing else, so
+            # "Show timestamp" was mislabelled, could not be dragged, and had
+            # no placement at all. As a tile it participates in auto-place,
+            # drag/drop and Tidy Layout like every other card.
+            content = ('<div class="ly-timestamp text-object">'
+                       + escape(str(props.get("text") or "")) + '</div>')
+            class_name = "timestamp-card"
         else:
             uri = props.get("data_uri") or props.get("src")
-            uri = _portable_image_uri(uri)
+            uri = _optional_image_uri(uri, "Image card")
             fit = "contain" if props.get("fit") == "contain" else "cover"
             content = (f'<img class="image" src="{uri}" alt="'
                        f'{escape(str(props.get("alt", "Dashboard image")))}" '
@@ -1336,7 +1814,8 @@ def board_to_html(document: dict = None, *, editor: bool = False,
                   report_specs: dict = None,
                   report_style: dict = None,
                   report_pages: dict = None,
-                  pages: list = None) -> str:
+                  pages: list = None,
+                  timestamp: dict = None) -> str:
     """Export chart and non-chart dashboard objects as an HTML board.
 
     Without ``report_payload`` the file renders materialized snapshots
@@ -1347,6 +1826,9 @@ def board_to_html(document: dict = None, *, editor: bool = False,
     Image objects require embedded data URIs so the document travels as one
     file and cannot reach a local filesystem path or remote URL.
     """
+    # Decorative images that fail validation are dropped, not fatal; start
+    # each build with a clean warning list so nothing leaks between exports.
+    _IMAGE_WARNINGS.clear()
     if pages and editor:
         raise ValueError("paged export is a static artifact; the editor overlay is single-page only")
     if pages:
@@ -1403,13 +1885,13 @@ def board_to_html(document: dict = None, *, editor: bool = False,
     accent = color(style.get("accent"), "#4f46e5")
     bg_uri = background.get("image_data_uri")
     if bg_uri:
-        bg_uri = _portable_image_uri(bg_uri)
+        bg_uri = _optional_image_uri(bg_uri, "Background image")
     card_images = style.get("card_images") or {}
     # Older sessions have one shared image plus a group list. New sessions
     # carry an independent image/opacity/blend tuple per card kind.
     legacy_card_uri = style.get("card_image") or ""
     if legacy_card_uri:
-        legacy_card_uri = _portable_image_uri(legacy_card_uri)
+        legacy_card_uri = _optional_image_uri(legacy_card_uri, "Card background")
     card_image_groups = set(str(style.get("card_image_groups", "charts,kpi,title")).split(","))
     prepared_card_images = {}
     for group in ("charts", "kpi", "title"):
@@ -1428,7 +1910,7 @@ def board_to_html(document: dict = None, *, editor: bool = False,
                          "luminosity", "darken", "lighten"}:
             blend = "normal"
         prepared_card_images[group] = {
-            "image": _portable_image_uri(image) if image else "",
+            "image": _optional_image_uri(image, f"{group} card background") if image else "",
             "opacity": opacity,
             "blend": blend,
             "fit": config.get("fit", "cover") if config.get("fit") in {"cover", "contain", "tile"} else "cover",
@@ -1480,6 +1962,31 @@ def board_to_html(document: dict = None, *, editor: bool = False,
                 _pdoc, width=width, text_color=text_color, index_offset=gi_offset,
                 page_id=_pg.get("id"), color=color, live=live)
             _pg_out = dict(_pg)
+            # The report timestamp is a CARD. It arrives as its own page key
+            # (not inside the board document) because it is not a chart, KPI,
+            # slicer or free text object; render it through the same tile
+            # builder so it inherits geometry, styling and drag behaviour.
+            # Per-page key first (the dashboard and export_service both place
+            # one there), then the document-level argument: a caller that
+            # passes only `timestamp=` still gets the card on every page
+            # instead of silently losing it.
+            stamp = _pg.get("timestamp") or timestamp
+            # Accept either spelling: the dashboard emits "props" (board_model
+            # normalises it to "properties"), and a caller may hand over an
+            # already-validated object. Reading only one of them silently
+            # dropped the card from every paged export.
+            _stamp_props = (stamp.get("properties") or stamp.get("props") or {}
+                            ) if isinstance(stamp, dict) else {}
+            if isinstance(stamp, dict) and str(_stamp_props.get("text") or "").strip():
+                _stamp_tiles, _stamp_charts, _stamp_h, _stamp_n = _page_tiles(
+                    _timestamp_board(stamp), width=width,
+                    text_color=text_color, index_offset=gi_offset,
+                    page_id=_pg.get("id"), color=color, live=live)
+                _tiles = list(_stamp_tiles) + list(_tiles)
+                _charts = dict(_charts)
+                _charts.update(_stamp_charts)
+                _height = max(int(_height or 0), int(_stamp_h or 0))
+                gi_offset += _stamp_n
             _pg_out["tiles"] = _tiles
             _pg_out["height"] = _height
             per_page.append(_pg_out)
@@ -1493,6 +2000,17 @@ def board_to_html(document: dict = None, *, editor: bool = False,
         tiles, charts, canvas_height, _count = _page_tiles(
             board, width=width, text_color=text_color, index_offset=0,
             page_id=None, color=color, live=live)
+        # The report timestamp is a CARD emitted outside the board document
+        # (it is stamped at export time, not stored as an object).
+        if isinstance(timestamp, dict):
+            _st, _sc, _sh, _sn = _page_tiles(
+                _timestamp_board(timestamp), width=width,
+                text_color=text_color, index_offset=_count, page_id=None,
+                color=color, live=live)
+            tiles = list(_st) + list(tiles)
+            charts.update(_sc)
+            canvas_height = max(int(canvas_height or 0), int(_sh or 0))
+            _count += _sn
         body_boards = (
             f'<main id="board" class="ly-canvas" data-min-height="{canvas_height}" aria-label="Lytrize dashboard">'
             + (f'<div id="ly-bg-layer" class="ly-bg-layer" aria-hidden="true"></div>' if background_layer_css else '')
@@ -1533,7 +2051,13 @@ def board_to_html(document: dict = None, *, editor: bool = False,
                  if live else "Lytrize static board export")
     banner_rows = str(int((report_payload or {}).get('total_rows') or 0))
     if live:
-        live_banner = ("<div id=\"ly-live-banner\" style=\"position:fixed;top:8px;right:8px;z-index:50;\">" + "Interactive: " + banner_rows + " rows embedded</div>")
+        # This element has never been a timestamp: it reports how many rows were
+        # embedded for the interactive filter engine. It used to be switched by
+        # a control labelled "Show timestamp", which is why a row count
+        # appeared where a date was expected. It keeps its own switch
+        # (`ex_meta`, the "Show row counter" box) and is labelled for what it
+        # is; the real timestamp is a card (see the `timestamp` tile).
+        live_banner = ("<div id=\"ly-live-banner\" role=\"status\" style=\"position:fixed;top:8px;right:8px;z-index:50;\">" + "Interactive: " + banner_rows + " rows embedded</div>")
         data_block = ("<script type=\"application/json\" id=\"lytrize-data\">" + data_json + "</script>")
         meta_block = ("<script type=\"application/json\" id=\"lytrize-live-meta\">" + live_meta + "</script>")
     else:
@@ -1588,7 +2112,7 @@ def board_to_html(document: dict = None, *, editor: bool = False,
 .tile{{position:absolute;overflow:hidden;border:1px solid {border};border-radius:8px;background:{card_bg};color:{text_color}}}.tile::before{{content:'';position:absolute;inset:0;z-index:0;pointer-events:none;background-image:var(--tile-image);background-size:var(--tile-image-fit,cover);background-position:var(--tile-image-position,center);background-repeat:var(--tile-image-repeat,no-repeat);opacity:var(--tile-image-opacity,0);mix-blend-mode:var(--tile-image-blend,normal)}}.tile>*{{position:relative;z-index:1}}
 .chart-card{{--tile-image:var(--ly-chart-tile-image,none);--tile-image-opacity:var(--ly-chart-tile-image-opacity,0);--tile-image-blend:var(--ly-chart-tile-image-blend,normal);--tile-image-fit:var(--ly-chart-tile-image-fit,cover);--tile-image-repeat:var(--ly-chart-tile-image-repeat,no-repeat);--tile-image-position:var(--ly-chart-tile-image-position,center)}}.kpi-card{{--tile-image:var(--ly-kpi-tile-image,none);--tile-image-opacity:var(--ly-kpi-tile-image-opacity,0);--tile-image-blend:var(--ly-kpi-tile-image-blend,normal);--tile-image-fit:var(--ly-kpi-tile-image-fit,cover);--tile-image-repeat:var(--ly-kpi-tile-image-repeat,no-repeat);--tile-image-position:var(--ly-kpi-tile-image-position,center)}}.title-card{{--tile-image:var(--ly-title-tile-image,none);--tile-image-opacity:var(--ly-title-tile-image-opacity,0);--tile-image-blend:var(--ly-title-tile-image-blend,normal);--tile-image-fit:var(--ly-title-tile-image-fit,cover);--tile-image-repeat:var(--ly-title-tile-image-repeat,no-repeat);--tile-image-position:var(--ly-title-tile-image-position,center)}}
 .chart{{width:100%;height:100%;min-height:0}}.chart-card{{display:flex;flex-direction:column;padding:8px}}.chart-card .chart{{flex:1;min-height:0}}.notes{{max-height:24%;overflow:auto;padding:4px 8px;font-size:12px}}
-.slicer,.text-object{{height:100%;width:100%;padding:14px;display:flex;flex-direction:column;justify-content:center;overflow:hidden;min-width:0;min-height:0}}.kpi{{height:100%;width:100%;padding:8px;row-gap:0;display:flex;flex-direction:column;justify-content:center;overflow:hidden;min-width:0;min-height:0}}.title-card .text-object{{padding:8px 14px;font-weight:600}}
+.slicer,.text-object{{height:100%;width:100%;padding:14px;display:flex;flex-direction:column;justify-content:center;overflow:hidden;min-width:0;min-height:0}}.kpi{{height:100%;width:100%;padding:8px;row-gap:0;display:flex;flex-direction:column;justify-content:center;overflow:hidden;min-width:0;min-height:0}}.title-card .text-object{{padding:8px 14px;font-weight:600}}.timestamp-card{{display:flex;align-items:center;justify-content:center}}.ly-timestamp{{width:100%;height:100%;display:flex;align-items:center;justify-content:center;text-align:center;font-variant-numeric:tabular-nums;letter-spacing:.01em;opacity:.92;padding:4px 10px;box-sizing:border-box}}
 .kpi strong{{font-size:clamp(20px,4vw,52px);color:{accent};overflow-wrap:anywhere}}.slicer{{justify-content:flex-start;padding:10px 12px}}.slicer-title{{display:block;flex:0 0 auto;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}.slicer-body{{display:flex;flex:1 1 auto;min-height:0;min-width:0;margin-top:6px;overflow:auto}}.slicer-select{{display:block;width:100%;min-width:0;min-height:30px;max-height:100%;border:1px solid {border};border-radius:5px;padding:5px 8px;background:transparent;color:inherit;font:inherit}}.slicer-select[multiple]{{height:100%;overflow:auto}}.ly-static-status{{position:fixed;left:8px;bottom:8px;z-index:50;padding:4px 8px;border-radius:4px;background:{card_bg};color:{text_color};font-size:11px;opacity:.8}}.image{{display:block;width:100%;height:100%}}</style>
 {f'<style>{editor_css_block}</style>' if editor_css_block else ''}<style>.kpi-sparkline{{display:block;width:min(150px,45%);height:32px;margin-top:5px;overflow:visible}}.kpi-delta{{font-size:13px;font-weight:700}}.kpi-delta.up{{color:#34d399}}.kpi-delta.down{{color:#f87171}}.slicer-list{{display:flex;flex-direction:column;gap:4px;overflow:auto;width:100%}}.slicer-list label{{display:flex;gap:7px;align-items:center;min-height:24px;cursor:pointer}}.slicer-list input{{accent-color:{accent}}}</style><style>{print_css}</style></head>
 <body{body_class}>{body_boards}

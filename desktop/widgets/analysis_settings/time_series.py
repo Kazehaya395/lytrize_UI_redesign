@@ -210,7 +210,10 @@ class TimeSeriesSettings(StatisticalSettings):
         for key, dflt in (('x', ''), ('y', ''), ('date_part', DATE_PARTS[0]),
                           ('agg', AGGS[0]), ('dual_y_ts', NONE_SENTINEL),
                           ('dual_y_agg', AGGS[0]), ('palette', '')):
-            p[key] = v.get(key, p.get(key, dflt))
+            raw = v.get(key, p.get(key, dflt))
+            if key in ('x', 'y') and isinstance(raw, (list, tuple)):
+                raw = raw[0] if raw else dflt
+            p[key] = raw
         for attr, key, dflt in (('_combo_x', 'x', ''), ('_combo_y', 'y', ''),
                                 ('_combo_dpart', 'date_part', DATE_PARTS[0]),
                                 ('_combo_agg', 'agg', AGGS[0]),

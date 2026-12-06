@@ -411,8 +411,11 @@ class PieChartSettings(StatisticalSettings):
                 pass
         swatch = getattr(self, "_pie_center_color", None)
         if swatch is not None and hasattr(swatch, "_retint"):
-            swatch._retint(str(values.get("pie_center_total_color",
-                                          self._layout_opts.get("pie_value_color", "auto"))))
+            try:
+                swatch._retint(str(values.get("pie_center_total_color",
+                                              self._layout_opts.get("pie_value_color", "auto"))))
+            except RuntimeError:
+                pass
 
     def collect_typography(self):
         opts = super().collect_typography()
@@ -425,11 +428,14 @@ class PieChartSettings(StatisticalSettings):
         slice_auto = getattr(self, "_ck_sliceauto", None)
         slice_swatch = getattr(self, "_sw_slicecol", None)
         if slice_auto is not None and slice_swatch is not None:
-            if slice_auto.isChecked():
-                opts["slice_value_color"] = "auto"
-            else:
-                val = getattr(slice_swatch, "_color_value", None) or slice_swatch.text()
-                opts["slice_value_color"] = str(val or "#111827")
+            try:
+                if slice_auto.isChecked():
+                    opts["slice_value_color"] = "auto"
+                else:
+                    val = getattr(slice_swatch, "_color_value", None) or slice_swatch.text()
+                    opts["slice_value_color"] = str(val or "#111827")
+            except RuntimeError:
+                pass
         size = getattr(self, "_pie_center_size", None)
         if size is not None:
             try:

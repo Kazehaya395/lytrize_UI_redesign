@@ -62,11 +62,6 @@ NUMERIC_CLEAN_OP_KEYS = {
     "Fill NaN with custom value": "fillna_value",
 }
 
-# Apply-button enable states, one per tab. `_set_processing` consults these
-# instead of blindly re-enabling every apply button after a worker finishes.
-_APPLY_STATES = {"text": False, "find": False, "validate": False,
-                 "string": False, "numeric": False}
-
 
 def count_changed_values(before: pl.Series, after: pl.Series) -> int:
     """Count values that genuinely differ, treating null == null as unchanged.
@@ -152,6 +147,10 @@ class DataCleanerPanel(QWidget):
         self.bridge = bridge
         self._df: Optional[pl.DataFrame] = None
         self._preview_df: Optional[pl.DataFrame] = None
+        self._apply_states = {
+            "text": False, "find": False, "validate": False,
+            "string": False, "numeric": False,
+        }
 
         self._build_ui()
         self._connect_signals()
@@ -383,6 +382,7 @@ class DataCleanerPanel(QWidget):
         self.btn_val_apply.clicked.connect(self._on_val_apply)
         self.cmb_val_col.currentTextChanged.connect(self._on_validate_col_changed)
         self.cmb_val_pattern.currentTextChanged.connect(self._on_validate_pattern_changed)
+        self.txt_val_custom.textChanged.connect(lambda _t: self._run_validation())
 
     def _build_string_tab(self) -> None:
         layout = QHBoxLayout(self.tab_string)
@@ -515,10 +515,13 @@ class DataCleanerPanel(QWidget):
             return
 
         cols = df.columns
+        num_cols = [c for c in cols if df[c].dtype.is_numeric()] or cols
         for cmb in (self.cmb_text_col, self.cmb_find_col, self.cmb_val_col,
-                    self.cmb_str_col, self.cmb_num_col):
+                    self.cmb_str_col):
             cmb.clear()
             cmb.addItems(cols)
+        self.cmb_num_col.clear()
+        self.cmb_num_col.addItems(num_cols)
 
     # -- Slots: Text Clean --------------------------------------------------
 
@@ -547,7 +550,7 @@ class DataCleanerPanel(QWidget):
             self.lbl_text_preview.setText(f"{n_changed:,} values will change")
             self._fill_preview_table(self.table_text_preview, src_series, result)
             self.btn_text_apply.setEnabled(n_changed > 0)
-            _APPLY_STATES["text"] = n_changed > 0
+            self._apply_states["text"] = n_changed > 0
         except Exception as exc:
             QMessageBox.critical(self, "Preview Error", str(exc))
 
@@ -555,6 +558,7 @@ class DataCleanerPanel(QWidget):
         if self._df is None:
             return
         col = self.cmb_text_col.currentText()
+        self._last_text_col = col
         ops = {
             "strip": self.chk_strip.isChecked(),
             "lower": self.chk_lower.isChecked(),
@@ -583,10 +587,11 @@ class DataCleanerPanel(QWidget):
 
     def _on_text_clean_finished(self, new_df: pl.DataFrame) -> None:
         """Handle successful text clean."""
+        col = getattr(self, "_last_text_col", "") or self.cmb_text_col.currentText()
         self.bridge.set_df(new_df)
-        self.operation_applied.emit(f"✅ Cleaned column '{self.cmb_text_col.currentText()}'")
+        self.operation_applied.emit(f"✅ Cleaned column '{col}'")
         self.btn_text_apply.setEnabled(False)
-        _APPLY_STATES["text"] = False
+        self._apply_states["text"] = False
         self._set_processing(False, "text")
 
     # -- Slots: Find & Replace ----------------------------------------------
@@ -608,7 +613,7 @@ class DataCleanerPanel(QWidget):
             self.lbl_find_preview.setText(f"{n_changed:,} values will change")
             self._fill_preview_table(self.table_find_preview, src_series, result)
             self.btn_find_apply.setEnabled(n_changed > 0)
-            _APPLY_STATES["find"] = n_changed > 0
+            self._apply_states["find"] = n_changed > 0
         except (re.error, ValueError) as e:
             # re.error: malformed regex; ValueError: e.g. pandas rejecting
             # flags with regex=False (pre-guard backend). Show a friendly
@@ -619,6 +624,7 @@ class DataCleanerPanel(QWidget):
         if self._df is None:
             return
         col = self.cmb_find_col.currentText()
+        self._last_find_col = col
         find = self.txt_find.text()
         if not find:
             # Mirrors the preview guard (and the backend guard) -- an empty
@@ -642,10 +648,11 @@ class DataCleanerPanel(QWidget):
 
     def _on_find_replace_finished(self, new_df: pl.DataFrame) -> None:
         """Handle successful find/replace."""
+        col = getattr(self, "_last_find_col", "") or self.cmb_find_col.currentText()
         self.bridge.set_df(new_df)
-        self.operation_applied.emit(f"✅ Find & replace applied to '{self.cmb_find_col.currentText()}'")
+        self.operation_applied.emit(f"✅ Find & replace applied to '{col}'")
         self.btn_find_apply.setEnabled(False)
-        _APPLY_STATES["find"] = False
+        self._apply_states["find"] = False
         self._set_processing(False, "find")
 
     # -- Slots: Validate ----------------------------------------------------
@@ -687,8 +694,8 @@ class DataCleanerPanel(QWidget):
 
     def _on_validate_finished(self, new_df: pl.DataFrame) -> None:
         """Handle successful validation action."""
-        self.bridge.set_df(new_df)
         col = self.cmb_val_col.currentText()
+        self.bridge.set_df(new_df)
         if self.rb_val_none.isChecked():
             action_text = f"Validated '{col}' — no changes applied"
         elif self.rb_val_nan.isChecked():
@@ -696,7 +703,7 @@ class DataCleanerPanel(QWidget):
         else:
             action_text = f"Added flag column '_valid_{col}'"
         self.operation_applied.emit(f"✅ {action_text}")
-        _APPLY_STATES["validate"] = False
+        self._apply_states["validate"] = False
         self._set_processing(False, "validate")
 
     def _run_validation(self) -> None:
@@ -720,7 +727,7 @@ class DataCleanerPanel(QWidget):
             self.lbl_fail.setText(f"❌ Fail: {result['n_fail']:,}")
             self.lbl_null.setText(f"⬜ Null: {result['n_null']:,}")
             self.btn_val_apply.setEnabled(result['n_fail'] > 0)
-            _APPLY_STATES["validate"] = result['n_fail'] > 0
+            self._apply_states["validate"] = result['n_fail'] > 0
 
             # Show failing rows
             fail_rows = result.get("fail_rows", pl.DataFrame())
@@ -907,7 +914,7 @@ class DataCleanerPanel(QWidget):
             self.lbl_str_preview.setText(f"{n_changed:,} values will change → {new_col_name or col}")
             self._fill_preview_table(self.table_str_preview, series.head(20), new_series.head(20))
             self.btn_str_apply.setEnabled(n_changed > 0)
-            _APPLY_STATES["string"] = n_changed > 0
+            self._apply_states["string"] = n_changed > 0
         except Exception as exc:
             QMessageBox.critical(self, "Preview Error", str(exc))
 
@@ -916,55 +923,109 @@ class DataCleanerPanel(QWidget):
             return
         col = self.cmb_str_col.currentText()
         op = self.cmb_str_op.currentText()
+        df_snap = self._df
+        spec: dict = {"op": op}
+        if op == OP_TRIM:
+            spec["length"] = self.str_op_length.value()
+            spec["side"] = self.str_op_side.currentText()
+        elif op == OP_PAD:
+            spec["length"] = self.str_op_padlen.value()
+            spec["char"] = (self.str_op_padchar.text() or " ")[0]
+            spec["side"] = self.str_op_padside.currentText()
+        elif op == OP_SUBSTRING:
+            spec["start"] = self.str_op_start.value()
+            spec["end"] = self.str_op_end.value()
+        elif op == OP_SPLIT:
+            spec["delim"] = self.str_op_delim.text()
+            spec["part"] = self.str_op_part.currentText()
+            spec["new_col_name"] = self.str_op_newcol.text().strip()
+        elif op == OP_CONCAT:
+            spec["col2"] = self.str_op_col2.currentText()
+            spec["sep"] = self.str_op_sep.text()
+            spec["new_col_name"] = self.str_op_concatcol.text().strip()
+        elif op == OP_REGEX_EXTRACT:
+            spec["pattern"] = self.str_op_re.text().strip()
+            spec["new_col_name"] = self.str_op_recol.text().strip()
+
         self._set_processing(True, "string")
-        self._worker = TransformWorker(self._compute_str_op, col, op)
+        self._worker = TransformWorker(self._compute_str_op, col, op, spec, df_snap)
         self._worker.finished_ok.connect(self._on_str_op_finished)
         self._worker.failed.connect(self._on_worker_failed)
         self._worker.start()
 
-    def _compute_str_op(self, col: str, op: str):
-        """Compute string operation (runs in worker thread)."""
-        series = self._df[col].cast(pl.String)
+    def _compute_str_op(self, col: str, op: str,
+                        spec: Optional[dict] = None,
+                        df: Optional[pl.DataFrame] = None):
+        """Compute string operation using pure values captured on the GUI thread
+        (with fallback for direct synchronous unit-test callers)."""
+        if df is None:
+            df = self._df
+        if spec is None:
+            spec = {"op": op}
+            if op == OP_TRIM:
+                spec["length"] = self.str_op_length.value()
+                spec["side"] = self.str_op_side.currentText()
+            elif op == OP_PAD:
+                spec["length"] = self.str_op_padlen.value()
+                spec["char"] = (self.str_op_padchar.text() or " ")[0]
+            elif op == OP_SUBSTRING:
+                spec["start"] = self.str_op_start.value()
+                spec["end"] = self.str_op_end.value()
+            elif op == OP_SPLIT:
+                spec["delim"] = self.str_op_delim.text()
+                spec["part"] = self.str_op_part.currentText()
+                spec["new_col_name"] = self.str_op_newcol.text().strip()
+            elif op == OP_CONCAT:
+                spec["col2"] = self.str_op_col2.currentText()
+                spec["sep"] = self.str_op_sep.text()
+                spec["new_col_name"] = self.str_op_concatcol.text().strip()
+            elif op == OP_REGEX_EXTRACT:
+                spec["pattern"] = self.str_op_re.text().strip()
+                spec["new_col_name"] = self.str_op_recol.text().strip()
+            if op == OP_PAD and "side" not in spec:
+                spec["side"] = self.str_op_padside.currentText()
+
+        series = df[col].cast(pl.String)
         new_series = series.clone()
         new_col_name = None
 
         if op == OP_TRIM:
-            length = self.str_op_length.value()
-            side = self.str_op_side.currentText()
+            length = spec["length"]
+            side = spec["side"]
             new_series = series.str.slice(0, length) if "Left" in side else series.str.slice(-length)
         elif op == OP_PAD:
-            length = self.str_op_padlen.value()
-            char = (self.str_op_padchar.text() or " ")[0]
-            side = self.str_op_padside.currentText()
+            length = spec["length"]
+            char = spec["char"]
+            side = spec["side"]
             if side == "Right":
                 new_series = series.str.pad_end(length, fill_char=char)
             else:
                 new_series = series.str.pad_start(length, fill_char=char)
         elif op == OP_SUBSTRING:
-            start = self.str_op_start.value()
-            end = self.str_op_end.value()
+            start = spec["start"]
+            end = spec["end"]
             length = end - start if end > start else None
             new_series = series.str.slice(start, length)
         elif op == OP_SPLIT:
-            delim = self.str_op_delim.text()
-            part_idx = 0 if "First" in self.str_op_part.currentText() else 1
+            delim = spec["delim"]
+            part_idx = 0 if "First" in spec["part"] else 1
             new_series = series.str.split(delim).list.get(part_idx, null_on_oob=True)
-            new_col_name = self.str_op_newcol.text().strip()
+            new_col_name = spec["new_col_name"]
         elif op == OP_CONCAT:
-            col2 = self.str_op_col2.currentText()
-            sep = self.str_op_sep.text()
-            new_series = self._df.select(
+            col2 = spec["col2"]
+            sep = spec["sep"]
+            new_series = df.select(
                 pl.concat_str([pl.col(col).cast(pl.String), pl.col(col2).cast(pl.String)], separator=sep)
             ).to_series()
-            new_col_name = self.str_op_concatcol.text().strip()
+            new_col_name = spec["new_col_name"]
         elif op == OP_REGEX_EXTRACT:
-            pattern = self.str_op_re.text().strip()
+            pattern = spec["pattern"]
             group_idx = 1 if "(" in pattern and ")" in pattern else 0
             new_series = series.str.extract(pattern, group_idx)
-            new_col_name = self.str_op_recol.text().strip()
+            new_col_name = spec["new_col_name"]
 
         if isinstance(new_series, pl.Expr):
-            new_series = self._df.select(new_series).to_series()
+            new_series = df.select(new_series).to_series()
 
         return new_series, new_col_name, col
 
@@ -980,7 +1041,7 @@ class DataCleanerPanel(QWidget):
             self.bridge.set_df(new_df)
             self.operation_applied.emit(f"✅ Applied to '{col}'")
         self.btn_str_apply.setEnabled(False)
-        _APPLY_STATES["string"] = False
+        self._apply_states["string"] = False
         self._set_processing(False, "string")
 
     # -- Slots: Numeric Clean -----------------------------------------------
@@ -1067,7 +1128,7 @@ class DataCleanerPanel(QWidget):
                                      series.head(20).cast(pl.String),
                                      result.head(20).round(4).cast(pl.String))
             self.btn_num_apply.setEnabled(n_changed > 0)
-            _APPLY_STATES["numeric"] = n_changed > 0
+            self._apply_states["numeric"] = n_changed > 0
         except Exception as exc:
             QMessageBox.critical(self, "Preview Error", str(exc))
 
@@ -1075,6 +1136,7 @@ class DataCleanerPanel(QWidget):
         if self._df is None:
             return
         col = self.cmb_num_col.currentText()
+        self._last_num_col = col
         op = self.cmb_num_op.currentText()
         kwargs = {}
         if "Clamp" in op:
@@ -1090,24 +1152,31 @@ class DataCleanerPanel(QWidget):
         op_key = self._numeric_op_key(op)
         if not op_key:
             return
+        df_snap = self._df
         self._set_processing(True, "numeric")
-        self._worker = TransformWorker(self._compute_numeric_clean, col, op_key, kwargs)
+        self._worker = TransformWorker(self._compute_numeric_clean, col, op_key, kwargs, df_snap)
         self._worker.finished_ok.connect(self._on_numeric_clean_finished)
         self._worker.failed.connect(self._on_worker_failed)
         self._worker.start()
 
-    def _compute_numeric_clean(self, col: str, op_key: str, kwargs: dict):
-        """Compute numeric clean (runs in worker thread)."""
-        series = self._df[col].cast(pl.Float64, strict=False)
-        result = numeric_clean(series, op_key, **kwargs)
-        return apply_column_update(self._df, col, result)
+    def _compute_numeric_clean(self, col: str, op_key: str,
+                               kwargs: Optional[dict] = None,
+                               df: Optional[pl.DataFrame] = None):
+        """Compute numeric clean using pure values captured on the GUI thread
+        (with fallback for direct synchronous unit-test callers)."""
+        if df is None:
+            df = self._df
+        series = df[col].cast(pl.Float64, strict=False)
+        result = numeric_clean(series, op_key, **(kwargs or {}))
+        return apply_column_update(df, col, result)
 
     def _on_numeric_clean_finished(self, new_df: pl.DataFrame) -> None:
         """Handle successful numeric clean."""
+        col = getattr(self, "_last_num_col", "") or self.cmb_num_col.currentText()
         self.bridge.set_df(new_df)
-        self.operation_applied.emit(f"✅ Numeric clean applied to '{self.cmb_num_col.currentText()}'")
+        self.operation_applied.emit(f"✅ Numeric clean applied to '{col}'")
         self.btn_num_apply.setEnabled(False)
-        _APPLY_STATES["numeric"] = False
+        self._apply_states["numeric"] = False
         self._set_processing(False, "numeric")
 
     # -- Helpers ------------------------------------------------------------
@@ -1123,14 +1192,14 @@ class DataCleanerPanel(QWidget):
         self.lbl_str_preview.setText("")
         self.table_str_preview.setRowCount(0)
         self.btn_str_apply.setEnabled(False)
-        _APPLY_STATES["string"] = False
+        self._apply_states["string"] = False
 
     def _reset_numeric_preview(self, *_args) -> None:
         """Clear the Numeric Clean preview (same rationale as String Ops)."""
         self.lbl_num_preview.setText("")
         self.table_num_preview.setRowCount(0)
         self.btn_num_apply.setEnabled(False)
-        _APPLY_STATES["numeric"] = False
+        self._apply_states["numeric"] = False
 
     def _fill_preview_table(self, table: QTableWidget, before: pl.Series, after: pl.Series) -> None:
         """Fill a preview table with before/after values (centered cells)."""
@@ -1169,11 +1238,11 @@ class DataCleanerPanel(QWidget):
             self.btn_num_apply.setEnabled(False)
             return
 
-        self.btn_text_apply.setEnabled(_APPLY_STATES["text"])
-        self.btn_find_apply.setEnabled(_APPLY_STATES["find"])
-        self.btn_val_apply.setEnabled(_APPLY_STATES["validate"])
-        self.btn_str_apply.setEnabled(_APPLY_STATES["string"])
-        self.btn_num_apply.setEnabled(_APPLY_STATES["numeric"])
+        self.btn_text_apply.setEnabled(self._apply_states["text"])
+        self.btn_find_apply.setEnabled(self._apply_states["find"])
+        self.btn_val_apply.setEnabled(self._apply_states["validate"])
+        self.btn_str_apply.setEnabled(self._apply_states["string"])
+        self.btn_num_apply.setEnabled(self._apply_states["numeric"])
         self.tabs.setEnabled(True)
 
     def _on_worker_failed(self, error: str) -> None:

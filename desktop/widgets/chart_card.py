@@ -9,7 +9,7 @@ from __future__ import annotations
 import logging
 from typing import Any, Optional
 
-from PySide6.QtCore import Qt, Signal, QPoint, QTimer
+from PySide6.QtCore import Qt, Signal, QPoint, QTimer, QEvent, QObject
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QPushButton,
     QTextEdit, QFrame, QSizePolicy, QDialog, QDialogButtonBox,
@@ -17,6 +17,35 @@ from PySide6.QtWidgets import (
 
 
 log = logging.getLogger(__name__)
+
+
+class _CanvasTooltipGuard(QObject):
+    """Keep the card's title tooltip OFF the chart canvas.
+
+    Qt resolves tooltips by walking up the widget tree, so setting the chart
+    title on the whole card (which is what makes the long, tab-elided title
+    discoverable) also makes a *second*, Qt-styled tooltip pop up the moment
+    the pointer enters the ECharts surface -- right on top of the data tooltip
+    ECharts is already showing for the hovered point. On a scatter map that
+    reads as a "ghost hover annotation" duplicating the chart title next to the
+    real value tooltip.
+
+    Filtering ToolTip events for every descendant of the plot view swallows
+    only that Qt tooltip: ECharts' own tooltip is HTML inside the page and is
+    completely unaffected. The rest of the card still shows the title.
+    """
+
+    def __init__(self, canvas: QWidget) -> None:
+        super().__init__(canvas)
+        self._canvas = canvas
+        if canvas is not None:
+            canvas.installEventFilter(self)
+
+    def eventFilter(self, obj, event):  # noqa: N802 (Qt signature)
+        if event.type() == QEvent.Type.ToolTip:
+            return True
+        return super().eventFilter(obj, event)
+
 
 # id -> friendly display name, from the same list the analysis-type picker
 # uses, so a card header reads "Type: Statistical" instead of the raw id.
@@ -217,6 +246,7 @@ class ChartCard(QFrame):
 
         # All charts use the bundled, offline ECharts renderer.
         self.plot_view = self._make_model_view(self._chart_model)
+        self._install_tooltip_guard(self.plot_view)
         self.btn_style.setVisible(False)
         self.plot_view.set_chart_model(self._chart_model)
         # The plot owns grid cell (0,0); the action row is pinned into the SAME
@@ -392,6 +422,7 @@ class ChartCard(QFrame):
                 self._content_grid.removeWidget(old_view)
                 old_view.deleteLater()
             self.plot_view = self._make_model_view(normalized)
+            self._install_tooltip_guard(self.plot_view)
             self._content_grid.addWidget(self.plot_view, 0, 0)
         self._chart_model = normalized
         self._fig = None
@@ -403,6 +434,22 @@ class ChartCard(QFrame):
         self.btn_style.setVisible(False)
         self._rendered_once = True
         self.plot_view.set_chart_model(normalized)
+
+    def _install_tooltip_guard(self, view: Optional[QWidget]) -> None:
+        """Stop the card's title tooltip from firing over the canvas.
+
+        ``set_title`` mirrors the chart title onto the card tooltip so a long,
+        tab-elided title stays discoverable. Qt tooltips are resolved by
+        walking up the widget tree, so without this the very same title also
+        pops up (in Qt's style, unrequested) every time the pointer crosses the
+        ECharts surface, sitting on top of the data tooltip for the point under
+        the cursor. Guarding the canvas subtree only suppresses that duplicate.
+        """
+        if view is None:
+            return
+        # Re-installing on a re-model is harmless and keeps this correct when
+        # the view widget is swapped for a different renderer type.
+        self._canvas_tooltip_guard = _CanvasTooltipGuard(view)
 
     def set_title(self, title: str) -> None:
         """Record the chart's title.

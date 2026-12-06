@@ -39,7 +39,7 @@ case "$1" in
             rm -rf /opt/lytrize
         fi
 
-        # ── 5. Delete configurations, caches, and databases for all users ────
+        # ── 5. Remove user systemd unit files, and on purge ONLY remove user data ──
         for homedir in /home/* /root; do
             # Protect against empty globs or non-directories
             [ -d "$homedir" ] || continue
@@ -51,18 +51,20 @@ case "$1" in
                 echo "  Removed $homedir/.config/systemd/user/lytrize.service"
             fi
 
-            # Remove databases, configs, and caches
-            if [ -d "$homedir/.local/share/lytrize" ]; then
-                rm -rf "$homedir/.local/share/lytrize"
-                echo "  Removed $homedir/.local/share/lytrize"
-            fi
-            if [ -d "$homedir/.config/lytrize" ]; then
-                rm -rf "$homedir/.config/lytrize"
-                echo "  Removed $homedir/.config/lytrize"
-            fi
             if [ -d "$homedir/.cache/lytrize" ]; then
                 rm -rf "$homedir/.cache/lytrize"
                 echo "  Removed $homedir/.cache/lytrize"
+            fi
+
+            if [ "$1" = "purge" ]; then
+                if [ -d "$homedir/.local/share/lytrize" ]; then
+                    rm -rf "$homedir/.local/share/lytrize"
+                    echo "  Removed $homedir/.local/share/lytrize"
+                fi
+                if [ -d "$homedir/.config/lytrize" ]; then
+                    rm -rf "$homedir/.config/lytrize"
+                    echo "  Removed $homedir/.config/lytrize"
+                fi
             fi
         done
 
@@ -70,7 +72,11 @@ case "$1" in
         gtk-update-icon-cache -f -t /usr/share/icons/hicolor 2>/dev/null || true
         update-desktop-database /usr/share/applications      2>/dev/null || true
 
-        echo "Lytrize fully removed, including all user data."
+        if [ "$1" = "purge" ]; then
+            echo "Lytrize purged, including user data."
+        else
+            echo "Lytrize removed (user data preserved in ~/.local/share/lytrize)."
+        fi
         ;;
     upgrade|failed-upgrade|abort-install|abort-upgrade|disappear)
         # Do nothing during upgrades

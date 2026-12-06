@@ -46,8 +46,8 @@ chmod 755 %{buildroot}/usr/local/bin/lytrize
 /usr/share/icons/
 %dir /opt/lytrize
 /opt/lytrize/backend
-/opt/lytrize/backend/assets/fonts
 /opt/lytrize/desktop
+/opt/lytrize/plugins
 /opt/lytrize/venv
 
 %post
@@ -149,18 +149,16 @@ if [ "$1" -eq 0 ]; then
     rm -f /usr/share/icons/hicolor/scalable/apps/lytrize.png 2>/dev/null || true
     rm -f /usr/share/pixmaps/lytrize.png                     2>/dev/null || true
 
-    # ── 2. Delete dynamic configs, database states, and caches for all users ──
+    # ── 2. Clean transient caches for all users (preserve saved sessions in ~/.local/share/lytrize) ──
     for homedir in /home/* /root; do
         [ -d "$homedir" ] || continue
         [ "$homedir" = "/home/*" ] && continue
 
-        rm -rf "$homedir/.local/share/lytrize" 2>/dev/null || true
-        rm -rf "$homedir/.config/lytrize"      2>/dev/null || true
         rm -rf "$homedir/.cache/lytrize"       2>/dev/null || true
     done
 
     # ── 3. Rebuild desktop application and icon system caches ────────────
     gtk-update-icon-cache -f -t /usr/share/icons/hicolor 2>/dev/null || true
     update-desktop-database /usr/share/applications      2>/dev/null || true
-    echo "Lytrize fully removed, including all user data."
+    echo "Lytrize removed (user data preserved in ~/.local/share/lytrize)."
 fi

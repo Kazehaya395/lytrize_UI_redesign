@@ -12,11 +12,17 @@ from __future__ import annotations
 
 import logging
 import math
+import uuid
 from typing import Any, Optional
 
 import polars as pl
 
 log = logging.getLogger(__name__)
+
+
+def new_kpi_uid() -> str:
+    """Short, collision-resistant KPI card identifier (prefixed ``k_``)."""
+    return f"k_{uuid.uuid4().hex[:8]}"
 
 # =========================================================================
 # The type catalogue
@@ -494,8 +500,93 @@ def _period_label(key: str, col: Optional[str], baseline_period: str) -> str:
     return f"MoM {col}"
 
 
+def _headline_is_negative(result: dict) -> bool:
+    """True when the KPI's own displayed headline number or change is negative."""
+    change = result.get("change_pct")
+    if change is not None:
+        try:
+            if float(change) < 0:
+                return True
+        except (TypeError, ValueError):
+            pass
+    raw_val = str(result.get("value") or "").strip()
+    if raw_val.startswith("-") or raw_val.startswith("\u2212"):
+        return True
+    return False
+
+
+_GRANULARITY_BUCKET = {
+    "day": ("1d", 60),
+    "week": ("1w", 52),
+    "month": ("1mo", 24),
+    "quarter": ("1q", 16),
+    "year": ("1y", 15),
+}
+
+
+def _date_col_expr_for_schema(date_col: str, dtype: Any) -> pl.Expr:
+    if dtype == pl.Date:
+        return pl.col(date_col).cast(pl.Datetime)
+    if dtype in (pl.Utf8, pl.String):
+        return pl.coalesce(
+            pl.col(date_col).str.strip_chars().str.to_datetime(strict=False),
+            pl.col(date_col).str.strip_chars().str.to_datetime("%Y-%m-%d %H:%M:%S", strict=False),
+            pl.col(date_col).str.strip_chars().str.to_datetime("%Y-%m-%d", strict=False),
+            pl.col(date_col).str.strip_chars().str.to_datetime("%m/%d/%Y", strict=False),
+            pl.col(date_col).str.strip_chars().str.to_datetime("%d/%m/%Y", strict=False),
+        )
+    return pl.col(date_col).cast(pl.Datetime, strict=False)
+
+
+def _infer_date_col(frame, schema: dict, preferred: Optional[str]) -> Optional[str]:
+    if preferred and preferred in schema:
+        return preferred
+    temporal = [name for name, dtype in schema.items()
+                if dtype in (pl.Date, pl.Datetime)
+                or (hasattr(dtype, "is_temporal") and dtype.is_temporal()
+                    and dtype not in (pl.Time, pl.Duration))]
+    if len(temporal) >= 1:
+        return temporal[0]
+    # Also detect date-shaped string columns (e.g. CSV "trans_date_trans_time"
+    # before Dtype Transformer runs) by name hint + lightweight sample check.
+    candidates = [
+        name for name, dtype in schema.items()
+        if dtype in (pl.Utf8, pl.String)
+        and any(tok in name.lower() for tok in ("date", "time", "timestamp", "dt", "month", "year"))
+    ]
+    for name in candidates:
+        try:
+            sample = (frame.select(pl.col(name).drop_nulls().head(32)).collect()[name]
+                      if isinstance(frame, pl.LazyFrame)
+                      else frame[name].drop_nulls().head(32))
+            if sample.len() > 0:
+                parsed = sample.str.strip_chars().str.to_datetime(strict=False)
+                if parsed.null_count() <= sample.len() * 0.3:
+                    return name
+        except Exception:
+            continue
+    return None
+
+
 def _attach_trend(result: dict, data, kpi_type: str, kwargs: dict) -> dict:
-    """Attach a compact monthly trend when a numeric KPI has a date basis."""
+    """Attach an accurate, recipe-scoped sparkline trend & delta to *result*."""
+    spark_cfg = dict(kwargs.get("sparkline") or result.get("sparkline") or {})
+    if spark_cfg:
+        result["sparkline"] = dict(spark_cfg)
+    recipe_ref = result.get("_recipe")
+    if isinstance(recipe_ref, dict):
+        if kwargs.get("trend_date_col") or spark_cfg.get("date_col"):
+            recipe_ref["trend_date_col"] = spark_cfg.get("date_col") or kwargs.get("trend_date_col")
+        if spark_cfg:
+            recipe_ref["sparkline"] = dict(spark_cfg)
+
+    key = kpi_spec(kpi_type)["key"]
+    if spark_cfg.get("enabled") is False or key == "date_range":
+        result.pop("trend", None)
+        if spark_cfg.get("show_delta") is False:
+            result.pop("delta", None)
+        return result
+
     try:
         from services.polars_engine import PolarsDataset
     except Exception:
@@ -508,50 +599,179 @@ def _attach_trend(result: dict, data, kpi_type: str, kwargs: dict) -> dict:
         schema = data.schema
     else:
         frame = _as_frame(data)
+        if frame is None:
+            return result
         schema = {name: frame.schema[name] for name in frame.columns}
+
+    preferred_date = (spark_cfg.get("date_col")
+                      or kwargs.get("trend_date_col")
+                      or kwargs.get("filter_col"))
+    date_col = _infer_date_col(frame, schema, preferred_date)
+    if not date_col or date_col not in schema:
+        return result
+
+    gran = str(spark_cfg.get("granularity") or "auto").strip().lower()
+    if gran == "auto":
+        gran = "year" if key == "yoy" else "month"
+    interval, tail_cap = _GRANULARITY_BUCKET.get(gran, ("1mo", 24))
+
     measure = kwargs.get("col") or kwargs.get("metric_col")
-    if not measure or measure not in schema:
-        return result
-    date_col = kwargs.get("trend_date_col") or kwargs.get("filter_col")
-    date_cols = [name for name, dtype in schema.items()
-                 if dtype in (pl.Date, pl.Datetime)]
-    if date_col not in date_cols:
-        date_col = date_cols[0] if len(date_cols) == 1 else None
-    if not date_col:
-        return result
-    # Trend aggregation mirrors the KPI type and returns at most 24 points.
-    op = "mean" if kpi_spec(kpi_type)["key"] in {"mean", "median"} else "sum"
-    # Use the known schema to keep lazy datasets lazy through the bounded
-    # aggregation; the inferred trend only needs a normalized month bucket.
-    if schema[date_col] == pl.Date:
-        date_expr = pl.col(date_col).cast(pl.Datetime)
+    group_col = kwargs.get("group_col")
+    filter_val = kwargs.get("filter_val")
+
+    if key != "count" and (not measure or measure not in schema):
+        if key == "custom":
+            formula = str(kwargs.get("formula") or "").strip()
+            if not formula:
+                return result
+        else:
+            return result
+
+    date_expr = _date_col_expr_for_schema(date_col, schema[date_col])
+    scoped = frame.with_columns(date_expr.alias("__trend_date")).filter(
+        pl.col("__trend_date").is_not_null())
+
+    # Scope the trend series to the KPI's actual semantics so two different
+    # KPIs on the same metric column never render identical misleading curves.
+    if key in {"top_cat", "bottom_cat"}:
+        val_text = str(result.get("value") or "")
+        if not group_col or group_col not in schema or ": " not in val_text or val_text == "--":
+            return result
+        winning_cat = val_text.split(": ", 1)[0]
+        scoped = scoped.filter(pl.col(group_col).cast(pl.Utf8) == str(winning_cat))
+
+    bucket_col = pl.col("__trend_date").dt.truncate(interval).alias("__period")
+    metric_expr = None
+    if measure and measure in schema:
+        metric_expr = _numeric_expr(measure)
+        if hasattr(schema[measure], "is_float") and schema[measure].is_float():
+            metric_expr = metric_expr.fill_nan(None)
+
+    trend: list[list[Any]] = []
+    if key == "share":
+        if not group_col or group_col not in schema or filter_val in (None, "") or metric_expr is None:
+            return result
+        cat_match = pl.col(group_col).cast(pl.Utf8) == str(filter_val)
+        grouped = (scoped.group_by(bucket_col)
+                   .agg([
+                       metric_expr.sum().alias("__tot"),
+                       metric_expr.filter(cat_match).sum().alias("__sub"),
+                   ])
+                   .sort("__period").tail(tail_cap))
+        if isinstance(grouped, pl.LazyFrame):
+            grouped = grouped.collect()
+        for period, tot, sub in grouped.iter_rows():
+            if period is not None and tot not in (None, 0) and math.isfinite(float(tot)):
+                pct_v = (float(sub or 0.0) / float(tot)) * 100.0
+                if math.isfinite(pct_v):
+                    trend.append([str(period), pct_v])
+    elif key == "vs_mean":
+        if not group_col or group_col not in schema or filter_val in (None, "") or metric_expr is None:
+            return result
+        cat_match = pl.col(group_col).cast(pl.Utf8) == str(filter_val)
+        grouped = (scoped.group_by(bucket_col)
+                   .agg([
+                       metric_expr.mean().alias("__avg"),
+                       metric_expr.filter(cat_match).mean().alias("__sel"),
+                   ])
+                   .sort("__period").tail(tail_cap))
+        if isinstance(grouped, pl.LazyFrame):
+            grouped = grouped.collect()
+        for period, avg_v, sel_v in grouped.iter_rows():
+            if (period is not None and avg_v not in (None, 0)
+                    and sel_v is not None and math.isfinite(float(avg_v))
+                    and math.isfinite(float(sel_v))):
+                rel = (float(sel_v) - float(avg_v)) / abs(float(avg_v)) * 100.0
+                if math.isfinite(rel):
+                    trend.append([str(period), rel])
     else:
-        date_expr = pl.col(date_col).cast(pl.Datetime, strict=False)
-    metric_expr = _numeric_expr(measure)
-    if schema[measure].is_float():
-        metric_expr = metric_expr.fill_nan(None)
-    grouped = (frame.with_columns(date_expr.alias("__trend_date"))
-               .filter(pl.col("__trend_date").is_not_null())
-               .group_by(pl.col("__trend_date").dt.truncate("1mo").alias("__period"))
-               .agg((metric_expr.mean() if op == "mean" else metric_expr.sum()).alias("__value"))
-               .sort("__period").tail(24))
-    if isinstance(grouped, pl.LazyFrame):
-        grouped = grouped.collect()
-    trend = [[str(period), float(value)] for period, value in grouped.iter_rows()
-             if period is not None and value is not None and math.isfinite(float(value))]
+        if key == "count":
+            agg_expr = pl.len().cast(pl.Float64).alias("__value")
+        elif key == "count_nonnull":
+            agg_expr = pl.col(measure).is_not_null().sum().cast(pl.Float64).alias("__value")
+        elif key == "nunique":
+            agg_expr = pl.col(measure).drop_nulls().n_unique().cast(pl.Float64).alias("__value")
+        elif key == "missing":
+            miss = pl.col(measure).is_null()
+            if hasattr(schema[measure], "is_float") and schema[measure].is_float():
+                miss = miss | pl.col(measure).is_nan()
+            agg_expr = miss.sum().cast(pl.Float64).alias("__value")
+        elif key == "custom":
+            from services.polars_engine import compile_numeric_formula
+            agg_expr = compile_numeric_formula(scoped, str(kwargs.get("formula") or "")).sum().alias("__value")
+        elif key == "mean":
+            agg_expr = metric_expr.mean().alias("__value")
+        elif key == "median":
+            agg_expr = metric_expr.median().alias("__value")
+        elif key == "min":
+            agg_expr = metric_expr.min().alias("__value")
+        elif key == "max":
+            agg_expr = metric_expr.max().alias("__value")
+        elif key == "std":
+            agg_expr = metric_expr.std().alias("__value")
+        else:
+            agg_expr = metric_expr.sum().alias("__value")
+
+        grouped = (scoped.group_by(bucket_col)
+                   .agg(agg_expr)
+                   .sort("__period").tail(tail_cap + (1 if key in {"mom", "yoy"} else 0)))
+        if isinstance(grouped, pl.LazyFrame):
+            grouped = grouped.collect()
+        raw_pts = [[str(period), float(value)] for period, value in grouped.iter_rows()
+                   if period is not None and value is not None and math.isfinite(float(value))]
+        if key == "running" and raw_pts:
+            acc = 0.0
+            for p_lbl, v_num in raw_pts:
+                acc += v_num
+                trend.append([p_lbl, acc])
+        elif key in {"mom", "yoy"} and len(raw_pts) >= 3:
+            for idx_p in range(1, len(raw_pts)):
+                prev_v = raw_pts[idx_p - 1][1]
+                cur_v = raw_pts[idx_p][1]
+                if prev_v != 0:
+                    trend.append([raw_pts[idx_p][0], (cur_v - prev_v) / abs(prev_v) * 100.0])
+        else:
+            trend = raw_pts[-tail_cap:]
+
     if len(trend) >= 2:
         result["trend"] = trend
         first, last = trend[0][1], trend[-1][1]
-        up = last >= first
-        pct = ((last - first) / abs(first) * 100) if first else None
-        result["trend_direction"] = "up" if up else "down"
-        result["trend_change_pct"] = pct
-        # Ready-made delta text so BOTH render paths (static markup and the
-        # live worker) show the +/- indication without re-deriving it.
-        if pct is not None:
-            result["delta"] = ("\u25b2 " if up else "\u25bc ") + f"{abs(pct):.1f}%"
+        # For KPIs that ALREADY report a signed percentage change (MoM, YoY,
+        # vs_mean, mom_given), never attach a contradictory first-vs-last
+        # delta badge underneath a negative headline (e.g. "+94.0%" under "-12.2%").
+        headline_change = result.get("change_pct")
+        if headline_change is not None:
+            try:
+                pct = float(headline_change)
+            except (TypeError, ValueError):
+                pct = ((last - first) / abs(first) * 100.0) if first else None
         else:
-            result["delta"] = "\u25b2" if up else "\u25bc"
+            pct = ((last - first) / abs(first) * 100.0) if first else None
+
+        headline_neg = _headline_is_negative(result)
+        numeric_up = (pct >= 0) if pct is not None else (last >= first)
+        # Smart KPI-aware Auto polarity: negative headline KPI OR negative
+        # scoped trend -> negative ("down"); Invert mode flips good/bad color.
+        effective_up = (not headline_neg) and numeric_up
+        color_mode = str(spark_cfg.get("color_mode") or "auto").strip().lower()
+        if color_mode == "invert" or spark_cfg.get("invert_polarity"):
+            effective_up = not effective_up
+
+        result["trend_direction"] = "up" if effective_up else "down"
+        result["trend_change_pct"] = pct
+        if spark_cfg.get("show_delta") is False:
+            result["delta"] = ""
+        elif key in {"mom", "yoy", "mom_given", "vs_mean"} and headline_change is not None:
+            # Headline already shows the exact %; keep sub-badge concise & consistent
+            arrow = "\u25b2" if numeric_up else "\u25bc"
+            result["delta"] = f"{arrow} {abs(float(headline_change)):.1f}%"
+        elif pct is not None:
+            arrow = "\u25b2 " if numeric_up else "\u25bc "
+            result["delta"] = arrow + f"{abs(pct):.1f}%"
+        else:
+            result["delta"] = "\u25b2" if numeric_up else "\u25bc"
+    elif _headline_is_negative(result):
+        result["trend_direction"] = "down"
     return result
 
 
@@ -574,8 +794,17 @@ def calc_kpi(df, kpi_type: str, **kwargs) -> dict:
             log.error("polars_engine unavailable for KPI %r", kpi_type, exc_info=True)
         if PolarsDataset is not None and isinstance(df, PolarsDataset):
             try:
-                return _attach_trend(calc_polars_kpi(df, kpi_type, **kwargs), df,
-                                     kpi_type, kwargs)
+                res = _attach_trend(calc_polars_kpi(df, kpi_type, **kwargs), df,
+                                    kpi_type, kwargs)
+                if not res.get("uid"):
+                    res["uid"] = str(kwargs.get("uid") or new_kpi_uid())
+                if isinstance(kwargs.get("sparkline"), dict):
+                    res["sparkline"] = dict(kwargs["sparkline"])
+                    if isinstance(res.get("recipe"), dict):
+                        res["recipe"]["sparkline"] = dict(kwargs["sparkline"])
+                if kwargs.get("invert_polarity") is not None and isinstance(res.get("recipe"), dict):
+                    res["recipe"]["invert_polarity"] = bool(kwargs["invert_polarity"])
+                return res
             except Exception:
                 # Never let the real exception collapse into the eager path
                 # silently: log it, then answer with the snapshot materialized.
@@ -725,11 +954,11 @@ def _evaluate(df: pl.DataFrame, key: str, col, group_col, metric_col,
     if key in ("mom", "mom_given", "yoy"):
         lbl = label or _period_label(key, col, baseline_period)
         if key == "mom_given":
-            current, previous = _kpi_month_pair(df, filter_col, col,
-                                                 baseline_period)
-            if current is None or previous is None or not previous:
+            baseline_val, after_val = _kpi_month_pair(df, filter_col, col,
+                                                       baseline_period)
+            if baseline_val is None or after_val is None or not baseline_val:
                 return "--", lbl, "", "%", None
-            pct = (current - previous) / abs(previous) * 100
+            pct = (after_val - baseline_val) / abs(baseline_val) * 100
             return fmt_pct(pct), lbl, "", "%", float(pct)
         pct = _kpi_period_change(
             df, filter_col, col,
@@ -822,6 +1051,8 @@ def recompute(recipe: dict, df: pl.DataFrame) -> dict:
         label=r.get("label"),
         formula=r.get("formula", ""),
         baseline_period=r.get("baseline_period", ""),
+        trend_date_col=_alive(r.get("trend_date_col")),
+        sparkline=r.get("sparkline"),
     )
     if stale:
         out["stale"] = ", ".join(stale)
@@ -835,12 +1066,20 @@ def recompute_all(kpis: list, df: pl.DataFrame) -> list:
     out = []
     for k in list(kpis or []):
         k = dict(k or {})
-        recipe = k.get("_recipe")
-        if recipe:
+        recipe = dict(k.get("_recipe") or {}) if isinstance(k.get("_recipe"), dict) else None
+        if recipe is not None:
+            if k.get("sparkline") and "sparkline" not in recipe:
+                recipe["sparkline"] = dict(k["sparkline"])
             try:
                 fresh = recompute(recipe, df)
                 if k.get("label"):
                     fresh["label"] = k["label"]
+                if k.get("style"):
+                    fresh["style"] = dict(k["style"])
+                if k.get("sparkline"):
+                    fresh["sparkline"] = dict(k["sparkline"])
+                if k.get("uid"):
+                    fresh["uid"] = k["uid"]
                 out.append(fresh)
                 continue
             except Exception:

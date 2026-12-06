@@ -12,14 +12,14 @@ import hashlib
 
 import pandas as pd
 
-from services.polars_engine import PolarsDataset, pl
+from services.polars_engine import PolarsDataset, ensure_dataset, pl
 from services.polars_chart_service import (
     build_outlier_charts, detect_outliers_polars,
 )
 
 
 def _dataset(frame) -> PolarsDataset:
-    return frame if isinstance(frame, PolarsDataset) else PolarsDataset.from_pandas(frame)
+    return frame if isinstance(frame, PolarsDataset) else ensure_dataset(frame, source="outlier")
 
 
 def detect_outliers(frame, cols: list, multiplier: float = 1.5) -> dict:
@@ -58,8 +58,19 @@ def remove_outlier_rows(frame, indices: list = None, *, row_ids: list = None):
         ).hexdigest()
         return PolarsDataset(filtered, frame.source, revision, frame.row_id)
 
+    if isinstance(frame, pl.DataFrame):
+        selected = row_ids if row_ids is not None else indices
+        positions = [int(v) for v in (selected or []) if isinstance(v, int) and 0 <= v < frame.height]
+        if not positions:
+            return frame.clone()
+        return (
+            frame.with_row_index("__ly_drop_idx")
+            .filter(~pl.col("__ly_drop_idx").is_in(positions))
+            .drop("__ly_drop_idx")
+        )
+
     if not isinstance(frame, pd.DataFrame):
-        raise TypeError("remove_outlier_rows requires a pandas DataFrame or PolarsDataset")
+        raise TypeError("remove_outlier_rows requires a Polars/pandas DataFrame or PolarsDataset")
     if row_ids is None:
         return frame.drop(index=list(indices or [])).reset_index(drop=True)
     positions = {int(value) for value in row_ids

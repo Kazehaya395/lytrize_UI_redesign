@@ -107,8 +107,15 @@ def _with_row_id(lazy) -> Any:
 
 
 def _redact(text: str) -> str:
-    """Strip any ``user:password@`` userinfo from a URI for logs/UI."""
-    return re.sub(r"(://[^:/@\s]+):[^@/\s]+@", r"\1:***@", str(text or ""))
+    """Strip any ``user:password@`` userinfo or credential query params from a URI."""
+    out = re.sub(r"(://[^:/@\s]+):[^@/\s]+@", r"\1:***@", str(text or ""))
+    out = re.sub(
+        r"([?&][A-Za-z0-9_-]*(?:password|passwd|pwd|secret|token|api_?key)=)[^&#\s]*",
+        r"\1***",
+        out,
+        flags=re.IGNORECASE,
+    )
+    return out
 
 
 class DataSource(Protocol):
@@ -196,7 +203,6 @@ class CsvSource:
             try_parse_dates=True,
             infer_schema_length=10_000,
             low_memory=True,
-            rechunk=False,
         )
         lazy, row_id = _with_row_id(lazy)
         self._row_id = row_id
@@ -244,7 +250,7 @@ class SqlSource:
                  query: str = "", table: str = "",
                  limit: Optional[int] = None, engine: str = "") -> None:
         _require_polars()
-        query = (query or "").strip()
+        query = re.sub(r"[\s;]+$", "", query or "").strip()
         table = (table or "").strip()
         if limit is not None:
             try:

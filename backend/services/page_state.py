@@ -120,11 +120,20 @@ def normalize_page_state(raw) -> dict:
         if isinstance(raw_map, dict):
             for pid, items in raw_map.items():
                 pid = str(pid)
-                if pid not in ids and pid != GLOBAL_SLICER_KEY:
-                    continue
                 if not isinstance(items, list):
                     continue
-                out[pid] = [dict(i) for i in items if isinstance(i, dict)]
+                if pid not in ids and pid != GLOBAL_SLICER_KEY:
+                    # A page id that no longer exists (a renamed/rebuilt page,
+                    # or a blob written before the page ids stabilised) used to
+                    # DROP its objects silently -- a saved board reopened with
+                    # its slicers and KPIs simply gone. Re-home them onto the
+                    # first page instead, the same rule the chart map already
+                    # follows, so a torn write never loses a control.
+                    out[first] = out.get(first, []) + [
+                        dict(i) for i in items if isinstance(i, dict)]
+                    continue
+                out.setdefault(pid, []).extend(
+                    dict(i) for i in items if isinstance(i, dict))
         return out
 
     page_geometry = _geom(raw.get("page_geometry"))

@@ -303,6 +303,7 @@ class ColumnManagerPanel(QWidget):
         self.btn_preview.clicked.connect(self._on_preview_add)
         self.btn_apply_add.clicked.connect(self._on_apply_add)
         self.btn_apply_remove.clicked.connect(self._on_apply_remove)
+        self.btn_apply_rename.clicked.connect(self._on_apply_rename)
         self.list_remove.itemSelectionChanged.connect(self._update_remove_btn_state)
         self.chk_confirm_remove.stateChanged.connect(self._update_remove_btn_state)
 
@@ -358,7 +359,7 @@ class ColumnManagerPanel(QWidget):
         if self._df is None or self._df.height == 0:
             return
 
-        num_cols = [name for name, dtype in self._df.schema.items() if dtype in pl.NUMERIC_DTYPES]
+        num_cols = [name for name, dtype in self._df.schema.items() if dtype.is_numeric()]
         all_cols = self._df.columns
 
         pass  # combo styling handled by global QSS
@@ -572,7 +573,7 @@ class ColumnManagerPanel(QWidget):
             return "Formula is empty."
 
         # Resolve backtick-quoted columns to aliases the parser can handle.
-        numeric_cols = set(name for name, dtype in self._df.schema.items() if dtype in pl.NUMERIC_DTYPES)
+        numeric_cols = set(name for name, dtype in self._df.schema.items() if dtype.is_numeric())
         column_aliases: dict[str, str] = {}
 
         def _replace(match: re.Match) -> str:
@@ -695,49 +696,99 @@ class ColumnManagerPanel(QWidget):
             return
 
         calc_type = self.cmb_calc_type.currentText()
+        df_snap = self._df
+        spec: dict = {"calc_type": calc_type}
+        if calc_type == "Custom formula (use col names)":
+            raw = self.txt_formula.text().strip()
+            if not raw:
+                QMessageBox.warning(self, "Missing Formula", "Please enter a formula.")
+                return
+            formula = _normalize_formula(raw)
+            error = self._validate_formula(formula)
+            if error:
+                QMessageBox.warning(self, "Invalid Formula", error)
+                return
+            spec["formula"] = formula
+        elif calc_type in ("Column × Column", "Column ÷ Column",
+                          "Column + Column", "Column − Column"):
+            spec["col_a"] = self.cmb_col_a.currentText()
+            spec["col_b"] = self.cmb_col_b.currentText()
+            spec["op"] = self._add_op
+        elif calc_type == "Date Difference":
+            spec["col_a"] = self.cmb_date_a.currentText()
+            use_today = not self.rb_another_col.isChecked()
+            spec["col_b"] = None if use_today else self.cmb_date_b.currentText()
+            spec["unit"] = self.cmb_diff_unit.currentText()
+        elif calc_type == "Extract Date/Time Part":
+            spec["col"] = self.cmb_date_src.currentText()
+            spec["part"] = self.cmb_date_part.currentText()
+        elif calc_type == "Moving Average":
+            spec["col"] = self.cmb_ma_col.currentText()
+            spec["window"] = self.spin_ma_window.value()
+        else:
+            QMessageBox.warning(self, "Not Implemented", f"Unsupported calculation type: {calc_type}")
+            return
+
+        self._last_added_col_name = new_col_name
         self._set_processing(True)
-        self._worker = TransformWorker(self._compute_add_column, calc_type, new_col_name)
+        self._worker = TransformWorker(self._compute_add_column, calc_type, new_col_name, spec, df_snap)
         self._worker.finished_ok.connect(self._on_add_finished)
         self._worker.failed.connect(self._on_worker_failed)
         self._worker.progress.connect(self.progress.setValue)
         self._worker.start()
 
-    def _compute_add_column(self, calc_type: str, new_col_name: str):
-        """Compute the new column (runs in worker thread)."""
+    def _compute_add_column(self, calc_type: str, new_col_name: str,
+                            spec: Optional[dict] = None,
+                            df: Optional[pl.DataFrame] = None):
+        """Compute the new column using pure values captured on the GUI thread
+        (with fallback for direct synchronous unit-test callers)."""
+        if df is None:
+            df = self._df
+        if spec is None:
+            spec = {"calc_type": calc_type}
+            if calc_type == "Custom formula (use col names)":
+                formula = _normalize_formula(self.txt_formula.text().strip())
+                error = self._validate_formula(formula)
+                if error:
+                    raise ValueError(error)
+                spec["formula"] = formula
+            elif calc_type in ("Column × Column", "Column ÷ Column",
+                              "Column + Column", "Column − Column"):
+                spec["col_a"] = self.cmb_col_a.currentText()
+                spec["col_b"] = self.cmb_col_b.currentText()
+                spec["op"] = self._add_op
+            elif calc_type == "Date Difference":
+                spec["col_a"] = self.cmb_date_a.currentText()
+                use_today = not self.rb_another_col.isChecked()
+                spec["col_b"] = None if use_today else self.cmb_date_b.currentText()
+                spec["unit"] = self.cmb_diff_unit.currentText()
+            elif calc_type == "Extract Date/Time Part":
+                spec["col"] = self.cmb_date_src.currentText()
+                spec["part"] = self.cmb_date_part.currentText()
+            elif calc_type == "Moving Average":
+                spec["col"] = self.cmb_ma_col.currentText()
+                spec["window"] = self.spin_ma_window.value()
         if calc_type == "Custom formula (use col names)":
-            formula = _normalize_formula(self.txt_formula.text().strip())
-            error = self._validate_formula(formula)
-            if error:
-                raise ValueError(error)
-            result = safe_formula_eval(self._df, formula)
+            result = safe_formula_eval(df, spec["formula"])
         elif calc_type in ("Column × Column", "Column ÷ Column",
                           "Column + Column", "Column − Column"):
-            col_a = self.cmb_col_a.currentText()
-            col_b = self.cmb_col_b.currentText()
-            result = add_column_op(self._df, col_a, col_b, self._add_op)
+            result = add_column_op(df, spec["col_a"], spec["col_b"], spec["op"])
         elif calc_type == "Date Difference":
-            col_a = self.cmb_date_a.currentText()
-            use_today = not self.rb_another_col.isChecked()
-            col_b = None if use_today else self.cmb_date_b.currentText()
-            unit = self.cmb_diff_unit.currentText()
-            result = date_diff_column(self._df, col_a, col_b, unit)
+            result = date_diff_column(df, spec["col_a"], spec["col_b"], spec["unit"])
         elif calc_type == "Extract Date/Time Part":
-            col = self.cmb_date_src.currentText()
-            part = self.cmb_date_part.currentText()
-            result = extract_date_part(self._df, col, part)
+            result = extract_date_part(df, spec["col"], spec["part"])
         elif calc_type == "Moving Average":
-            col = self.cmb_ma_col.currentText()
-            window = self.spin_ma_window.value()
-            result = moving_average_column(self._df, col, window)
+            result = moving_average_column(df, spec["col"], spec["window"])
         else:
             raise ValueError(f"Unsupported calculation type: {calc_type}")
 
-        return add_derived_column(self._df, new_col_name, result)
+        return add_derived_column(df, new_col_name, result)
 
     def _on_add_finished(self, new_df: pl.DataFrame) -> None:
         """Handle successful add column operation."""
+        col_name = getattr(self, "_last_added_col_name", "") or self.txt_new_col.text().strip()
         self.bridge.set_df(new_df)
-        self.operation_applied.emit(f"Added column '{self.txt_new_col.text().strip()}'")
+        self.operation_applied.emit(f"Added column '{col_name}'")
         self._populate_preview_table(pl.DataFrame())
         self.lbl_preview_status.setText(
             "Column added. Click Preview Result again to see a new preview."

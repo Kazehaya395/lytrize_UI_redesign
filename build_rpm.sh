@@ -53,6 +53,11 @@ mkdir -p "$STAGING/opt/$APP" \
 echo "[2/7] Copying Qt app files..."
 cp -r backend  "$STAGING/opt/$APP/"
 cp -r desktop  "$STAGING/opt/$APP/"
+if [ -d plugins ]; then
+    cp -r plugins "$STAGING/opt/$APP/"
+else
+    mkdir -p "$STAGING/opt/$APP/plugins"
+fi
 # Note: No systemd service needed for Qt desktop app
 
 # Copy RPM-specific launcher stub and desktop entry

@@ -49,9 +49,11 @@ SPEC_VERSION = 1
 # (number)"), not a column, and a slicer cannot filter on it.
 _DIMENSION_KEYS = ("x", "x_cols", "index_col", "columns_col", "lat_col",
                    "lon_col", "geo_col", "location_col", "color", "x_col",
-                   "source_col", "target_col", "path_cols", "date_col")
+                   "source_col", "target_col", "path_cols", "date_col",
+                   "group_col", "hover_dim1", "hover_dim2")
 _MEASURE_KEYS = ("y", "y_cols", "values_col", "value_col", "color_col",
-                 "size_col", "y_col")
+                 "size_col", "y_col", "columns", "cols", "dual_y",
+                 "dual_y_ts", "dual_y_col", "hover_val1", "hover_val2")
 
 
 def _values(config: dict, key: str) -> list:

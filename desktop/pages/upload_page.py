@@ -531,7 +531,8 @@ class UploadPage(QWidget):
             elif mode == "Bottom 10":
                 preview = df.tail(10)
             elif mode == "Random 10":
-                preview = df.sample(min(10, len(df)), random_state=None)
+                n_sample = min(10, len(df))
+                preview = df.sample(n=n_sample) if isinstance(df, pl.DataFrame) else df.sample(n_sample, random_state=None)
             else:
                 preview = df
             self._model.set_dataframe(preview)
@@ -553,10 +554,18 @@ class UploadPage(QWidget):
         """Filter the table by searching across all columns. Runs only
         after the user pauses typing for the debounce interval."""
         df = self.bridge.df
-        if df is None or not self._pending_search_text.strip():
-            self._model.set_dataframe(df if df is not None else pl.DataFrame())
+        if df is None:
+            self._model.set_dataframe(pl.DataFrame())
             self._auto_fit_index_width()
             return
+        if not self._pending_search_text.strip():
+            has_col_filters = any(
+                bool(f.text().strip())
+                for f in getattr(self, "_column_filters", {}).values()
+            )
+            if not has_col_filters:
+                self._on_preview_mode()
+                return
 
         try:
             # Goes through the shared helper so the search COMBINES with the
@@ -771,13 +780,8 @@ class UploadPage(QWidget):
             except Exception as exc:
                 log.debug("global search skipped %r: %s", column, exc)
                 continue
-            if keep is not None and keep.all():
-                # Every row already matches; no later column can change that.
-                break
 
         if keep is None:
-            return df
-        if total and int(keep.sum()) == total:
             return df
         return df.filter(keep)
 
@@ -867,7 +871,10 @@ class UploadPage(QWidget):
             file_path += ".csv"
 
         try:
-            df.to_csv(file_path, index=False)
+            if hasattr(df, "write_csv"):
+                df.write_csv(file_path)
+            else:
+                df.to_csv(file_path, index=False)
             scope = (
                 f"{len(df):,} of {total:,} rows (filters applied)"
                 if filtered_out

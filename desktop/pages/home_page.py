@@ -169,6 +169,32 @@ class HomePage(QWidget):
 
         root.addLayout(header)
 
+        # -- Resume bar: a restored draft, one click away ------------------
+        # The app always starts on Home (Batch 9, Q1b). The auto-saved draft
+        # is rebuilt in the background, and this bar is the offer to return to
+        # it -- so nothing is lost, but the start point is predictable and the
+        # Dashboard is never opened half-loaded behind the user's back.
+        self.resume_bar = QFrame()
+        self.resume_bar.setVisible(False)
+        self.resume_bar.setStyleSheet(
+            "QFrame{background:#eef2ff;border:1px solid #c7d2fe;"
+            "border-radius:10px;} QLabel{color:#312e81;}")
+        resume_lay = QHBoxLayout(self.resume_bar)
+        resume_lay.setContentsMargins(14, 10, 14, 10)
+        self.resume_label = QLabel("")
+        self.resume_label.setWordWrap(True)
+        resume_lay.addWidget(self.resume_label, 1)
+        self.btn_resume = QPushButton("▶ Resume")
+        self.btn_resume.setProperty("kind", "primary")
+        self.btn_resume.clicked.connect(self._on_resume)
+        resume_lay.addWidget(self.btn_resume, 0)
+        self.btn_dismiss_resume = QPushButton("Dismiss")
+        self.btn_dismiss_resume.setProperty("kind", "ghost")
+        self.btn_dismiss_resume.clicked.connect(self._dismiss_resume)
+        resume_lay.addWidget(self.btn_dismiss_resume, 0)
+        root.addWidget(self.resume_bar)
+        self._resume_target = ""
+
         # -- Stat cards: sessions saved, datasets analyzed, analyses run --
         stats_row = QHBoxLayout()
         stats_row.setSpacing(12)
@@ -447,6 +473,8 @@ class HomePage(QWidget):
     def _open_session(self, sid, name: str) -> None:
         self.bridge.set("view_session_id", sid)
         self.bridge.set("view_session_name", name)
+        self.bridge.set("editing_session_id", sid)
+        self.bridge.set("editing_session_name", name)
         self.navigate_requested.emit("dashboard")
 
     def _rename_session(self, sid, name: str) -> None:
@@ -476,6 +504,33 @@ class HomePage(QWidget):
             invalidate_sessions_cache()
             self._refresh_sessions()
             self._refresh_stats()
+
+    def offer_resume(self, page: str, label: str = "") -> None:
+        """Show the "you have a restored draft" bar with a Resume button.
+
+        Called by the main window after a draft restore succeeds. ``page`` is
+        where the draft lives (normally "dashboard"); ``label`` is the dataset
+        or session name, only used to make the sentence recognisable.
+        """
+        page = str(page or "").strip()
+        if not page or page == "home":
+            return
+        self._resume_target = page
+        name = str(label or "").strip()
+        self.resume_label.setText(
+            f"Your previous work{' on ' + name if name else ''} was restored. "
+            "Resume where you left off, or continue below.")
+        self.resume_bar.setVisible(True)
+
+    def _on_resume(self) -> None:
+        target = self._resume_target or "dashboard"
+        self._resume_target = ""
+        self.resume_bar.setVisible(False)
+        self.navigate_requested.emit(target)
+
+    def _dismiss_resume(self) -> None:
+        self._resume_target = ""
+        self.resume_bar.setVisible(False)
 
     # -- Public API ----------------------------------------------------------
 

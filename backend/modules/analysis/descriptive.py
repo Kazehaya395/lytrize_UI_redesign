@@ -12,8 +12,8 @@ def run_descriptive(df, roles=None, layout=None, typography=None, **kwargs):
     """
     dataset = kwargs.get("polars_dataset")
     if dataset is None:
-        from services.polars_engine import PolarsDataset
-        dataset = PolarsDataset.from_pandas(df)
+        from services.polars_engine import ensure_dataset
+        dataset = ensure_dataset(df, source="descriptive")
     from services.polars_chart_service import build_descriptive_table_chart
     model = build_descriptive_table_chart(
         dataset, roles=roles, layout=layout, typography=typography)

@@ -81,6 +81,35 @@ def _palette(name: Any) -> list[str]:
                 "#ef4444", "#10b981", "#ec4899", "#f97316"]
 
 
+def _robust_colour_bounds(values: list[float]) -> tuple[float, float]:
+    """Colour domain that a single outlier cannot flatten.
+
+    Rates and sums are heavily skewed -- a city with 40 frauds in 45 rows
+    scores ~0.89 while every ordinary city scores < 0.03. Fitting the ramp to
+    min..max then parks ~99% of the markers on the SAME low-end colour, so a
+    map of 75 fraud-cities looks like one red dot. Measured on a full-scale
+    fraud set: 322 of 323 cities fell in the lowest fifth of the ramp.
+
+    So the top of the domain is held at a high percentile instead of the
+    maximum whenever the maximum is a clear outlier. Points above it are not
+    lost -- ECharts clamps them to the top colour, which is exactly the
+    reading you want ("this city is at or above the top of the scale").
+    """
+    if not values:
+        return 0.0, 1.0
+    lo, hi = min(values), max(values)
+    if hi == lo or len(values) < 20:
+        return lo, hi
+    ordered = sorted(values)
+    idx = max(0, min(len(ordered) - 1, int(len(ordered) * 0.98) - 1))
+    p98 = ordered[idx]
+    # Only re-scale when the top of the range really is an outlier: the top 2%
+    # of values must span less than a quarter of the full range.
+    if p98 > lo and (hi - lo) > 4 * (p98 - lo):
+        return lo, p98
+    return lo, hi
+
+
 def _heatmap_palette(name: Any, diverging: bool) -> list[str]:
     scales = {
         "rdbu": ["#2166ac", "#f7f7f7", "#b2182b"],
@@ -161,12 +190,12 @@ def _heatmap_display_options(layout: Optional[dict], typography: Optional[dict],
                                         previous.get("colorbar_title_size", 11))),
         "colorbar_title_color": pick("colorbar_title_color",
                                      previous.get("colorbar_title_color",
-                                                  "#cbd5e1")),
+                                                  "auto")),
         "colorbar_tick_size": int(pick("colorbar_tick_size",
                                        previous.get("colorbar_tick_size", 10))),
         "colorbar_tick_color": pick("colorbar_tick_color",
                                     previous.get("colorbar_tick_color",
-                                                 "#94a3b8")),
+                                                 "auto")),
         "show_colorbar": bool(pick("show_colorbar",
                                    previous.get("show_colorbar", True))),
         "colorbar_position": str(pick("colorbar_position",
@@ -425,12 +454,18 @@ def build_categorical_charts(dataset: PolarsDataset, config: dict, *,
             model["data"]["series"][0]["type"] = "bar"
             agg_label = {"mean": "Mean", "sum": "Sum", "median": "Median",
                          "count": "Count", "min": "Min", "max": "Max"}[agg]
+            # A chart TITLE describes the analysis. It must not repeat the
+            # chart type: the card already draws it as "Column"/"Bar", and the
+            # old prefix produced literal strings like
+            #   "Column Counts: grocery_pos"          (no measure)
+            #   "Column: Mean amt by category & Sum is_fraud"
+            # which read as a stray "Column:" label glued onto the sentence.
+            # The full stop in the type name is what leaked through.
             if metric is None:
-                title = f"{'Bar' if horizontal else 'Column'} Counts: {dimension}"
+                title = f"Row count by {dimension}"
                 x_title, y_title = ("Count", dimension) if horizontal else (dimension, "Count")
             else:
-                title = (f"{'Bar' if horizontal else 'Column'}: "
-                         f"{agg_label} {metric} by {dimension}")
+                title = f"{agg_label} {metric} by {dimension}"
                 x_title, y_title = ((agg_label + " " + metric, dimension)
                                     if horizontal else (dimension, agg_label + " " + metric))
             if top_n:
@@ -684,8 +719,8 @@ def build_matrix_heatmap_chart(dataset: PolarsDataset, config: dict, *,
 
     raw_agg = str(config.get("agg", "Avg")).strip().lower()
     operation = _AGGREGATIONS.get(raw_agg, "mean")
-    agg_label = {"mean": "AVG", "sum": "SUM", "min": "MIN",
-                 "max": "MAX", "count": "COUNT"}[operation]
+    agg_label = {"mean": "AVG", "sum": "SUM", "median": "MEDIAN", "min": "MIN",
+                 "max": "MAX", "count": "COUNT"}.get(operation, operation.upper())
     sort_name = str(config.get("sort_rows", "Value ↓")).strip().lower()
     sort_rows = _SORTS.get(sort_name, "value_desc")
     try:
@@ -1384,6 +1419,31 @@ def _geo_norm(value: Any) -> str:
     return re.sub(r"[^a-z0-9]+", " ", text).strip()
 
 
+def _map_binary_flag(frame, column: str) -> bool:
+    """True when `column` only ever holds two flag-like values.
+
+    A 0/1 (or -1/1) column is a FLAG: summing it answers "how many", which is
+    what the user means by "fraud on the map". Averaging it answers "what
+    fraction", which is a number nobody asked for and which the tooltip then
+    contradicts (AVG(is_fraud) = 0.008, tooltip "AVG(is_fraud): 1").
+
+    Bounded on purpose: only integer columns are worth a scan, and the result
+    is a single n_unique, not a materialisation.
+    """
+    try:
+        distinct = (frame.select(pl.col(column).drop_nulls().unique().sort())
+                    .limit(8).collect().to_series().to_list())
+    except Exception:
+        return False
+    if not 1 <= len(distinct) <= 2:
+        return False
+    try:
+        values = {int(v) for v in distinct}
+    except (TypeError, ValueError):
+        return False
+    return values <= {-1, 0, 1, 2} and len(values) >= 1
+
+
 def _map_agg_expr(column: str, operation: str, schema=None):
     """Aggregation expression that tolerates string-typed numeric columns.
 
@@ -1466,9 +1526,44 @@ def build_choropleth_chart(dataset: PolarsDataset, config: dict, *,
         model = build_map_plot_chart(dataset, point_config, layout=layout,
                                      typography=typography)
         if model:
-            model["title"] = f"Locations by {geo_col} (city boundaries unavailable)"
-            model["display"]["map_notice"] = (
-                f"No bundled boundary matches {geo_col}; showing locations from coordinates.")
+            display = model["display"]
+            # A choropleth whose value column drives the colour must keep doing
+            # so. The fallback used to re-run as a plain scatter map, which
+            # silently reinterpreted the requested choropleth *value* as a
+            # continuous colour ramp -- so a Sum(is_fraud) choropleth came back
+            # as a scatter coloured by is_fraud with a colour bar, an outcome
+            # the user never asked for and could not distinguish from a bug.
+            value_col = config.get("value_col")
+            value_dtype = schema.get(value_col) if value_col else None
+            value_is_numeric = bool(value_dtype is not None and
+                                    getattr(value_dtype, "is_numeric", lambda: False)())
+            if value_col and value_is_numeric:
+                display["map_numeric_color"] = True
+                display["show_colorbar"] = bool(config.get("show_colorbar", True))
+                display["colorbar_title"] = str(
+                    layout.get("colorbar_title") or value_col)
+                display["map_value_title"] = str(
+                    f"{str(config.get('agg_func') or 'Sum').upper()}({value_col})")
+            elif value_col:
+                # A non-numeric value cannot be summed into a ramp; make the
+                # scatter count rows per place and say so, rather than
+                # colouring by an unrelated column.
+                display["map_numeric_color"] = False
+                display["show_colorbar"] = False
+                display["map_value_title"] = "Rows"
+
+            # Name what was actually matched. The old notice said nothing
+            # about how much data survived, which is the one thing a user
+            # looking at a mostly-empty map needs to know.
+            placed = sum(len(series.get("values") or [])
+                         for series in model.get("data", {}).get("series") or [])
+            model["title"] = (f"{display.get('map_value_title', 'Value')} by {geo_col}"
+                              f" · no {geo_col} boundaries; coordinates used")
+            display["map_notice"] = (
+                f"“{geo_col}” has no bundled boundary layer — "
+                f"mapped the {placed:,} matching {geo_col} values from their "
+                f"latitude/longitude instead. Values are per {geo_col}; "
+                f"no rows are dropped.")
             return validate_chart_model(model)
         return None
     lookup = _natural_earth_lookup()
@@ -1691,8 +1786,8 @@ def build_choropleth_chart(dataset: PolarsDataset, config: dict, *,
         "colorbar_title": str(layout.get("colorbar_title") or
                                f"{operation.upper()}({value_col or 'Rows'})"),
         "colorbar_title_size": int(layout.get("colorbar_title_size", 11)),
-        "colorbar_title_color": str(layout.get("colorbar_title_color", "#cbd5e1")),
-        "colorbar_tick_color": str(layout.get("colorbar_tick_color", "#cbd5e1")),
+        "colorbar_title_color": str(layout.get("colorbar_title_color", "auto")),
+        "colorbar_tick_color": str(layout.get("colorbar_tick_color", "auto")),
         "colorbar_tick_size": int(layout.get("colorbar_tick_size", 10)),
         "colorbar_position": str(layout.get("colorbar_position", "right")).lower(),
         "colorbar_orientation": str(layout.get("colorbar_orientation", "auto")).lower(),
@@ -1704,7 +1799,13 @@ def build_choropleth_chart(dataset: PolarsDataset, config: dict, *,
     return make_chart_model(
         uid=str(uuid.uuid4()), chart_type="map_plot", title=title,
         data={"dimensions": [geo_col, value_col or "Rows"],
-              "map": {"id": map_id, "asset": map_asset, "mode": "choropleth"},
+              "map": {
+                  "id": map_id,
+                  "asset": map_asset,
+                  "mode": "choropleth",
+                  "key_map": {str(k): str(v) for k, v in source_to_key.items() if v},
+                  "name_map": {str(k): str(names.get(k, k)) for k in resolved_keys},
+              },
               "series": [{"id": "choropleth", "name": title,
                           "type": "map", "values": rows}]},
         recipe={"version": 1, "chart_type": "map_plot", "config": config,
@@ -1915,7 +2016,35 @@ def build_map_plot_chart(dataset: PolarsDataset, config: dict, *,
     except Exception:
         colour_is_numeric = False
     metric_col = value_col or (color_col if colour_is_numeric else None)
-    agg_normalized = str(config.get("agg_func") or "mean").strip().lower()
+    # An unset aggregate over a BINARY column means "how many", not "what
+    # fraction" -- AVG(is_fraud) is 0.006 for the fraud dataset, a number the
+    # user never sees anywhere and cannot interpret. A flag counts.
+    _metric_dtype = schema.get(metric_col) if metric_col else None
+    _metric_is_flag = False
+    try:
+        _metric_is_flag = bool(
+            _metric_dtype == pl.Boolean or
+            (_metric_dtype is not None and _metric_dtype.is_integer() and
+             metric_col in schema and
+             _map_binary_flag(frame, metric_col)))
+    except Exception:
+        _metric_is_flag = False
+    # A flag's "how many" is the count of its POSITIVE rows. The shipped
+    # fraud data encodes fraud as 1 and everything else as -1, so a plain SUM
+    # gave "New York: -1184 frauds" -- a negative count, which is not a number
+    # the user can act on and is why the map looked wrong even when the colour
+    # column was right.
+    _metric_positive = 1
+    if _metric_is_flag and metric_col:
+        try:
+            _pos = (frame.select(pl.col(metric_col).drop_nulls().unique().sort())
+                    .limit(8).collect().to_series().to_list())
+            _ints = sorted({int(v) for v in _pos if v is not None})
+            _metric_positive = _ints[-1] if _ints else 1
+        except Exception:
+            _metric_positive = 1
+    _default_agg = "sum" if _metric_is_flag else "mean"
+    agg_normalized = str(config.get("agg_func") or _default_agg).strip().lower()
     agg_normalized = {"avg": "mean", "average": "mean"}.get(agg_normalized,
                                                            agg_normalized)
     if agg_normalized not in {"sum", "mean", "median", "count", "min", "max"}:
@@ -1923,28 +2052,79 @@ def build_map_plot_chart(dataset: PolarsDataset, config: dict, *,
     agg_label = {"mean": "AVG", "sum": "SUM", "median": "MEDIAN",
                  "count": "COUNT", "min": "MIN", "max": "MAX"}.get(
                      agg_normalized, agg_normalized.upper())
-    group_location = bool(location and metric_col)
+    # PER-POINT vs PER-LOCATION is the crux of the map's colour semantics.
+    #
+    # Collapsing rows into one marker per city is right when the user asked
+    # for a MEASURE ("fraud SUM by city"), but it silently deletes the data
+    # when they asked to see a COLUMN ("colour the map by amt"): 3,000 rows in
+    # New York became ONE marker carrying AVG(amt), and every row-level value
+    # the user wanted to look at was gone. Worse, a value-less column (is_fraud)
+    # then came out as AVG(is_fraud) = 0.0 -- a number that exists nowhere in
+    # the data -- while the tooltip said "AVG(is_fraud): 1".
+    #
+    # So: aggregate only when a measure is actually supplied. A colour-only
+    # map draws one marker per row, which is what makes "absolute per-point
+    # value" true. Marker opacity is lowered for that case further down.
+    color_only_mode = bool(location and color_col and not value_col)
+    # A colour column that is not a continuous number (a flag, a category) can
+    # only be drawn as one marker per row: the 45x45 density grid collapses
+    # categories into cells and loses the very thing being coloured. Scatter
+    # per row it is -- bounded by the ordinary stride sampler, never by
+    # grouping, because grouping is what deleted the per-point values.
+    _colour_continuous = False
+    try:
+        _colour_dtype = schema.get(color_col) if color_col else None
+        _colour_continuous = bool(_colour_dtype is not None
+                                  and _colour_dtype.is_numeric()
+                                  and _colour_dtype != pl.Boolean)
+    except Exception:
+        _colour_continuous = False
+    # A colour-only map always draws ROWS. The density grid averages rows into
+    # 45x45 cells, so "colour by amt" came back as AVG(amt) per cell -- the
+    # aggregate the user explicitly said they did not want. Row scatter,
+    # bounded by the ordinary stride sampler, keeps every value its own.
+    if color_only_mode:
+        density = False
+        sampled = True
+    group_location = bool(location and metric_col) and not color_only_mode
+    # A colour column that is an ATTRIBUTE of a row (a flag, a category, an
+    # amount) must be shown at its own value, never averaged.
+    aggregated_colour = bool(group_location and color_col == metric_col)
+    absolute_colour = bool(color_col and not aggregated_colour)
     # value[2] (the tooltip number + colorbar) carries the colour aggregate
     # when a numeric colour column owns the colorbar, else the metric. The
     # tooltip label must say which, or the number is meaningless.
     colour_drives_value = bool(group_location and colour_is_numeric
-                               and color_col != metric_col)
+                               and color_col != metric_col
+                               and _metric_is_flag)
     if colour_drives_value:
         metric_title = f"{agg_label}({color_col})"
     elif metric_col:
         metric_title = f"{agg_label}({metric_col})" if (density or group_location) else str(metric_col)
+    elif color_only_mode and color_col:
+        # A colour-only map's number IS the colour column, at its own value --
+        # never wrapped in an aggregate, because no aggregation happened.
+        metric_title = str(color_col)
     else:
         metric_title = "Count"
 
     map_render_kind = "density" if density and not group_location else "scatter"
+    # The render kind decides the point count, so it must be final before
+    # sampling is measured against it (a categorical colour switches the map
+    # to a bounded row scatter above).
     effective_sampled = sampled and not group_location
     if effective_sampled:
         input_count = int(frame.select(pl.len()).collect().item())
     if group_location:
         agg = agg_normalized
+        if _metric_is_flag and agg == "sum":
+            # COUNT of positive flag rows, never a signed sum of sentinels.
+            _metric_expr = (pl.col(metric_col) == _metric_positive).sum()
+        else:
+            _metric_expr = _map_agg_expr(metric_col, agg, schema)
         group_aggs = [
             pl.col("__ly_lon").first(), pl.col("__ly_lat").first(),
-            _map_agg_expr(metric_col, agg, schema).alias("__ly_metric"),
+            _metric_expr.alias("__ly_metric"),
         ]
         if color_col:
             # The colour column must survive the GROUP BY: with
@@ -1972,8 +2152,19 @@ def build_map_plot_chart(dataset: PolarsDataset, config: dict, *,
                 # EVERY numeric colour is aggregated with the same function as
                 # the metric. The old "first row wins" path made the colorbar
                 # and the tooltip read a random 0/1 flag from one row.
-                group_aggs.append(_map_agg_expr(color_col, agg, schema)
-                                  .alias("__ly_color"))
+                # A flag colour uses the same positive-row COUNT as the
+                # metric, or the colorbar would show a negative "count".
+                _flag_colour = False
+                try:
+                    _flag_colour = bool(
+                        color_dtype.is_integer() and _map_binary_flag(frame, color_col))
+                except Exception:
+                    _flag_colour = False
+                if _flag_colour and agg == "sum":
+                    _colour_expr = (pl.col(color_col) == _metric_positive).sum()
+                else:
+                    _colour_expr = _map_agg_expr(color_col, agg, schema)
+                group_aggs.append(_colour_expr.alias("__ly_color"))
             else:
                 group_aggs.append(pl.col(color_col).drop_nulls().first()
                                   .alias("__ly_color"))
@@ -2009,6 +2200,32 @@ def build_map_plot_chart(dataset: PolarsDataset, config: dict, *,
             (((pl.col("__ly_lat").clip(-90, 90) + 90) * (45 / 180)).floor().clip(0, 44)).alias("__ly_ybin"),
             (((pl.col("__ly_lon").clip(-180, 180) + 180) * (45 / 360)).floor().clip(0, 44)).alias("__ly_xbin"),
         ).group_by(["__ly_ybin", "__ly_xbin"]).agg(density_aggs)
+    # A TWO-VALUE flag (is_fraud = 0/1 or 1/-1, a boolean) is a CATEGORY, not a
+    # continuous number. Running it through a Viridis ramp gave every
+    # non-fraud point the SAME deep blue -- a solid mass of blue with a few red
+    # dots and a 0..1 colorbar, which reads as "no information". Two labelled
+    # hues plus a legend says "fraud / not fraud" at a glance.
+    # Must happen BEFORE the collect: a column added to `frame` afterwards is
+    # not in `rows` and the whole thing becomes a no-op.
+    flag_colour_categorical = False
+    if (color_col is not None and not group_location and density is False
+            and map_render_kind == "scatter"):
+        try:
+            _distinct = (frame.select(pl.col(color_col).drop_nulls().unique().sort())
+                         .limit(8).collect().to_series().to_list())
+            _isnum = False
+            try:
+                _dt = schema.get(color_col)
+                _isnum = bool(_dt is not None and _dt.is_numeric() and _dt != pl.Boolean)
+            except Exception:
+                _isnum = False
+            flag_colour_categorical = bool(_isnum and 1 <= len(_distinct) <= 2)
+        except Exception:
+            flag_colour_categorical = False
+    if flag_colour_categorical:
+        frame = frame.with_columns(
+            pl.col(color_col).cast(pl.String).alias("__ly_color_label"))
+
     rows = frame.collect().to_dicts()
     if not rows:
         return None
@@ -2053,6 +2270,12 @@ def build_map_plot_chart(dataset: PolarsDataset, config: dict, *,
         # otherwise it is the raw column.
         color_source = "__ly_color" if group_location and color_col else color_col
         numeric_color_column = bool(color_col and _schema_is_numeric(color_col))
+        if flag_colour_categorical:
+            # The label column was materialised BEFORE the collect (a frame
+            # modified after `rows = frame.collect()` never reaches `rows`,
+            # which is what silently made this a no-op the first time).
+            color_source = "__ly_color_label"
+            numeric_color_column = False
         if color_col is not None:
             # A numeric colour column feeds the continuous colorbar directly;
             # anything else (strings, booleans, mixed) colours via categorical
@@ -2093,8 +2316,27 @@ def build_map_plot_chart(dataset: PolarsDataset, config: dict, *,
         size_high = float(config.get("marker_size_max", 22))
         size_min_raw, size_max_raw = ((min(raw_sizes), max(raw_sizes))
                                       if raw_sizes else (0.0, 0.0))
+        # Category colours come from a QUALITATIVE palette. Slicing a
+        # continuous Viridis ramp gave "fraud" and "not fraud" two shades of
+        # the same blue, which is why a categorical map looked like one flat
+        # colour with no readable legend. Continuous ramps stay for the
+        # colorbar; discrete categories get distinct hues.
         palette_name = str(layout.get("heatmap_colorscale") or config.get("choropleth_colorscale") or "Viridis")
-        palette = _heatmap_palette(palette_name, diverging=palette_name.lower() in {"rdbu", "rdylgn"})
+        if categorical:
+            # An unset palette must still be a QUALITATIVE palette -- the first
+            # entry of PALETTES is "Default Blue-Purple", whose first two hues
+            # (#6163df / #8566fc) are near-identical, so a two-category map
+            # again read as one colour. "Vibrant" opens with red/orange/teal.
+            _palettes = {}
+            try:
+                from modules.charts import PALETTES as _palettes
+            except Exception:
+                _palettes = {}
+            _wanted = str(layout.get("palette") or config.get("palette") or "")
+            _fallback = next((k for k in _palettes if "vibrant" in k.lower()), "")
+            palette = _palette(_wanted or _fallback or "Default Blue-Purple")
+        else:
+            palette = _heatmap_palette(palette_name, diverging=palette_name.lower() in {"rdbu", "rdylgn"})
         if config.get("invert_colorscale"):
             palette.reverse()
         for group_index, group_name in enumerate(groups):
@@ -2126,6 +2368,11 @@ def build_map_plot_chart(dataset: PolarsDataset, config: dict, *,
                         and metric_key != "__ly_metric"
                         and metric_col != color_col):
                     details[f"{agg_label}({metric_col})"] = _json_scalar(row.get("__ly_metric"))
+                if color_only_mode and color_col:
+                    # The colour column IS the number on this marker. Name it
+                    # with its own value -- "is_fraud: 1", not an aggregate of
+                    # a column that was collapsed away.
+                    details[str(color_col)] = _json_scalar(row.get(color_col))
                 details.update(
                     {label: _json_scalar(row.get(f"__ly_extra_{i}") if group_location else row.get(col))
                      for i, (col, fn, label) in enumerate(extras)})
@@ -2144,6 +2391,15 @@ def build_map_plot_chart(dataset: PolarsDataset, config: dict, *,
             if values:
                 series.append({"id": f"locations-{group_index}", "name": str(group_name or (color_col or "Locations")),
                     "type": "scatter", "values": values})
+        # ECharts paints series in array order, so the LAST series wins the
+        # overlap. Category groups arrive in first-seen data order, which means
+        # a large "false"/"0" group can be emitted after a rare "true"/"1"
+        # group and bury every fraud marker underneath it -- the map then shows
+        # "very few red markers" even though they are all there. Order by
+        # descending group size so the small, interesting category is painted
+        # on top. Only positional order changes; colours stay with their own
+        # category because each point carries its own itemColor.
+        series.sort(key=lambda item: -len(item.get("values") or []))
         if not series:
             return None
 
@@ -2179,8 +2435,23 @@ def build_map_plot_chart(dataset: PolarsDataset, config: dict, *,
         map_frame_span = float(span)
     min_value = min(numeric_values) if numeric_values else 0
     max_value = max(numeric_values) if numeric_values else 1
+    # A constant colour measure is a DEGENERATE ramp, not a 0..1 one. Inflating
+    # the max to min + 1 put a lone value (every city at AVG(is_fraud) = 0)
+    # near the bottom of a 0..1 bar and left the other 90% of the gradient
+    # empty -- which reads as "colour is broken" instead of "this column has no
+    # variation". Keep the ramp centred on the real value so the bar says that.
+    colour_is_constant = bool(numeric_values) and min_value == max_value
+    # Fit the ramp robustly. `numeric_values` is the per-point colour measure,
+    # which is what the ramp actually has to spread across.
+    color_min_value, color_max_value = _robust_colour_bounds(numeric_values)
+    outlier_points = sum(1 for value in numeric_values
+                         if value > color_max_value) if numeric_values else 0
     if min_value == max_value:
-        max_value = min_value + 1
+        span = abs(min_value) if min_value else 1.0
+        min_value = min_value - span * 0.5
+        max_value = max_value + span * 0.5
+        if min_value == max_value:
+            max_value = min_value + 1
     display = {
         "title_size": int(typography.get("header_size", 20)),
         "text_color": str(typography.get("axis_tick_color", "auto")),
@@ -2198,37 +2469,89 @@ def build_map_plot_chart(dataset: PolarsDataset, config: dict, *,
         # NOTE: `density` stays True for the grid aggregation path only; a
         # grouped location map (rendered as geo scatter) must still be able
         # to drive the colorbar, so gate on the effective render kind.
-        "map_numeric_color": bool(numeric_values and map_render_kind != "density"),
+        # A CATEGORICAL colour (a boolean/string "is_fraud", a region, a
+        # channel) is drawn by the legend and painted through each point's own
+        # itemColor. Reporting it as a numeric colour made the adapter bind a
+        # continuous visualMap over the same points: the gradient overrode the
+        # category colours AND the colorbar range came from the aggregated
+        # measure, so the map showed a colourbar with no legend, no visible
+        # categories and one flat blue instead of the palette. The two are
+        # mutually exclusive -- pick the categorical route and drop the bar.
+        "map_colour_constant": colour_is_constant,
+        # A flat map is almost always a DATA result, not a rendering fault:
+        # the chosen colour column has a single distinct value, so every
+        # marker is identical. Say that on the card instead of leaving the
+        # user to conclude the chart is broken.
+        "map_colour_notice": (
+            f"\u201c{color_col}\u201d has one value"
+            f" ({_json_scalar(numeric_values[0]) if numeric_values else 0}) "
+            f"across all {len(rows):,} grouped points \u2014 colour cannot "
+            f"separate them. Pick a colour column with more than one value."
+            if colour_is_constant and color_col else ""),
+        "map_numeric_color": bool(numeric_values and not categorical
+                                  and map_render_kind != "density"),
         "map_point_count": int(input_count if effective_sampled else
                                 (sum(int(r.get("__ly_count") or 0) for r in rows)
                                  if density and not group_location else len(rows))),
         "map_value_title": metric_title,
-        "map_marker_opacity": float(config.get("marker_opacity", 0.82)),
+        # Say out loud which of the two colour semantics this map is using,
+        # so the card, the tooltip and any legend agree instead of each
+        # inventing its own reading of the same number.
+        "map_colour_absolute": bool(absolute_colour),
+        "map_point_mode": ("row" if color_only_mode else
+                           ("location" if group_location else "density")),
+        # A per-ROW scatter stacks thousands of markers on one city; at the
+        # default 0.82 opacity that is a solid blob where density cannot be
+        # seen. Grouped (one marker per place) keeps the user's setting.
+        "map_marker_opacity": (float(config.get("marker_opacity", 0.82))
+                               if not color_only_mode else
+                               float(config.get("marker_opacity", 0.45)) * 0.5),
         "map_marker_min": int(config.get("marker_size_min", 4)), "map_marker_max": int(config.get("marker_size_max", 22)),
         "map_marker_size": int(layout.get("marker_size", 6)),
         "map_size_by_value": bool(layout.get("size_by_value", False)),
         "heatmap_min": min_value, "heatmap_max": max_value,
+        # The domain the RAMP is fitted to (may be tighter than min..max so a
+        # single outlier cannot flatten every other marker), plus the true
+        # extremes so the tooltip and caption can still quote them.
+        "heatmap_color_min": color_min_value,
+        "heatmap_color_max": color_max_value,
+        "heatmap_outliers": int(outlier_points),
         "heatmap_colors": _heatmap_palette(str(layout.get("heatmap_colorscale") or "Viridis"), diverging=False),
-        "show_colorbar": bool(layout.get("show_colorbar", bool(numeric_values))),
+        "show_colorbar": bool(layout.get("show_colorbar",
+                                        bool(numeric_values) and not categorical)),
         "colorbar_title": str(layout.get("colorbar_title") or color_col or value_col or "Count"),
         "colorbar_title_size": int(layout.get("colorbar_title_size", 11)),
-        "colorbar_title_color": str(layout.get("colorbar_title_color", "#cbd5e1")),
+        "colorbar_title_color": str(layout.get("colorbar_title_color", "auto")),
         "colorbar_tick_size": int(layout.get("colorbar_tick_size", 10)),
-        "colorbar_tick_color": str(layout.get("colorbar_tick_color", "#cbd5e1")),
+        "colorbar_tick_color": str(layout.get("colorbar_tick_color", "auto")),
         "colorbar_position": str(layout.get("colorbar_position", "right")).lower(),
         "colorbar_orientation": str(layout.get("colorbar_orientation", "auto")).lower(),
         "colorbar_border": bool(layout.get("show_border", False)),
     }
-    default_title = f"Map: {location or (lat + ' / ' + lon if lat in schema and lon in schema else 'Locations')}"
-    default_title += f" · {len(rows):,} {('sampled points' if effective_sampled else 'density cells' if density and not group_location else 'locations' if group_location else 'points')}"
+    # The title used to be the placeholder-looking "Map: city" -- it named a
+    # COLUMN, not the analysis, and read like a stray graphic on the card.
+    # Say what the map shows instead: <measure> by <place>.
+    if location:
+        default_title = f"{metric_title} by {location}"
+    elif lat in schema and lon in schema:
+        default_title = f"{metric_title} by {lat} / {lon}"
+    else:
+        default_title = f"{metric_title} by location"
     if unresolved_names:
         default_title += f" · {len(unresolved_names):,} unmatched"
     if effective_sampled:
         default_title += f" of {input_count:,} valid rows"
     title = str(layout.get("title") or default_title)
+    map_meta = {"id": map_id, "asset": map_asset, "mode": map_render_kind}
+    if point_lookup:
+        map_meta["center_map"] = {
+            str(k): [float(pt[0]), float(pt[1])]
+            for k, pt in point_lookup.items()
+            if pt is not None and len(pt) >= 2
+        }
     return make_chart_model(uid=str(uuid.uuid4()), chart_type="map_plot", title=title,
         data={"dimensions": [lat or location, lon or "location"],
-              "map": {"id": map_id, "asset": map_asset, "mode": map_render_kind},
+              "map": map_meta,
               "series": series},
         recipe={"version": 1, "chart_type": "map_plot", "config": config,
                 "layout": layout, "typography": typography}, display=display,
@@ -2282,7 +2605,38 @@ def _categorical_display(layout: Optional[dict], typography: Optional[dict],
         # Grid on by default and written EXPLICITLY: an undefined display key
         # forced the renderer to fall back to the saved recipe every time.
         "show_grid": bool(layout.get("show_grid", True)),
+        # Display formatting for printed numbers (K/M/B units and decimal
+        # places). Copied onto the model so the adapter never has to guess,
+        # and so a saved chart reopens with the format it was saved with.
+        "number_format": _number_format(layout),
     }
+
+
+def _number_format(layout: Optional[dict]) -> dict:
+    """Normalise the Units/Decimals pair into a renderer-safe dict.
+
+    Display only -- the underlying values are never altered. ``units`` is one
+    of auto/none/thousands/millions/billions; ``decimals`` is an int 0..6 or
+    the string "auto". An absent or malformed setting yields the defaults
+    (auto units, auto decimals), which is the short form the charts already
+    used, so old saved charts render exactly as before.
+    """
+    layout = dict(layout or {})
+    raw = layout.get("number_format")
+    if not isinstance(raw, dict):
+        raw = {}
+    units = str(raw.get("units") or "auto").strip().lower()
+    if units not in {"auto", "none", "thousands", "millions", "billions"}:
+        units = "auto"
+    decimals = raw.get("decimals")
+    if decimals in (None, "", "auto"):
+        decimals = "auto"
+    else:
+        try:
+            decimals = max(0, min(6, int(decimals)))
+        except (TypeError, ValueError):
+            decimals = "auto"
+    return {"units": units, "decimals": decimals}
 
 
 def build_nightingale_rose_chart(dataset: PolarsDataset, config: dict, *,
@@ -2358,7 +2712,9 @@ def build_advanced_chart(dataset: PolarsDataset, config: dict, *,
             links.append({"source": src, "target": dst, "value": value})
         data = {"dimensions": [source, target], "series": [],
                 "sankey": {"nodes": [{"name": name} for name in sorted(names)], "links": links}}
-        title = f"Flow: {source} → {target}"
+        # "Flow:" only restated the chart type (a Sankey); the arrow already
+        # says what the chart shows. Name the two dimensions instead.
+        title = f"{source} → {target}"
     elif kind == "sunburst":
         raw_paths = config.get("path_cols") or roles.get("dimensions", [])[:3]
         if isinstance(raw_paths, str):
@@ -2518,9 +2874,9 @@ def apply_chart_model_display_options(model: dict, layout: dict,
             "show_colorbar": bool(layout.get("show_colorbar", previous.get("show_colorbar", True))),
             "colorbar_title": str(layout.get("colorbar_title", previous.get("colorbar_title", ""))),
             "colorbar_title_size": int(layout.get("colorbar_title_size", previous.get("colorbar_title_size", 11))),
-            "colorbar_title_color": str(layout.get("colorbar_title_color", previous.get("colorbar_title_color", "#cbd5e1"))),
+            "colorbar_title_color": str(layout.get("colorbar_title_color", previous.get("colorbar_title_color", "auto"))),
             "colorbar_tick_size": int(layout.get("colorbar_tick_size", previous.get("colorbar_tick_size", 10))),
-            "colorbar_tick_color": str(layout.get("colorbar_tick_color", previous.get("colorbar_tick_color", "#cbd5e1"))),
+            "colorbar_tick_color": str(layout.get("colorbar_tick_color", previous.get("colorbar_tick_color", "auto"))),
             "colorbar_position": str(layout.get("colorbar_position", previous.get("colorbar_position", "right"))).lower(),
             "colorbar_orientation": str(layout.get("colorbar_orientation", previous.get("colorbar_orientation", "auto"))).lower(),
             "colorbar_border": bool(layout.get("show_border", previous.get("colorbar_border", False))),
@@ -2852,11 +3208,18 @@ def build_time_series_chart(dataset: PolarsDataset, config: dict, *,
         return validate_chart_model(merged)
 
     operation = _AGGREGATIONS.get(str(config.get("agg", "Avg")).strip().lower(), "mean")
-    part_map = {"None": None, "Year": "year", "Quarter": "quarter",
-                "Month (number)": "month", "Month Name": "month_name",
-                "Weekday Name": "weekday_name", "Day": "day", "Hour": "hour"}
-    part = part_map.get(str(config.get("date_part", "None")),
-                        config.get("date_part"))
+    part_map = {
+        "none": None, "": None,
+        "year": "year",
+        "quarter": "quarter",
+        "month": "month", "month (number)": "month",
+        "month name": "month_name", "month_name": "month_name",
+        "weekday name": "weekday_name", "weekday_name": "weekday_name", "day of week": "weekday_name",
+        "day": "day", "date (yyyy-mm-dd)": "day",
+        "hour": "hour", "hour (24h)": "hour",
+    }
+    raw_part = str(config.get("date_part", "None") or "None").strip()
+    part = part_map.get(raw_part.lower(), raw_part)
     date_expr = _parse_dates(dataset, date_col)
     metric_expr = _numeric_values_expr(metric, schema)
     base = (dataset.frame.select(pl.col(dataset.row_id), date_expr.alias("__date"),
@@ -2864,10 +3227,12 @@ def build_time_series_chart(dataset: PolarsDataset, config: dict, *,
             .filter(pl.col("__date").is_not_null()))
 
     if part in (None, "", "None"):
-        rows = (base.sort(["__date", dataset.row_id])
-                .select("__date", "__metric").collect().iter_rows())
+        rows = list(base.sort(["__date", dataset.row_id])
+                    .select("__date", "__metric").collect().iter_rows())
         x_title = date_col
-        title = f"Time Series: {metric}"
+        # The card header already says "Time Series"; repeating it in the
+        # title left no room for the thing the user needs to read.
+        title = f"{metric} over {date_col}"
     else:
         if part == "year":
             keyed = base.with_columns(pl.col("__date").dt.year().alias("__bucket"))
@@ -2909,13 +3274,20 @@ def build_time_series_chart(dataset: PolarsDataset, config: dict, *,
         else:
             # An unknown saved granularity should behave like raw dates rather
             # than silently grouping on a guessed unit.
-            rows = (base.sort(["__date", dataset.row_id])
-                    .select("__date", "__metric").collect().iter_rows())
+            rows = list(base.sort(["__date", dataset.row_id])
+                        .select("__date", "__metric").collect().iter_rows())
             values = [(_json_scalar(date), value) for date, value in rows]
             x_title = date_col
-        if part not in {"year", "quarter", "month", "day", "hour", "month_name", "weekday_name"}:
-            title = f"Time Series: {metric}"
+        if part not in {"year", "quarter", "month", "day", "hour",
+                        "month_name", "weekday_name"}:
+            # An unknown saved granularity: describe the bucket the same way
+            # the raw-date branch does.
+            title = f"{metric} over {date_col}"
         else:
+            _granularity = {"year": "Year", "quarter": "Quarter", "month": "Month",
+                            "day": "Day", "hour": "Hour", "month_name": "Month",
+                            "weekday_name": "Weekday"}.get(part, part)
+            title = f"{metric} by {_granularity}"
             title = f"{operation.title()} {metric} by {x_title}"
     if part in (None, "", "None") or (isinstance(part, str) and part not in
             {"year", "quarter", "month", "day", "hour", "month_name", "weekday_name"}):
@@ -3036,7 +3408,8 @@ def build_distribution_charts(dataset: PolarsDataset, config: dict, *,
                 "values": [[labels[index], counts.get((group, index), 0)]
                            for index in range(bins)],
             })
-        title = f"Distribution: {metric}" + (f" by {color_col}" if color_col else "")
+        title = (f"Distribution of {metric}" +
+                 (f" by {color_col}" if color_col else ""))
         display = _categorical_display(layout, typography, palette)
         display.update({"orientation": "vertical",
                         "x_title": (layout or {}).get("x_label") or metric,
@@ -3192,7 +3565,7 @@ def build_scatter_chart(dataset: PolarsDataset, config: dict, *,
     correlation_suffix = (f" · r = {float(correlation):+.3f}"
                           if correlation is not None else "")
     sample_suffix = (f" ({frame.height:,} of {row_count:,} rows)" if sampled else "")
-    title = f"Scatter: {x_col} vs {y_col}{correlation_suffix}{sample_suffix}"
+    title = f"{x_col} vs {y_col}{correlation_suffix}{sample_suffix}"
     layout, typography = dict(layout or {}), dict(typography or {})
     display = _categorical_display(layout, typography, palette)
     display.update({

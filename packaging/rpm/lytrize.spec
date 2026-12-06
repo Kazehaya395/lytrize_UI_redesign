@@ -19,8 +19,8 @@ Requires:       mesa-libEGL
 Requires:       glib2
 Requires:       xcb-util-cursor
 Requires:       dbus-libs
-Recommends:     chromium-browser
-Recommends:     firefox
+Requires:       qt6-qtbase
+Requires:       qt6-qtwebengine
 Recommends:     google-noto-sans-fonts google-noto-serif-fonts dejavu-fonts
 Recommends:     source-sans-pro lato oswald barlow eb-garamond fira-code-fonts
 Recommends:     jetbrains-mono-fonts
@@ -37,7 +37,7 @@ Fully offline — no internet, no cloud account, no telemetry.
 %install
 cp -rp %{staging_dir}/. %{buildroot}/
 find %{buildroot}/opt/lytrize/venv/bin -type f -exec chmod 755 {} \;
-chmod 755 %{buildroot}/opt/lytrize/desktop/gui.py
+chmod 755 %{buildroot}/opt/lytrize/desktop/app.py
 chmod 755 %{buildroot}/opt/lytrize/desktop/launcher.py
 chmod 755 %{buildroot}/usr/local/bin/lytrize
 
@@ -50,10 +50,9 @@ chmod 755 %{buildroot}/usr/local/bin/lytrize
 /usr/share/icons/
 %dir /opt/lytrize
 /opt/lytrize/backend
-/opt/lytrize/backend/assets/fonts
 /opt/lytrize/desktop
+/opt/lytrize/plugins
 /opt/lytrize/venv
-/opt/lytrize/lytrize.service
 
 
 %post
@@ -97,7 +96,7 @@ find /opt/lytrize -type d -exec chmod 755 {} \;      2>/dev/null || true
 find /opt/lytrize -type f -exec chmod 644 {} \;      2>/dev/null || true
 find "$VENV/bin" -type f -exec chmod 755 {} \;       2>/dev/null || true
 chmod 755 /opt/lytrize/desktop/launcher.py           2>/dev/null || true
-chmod 755 /opt/lytrize/desktop/gui.py                2>/dev/null || true
+chmod 755 /opt/lytrize/desktop/app.py                2>/dev/null || true
 
 # Per-user data directory
 TARGET_USER="${SUDO_USER:-}"
@@ -157,18 +156,16 @@ if [ "$1" -eq 0 ]; then
     rm -f /usr/share/icons/hicolor/scalable/apps/lytrize.png 2>/dev/null || true
     rm -f /usr/share/pixmaps/lytrize.png                     2>/dev/null || true
 
-    # ── 2. Delete dynamic configs, database states, and caches for all users ──
+    # ── 2. Clean transient caches for all users (preserve saved sessions in ~/.local/share/lytrize) ──
     for homedir in /home/* /root; do
         [ -d "$homedir" ] || continue
         [ "$homedir" = "/home/*" ] && continue
 
-        rm -rf "$homedir/.local/share/lytrize" 2>/dev/null || true
-        rm -rf "$homedir/.config/lytrize"      2>/dev/null || true
         rm -rf "$homedir/.cache/lytrize"       2>/dev/null || true
     done
 
     # ── 3. Rebuild desktop application and icon system caches ────────────
     gtk-update-icon-cache -f -t /usr/share/icons/hicolor 2>/dev/null || true
     update-desktop-database /usr/share/applications      2>/dev/null || true
-    echo "Lytrize fully removed, including all user data."
+    echo "Lytrize removed (user data preserved in ~/.local/share/lytrize)."
 fi

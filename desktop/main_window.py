@@ -230,6 +230,11 @@ class MainWindow(QMainWindow):
         # Dashboard page
         self.dashboard_page = DashboardPage(self.bridge)
         self.dashboard_page.navigate_requested.connect(self.navigate_to)
+        # Non-modal notices from the dashboard (e.g. an image dropped from an
+        # export). Shown in the status bar, with a longer timeout than the 2s
+        # default because it names a file the user may want to look at.
+        self.dashboard_page.status_message.connect(
+            lambda msg: self.status.showMessage(str(msg), 12000))
         self.stack.addWidget(self.dashboard_page)
         self.pages["dashboard"] = self.dashboard_page
 
@@ -400,7 +405,14 @@ class MainWindow(QMainWindow):
             log.warning("get_or_create_guest_user failed: %s", exc)
 
     def _restore_draft_if_any(self) -> None:
-        """Restore the auto-saved draft and navigate back to its page.
+        """Offer to resume the auto-saved draft; ALWAYS start on Home.
+
+        Decision (Batch 9, Q1b): the app used to restore the draft and then
+        jump straight to whatever page was last open, so a restart dumped the
+        user on a half-loaded Dashboard instead of the Home screen. Launching
+        into Home is now unconditional -- the draft is rebuilt in the
+        background and offered as a one-click Resume button on Home, so the
+        work is never lost but the start point is predictable.
 
         Runs once from a zero-delay timer after the window is up. Guards on
         ``_draft_restored`` so a later rebuild/re-entry can never re-apply a
@@ -412,6 +424,9 @@ class MainWindow(QMainWindow):
             return
         self._draft_restored = True
 
+        # Never auto-navigate on launch: Home is the start page.
+        self.navigate_to("home")
+
         try:
             restored = self.bridge.restore_draft()
         except Exception as exc:
@@ -422,9 +437,17 @@ class MainWindow(QMainWindow):
             return
 
         page = self.bridge.get("draft_page", "")
-        if page and page != "home" and page in self.pages:
-            self.navigate_to(page)
-        self.status.showMessage("Restored your last session", 4000)
+        # Hand the resume target to Home rather than navigating there.
+        try:
+            from services.database_service import get_draft
+            label = self.bridge.get("file_name", "") or ""
+            if not label:
+                draft = get_draft(self.bridge.get("user_id")) or {}
+                label = str(draft.get("file_name") or "")
+        except Exception:
+            label = self.bridge.get("file_name", "") or ""
+        self.home_page.offer_resume(page, label)
+        self.status.showMessage("Draft restored \u2014 Resume it from Home", 4000)
 
     # -- Slots ---------------------------------------------------------------
 

@@ -33,6 +33,110 @@
     return String(Math.round(n * 10000) / 10000);
   }
 
+  /* ---- Number display for chart values ------------------------------------
+     The tooltip printed the RAW float the model carried, so a mean of
+     59.29274509803921 showed all seventeen digits. Value formatting is a
+     display concern and is shared by every surface that prints a number --
+     the tooltip, the data labels, the axis ticks -- so it lives in one place.
+
+     `format` is {units, decimals}:
+       units    "auto" (compact K/B/M), "none" (plain grouped thousands),
+                "thousands" (always K), "millions" (always M), "billions"
+       decimals 0..6, or omitted/"auto" for the old short form.
+     Sub-unit magnitudes are never rounded away: with decimals=0 a value of
+     0.42 still prints 0.42, because printing "0" for real data is a lie. */
+  function formatLyValue(value, format) {
+    var n = Number(value);
+    if (value === null || value === undefined || value === "" || !isFinite(n)) {
+      return value === null || value === undefined ? "" : String(value);
+    }
+    var fmt = format || {};
+    var units = String(fmt.units || "auto").toLowerCase();
+    var rawDecimals = fmt.decimals;
+    var autoDecimals = rawDecimals === undefined || rawDecimals === null ||
+      rawDecimals === "" || String(rawDecimals).toLowerCase() === "auto";
+    var decimals = autoDecimals ? null : Math.max(0, Math.min(6, Number(rawDecimals)));
+    var abs = Math.abs(n);
+    var scaled = n, suffix = "";
+    var compact = units === "auto" || units === "thousands" ||
+      units === "millions" || units === "billions";
+    if (compact) {
+      /* A forced unit is the MINIMUM scale, not a cap. "Thousands" applied
+         literally printed 6,000,000 as "6000K" and pinned a 0..150 axis to
+         "0.001K"; the unit chosen should be the smallest one that keeps the
+         number readable, and it escalates from there. */
+      var rank = {thousands: 1, millions: 2, billions: 3}[units] || 0;
+      var use = 0;
+      if (abs >= 1e9 && rank <= 3) use = 9;
+      else if (abs >= 1e6 && rank <= 2) use = 6;
+      else if (abs >= 1e3 && rank <= 1) use = 3;
+      if (units === "auto" || units === "thousands" ||
+          units === "millions" || units === "billions") {
+        if (use === 9) { scaled = n / 1e9; suffix = "B"; }
+        else if (use === 6) { scaled = n / 1e6; suffix = "M"; }
+        else if (use === 3) { scaled = n / 1e3; suffix = "K"; }
+      }
+    }
+    /* Rounding can cross a unit boundary: 999,999 with one decimal is
+       "1000.0 K", which reads as a bug. Escalate to the next unit whenever the
+       rounded magnitude reaches 1000 and a bigger unit is available. */
+    if (suffix) {
+      var probePlaces = (decimals === null) ? 2 : Math.max(decimals, 0);
+      if (Math.abs(Number(scaled.toFixed(probePlaces))) >= 1000) {
+        if (suffix === "K") { scaled = scaled / 1e3; suffix = "M"; }
+        else if (suffix === "M") { scaled = scaled / 1e3; suffix = "B"; }
+        else { scaled = scaled / 1e3; suffix = "T"; }
+      }
+    }
+    // Sub-unit values keep the precision they need; a fixed 0..6 decimal
+    // count would otherwise turn 0.42 into "0".
+    var places = decimals;
+    if (places === null) places = Math.abs(scaled) >= 1 ? 2 : 4;
+    var text;
+    if (Math.abs(scaled) < 1 && scaled !== 0 && places < 2) places = 2;
+    if (places === 0) {
+      text = String(Math.round(scaled));
+    } else {
+      text = scaled.toFixed(places).replace(/\.?0+$/, "");
+      if (text === "" || text === "-") text = "0";
+    }
+    // A NON-ZERO value must never print as "0" -- the requested decimal count
+    // is a display preference, not licence to claim the measurement was zero
+    // (0.42 with decimals=0, or 12.5 micro-units). Add just enough places to
+    // keep the value visible, and fall back to scientific notation when even
+    // six places cannot show it.
+    if (Number(text) === 0 && scaled !== 0) {
+      var spare = 0;
+      while (Number(scaled.toFixed(spare)) === 0 && spare < 6) spare += 1;
+      if (Number(scaled.toFixed(spare)) !== 0) {
+        text = scaled.toFixed(spare).replace(/\.?0+$/, "");
+      } else {
+        text = scaled.toExponential(2);
+      }
+    }
+    if (!suffix && units === "none") {
+      // Grouped thousands for a plain reading ("1,234,567").
+      var parts = text.split(".");
+      parts[0] = parts[0].replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+      text = parts.join(".");
+    }
+    return text + suffix;
+  }
+
+  /* The value formatter for a given chart surface: the chart-level format,
+     unless the layout overrode it for labels or tooltips specifically. */
+  function lyNumberFormat(display, layout, scope) {
+    var base = (layout && (layout.number_format || layout.value_format)) ||
+      (display && (display.number_format || display.value_format)) || {};
+    if (!base || typeof base !== "object") base = {};
+    if (!scope) return base;
+    var override = (layout && layout[scope + "_format"]) ||
+      (display && display[scope + "_format"]) || null;
+    if (!override || typeof override !== "object") return base;
+    return {units: override.units || base.units || "auto",
+            decimals: override.decimals !== undefined ? override.decimals : base.decimals};
+  }
+
   function fontStyle(typography, part, size, color) {
     var heading = part === "header";
     var style = String((typography || {})[heading ? "header_font_style" : "font_style"] || "Normal").toLowerCase();
@@ -108,6 +212,13 @@
   function pushGraphic(option, item) {
     if (!option.graphic) option.graphic = [];
     if (!Array.isArray(option.graphic)) option.graphic = [option.graphic];
+    // Every graphic element created through this helper is chart chrome that
+    // must paint ON TOP of the series. Without an explicit z, ECharts gives a
+    // graphic element z=0 while a map/heatmap series defaults to z=2 -- so the
+    // colour-bar caption was present in the option (and in the display list)
+    // but was drawn UNDERNEATH the map fill and never became visible. That is
+    // why a map looked like it had no colour-bar title at all.
+    if (item.z == null) item.z = 20;
     option.graphic.push(item);
   }
 
@@ -238,6 +349,14 @@
     var valueLabelColor = configuredColor(typography.value_label_color,
       oldDefaultLabelColor ? autoValueColor : configuredColor((labels || {}).color, autoValueColor));
     var tooltipColor = configuredColor(typography.tooltip_color, autoValueColor);
+    // One formatter instance for the chart's tooltip rows; the format itself is
+    // resolved from layout/display so the settings panel can drop in values.
+    var tooltipNumberFormat = lyNumberFormat(display, layout, "tooltip");
+    var labelNumberFormat = lyNumberFormat(display, layout, "label");
+    var axisNumberFormat = lyNumberFormat(display, layout, "axis");
+    var tooltipValueFormatter = function (value) {
+      return formatLyValue(value, tooltipNumberFormat);
+    };
     var tooltipBackground = autoValueColor === "#111827" ? "rgba(255,255,255,.96)" : "rgba(15,23,42,.96)";
     // Legend ink mirrors theme_figure (chart_display._LIGHT_TEXT_REMAP): a
     // stored DARK default is rewritten for a light card, a colour the user
@@ -320,6 +439,12 @@
       } : {show: false},
       tooltip: {trigger: isPie || isScatter || isHeatmap || isMap ? "item" : "axis", confine: true,
         backgroundColor: tooltipBackground, borderColor: autoValueColor === "#111827" ? "#cbd5e1" : "#475569",
+        /* The tooltip used to print the model's raw float, so a mean of
+           59.29274509803921 showed every digit. valueFormatter is the one hook
+           that reaches BOTH the axis-trigger rows (bar + secondary line) and
+           the item-trigger charts, so the chosen number format applies
+           everywhere without rebuilding ECharts' native markup by hand. */
+        valueFormatter: tooltipValueFormatter,
         textStyle: fontStyle(typography, "body", typography.tooltip_size || 12, tooltipColor)},
       aria: {enabled: true},
       series: []
@@ -473,6 +598,7 @@
       var mapSeries = series[0] || {values: []};
       var isChoropleth = mapMeta.mode === "choropleth";
       var isDensityMap = mapMeta.mode === "density";
+      var isChoroplethMode = isChoropleth;
       var mapValues = (mapSeries.values || []).map(function (item) {
         if (item && !Array.isArray(item)) return item;
         return {name: String(item[0]), value: cleanNumber(item[1]),
@@ -521,25 +647,53 @@
           (colorbarPosition === "left" || colorbarPosition === "right"));
       var mapMin = mapDisplay.heatmap_min == null ? 0 : Number(mapDisplay.heatmap_min);
       var mapMax = mapDisplay.heatmap_max == null ? 1 : Number(mapDisplay.heatmap_max);
-      option.visualMap = {type: "continuous", min: mapMin,
-        max: mapMax, calculable: false,
+      // The RAMP is fitted to a robust domain; min/max stay the true extremes.
+      // A single outlier city otherwise owns the top of the gradient and every
+      // ordinary marker collapses onto the same low-end colour.
+      var rampMin = mapDisplay.heatmap_color_min == null ? mapMin
+        : Number(mapDisplay.heatmap_color_min);
+      var rampMax = mapDisplay.heatmap_color_max == null ? mapMax
+        : Number(mapDisplay.heatmap_color_max);
+      if (!isFinite(rampMin) || !isFinite(rampMax) || rampMax <= rampMin) {
+        rampMin = mapMin; rampMax = mapMax;
+      }
+      option.visualMap = {type: "continuous", min: rampMin,
+        max: rampMax, calculable: false,
         orient: colorbarVertical ? "vertical" : "horizontal",
         left: colorbarVertical ? (colorbarPosition === "left" ? 8 : undefined) : "center",
         right: colorbarVertical && colorbarPosition === "right" ? 8 : undefined,
-        top: colorbarVertical ? Math.max(44, titleBand + 4) :
+        top: colorbarVertical
+          ? Math.max(44, titleBand + 6 + (Number(mapDisplay.colorbar_tick_size || 10) + 6))
+          :
           (colorbarPosition === "top" ? Math.max(4, titleBand) : undefined),
         bottom: !colorbarVertical && colorbarPosition !== "top" ? 6 : undefined,
         itemWidth: colorbarVertical ? 12 : undefined,
         itemHeight: colorbarVertical ? Math.max(70, height * 0.58) : 10,
-        text: [String(Number(mapMax.toPrecision(4))), String(Number(mapMin.toPrecision(4)))],
+        // Top label says "and above" when outliers were folded into the top
+        // colour, so the bar cannot be misread as the absolute maximum.
+        text: [String(Number(rampMax.toPrecision(4))) +
+                 (Number(mapDisplay.heatmap_outliers || 0) > 0 ? "+" : ""),
+               String(Number(rampMin.toPrecision(4)))],
+        // "auto" (the Python default) means "whatever reads on THIS card".
+        // The old fallback chain ended at a pale slate, so a light report got
+        // #cbd5e1 ticks on white -- effectively no colour bar at all.
         textStyle: fontStyle(typography, "body", mapDisplay.colorbar_tick_size || 10,
-          mapDisplay.colorbar_tick_color || mapDisplay.text_color || "#cbd5e1"),
+          configuredColor(mapDisplay.colorbar_tick_color,
+            configuredColor(mapDisplay.text_color, valueLabelColor))),
         borderColor: mapDisplay.colorbar_border ? "rgba(100,116,139,.55)" : "transparent",
         borderWidth: mapDisplay.colorbar_border ? 1 : 0,
         show: mapDisplay.show_colorbar !== false,
         inRange: {color: mapDisplay.heatmap_colors || ["#eff6ff", "#1d4ed8"]}};
       option.visualMap.show = mapDisplay.show_colorbar !== false &&
-        (isChoropleth || isDensityMap || mapDisplay.map_numeric_color === true);
+        (isChoropleth || isDensityMap || mapDisplay.map_numeric_color === true ||
+         rampMax > rampMin);
+      // Keep the caption (it explains WHY) but drop the empty gradient. This
+      // runs AFTER the gate above: the gate recomputes `show` from scratch, so
+      // suppressing the bar first only to have the gate switch it back on left
+      // a full gradient painted over data that has exactly one value.
+      if (mapDisplay.map_colour_constant === true) {
+        option.visualMap.show = false;
+      }
       if (isChoropleth) {
         // Keep the choropleth shapes transparent over satellite tiles. A
         // visualMap would otherwise paint opaque fills over the imagery.
@@ -551,16 +705,29 @@
           layoutCenter: ["48%", "54%"], layoutSize: "92%",
           itemStyle: {areaColor: satellite ? "rgba(0,0,0,0)" : (mapDisplay.map_land_color || "#1e293b"),
             borderColor: mapDisplay.map_borders ? (mapDisplay.map_border_color || "rgba(203,213,225,.68)") : "transparent",
-            borderWidth: mapDisplay.map_borders ? 0.65 : 0},
-          emphasis: {label: {show: false}, itemStyle: {areaColor: "#818cf8"}},
-          select: {disabled: true}, label: {show: false}}];
+            /* A 0.55-0.65px stroke is drawn but does not SURVIVE: at world zoom
+               on a ~900px map that is well under one device pixel per border,
+               and antialiasing dissolves it into the land fill. "Borders" was
+               ticked and the user saw no borders. 1.2px is the smallest width
+               that reads as a line at this scale without turning the map into
+               a wireframe. */
+            borderWidth: mapDisplay.map_borders ? 1.2 : 0},
+          emphasis: {label: {show: true, fontSize: 10, color: mapDisplay.text_color || "#0f172a"}, itemStyle: {areaColor: "#818cf8"}},
+          select: {disabled: true}, label: {show: mapDisplay.map_show_labels !== false, fontSize: 9, color: mapDisplay.map_label_color || "rgba(71,85,105,0.75)"}}];
       } else {
         option.geo = Object.assign({map: mapMeta.id, roam: true, center: projCenter, zoom: mapZoom,
           scaleLimit: {min: 0.5, max: 48}, projection: mapProjectionFn,
           layoutCenter: ["50%", "54%"], layoutSize: "92%",
+          // A scatter map is about its POINTS. Drawing 250 ISO codes
+          // ("USA", "SJM", "BMU") across the landmass was pure visual noise on
+          // top of the markers the user actually asked for, so region names
+          // are only drawn for a choropleth (where the region IS the datum).
+          label: {show: isChoroplethMode && mapDisplay.map_show_labels !== false,
+            fontSize: 9, color: mapDisplay.map_label_color || "rgba(71,85,105,0.75)"},
+          emphasis: {label: {show: isChoroplethMode, fontSize: 10, color: mapDisplay.text_color || "#0f172a"}},
           itemStyle: {areaColor: satellite ? "rgba(0,0,0,0)" : (mapDisplay.map_land_color || "#e8edf4"),
             borderColor: mapDisplay.map_borders ? (mapDisplay.map_border_color || "#9aa8ba") : "transparent",
-            borderWidth: mapDisplay.map_borders ? 0.55 : 0},
+            borderWidth: mapDisplay.map_borders ? 1.2 : 0},
           emphasis: {itemStyle: {areaColor: mapDisplay.map_emphasis_color || "#cbd5e1"}}},
           // Imagery sits at z 0; the boundary stroke must stay visible above
           // it, so the geo component (which paints fill/borders) is lifted
@@ -625,7 +792,36 @@
                 if (!Number.isFinite(raw)) return Math.max(min, 8);
                 return Math.max(min, Math.min(max, raw));
               },
-              itemStyle: {opacity: Number(mapDisplay.map_marker_opacity || 0.82)},
+              // Categorical maps colour each point through itemColor, but the
+              // LEGEND swatch comes from the series colour. Without this the
+              // legend showed the generic option palette (blue/purple) while
+              // the markers were red/orange -- "colour category legend" that
+              // lied about the map. Pin the series colour to the category's.
+              itemStyle: {opacity: Number(mapDisplay.map_marker_opacity || 0.82),
+                color: ((s.values || []).find(function (point) {
+                  return point && point.itemColor; }) || {}).itemColor},
+              // The user asked for a map that names its locations. A scatter
+              // map had NO label config at all, so every marker was anonymous
+              // and the only name in the picture was a country ISO code.
+              // Density grids would turn into a wall of "Density", so labels
+              // are limited to one marker per place -- exactly the case where
+              // the model carries one point per name.
+              // Satellite imagery is mid-to-dark everywhere, so the theme's
+              // axis ink (dark on a light card) was invisible over it. Over
+              // tiles the label falls back to white with a soft shadow.
+              label: {show: mapDisplay.map_show_labels !== false && !isDensityMap,
+                position: "right", distance: 4, fontSize: 9,
+                color: configuredColor(mapDisplay.map_label_color,
+                  satellite ? "#ffffff" : axisInk),
+                textBorderColor: satellite ? "rgba(0,0,0,.75)" : undefined,
+                textBorderWidth: satellite ? 2 : 0,
+                formatter: function (params) {
+                  var item = params && params.data || {};
+                  return String(item.displayName || item.name || "");
+                }},
+              labelLayout: {hideOverlap: true},
+              emphasis: {label: {show: true, fontSize: 10},
+                itemStyle: {borderColor: "#fff", borderWidth: 1}},
               encode: {value: 2}, progressive: 3000, progressiveThreshold: 5000,
               z: 2};
           });
@@ -637,23 +833,84 @@
             // This build's continuous visualMap silently drops its `name` (see the
             // heatmap branch), so the colour-bar title is drawn as a graphic text
             // element -- anchored next to the bar exactly like the heatmap one.
+            // A colour measure with no variation cannot produce a meaningful
+            // ramp. Say so ON the caption instead of showing an empty gradient
+            // that looks like a rendering fault -- the user's file simply has
+            // one distinct value in that column.
+            var mapCbConstant = mapDisplay.map_colour_constant === true;
             var mapCbTitle = String(mapDisplay.colorbar_title || "").trim();
-            if (option.visualMap && option.visualMap.show && mapCbTitle) {
+            if (mapCbConstant && mapCbTitle) {
+              // Quote the value so the statement is verifiable at a glance.
+              var constLow = Number(mapDisplay.heatmap_min);
+              var constHigh = Number(mapDisplay.heatmap_max);
+              var constMid = (constLow + constHigh) / 2;
+              mapCbTitle += " \u2014 one value (" + fmtLyNumber(constMid) +
+                "), nothing to scale";
+            }
+            // The caption is drawn even when the gradient is suppressed: with
+            // a single value the explanation IS the colour bar, and hiding it
+            // would leave the card with no statement about colour at all.
+            // Explain a one-value colour column on the canvas itself. The
+            // caption is drawn whether or not the gradient survived, because
+            // with a constant measure this sentence IS the colour legend.
+            if (mapDisplay.map_colour_notice) {
+              pushGraphic(option, {id: "lytrize-map-colour-notice", type: "text",
+                left: 8, top: Math.max(2, titleBand), z: 20, silent: true,
+                style: {text: String(mapDisplay.map_colour_notice),
+                  fill: "#f8fafc", backgroundColor: "rgba(15,23,42,.82)",
+                  width: Math.max(140, Math.min(360, width - 24)),
+                  overflow: "break", lineHeight: 15, padding: [4, 6],
+                  font: "12px sans-serif"}});
+            }
+            if (option.visualMap && (option.visualMap.show || mapCbConstant) && mapCbTitle) {
               var mapCbSize = Number(mapDisplay.colorbar_title_size || 11);
               var mapCbFontStyle = String((typography || {}).font_style || "Normal").toLowerCase();
               var mapCbFont = (mapCbFontStyle.indexOf("italic") >= 0 ? "italic " : "") +
                 (mapCbFontStyle.indexOf("bold") >= 0 ? "700 " : "400 ") +
                 mapCbSize + "px \"" + String((typography || {}).family || "Inter") + "\"";
-              var mapCbInk = String(mapDisplay.colorbar_title_color || mapDisplay.text_color || "#cbd5e1");
+              var mapCbInk = String(configuredColor(mapDisplay.colorbar_title_color,
+                configuredColor(mapDisplay.text_color, valueLabelColor)));
+              // A long caption used to run straight off the right edge of the
+              // card: the text element had no width box, so ECharts never
+              // wrapped it and nothing pulled it back inside the canvas.
+              // Give it a real box, and wrap rather than truncate -- the whole
+              // point of this caption is the explanation.
+              var mapCbBoxWidth = Math.max(60, Math.min(
+                (colorbarPosition === "left" || colorbarPosition === "right")
+                  ? Math.round(width * 0.30) : Math.round(width - 24), 320));
               var mapCbTitleItem = {type: "text", silent: true, style: {
                 text: mapCbTitle, fill: mapCbInk, font: mapCbFont,
-                textAlign: "center", textVerticalAlign: "middle"}};
+                textAlign: "center", textVerticalAlign: "middle",
+                width: mapCbBoxWidth, overflow: "break", lineHeight: mapCbSize + 2}};
               if (colorbarVertical) {
-                var mapCbTop = Math.max(44, titleBand + 4);
-                mapCbTitleItem.style.y = Math.max(2, mapCbTop - mapCbSize - 4) + mapCbSize / 2;
-                if (colorbarPosition === "right") { mapCbTitleItem.style.x = width - 8; mapCbTitleItem.style.textAlign = "right"; }
-                else if (colorbarPosition === "left") { mapCbTitleItem.style.x = 8; mapCbTitleItem.style.textAlign = "start"; }
-                else { mapCbTitleItem.style.x = width / 2; }
+                // A colour bar with no caption is the bug the user reported.
+                // The caption used to be placed only (size + 4)px above the
+                // bar's top edge, where it was then covered by the bar's own
+                // MAX tick label -- so the map looked like it had no colour
+                // bar title at all. Reserve a real band above the bar:
+                // caption line, then the tick line, then the gradient.
+                var mapCbTickBand = Number(mapDisplay.colorbar_tick_size || 10) + 6;
+                var mapCbTitleY = Math.max(2, titleBand);
+                mapCbTitleItem.style.y = mapCbTitleY + mapCbSize / 2;
+                mapCbTitleItem.style.x = width / 2;
+                mapCbTitleItem.style.textAlign = "center";
+                if (colorbarPosition === "right") {
+                  mapCbTitleItem.style.x = Math.max(8, width - mapCbBoxWidth - 8);
+                  mapCbTitleItem.style.textAlign = "right";
+                } else if (colorbarPosition === "left") {
+                  mapCbTitleItem.style.x = 8;
+                  mapCbTitleItem.style.textAlign = "start";
+                }
+                if (option.visualMap) {
+                  var mapCbBarTop = mapCbTitleY + mapCbSize + 6 + mapCbTickBand;
+                  option.visualMap.top = Math.max(44, mapCbBarTop);
+                  // Never let the reserved caption band push the bar off-card.
+                  var cbAvail = height - option.visualMap.top - mapCbTickBand - 8;
+                  if (cbAvail > 40) {
+                    option.visualMap.itemHeight = Math.min(
+                      Number(option.visualMap.itemHeight) || cbAvail, cbAvail);
+                  }
+                }
               } else if (colorbarPosition === "top") {
                 var mapCbTopH = Math.max(4, titleBand);
                 mapCbTitleItem.style.x = width / 2;
@@ -1018,6 +1275,24 @@
       if (sideLegendGutter) {
         if (atLeft) option.grid.left += sideLegendGutter; else option.grid.right += sideLegendGutter;
       }
+      /* A secondary measure whose every value is zero draws a line flat on the
+         axis: correct, but it looks exactly like a broken secondary axis (the
+         reported "secondary axis not working", seen on a fraud SAMPLE with no
+         frauds in it). Say which it is, on the canvas, instead of leaving the
+         user to guess. */
+      var secondaryNotice = String(display.secondary_notice || "");
+      if ((dualYAxis || dualXAxis) && !secondaryNotice) {
+        series.forEach(function (s) {
+          if (Number(s.axis) !== 1) return;
+          var nums = (s.values || []).map(function (p) {
+            return cleanNumber(p[1]);
+          }).filter(function (v) { return v !== null && isFinite(v); });
+          if (nums.length && nums.every(function (v) { return v === 0; })) {
+            secondaryNotice = String(s.name || "Secondary measure") +
+              " is 0 in every category \u2014 the axis is drawn, the line sits on 0.";
+          }
+        });
+      }
       var showGrid = (display.show_grid !== undefined) ? !!display.show_grid : (layout.show_grid !== false);
       [].concat(option.xAxis, option.yAxis).forEach(function (axis) {
         axis.nameTextStyle = fontStyle(typography, "body",
@@ -1025,6 +1300,13 @@
         axis.axisLine = {lineStyle: {color: axisColor}};
         axis.splitLine = {show: showGrid && axis !== secondaryYAxis && axis.type === "value",
           lineStyle: {color: axisColor, opacity: 0.18}};
+        // Axis ticks carry the chosen number format too, so "1.2M" on the axis
+        // matches the tooltip instead of the axis printing 1200000 beside it.
+        if (axis.type === "value" && axisNumberFormat &&
+            (axisNumberFormat.units || axisNumberFormat.decimals !== undefined)) {
+          axis.axisLabel = Object.assign({}, axis.axisLabel, {
+            formatter: function (value) { return formatLyValue(value, axisNumberFormat); }});
+        }
       });
       var paletteColors = (Array.isArray(display.palette) && display.palette.length) ? display.palette :
         (Array.isArray(color) && color.length ? color : []);
@@ -1103,7 +1385,10 @@
               var value = params.value && typeof params.value === "object" ? params.value.value : params.value;
               if (value == null) return "";
               var n = Number(value);
-              return isFinite(n) ? fmtLyNumber(n) : String(value);
+              // Data-point labels follow the same value format as the tooltip,
+              // so the number on the bar and the number in the hover annotation
+              // can never disagree.
+              return isFinite(n) ? formatLyValue(n, labelNumberFormat) : String(value);
             }
           },
           data: data};
@@ -1134,6 +1419,27 @@
       }
     }
 
+    if (secondaryNotice) {
+      // Reserve a band for the notice instead of painting over the plot: the
+      // first version sat on top of the right-hand axis ticks and hid the very
+      // scale it was describing. The band is added to BOTH the grid top and
+      // the notification's own top, so the chart shrinks by exactly the room
+      // the sentence needs.
+      var noticeBand = 26;
+      if (option.grid && typeof option.grid.top === "number") {
+        option.grid.top += noticeBand;
+      }
+      if (typeof headerPx === "number" && option.grid && typeof option.grid.top !== "number") {
+        option.grid.top = noticeBand;
+      }
+      pushGraphic(option, {id: "lytrize-secondary-notice", type: "text",
+        right: 22, top: Math.max(2, (Number(option.grid && option.grid.top) || noticeBand) - noticeBand), z: 20, silent: true,
+        style: {text: String(secondaryNotice),
+          fill: "#f8fafc", backgroundColor: "rgba(15,23,42,.82)",
+          width: Math.max(140, Math.min(360, width * 0.5)),
+          overflow: "break", lineHeight: 15, padding: [4, 6],
+          align: "right", font: "12px sans-serif"}});
+    }
     // Axis titles belong centred on their axis. ECharts defaults
     // nameLocation to "end", which strands the x-axis title at the extreme
     // right edge (and clips it on single-axis charts) instead of centring
@@ -1314,20 +1620,22 @@
       var tileIds = [];
       if (win) {
         var sized = satelliteTiles(win);
-        if (hasGeo) {
-          // Scatter/density maps: imagery rides the geo pipeline via a custom
-          // series, tracking every roam frame with no screen-space math.
-          try {
-            chart.setOption({series: [satelliteTileSeries(sized)]});
-          } catch (e) {
-            log.error("Lytrize ECharts adapter: satellite imagery failed: " + e);
-          }
-        } else if (mapSeriesIndex >= 0) {
-          // Choropleth maps have no geo component for a custom series to ride;
-          // drop axis-aligned imagery tiles in as graphic images positioned by
-          // the same two-probe affine. Stale tiles from a previous window are
-          // removed explicitly via $action -- foreign graphic elements (title,
-          // attribution) are never touched.
+        if (hasGeo || mapSeriesIndex >= 0) {
+          // Both geo-scatter AND map/choropleth basemaps draw the imagery as
+          // graphic images positioned by convertToPixel.
+          //
+          // The geo branch used to ride a `custom` series on the geo
+          // coordinate system. That series is clipped to the geo viewport as
+          // ECharts measured it at setOption time, so the first frame after a
+          // resize/zoom showed the imagery confined to a stale top-left box
+          // ("satellite style images is not merging ... with no location names
+          // showing"). Graphic images are positioned from a live
+          // convertToPixel probe of the CURRENT layout, so they always cover
+          // exactly the visible map, for every basemap kind.
+          //
+          // Stale tiles from a previous window are removed explicitly via
+          // $action -- foreign graphic elements (title, attribution) are never
+          // touched.
           var level = sized.level;
           var images = [];
           for (var t = 0; t < sized.tiles.length; t++) {
@@ -1372,8 +1680,23 @@
     if (display.map_notice) {
       graphics.push({id: "lytrize-map-notice", type: "text", left: 8, bottom: 6,
         z: 20, silent: true, style: {text: String(display.map_notice),
-          fill: display.text_color || "#fff", backgroundColor: "rgba(0,0,0,.58)",
-          padding: [4, 6], font: "12px sans-serif"}});
+          // The notice is a paragraph, not a label. A fixed font with no width
+          // box drew it as ONE line that ran off the right edge of the card,
+          // where it was clipped mid-sentence. Bound it to the canvas and let
+          // it wrap. The ink is forced to a light colour because the pill's own
+          // background is dark in every theme -- inheriting the theme ink made
+          // it nearly invisible on a light board.
+          fill: "#f8fafc", backgroundColor: "rgba(15,23,42,.82)",
+          width: Math.max(120, (function () {
+            // This runs inside applySatelliteBasemap, which has no `width` in
+            // scope -- ask the live chart instead of guessing.
+            try {
+              var cw = chart && chart.getWidth ? chart.getWidth() : 0;
+              if (cw) return cw - 16;
+            } catch (e) { /* fall through */ }
+            return 420;
+          })()), overflow: "break",
+          lineHeight: 16, padding: [4, 6], font: "12px sans-serif"}});
     }
     if (chart && typeof chart.setOption === "function" && graphics.length) {
       try {
@@ -1388,5 +1711,6 @@
   }
 
   global.LytrizeEChartsAdapter = {buildOption: buildOption, escapeHtml: escapeHtml,
+    formatLyValue: formatLyValue,
     applySatelliteBasemap: applySatelliteBasemap};
 })(window);

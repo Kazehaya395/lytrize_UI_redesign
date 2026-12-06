@@ -78,10 +78,10 @@ class ImportWorker(QThread):
 
     @staticmethod
     def _dataset_from_pandas(df, path):
-        """Build the lazy Polars snapshot for a pandas frame, or None."""
+        """Build the lazy Polars snapshot for an imported frame, or None."""
         try:
-            from services.polars_engine import PolarsDataset
-            return PolarsDataset.from_pandas(df, source=str(path))
+            from services.polars_engine import ensure_dataset
+            return ensure_dataset(df, source=str(path))
         except Exception as exc:
             log.info("Polars compatibility conversion unavailable: %s", exc)
             return None
@@ -477,6 +477,8 @@ class ExportWorker(QThread):
         # Per-page export slices (dashboard multi-page). None keeps the
         # single-page document byte-identical to before.
         self._pages = list(pages) if pages else None
+        # The report timestamp card (or None when switched off).
+        self._timestamp = dict(timestamp) if timestamp else None
 
     def run(self) -> None:
         try:
@@ -497,6 +499,7 @@ class ExportWorker(QThread):
                 report_specs=self._report_specs,
                 geometry_mode=self._geometry_mode,
                 pages=self._pages,
+                timestamp=self._timestamp,
             )
             self.finished_ok.emit(html, safe_file)
         except Exception as exc:
@@ -530,7 +533,8 @@ class ReportPreviewWorker(QThread):
                  slicer_values: Optional[dict] = None,
                  geometry_mode: str = "free",
                  extra_css: str = "", report_payload: Optional[dict] = None,
-                 report_specs: Optional[dict] = None, parent=None) -> None:
+                 report_specs: Optional[dict] = None,
+                 timestamp: Optional[dict] = None, parent=None) -> None:
         super().__init__(parent)
         # ALREADY-BUILT export tuples, exactly as ExportWorker takes them, so
         # the canvas and the saved file are built from the same data. Handing
@@ -621,7 +625,8 @@ class ReportInputsWorker(QThread):
         try:
             from services.chart_service import run_chart_recipe
             from services.slicer_service import (
-                active_slicers, affected_charts, filter_frames_by_chart,
+                active_slicers, affected_charts, filter_frame,
+                filter_frames_by_chart, slicers_for_kpi,
             )
             from services.export_service import build_export_charts
             from services.filter_service import distinct_values
@@ -631,26 +636,33 @@ class ReportInputsWorker(QThread):
             df = self._snapshot.get("df")
             dataset = self._snapshot.get("polars_dataset")
             recipes = self._snapshot.get("recipes") or {}
+            payload_recipes = self._snapshot.get("payload_recipes") or recipes
+            payload_slicers = self._snapshot.get("payload_slicers") or slicers
             cols = int(self._snapshot.get("grid_cols_n", 2))
             kpis = list(self._snapshot.get("kpis") or [])
+            payload_kpis = list(self._snapshot.get("payload_kpis") or kpis)
+
+            has_df = df is not None and not (
+                df.is_empty() if hasattr(df, "is_empty") and callable(df.is_empty)
+                else getattr(df, "empty", len(df) == 0)
+            )
 
             # Build the browser's column-pruned payload first. With this
             # payload present, the already-loaded ECharts document can filter
             # and update itself; Python only needs to rebuild chart snapshots
             # when interactive data is unavailable.
             report_payload = None
-            if dataset is not None or (df is not None and not getattr(df, "empty", True)):
+            if dataset is not None or has_df:
                 try:
                     from modules.report_data import (
                         build_report_payload, build_report_payload_polars,
                     )
                     if dataset is not None:
                         report_payload = build_report_payload_polars(
-                            dataset, recipes, slicers, kpis)
-                    if (not report_payload or not report_payload.get("columns")) and \
-                            df is not None and not getattr(df, "empty", True):
+                            dataset, payload_recipes, payload_slicers, payload_kpis)
+                    if (not report_payload or not report_payload.get("columns")) and has_df:
                         report_payload = build_report_payload(
-                            df, recipes, slicers, kpis)
+                            df, payload_recipes, payload_slicers, payload_kpis)
                 except Exception:
                     log.debug("report payload not built; static export",
                               exc_info=True)
@@ -662,7 +674,6 @@ class ReportInputsWorker(QThread):
             # state + does a grid-blob migration; duplicating it here would
             # drift). The worker returns filtered charts + payload; the page
             # merges its cheap geometry maps afterwards.
-            has_df = df is not None and not (df.is_empty() if hasattr(df, "is_empty") else len(df) == 0)
             if (not has_live_data and charts and active_slicers(slicers)
                     and has_df and recipes):
                 try:
@@ -729,17 +740,27 @@ class ReportInputsWorker(QThread):
                                    if rebuilt else chart)
                     charts = out
 
+            if not has_live_data and kpis and active_slicers(slicers) and has_df:
+                try:
+                    kpi_slicers = slicers_for_kpi(slicers)
+                    if kpi_slicers:
+                        from services import kpi_service as kpi_svc
+                        kpis = kpi_svc.recompute_all(kpis, filter_frame(df, kpi_slicers))
+                except Exception:
+                    log.debug("ReportInputsWorker: static KPI recompute skipped", exc_info=True)
+
             meta_map = self._snapshot.get("meta_map") or {}
             notes = self._snapshot.get("notes") or {}
             export_charts = build_export_charts(
                 charts, meta_map=meta_map, notes=notes)
 
             slicer_values: dict = {}
-            if dataset is not None or (df is not None and not getattr(df, "empty", True)):
+            if dataset is not None or has_df:
                 for i, s in enumerate(slicers):
                     if not isinstance(s, dict):
                         continue
-                    if str(s.get("widget") or "").lower()                             not in ("list", "dropdown"):
+                    if str(s.get("widget") or s.get("widget_kind") or "").lower() \
+                            not in ("list", "dropdown", "search"):
                         continue
                     try:
                         column = str(s.get("column") or "")
@@ -757,6 +778,7 @@ class ReportInputsWorker(QThread):
 
             self.ready.emit(self._token, {
                 "charts": charts,
+                "kpis": kpis,
                 "export_charts": export_charts,
                 "slicer_values": slicer_values,
                 "report_payload": report_payload,
@@ -828,9 +850,45 @@ class ExcelMergeWorker(QThread):
 
     def run(self) -> None:
         try:
-            merged = self._fact_df.copy()
+            import polars as pl
             merge_log = []
 
+            if isinstance(self._fact_df, pl.DataFrame):
+                merged = self._fact_df.clone()
+                for cfg in self._join_configs:
+                    dim_df = cfg["dim_df"]
+                    if not isinstance(dim_df, pl.DataFrame):
+                        dim_df = pl.from_pandas(dim_df)
+                    dim_key = cfg["dim_key"]
+                    fact_key = cfg["fact_key"]
+                    cols_to_bring = [c for c in cfg["cols_to_bring"] if c != dim_key]
+                    dim_subset = dim_df.select([dim_key] + cols_to_bring)
+                    overlap = [c for c in cols_to_bring if c in merged.columns]
+                    if overlap:
+                        rename_map = {c: f"{c}_{cfg['dim_name']}" for c in overlap}
+                        dim_subset = dim_subset.rename(rename_map)
+
+                    how_raw = str(cfg.get("join_type") or "left").lower()
+                    how = "full" if how_raw == "outer" else how_raw
+                    before = merged.height
+                    # Align key dtypes if mismatched (e.g. Int64 vs String)
+                    if merged[fact_key].dtype != dim_subset[dim_key].dtype:
+                        merged = merged.with_columns(pl.col(fact_key).cast(pl.String))
+                        dim_subset = dim_subset.with_columns(pl.col(dim_key).cast(pl.String))
+                    merged = merged.join(
+                        dim_subset,
+                        left_on=fact_key,
+                        right_on=dim_key,
+                        how=how,
+                        suffix=f"_{cfg['dim_name']}",
+                        coalesce=(how != "full"),
+                    )
+                    after = merged.height
+                    merge_log.append(f"✅ Joined {cfg['dim_name']} ({cfg['join_type']}): {before:,} → {after:,} rows")
+                self.finished_ok.emit((merged, merge_log))
+                return
+
+            merged = self._fact_df.copy()
             for cfg in self._join_configs:
                 dim_subset = cfg["dim_df"][[cfg["dim_key"]] + cfg["cols_to_bring"]].copy()
                 overlap = [c for c in cfg["cols_to_bring"] if c in merged.columns]
@@ -856,3 +914,42 @@ class ExcelMergeWorker(QThread):
         except Exception as exc:
             log.error("ExcelMergeWorker failed: %s", exc)
             self.failed.emit(str(exc))
+
+
+class PayloadColumnsWorker(QThread):
+    """Stream newly referenced columns into the live report worker without reload.
+
+    When a chart, KPI, or slicer is added or edited after the canvas has
+    already loaded, its columns might not be in the initial ``#report-payload``
+    JSON. Rather than rebuilding the whole HTML report (which reloads every
+    ECharts instance and stalls 555k-row sessions), this worker extracts ONLY
+    the missing columns in vectorized Polars/Arrow (~25ms per column) and emits
+    their JSON dict for ``window.__lytrizeAppendPayloadColumns``.
+    """
+
+    ready = Signal(int, object, object)  # token, list[str] cols, dict payload
+    failed = Signal(int, str)
+
+    def __init__(self, token: int, columns: list[str],
+                 polars_dataset=None, df=None, parent=None) -> None:
+        super().__init__(parent)
+        self._token = int(token)
+        self._columns = [str(c) for c in (columns or []) if c]
+        self._dataset = polars_dataset
+        self._df = df
+
+    def run(self) -> None:
+        try:
+            from modules.report_data import build_columns_payload
+            payload = build_columns_payload(
+                self._df,
+                self._dataset,
+                self._columns,
+            )
+            if self.isInterruptionRequested():
+                return
+            self.ready.emit(self._token, list(self._columns), payload or {})
+        except Exception as exc:
+            log.debug("PayloadColumnsWorker failed: %s", exc, exc_info=True)
+            self.failed.emit(self._token, str(exc))
+

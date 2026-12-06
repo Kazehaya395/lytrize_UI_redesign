@@ -1,16 +1,14 @@
 [Unit]
-Description=Lytrize Local Analytics Service
+Description=Lytrize Desktop Analytics Application
 
 [Service]
 Type=simple
-WorkingDirectory=/opt/lytrize/backend
+WorkingDirectory=/opt/lytrize
 Environment=LYTRIZE_DB_PATH=%h/.local/share/lytrize/lytrize.db
-ExecStart=/opt/lytrize/venv/bin/python -m streamlit run /opt/lytrize/backend/app.py \
-    --server.port 8501 \
-    --server.address 127.0.0.1 \
-    --server.headless true
+ExecStart=/opt/lytrize/venv/bin/python /opt/lytrize/desktop/app.py
 Restart=on-failure
 RestartSec=3
 
 [Install]
 WantedBy=default.target
+

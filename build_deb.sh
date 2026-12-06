@@ -37,6 +37,11 @@ mkdir -p "$BUILD/opt/$APP"
 echo "[2/7] Copying Qt app files..."
 cp -r backend  "$BUILD/opt/$APP/"
 cp -r desktop  "$BUILD/opt/$APP/"
+if [ -d plugins ]; then
+    cp -r plugins "$BUILD/opt/$APP/"
+else
+    mkdir -p "$BUILD/opt/$APP/plugins"
+fi
 # Note: No systemd service needed for Qt desktop app
 
 find "$BUILD/opt/$APP" -type d -name '__pycache__' -exec rm -rf {} + 2>/dev/null || true
