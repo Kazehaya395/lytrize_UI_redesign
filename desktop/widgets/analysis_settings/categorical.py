@@ -168,7 +168,7 @@ class CategoricalSettings(StatisticalSettings):
         self._spin_topn.valueChanged.connect(self._on_topn)
         tl.addWidget(self._spin_topn)
         tl.addStretch()
-        flow.add_section(section_box('Top N', tbox, 'Max bars to show (0 = show all)'))
+        flow.add_section(section_box('Top N', tbox, 'Max bars (0 = Auto, folds the rest into Other)'))
         box, self._combo_dual = self._combo_section(
             'Secondary Y-Axis', 'None = disabled.',
             [NONE_SENTINEL] + nums, NONE_SENTINEL, self._on_dual_y)

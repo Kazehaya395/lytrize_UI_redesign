@@ -143,7 +143,7 @@ class PieChartSettings(StatisticalSettings):
         self._spin_topn.valueChanged.connect(self._on_topn)
         tl.addWidget(self._spin_topn)
         tl.addStretch()
-        flow.add_section(section_box('Top N', tbox, 'Max slices (0 = show all)'))
+        flow.add_section(section_box('Top N', tbox, 'Max slices (0 = Auto, folds the rest into Other)'))
 
         rl.addWidget(flow)
         rl.addStretch()

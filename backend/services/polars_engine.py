@@ -325,9 +325,22 @@ class PolarsDataset:
         if top_n is not None and top_n > 0 and result.height > top_n:
             head = result.head(top_n)
             if include_other:
-                rest_value = result.slice(top_n)["__value"].sum()
-                rest = pl.DataFrame({dimension: ["Other"], "__value": [rest_value]},
-                                    schema_overrides={dimension: pl.String})
+                # The bucket must SAY how much it swallowed. A bare "Other" on a
+                # 233-category merchant chart hides the one number the reader
+                # needs -- how many merchants were folded away. "Other (228)"
+                # answers it in the legend, where the question is asked.
+                rest_rows = result.slice(top_n)
+                rest_value = rest_rows["__value"].sum()
+                rest_label = f"Other ({rest_rows.height})"
+                # The bucket has to carry the SAME dtype as the head or the
+                # vertical concat below raises SchemaError. `.sum()` widens
+                # (UInt32 counts -> Int64), which made this branch crash for
+                # every pie with a Top N set -- it was simply never reached
+                # while "0" still meant "show all".
+                value_dtype = result.schema["__value"]
+                rest = pl.DataFrame({dimension: [rest_label], "__value": [rest_value]},
+                                    schema_overrides={dimension: pl.String}).with_columns(
+                    pl.col("__value").cast(value_dtype))
                 # Cast category values to strings only in this mixed Other case.
                 head = head.with_columns(pl.col(dimension).cast(pl.String))
                 result = pl.concat([head, rest], how="vertical")

@@ -61,28 +61,73 @@ log = logging.getLogger(__name__)
 _REPORT_DIR = Path(tempfile.gettempdir()) / "lytrize_report_canvas"
 
 
+def _js_string(text: str) -> str:
+    """Encode *text* as a JavaScript string literal.
+
+    ``json.dumps`` of a Python str produces a valid JS literal, and escaping
+    the separators keeps a payload containing "</script" from terminating
+    anything. Used to hand the interactive dataset to the live page without
+    ever building the payload as a Python object tree.
+    """
+    import json
+    return json.dumps(text).replace("</", "<\\/")
+
+
+# Name of the dataset file the live document FETCHES after it has loaded.
+#
+# A fixed name, rewritten in place. Reusing one file keeps the report directory
+# from growing by ~57 MB per render, and the digest of what was last written is
+# remembered so an unchanged payload is not written a second time -- a board
+# that is only being re-arranged reuses the rows already on disk.
+_DATA_FILE = "lytrize-live-data.json"
+_WRITTEN_PAYLOAD = {"digest": "", "size": 0}
+
+
 class _ReportWriteSignals(QObject):
-    written = Signal(str, str, str)  # html digest, local path, error
+    # html, local path, payload digest ("" when nothing was written) -- the
+    # error case is an empty path, exactly as before.
+    written = Signal(str, str, str)
 
 
 class _ReportWriteTask(QRunnable):
     """Write a rendered report away from the Qt UI thread."""
 
-    def __init__(self, html: str, signals: _ReportWriteSignals) -> None:
+    def __init__(self, html: str, payload_text: str,
+                 signals: _ReportWriteSignals) -> None:
         super().__init__()
         self.html = html
+        self.payload_text = payload_text or ""
+        self.payload_digest = ""
         self.signals = signals
 
     def run(self) -> None:
         try:
             _REPORT_DIR.mkdir(parents=True, exist_ok=True)
+            # The dataset goes in a sibling file the loaded page FETCHES. Not a
+            # literal in the document (the parser would build a ~51 MB text
+            # token before the first card can paint: 2.0 s to first paint at
+            # 1.3 M rows) and not a runJavaScript argument either (handing 51 MB
+            # over that way measured 2 s on its own). Fetching costs ~110 ms and
+            # happens after the board is up.
+            if self.payload_text:
+                data_path = _REPORT_DIR / _DATA_FILE
+                digest = hashlib.sha1(
+                    self.payload_text.encode("utf-8")).hexdigest()
+                if (digest != _WRITTEN_PAYLOAD["digest"]
+                        or not data_path.exists()):
+                    temporary = data_path.with_suffix(f".{id(self):x}.tmp")
+                    temporary.write_text(self.payload_text, encoding="utf-8")
+                    temporary.replace(data_path)
+                    _WRITTEN_PAYLOAD["digest"] = digest
+                self.payload_digest = digest
             digest = hashlib.sha1(self.html.encode("utf-8")).hexdigest()[:12]
             path = _REPORT_DIR / f"report_{digest}.html"
             if not path.exists():
                 temporary = path.with_suffix(f".{id(self):x}.tmp")
                 temporary.write_text(self.html, encoding="utf-8")
                 temporary.replace(path)
-            self.signals.written.emit(self.html, str(path), "")
+            self.signals.written.emit(self.html, str(path),
+                                      self.payload_digest)
         except OSError as exc:
             self.signals.written.emit(self.html, "", str(exc))
 
@@ -103,6 +148,7 @@ class _ReportBridge(QObject):
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
+        self._pending_reveal = ""
         self._ready = False
 
     @Slot(str, str)
@@ -175,6 +221,8 @@ class ReportCanvas(QWidget):
         self._pending_edit_mode: Optional[bool] = None
         self._last_html: Optional[str] = None
         self._loading = False
+        self._pending_payload_name = ""
+        self._pending_payload_digest = ""
         self._write_signals = _ReportWriteSignals(self)
         self._write_signals.written.connect(self._on_report_written)
 
@@ -199,6 +247,15 @@ class ReportCanvas(QWidget):
             self._view.settings().setAttribute(
                 QWebEngineSettings.WebAttribute.LocalContentCanAccessRemoteUrls,
                 False,
+            )
+            # The interactive dataset is fetched from a sibling file next to
+            # the document (see _attach_payload). A file:// page cannot read a
+            # sibling file:// URL without this, and the failure mode is a board
+            # that renders perfectly and never reacts to anything. Still no
+            # network: local files only, and the CSP allows connect to nothing.
+            self._view.settings().setAttribute(
+                QWebEngineSettings.WebAttribute.LocalContentCanAccessFileUrls,
+                True,
             )
             # Dashboard charts and map boundaries are bundled local assets;
             # the report canvas does not need network access.
@@ -225,10 +282,32 @@ class ReportCanvas(QWidget):
         """False when QtWebEngine is missing; the caller falls back."""
         return self._view is not None
 
+    @property
+    def has_webview(self) -> bool:
+        """Whether a real QWebEngineView backs this canvas.
+
+        Callers use it to decide whether the dashboard document may point at a
+        sidecar payload file. Without a web view there is nothing to fetch it,
+        so the document has to carry its own data.
+        """
+        return self._view is not None
+
     def is_ready(self) -> bool:
         """True after the current report document has installed its scripts."""
         return (self._view is not None and self._bridge._ready
                 and not self._loading)
+
+    def remember_reveal(self, selector: str) -> None:
+        """Remember a card to re-highlight after the next document load.
+
+        Adding a KPI or a slicer starts a full rebuild: the new card's columns
+        are pulled in asynchronously and ``_regen_preview`` replaces the whole
+        document. A reveal applied to the card that exists NOW is therefore
+        wiped a few hundred milliseconds later -- which is why a just-added
+        card still looked like every other card. The selector is kept here and
+        re-applied once the new document has loaded.
+        """
+        self._pending_reveal = str(selector or "")
 
     def run_js(self, script: str) -> None:
         """Evaluate JS in the report document, if there is one.
@@ -238,12 +317,18 @@ class ReportCanvas(QWidget):
         if self._view is not None:
             self._view.page().runJavaScript(script)
 
-    def set_report(self, html: str) -> None:
+    def set_report(self, html: str, payload_text: str = "") -> None:
         """Show *html* as the dashboard.
 
         Identical content is skipped: a control that fires redundantly would
         otherwise reload the page and flash the whole board, which is the
         single most distracting thing a live preview can do.
+
+        *payload_text* is the interactive dataset when the document was built
+        WITHOUT it (``build_export_report(defer_payload=True)``). It is written
+        beside the document and fetched by the page after the board is up,
+        which is what makes a 1.3 M-row board paint in 0.3 s instead of 2.0 s.
+        An empty value is normal: it means the data is embedded in *html*.
         """
         if self._view is None:
             return
@@ -260,17 +345,27 @@ class ReportCanvas(QWidget):
         except Exception:
             log.debug("could not update online basemap permission", exc_info=True)
         self._loading = True
+        # Held until the new document has loaded; attaching to the old one
+        # would feed the rows to a page that is about to be thrown away.
+        self._pending_payload_name = _DATA_FILE if payload_text else ""
         QThreadPool.globalInstance().start(
-            _ReportWriteTask(html, self._write_signals))
+            _ReportWriteTask(html, payload_text, self._write_signals))
 
-    def _on_report_written(self, html: str, path: str, error: str) -> None:
-        """Load only the most recent report after its file write completes."""
+    def _on_report_written(self, html: str, path: str, payload_digest: str) -> None:
+        """Load only the most recent report after its file write completes.
+
+        *payload_digest* identifies the dataset file on disk, so the fetch that
+        follows the load can be made uncacheable against the EXACT bytes it is
+        about to read. Without it a re-render with new data could be handed the
+        previous payload out of the file cache.
+        """
         if html != self._last_html:
             return
         if not path:
             self._loading = False
-            log.error("could not write report canvas file: %s", error)
+            log.error("could not write report canvas file: %s", payload_digest)
             return
+        self._pending_payload_digest = payload_digest or ""
         if self._view is not None:
             self._view.load(QUrl.fromLocalFile(path))
 
@@ -322,8 +417,38 @@ class ReportCanvas(QWidget):
     def is_editing(self) -> bool:
         return self._editing
 
+    def _attach_payload(self, name: str, digest: str = "") -> None:
+        """Point the loaded document at its dataset and let it fetch.
+
+        The document was built with its interactive engine and chart models but
+        no data (``build_export_report(defer_payload=True)``). The rows sit in a
+        sibling file written by ``_ReportWriteTask``; this asks the page to pull
+        them in.
+
+        Deliberately a FETCH, not a runJavaScript literal: passing the 51 MB
+        payload as a JS argument measured 2 s of stall on the UI thread, while
+        fetching the same bytes took ~110 ms and left the first card painted.
+        Only the file name crosses the Qt/JS boundary here.
+        """
+        if self._view is None or not name:
+            return
+        # The cache-busting query is the digest of the bytes just written, so a
+        # byte-identical payload keeps its cache entry and a changed one never
+        # reuses it. Chromium treats each distinct query as a distinct entry.
+        url = name + (f"?v={digest}" if digest else "")
+        script = (
+            "(function(){var x=new XMLHttpRequest();x.open('GET',%s,true);"
+            "x.onload=function(){if(x.status&&x.status!==200)return;"
+            "window.__lytrizeAttachPayload&&window.__lytrizeAttachPayload(x.responseText);};"
+            "x.onerror=function(){};x.send();})()" % _js_string(url))
+        self._view.page().runJavaScript(script)
+
     def _on_load_finished(self, ok: bool) -> None:
         self._loading = False
+        if ok and self._pending_payload_name:
+            digest = getattr(self, "_pending_payload_digest", "")
+            self._pending_payload_digest = ""
+            self._attach_payload(self._pending_payload_name, digest)
         if not ok:
             log.warning("report canvas failed to load")
             return
@@ -335,3 +460,11 @@ class ReportCanvas(QWidget):
         self._view.page().runJavaScript(
             "window.lySetEditing && window.lySetEditing(%s);"
             % ("true" if mode else "false"))
+        # The card the user just added is brand new in THIS document, so the
+        # reveal applied before the rebuild points at a destroyed element.
+        pending = getattr(self, "_pending_reveal", "")
+        if pending:
+            self._pending_reveal = ""
+            self._view.page().runJavaScript(
+                "window.__lytrizeRevealNew && "
+                f"window.__lytrizeRevealNew({pending!r});")

@@ -58,6 +58,26 @@ TITLE_MIN_H = 24.0
 # sync with SLICER_MIN_H in ``report_editor``'s clampGeom.
 SLICER_MIN_H = 56.0
 
+# Floor for KPI cards. A KPI is a label and a number -- 3-4 lines of text, ~55px
+# of real content -- so clamping it to the CHART floor (MIN_H, 120px) left more
+# than half the card as empty space above and below the value. That is the
+# "why still padding in KPI card" screenshot: a 120px box holding 55px of text,
+# centred, with dead bands top and bottom. Exactly the mistake TITLE_MIN_H
+# exists to prevent, one card type later.
+#
+# 76px is MEASURED, not guessed: at the default type sizes the label is 16px and
+# the value 39px, the card's own padding is 8px top and bottom, and the border is
+# 2px -- 71px of real content. 64px clipped it (measured -9px of overflow), so
+# the floor sits just above the content plus the resize-handle band.
+# Keep in sync with KPI_MIN_H in ``report_editor``'s clampGeom.
+#
+# 66px = a 13px label line box (16) + a 32px value line box (38) + 2 x 5px
+# padding + the 2px card border. It was 76px while the card carried 8px of
+# padding a side; that padding is now 5px, and a floor left at 76 would simply
+# hold the difference open as dead space -- which is precisely what the batch
+# 21 padding report was about.
+KPI_MIN_H = 66.0
+
 # What a card gets when it has never been placed. Half the canvas wide reads as
 # a deliberate two-up board rather than one lonely full-bleed chart.
 DEFAULT_W = 0.5
@@ -148,6 +168,14 @@ def min_h_for_uid(uid: object) -> float:
     """Minimum pixel height allowed for *uid*."""
     if uid == TITLE_UID:
         return TITLE_MIN_H
+    # KPI keys are bare digit indices ("0", "1") in the geometry blob, so they
+    # are matched by the "kpi:" prefix the overlay uses or by being a bare
+    # integer -- never by MIN_H, which is the chart floor.
+    # Three spellings reach this function: "kpi:0" from the overlay, "kpi-0"
+    # from the export's geometry map, and a bare "0" from the session blob.
+    if isinstance(uid, str) and (uid.startswith("kpi:") or uid.startswith("kpi-")
+                                 or uid.isdigit()):
+        return KPI_MIN_H
     if isinstance(uid, str) and (uid.startswith("slicer:") or uid.startswith("slicer-")
                                  or uid.startswith("s_")):
         return SLICER_MIN_H

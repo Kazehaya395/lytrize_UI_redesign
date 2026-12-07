@@ -69,10 +69,13 @@ Typical plugin usage (drop-in file, no core edits)::
 from __future__ import annotations
 
 import hashlib
+import logging
 import re
 import sqlite3
 from pathlib import Path
 from typing import Any, Optional, Protocol
+
+log = logging.getLogger(__name__)
 
 try:
     import polars as pl
@@ -327,10 +330,107 @@ class SqlSource:
                 "ADBC driver), or register a custom source with "
                 "register_source().") from exc
 
+    # -- Push-down (3b) ---------------------------------------------------
+    #
+    # DirectQuery: keep the aggregation in the DATABASE instead of pulling the
+    # whole table into RAM and grouping it in Polars. That is the difference
+    # between an extract and a live warehouse board, and it is what makes a
+    # Snowflake/BigQuery/Postgres-backed dashboard viable at scale.
+    #
+    # The shape matters: polars has no lazy scan over a DBAPI/URI connection
+    # (there is no pl.scan_database_uri), and a pl.LazyFrame cannot represent
+    # "the server will group this". So the seam is an explicit, narrow one --
+    # build the SQL for a grouped aggregate and execute it server-side, then
+    # hand the small RESULT back as a LazyFrame. Filters travel inside the SQL.
+    #
+    # Deliberately narrow and safe:
+    #   * column/aggregate names are validated against a strict identifier
+    #     pattern and quoted, never interpolated from raw user text;
+    #   * an aggregate not in the allow-list is rejected, not guessed;
+    #   * an engine that cannot do it simply falls back to the extract path,
+    #     which is what every source did before this existed.
+    PUSHDOWN_ENGINES = ("connectorx", "adbc")
+    PUSHDOWN_AGGS = ("sum", "avg", "min", "max", "count")
+
+    def supports_pushdown(self) -> bool:
+        """True when this source can aggregate server-side."""
+        if self._resolve_sqlite_path() is not None:
+            return True          # stdlib sqlite3 can GROUP BY perfectly well
+        return str(self.engine or "").lower() in self.PUSHDOWN_ENGINES \
+            or self.connection is not None
+
+    def aggregate_query(self, group_col: str, agg: str, metric_col: str = "",
+                        where: Optional[str] = None) -> str:
+        """SQL for a grouped aggregate over this source's query.
+
+        ``agg`` is validated against :data:`PUSHDOWN_AGGS`; ``group_col`` and
+        ``metric_col`` must be plain identifiers. Raises ``DataSourceError``
+        rather than emitting anything it is not certain about, because a
+        generated query is executed against a live warehouse.
+        """
+        agg = str(agg or "").strip().lower()
+        if agg not in self.PUSHDOWN_AGGS:
+            raise DataSourceError(
+                f"push-down supports {', '.join(self.PUSHDOWN_AGGS)} (got {agg!r})")
+        for name, value in (("group_col", group_col), ("metric_col", metric_col)):
+            if value and not _SIMPLE_IDENT.match(str(value)):
+                raise DataSourceError(
+                    f"{name}={value!r} is not a plain identifier; "
+                    "use a custom query for anything more complex.")
+        if agg == "count" and not metric_col:
+            select = "COUNT(*) AS ly_value"
+        else:
+            if not metric_col:
+                raise DataSourceError(f"{agg} needs a metric column.")
+            select = (f"{agg.upper()}({_quote_ident(metric_col)}) AS ly_value")
+        sql = (f"SELECT {_quote_ident(group_col)} AS ly_group, {select} "
+               f"FROM ({self.effective_query()}) AS ly_src")
+        if where:
+            # `where` is only ever assembled by our own filter translation, but
+            # refuse anything that looks like a second statement regardless.
+            if ";" in where or "--" in where or "/*" in where:
+                raise DataSourceError("push-down WHERE clause rejected")
+            sql += f" WHERE {where}"
+        return sql + f" GROUP BY {_quote_ident(group_col)}"
+
+    def aggregate_frame(self, group_col: str, agg: str, metric_col: str = "",
+                        where: Optional[str] = None):
+        """Run :meth:`aggregate_query` server-side and return a LazyFrame.
+
+        The returned frame has ``ly_group`` and ``ly_value`` and is SMALL --
+        one row per group -- so it costs nothing to keep local. Returns None
+        when the source cannot push down, so callers fall back.
+        """
+        if not self.supports_pushdown():
+            return None
+        sql = self.aggregate_query(group_col, agg, metric_col, where)
+        try:
+            if self.connection is not None:
+                frame = pl.read_database(sql, self.connection)
+            else:
+                sqlite_path = self._resolve_sqlite_path()
+                if sqlite_path is not None:
+                    conn = sqlite3.connect(str(sqlite_path))
+                    try:
+                        frame = pl.read_database(sql, conn)
+                    finally:
+                        conn.close()
+                else:
+                    kwargs = {"engine": self.engine} if self.engine else {}
+                    frame = pl.read_database_uri(sql, self.uri, **kwargs)
+        except Exception as exc:
+            log.debug("SqlSource push-down aggregate failed (%s); caller will "
+                      "fall back to the extract path", exc)
+            return None
+        return frame.lazy()
+
     # -- DataSource API ---------------------------------------------------
     def lazy_frame(self):
-        # SQL has no push-down yet on purpose: materialize the view, then go
-        # lazy. This keeps one execution model downstream instead of two.
+        # 3b: the row-level frame is unchanged. Push-down is NOT applied here
+        # on purpose -- polars cannot lazily scan a DBAPI connection, and
+        # swapping the row-level path for an aggregated one would silently
+        # change what every chart sees. DirectQuery is opted into explicitly
+        # via aggregate_frame(), which returns one row per group.
         eager = self._read()
         lazy, row_id = _with_row_id(eager.lazy())
         self._row_id = row_id

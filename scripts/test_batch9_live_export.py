@@ -210,8 +210,11 @@ def drive():
 
 def main():
     if not os.path.exists(CSV):
+        # A skip is not a failure: this suite needs the user's own fraudTest1.csv
+        # and that file is not part of the repository. Returning 1 made a
+        # missing input look like a broken build in the batch runner.
         print(f"SKIP: {CSV} not present")
-        return 1
+        return 0
     print("[1] building a real two-page interactive export")
     html, values = build()
     print(f"  wrote {TMP} ({len(html)} bytes); slicer values {[(k, len(v)) for k, v in values.items()]}")

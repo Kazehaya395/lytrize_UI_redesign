@@ -149,6 +149,11 @@ class KpiDialog(QDialog):
         self._preview_timer.setSingleShot(True)
         self._preview_timer.setInterval(120)
         self._preview_timer.timeout.connect(self._start_preview)
+        # A private, single-threaded pool: one preview at a time (so a burst of
+        # keystrokes cannot fan out into N concurrent aggregations), but never
+        # blocked by the board's own workers.
+        self._preview_pool = QThreadPool(self)
+        self._preview_pool.setMaxThreadCount(1)
 
         self._num = kpi_svc.numeric_columns(df)
         self._cat = kpi_svc.category_columns(df)
@@ -228,6 +233,22 @@ class KpiDialog(QDialog):
         self.le_formula.setPlaceholderText("`Revenue` / `Units`")
         self.le_label = QLineEdit()
         self.le_label.setPlaceholderText("Leave blank for an automatic label")
+
+        # A headline number has to fit the card: 73,937,969.98 is twelve
+        # characters and unreadable at a glance. "Auto" keeps every digit.
+        self.cb_unit = QComboBox()
+        try:
+            from modules.kpi_units import UNITS as _UNITS
+        except Exception:                      # pragma: no cover - import shim
+            _UNITS = (("Auto", "auto"), ("Thousands (K)", "K"),
+                      ("Millions (M)", "M"), ("Billions (B)", "B"),
+                      ("Trillions (T)", "T"))
+        for _t, _v in _UNITS:
+            self.cb_unit.addItem(_t, _v)
+        self.cb_unit.setToolTip(
+            "Show the value in K / M / B / T.\n"
+            "Auto keeps every digit. The exact number stays on the card's "
+            "tooltip.")
 
         self.rows = {
             "col": _field_row("Column", self.cb_col,
@@ -425,6 +446,20 @@ class KpiDialog(QDialog):
         self.sp_label_size.setValue(6)
         self.sp_label_size.setToolTip("KPI label font size (Auto = board theme).")
 
+        self.cb_font = QComboBox()
+        self.cb_font.addItem("Auto (board font)", "")
+        try:
+            from font_bundle import PREFERRED_ORDER as _FONTS
+        except Exception:                      # pragma: no cover - import shim
+            _FONTS = ("Inter", "Lato", "Roboto", "Open Sans", "Arial", "Georgia",
+                      "Times New Roman", "Verdana", "Courier New", "Consolas")
+        for _f in _FONTS:
+            self.cb_font.addItem(_f, _f)
+        self.cb_font.setToolTip(
+            "Typeface for this card only. Auto follows the board theme.\n"
+            "Fonts shipped with Lytrize are embedded in exports, so the card "
+            "looks the same offline.")
+
         self.cb_label_upper = QComboBox()
         self.cb_label_upper.addItem("Auto case", "")
         self.cb_label_upper.addItem("UPPERCASE", "uppercase")
@@ -436,6 +471,16 @@ class KpiDialog(QDialog):
         typo_lay.addWidget(self.sp_label_size)
         typo_lay.addWidget(self.cb_label_upper, 1)
         style_lay.addWidget(_field_row("Typography", typo_widget))
+        style_lay.addWidget(_field_row("Font family", self.cb_font))
+        # The unit picker is a TYPOGRAPHY choice -- it decides how many digits
+        # the headline prints -- so it sits with the other type controls. It
+        # was created, populated and wired to the store, but never added to a
+        # layout: a widget that is never parented is never shown, so "Unit
+        # (K,M,B,T)" existed in the code and was invisible on screen. Every
+        # later "the unit is still missing" was this one missing addWidget.
+        style_lay.addWidget(_field_row("Value unit", self.cb_unit,
+                                       "Shorten the headline number to "
+                                       "K / M / B / T. Auto keeps every digit."))
 
         align_widget = QWidget()
         align_lay = QHBoxLayout(align_widget)
@@ -531,11 +576,15 @@ class KpiDialog(QDialog):
         widgets = (
             self.sp_val_size, self.sp_label_size, self.cb_label_upper,
             self.cb_val_align, self.cb_label_align, self.sp_pad,
-            self.sp_gap, self.sp_radius,
+            self.sp_gap, self.sp_radius, self.cb_unit, self.cb_font,
         )
         for w in widgets:
             w.blockSignals(True)
         try:
+            _unit_idx = self.cb_unit.findData(str(ov.get("unit") or "auto"))
+            self.cb_unit.setCurrentIndex(max(0, _unit_idx))
+            _font_idx = self.cb_font.findData(str(ov.get("font_family") or ""))
+            self.cb_font.setCurrentIndex(max(0, _font_idx))
             self.sp_val_size.setValue(int(ov["val_size"]) if ov.get("val_size") not in (None, "") else 9)
             self.sp_label_size.setValue(int(ov["label_size"]) if ov.get("label_size") not in (None, "") else 6)
             up = ov.get("label_upper")
@@ -568,6 +617,8 @@ class KpiDialog(QDialog):
         _put("label_size", self.sp_label_size.value() if self.sp_label_size.value() > 6 else None)
         up_data = self.cb_label_upper.currentData()
         _put("label_upper", (up_data == "uppercase") if up_data in ("uppercase", "none") else None)
+        _put("unit", self.cb_unit.currentData() if self.cb_unit.currentData() != "auto" else None)
+        _put("font_family", self.cb_font.currentData() or None)
         _put("val_align", self.cb_val_align.currentData() or None)
         _put("label_align", self.cb_label_align.currentData() or None)
         _put("pad", self.sp_pad.value() if self.sp_pad.value() >= 0 else None)
@@ -773,7 +824,13 @@ class KpiDialog(QDialog):
             w.currentTextChanged.connect(lambda _t: self._refresh())
         self.le_period.textChanged.connect(lambda _t: self._refresh())
         self.le_formula.textChanged.connect(lambda _t: self._refresh())
-        self.le_label.textChanged.connect(lambda _t: self._refresh())
+        # The label is TEXT ONLY: it is not an input to calc_kpi, and the
+        # preview paints it from the value, not the other way round. Routing it
+        # through _refresh() re-ran the whole calculation AND the trend walk on
+        # every keystroke, blanked the card to "Calculating…" and disabled OK --
+        # so renaming a card felt like it was recomputing the dataset.
+        self.le_label.textChanged.connect(
+            lambda _t: self._on_label_changed(needs_recalc=False))
 
         # Sparkline controls
         for w in (self.chk_spark_enabled, self.chk_spark_delta,
@@ -799,7 +856,8 @@ class KpiDialog(QDialog):
         for sp in (self.sp_val_size, self.sp_label_size, self.sp_pad,
                    self.sp_gap, self.sp_radius):
             sp.valueChanged.connect(lambda _v: self._on_style_widget_changed())
-        for cb in (self.cb_label_upper, self.cb_val_align, self.cb_label_align):
+        for cb in (self.cb_label_upper, self.cb_val_align, self.cb_label_align,
+                   self.cb_unit, self.cb_font):
             cb.currentIndexChanged.connect(lambda _i: self._on_style_widget_changed())
 
     @staticmethod
@@ -922,6 +980,28 @@ class KpiDialog(QDialog):
             args["sparkline"] = sp
         return args
 
+    def _on_label_changed(self, needs_recalc: bool = False) -> None:
+        """Rename the card without recomputing it.
+
+        The label is not an input to ``calc_kpi``: it is echoed into the result
+        and painted. Recomputing for it meant a typed title blanked the preview
+        to "Calculating…" and disabled Update -- a whole aggregation and trend
+        walk per keystroke, for a string that changes no number. The label is
+        patched into the LAST result instead, and only the preview is re-painted.
+        """
+        if needs_recalc:
+            self._refresh()
+            return
+        if self._last_preview and self._last_preview[1]:
+            revision, kpi = self._last_preview
+            fresh = dict(kpi)
+            fresh["label"] = (self.le_label.text().strip()
+                              or str(kpi.get("label") or ""))
+            self._last_preview = (revision, fresh)
+            self._ok_button.setEnabled(
+                not str(fresh.get("value", "")).startswith("Err:"))
+            self._paint_preview(fresh)
+
     def _refresh(self) -> None:
         self._preview_revision += 1
         self._pending_preview = (
@@ -941,7 +1021,13 @@ class KpiDialog(QDialog):
         task = _KpiPreviewTask(revision, self._calculation_data, kpi_type, args)
         task.signals.ready.connect(self._on_preview_ready)
         self._preview_task = task
-        QThreadPool.globalInstance().start(task)
+        # NOT QThreadPool.globalInstance(). The global pool is shared with the
+        # report writer and with PayloadColumnsWorker, so while a board rebuild
+        # is in flight -- which is exactly when a KPI is being edited -- the
+        # preview queued behind a multi-second document build and the card sat
+        # on "Calculating…" for the whole of it. The calculation itself mea-
+        # sures ~11ms on 500k rows; the wait was the queue, not the maths.
+        self._preview_pool.start(task)
 
     def _on_preview_ready(self, revision: int, kpi: dict) -> None:
         self._preview_active = False
@@ -999,15 +1085,33 @@ class KpiDialog(QDialog):
         self.lbl_preview_label.setText(lbl_txt)
         lbl_sz = int(ov.get("label_size") or 12)
         lbl_col = f"color: {ov['label_color']};" if ov.get("label_color") else "opacity: 0.78;"
-        self.lbl_preview_label.setStyleSheet(f"font-size: {lbl_sz}px; {lbl_col}")
+        font_css = ""
+        if ov.get("font_family"):
+            # The preview has to show the chosen typeface, or the picker looks
+            # like it did nothing until the card is committed.
+            font_css = f'font-family: "{str(ov["font_family"]).replace(chr(34), "")}";'
+        self.lbl_preview_label.setStyleSheet(
+            f"font-size: {lbl_sz}px; {font_css} {lbl_col}")
 
         full_val = f"{kpi.get('prefix', '')}{kpi.get('value', '--')}{kpi.get('suffix', '')}"
-        self.lbl_preview_value.setText(full_val)
+        # Same shortening the card and the export will apply, so the preview
+        # is not a third rendering of the number.
+        try:
+            from modules.kpi_units import format_value as _fmt
+        except Exception:                      # pragma: no cover - import shim
+            _fmt = lambda v, u, p, s: (f"{p}{v}{s}", f"{p}{v}{s}")  # noqa: E731
+        shown_val, exact_val = _fmt(str(kpi.get("value", "--")),
+                                    str(ov.get("unit") or "auto"),
+                                    str(kpi.get("prefix", "")),
+                                    str(kpi.get("suffix", "")))
+        self.lbl_preview_value.setText(shown_val)
+        self.lbl_preview_value.setToolTip(
+            f"Exact value: {exact_val}" if shown_val != exact_val else "")
         val_sz = int(ov.get("val_size") or 28)
         val_col = "#ef4444" if bad else str(ov.get("value_color") or "")
         val_col_css = f"color: {val_col};" if val_col else ""
         self.lbl_preview_value.setStyleSheet(
-            f"font-size: {val_sz}px; font-weight: 700; {val_col_css}")
+            f"font-size: {val_sz}px; font-weight: 700; {font_css} {val_col_css}")
 
         # Determine effective negative/positive polarity (Smart Auto + Invert)
         raw_val_str = str(kpi.get("value", "")).strip()
@@ -1042,8 +1146,19 @@ class KpiDialog(QDialog):
             self.lbl_preview_spark.setVisible(False)
             return
         self.lbl_preview_spark.setVisible(True)
+        # The pixmap is painted at the label's OWN width, not a fixed 180px
+        # island. A fixed width inside a full-width centred QLabel drew a short
+        # sparkline floating in the middle of the card with an identical dead
+        # band on both sides -- the "fixed gap in left right side" report. The
+        # box below is full-width, so measuring it and painting edge to edge
+        # removes both bands by construction rather than by tuning a number.
         dpr = max(1.0, self.devicePixelRatioF())
-        w_px, h_px = 180, 32
+        # The label's REAL width, with no upper cap: a capped pixmap is centred
+        # in an uncapped label, which puts the dead band straight back. Only a
+        # zero width (before the dialog is laid out) falls back to a sensible
+        # minimum.
+        w_px = int(max(120, self.lbl_preview_spark.width()))
+        h_px = 32
         pm = QPixmap(int(w_px * dpr), int(h_px * dpr))
         pm.setDevicePixelRatio(dpr)
         pm.fill(Qt.transparent)

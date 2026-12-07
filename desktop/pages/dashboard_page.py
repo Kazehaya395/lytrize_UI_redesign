@@ -595,6 +595,16 @@ class DashboardPage(QWidget):
         self._payload_col_workers: list = []
         self._slicer_state_signature = self._slicer_signature(
             self.bridge.get("slicers", []) or [])
+        # The in-memory slicer map is the one _persist_geometry WRITES, and it
+        # was never seeded from the saved blob: it started life empty, so the
+        # first persist of any kind erased every stored slicer placement. Seeded
+        # here once, from the same keys the persisted format uses.
+        self._slicer_geom = {
+            str(key)[7:]: dict(value)
+            for key, value in (self.bridge.get("tile_geometry", {}) or {}).items()
+            if isinstance(key, str) and key.startswith("slicer:")
+            and isinstance(value, dict)
+        }
 
         self._build_ui()
         self._connect_signals()
@@ -746,6 +756,12 @@ class DashboardPage(QWidget):
         # requested is discarded, so a slow build can never overwrite a fresh
         # board with a stale one.
         self._regen_token = 0
+        # 1c: the EXPORT gets its own counter. Sharing _regen_token meant a
+        # debounced preview regeneration that fired while an export was
+        # assembling its inputs bumped the token, so _on_export_inputs_ready
+        # saw a mismatch and silently abandoned the export -- the button stayed
+        # on "Working..." and nothing was written.
+        self._export_token = 0
         # Per-chart style ticks (the style dialog's sliders stream while
         # dragged) coalesce here the same way settings edits do on the
         # Analysis page: the LAST style wins shortly after the user pauses,
@@ -817,24 +833,19 @@ class DashboardPage(QWidget):
         self.layout_mode.addItems(["Portrait", "Landscape"])
         info.add(FieldRow("Orientation", self.layout_mode,
                           "Page shape of the exported report."))
-        # Timestamp tick (default ON): shows the report timestamp as a slim
-        # The timestamp is a CARD on the board (draggable, auto-placed,
-        # tidied like any other tile). This switch used to drive `ex_meta`,
-        # which only shows/hides the fixed "N rows embedded" chip -- so ticking
-        # "Show report timestamp" changed a ROW COUNT and never produced a
-        # date anywhere. The two are now separate settings: this one owns the
-        # card (`ex_timestamp`), and the row counter keeps `ex_meta`.
-        self.chk_timestamp = QCheckBox("Show report timestamp")
-        self.chk_timestamp.setChecked(
-            bool(self.bridge.get("ex_timestamp", True)))
-        self.chk_timestamp.setToolTip(
-            "Show a 'Generated <date, time>' card on the board. It is a real "
-            "card: drag it, auto-place it and tidy it like any other. "
-            "Unticked, it is removed completely and frees its space.")
-        # Rebuild only the CARD, and keep the row counter's own setting
-        # untouched: they answer different questions.
-        self.chk_timestamp.toggled.connect(self._on_timestamp_toggled)
-        info.add(self.chk_timestamp)
+        # NO TIMESTAMP CONTROL (batch 19).
+        #
+        # The user asked twice for the timestamp to be gone, and it stayed on
+        # screen as a ticked box under Dashboard Info. It was already default-off
+        # and no longer rebuilt the canvas, but the CONTROL itself was still
+        # there asking to be noticed.
+        #
+        # `ex_timestamp` remains a real setting: it still defaults to False, it
+        # is still carried in the style dict, a saved session that had it on
+        # keeps its card, and the timestamp card is still a first-class board
+        # object. It is simply no longer offered as a widget. A card you do not
+        # want should not need a checkbox to keep it away.
+        self.chk_timestamp = None
         # The section has to go into the layout like every other one. Without
         # this line ``info`` was a local with no parent and no reference, so it
         # was garbage-collected the moment _build_left_panel returned -- taking
@@ -1701,7 +1712,7 @@ class DashboardPage(QWidget):
         w = getattr(self, "chk_timestamp", None)
         if w is not None:
             w.setChecked(bool(style.get("ex_timestamp",
-                                        _STYLE_DEFAULTS.get("ex_timestamp", True))))
+                                        _STYLE_DEFAULTS.get("ex_timestamp", False))))
         for attr, key in (
             ("ex_kpi_val_size", "ex_kpi_val_size"),
             ("ex_kpi_label_size", "ex_kpi_label_size"),
@@ -2447,14 +2458,69 @@ class DashboardPage(QWidget):
         self._schedule_regen()
 
     def _on_timestamp_toggled(self, checked: bool) -> None:
-        """Show/hide the report-timestamp CARD and rebuild only for that.
+        """Show/hide the report-timestamp CARD with an in-place splice.
 
         Deliberately does NOT touch `ex_meta` (the row-count chip): a user
         ticking "Show report timestamp" is asking for a date, not a row count,
         and the two used to be the same switch.
+
+        E: this used to call _schedule_regen(), i.e. rebuild the WHOLE document
+        for one independent card. Two consequences the user reported at once:
+        the toggle took as long as a full export, and because a rebuild replaces
+        every tile, ticking the box "reset all canvas elements". Splicing one
+        card in or out leaves every other card exactly as it was.
         """
         self.bridge.set("ex_timestamp", bool(checked))
+        if self._splice_timestamp_card():
+            # The card changed, so the export must too -- but the CANVAS does
+            # not need rebuilding for it.
+            self._sync_timestamp_export_state()
+            return
+        # No loaded canvas (or the splice failed): fall back to a full rebuild,
+        # which is correct, just slower.
         self._schedule_regen()
+
+    def _sync_timestamp_export_state(self) -> None:
+        """Keep the export inputs in step after an in-place timestamp toggle.
+
+        The saved file still needs the card, and the payload/spec snapshot is
+        rebuilt on export anyway -- this only refreshes the cached snapshot so
+        an export started immediately after the toggle sees the new state.
+        """
+        try:
+            snap = getattr(self, "_pending_snap", None)
+            if isinstance(snap, dict):
+                snap["timestamp"] = self._timestamp_tile()
+            self._last_inputs_payload = getattr(self, "_last_inputs_payload", {})
+        except Exception:
+            log.debug("timestamp export state not refreshed", exc_info=True)
+
+    def _splice_timestamp_card(self) -> bool:
+        """Insert or remove the timestamp card in the loaded canvas.
+
+        Returns False when there is no ready canvas or the splice raised, so the
+        caller can fall back to a full regeneration.
+        """
+        canvas = getattr(self, "report_canvas", None)
+        if canvas is None or not canvas.is_ready():
+            return False
+        try:
+            from modules.echarts_export import _page_tiles, _timestamp_board
+            from modules.report_editor import timestamp_toggle_js
+
+            tile = self._timestamp_tile()
+            html = ""
+            if tile is not None:
+                board = _timestamp_board(tile)
+                tiles, _charts, _h, _n = _page_tiles(
+                    board, width=1600.0,
+                    text_color=lambda v, fb: v or fb)
+                html = "".join(tiles)
+            canvas.run_js(timestamp_toggle_js(html))
+            return True
+        except Exception:
+            log.exception("timestamp card splice failed; rebuilding instead")
+            return False
 
     def _timestamp_tile(self) -> Optional[dict]:
         """The report timestamp as a real card, or None when switched off.
@@ -2465,7 +2531,7 @@ class DashboardPage(QWidget):
         timestamp behaves like the other cards; the interactive row counter
         stays separate and separately labelled.
         """
-        if not bool(self.bridge.get("ex_timestamp", True)):
+        if not bool(self.bridge.get("ex_timestamp", False)):
             return None
         import datetime as _dt
         stamp = _dt.datetime.now().strftime("%d %b %Y, %H:%M")
@@ -2735,7 +2801,19 @@ class DashboardPage(QWidget):
             # the saved file. Without this the "Show report timestamp" switch
             # changed nothing on screen -- only the exported HTML carried it.
             timestamp=d.get("timestamp"),
-            pages=d.get("pages"),
+            # Keep the interactive payload out of the parsed document and hand
+            # it back to be written beside it -- but ONLY when the canvas really
+            # has a web view to fetch it with. Without one (QtWebEngine missing)
+            # the document must stay self-contained or it has no data at all.
+            canvas_sidecar=bool(getattr(self.report_canvas, "has_webview", False)),
+            # 1a: NO pages= here. ReportPreviewWorker has no such parameter, so
+            # passing it raised TypeError: unexpected keyword argument 'pages'
+            # on EVERY _on_inputs_ready -- the live preview crashed outright.
+            # It would also be wrong even if accepted: build_export_report
+            # raises "paged export is a static artifact; the editor overlay is
+            # single-page only" when pages and editor=True are both given. The
+            # canvas is single-page by design; _switch_page swaps the bridge's
+            # charts and regenerates for the newly active page.
             parent=self,
         )
         worker.ready.connect(self._on_preview_ready)
@@ -3049,8 +3127,14 @@ class DashboardPage(QWidget):
         log.info("injected %d chart card(s) into the live canvas", len(fragments))
         return True
 
-    def _on_preview_ready(self, token: int, html: str) -> None:
-        """Show a finished build -- unless a newer one superseded it."""
+    def _on_preview_ready(self, token: int, html: str, payload_text: str = "") -> None:
+        """Show a finished build -- unless a newer one superseded it.
+
+        ``payload_text`` is the interactive dataset when the document carries
+        it as a sidecar file rather than embedded. Writing it beside the HTML
+        and letting the page fetch it after the cards are painted is what cut
+        first-paint on a 1.3 M-row board from 2.03 s to 0.34 s.
+        """
         if token != self._regen_token:
             return
         snap = getattr(self, "_pending_snap", None) or {}
@@ -3059,7 +3143,7 @@ class DashboardPage(QWidget):
         if added and self._try_inject_charts(set(added), snap):
             self._commit_render(snap, injected=True)
             return
-        self.report_canvas.set_report(html)
+        self.report_canvas.set_report(html, payload_text)
         self._commit_render(snap, injected=False)
 
     def _on_preview_failed(self, token: int, error: str) -> None:
@@ -3216,7 +3300,7 @@ class DashboardPage(QWidget):
                  + float(title_map[_TITLE_UID]["h"]) + gap)
         # Slicers go FIRST, between the title and the KPIs. A filter control
         # belongs where the eye looks for it -- above the numbers it filters --
-        # and at the KPI height (120px of mostly-empty card) rather than the
+        # and at the KPI height (a compact card, not the 120px chart floor) rather than the
         # chart height, so a row of them does not push the board down.
         #
         # NEW slicers only. auto_place fills slots for wanted uids that have no
@@ -3246,9 +3330,15 @@ class DashboardPage(QWidget):
                         tile_geometry.canvas_height(slicer_map, gap))
         else:
             slicer_map = {}
+        # A KPI is a label and a number, so it is placed at the KPI floor --
+        # not the 120px CHART floor. 120px of box around 55px of text is the
+        # "why still padding in KPI card" screenshot: dead bands above and
+        # below the value. Taller cards can still be dragged taller; this is
+        # only where a NEW card starts.
         kpi_map = tile_geometry.auto_place(
             [str(i) for i in range(len(kpis))], kpi_map, gap_px=gap,
-            h=max(tile_geometry.MIN_H, 120.0), floor_px=floor)
+            h=tile_geometry.KPI_MIN_H,
+            min_h=tile_geometry.KPI_MIN_H, floor_px=floor)
         chart_map = tile_geometry.auto_place(
             chart_uids, chart_map, gap_px=gap, h=self._card_height(),
             floor_px=(tile_geometry.canvas_height(kpi_map, gap) if kpi_map
@@ -3316,6 +3406,21 @@ class DashboardPage(QWidget):
                 elif idx_n > removed_index:
                     cleaned[f"slicer:{idx_n - 1}"] = rect
                     new_slicer_geom[str(idx_n - 1)] = rect
+            # A slicer that is not in the blob YET (added this session, never
+            # persisted) still lives in memory, so it is carried over too.
+            # Without this the two maps disagreed and _persist_geometry then
+            # wrote the memory copy back over the blob -- re-materialising the
+            # slice that was just deleted, at an auto-placed slot, and reading
+            # as "removing a slicer rearranged my cards".
+            for key, rect in (getattr(self, "_slicer_geom", {}) or {}).items():
+                key_s = str(key)
+                try:
+                    key_n = int(key_s)
+                except (TypeError, ValueError):
+                    continue
+                if key_n > removed_index:
+                    new_slicer_geom[str(key_n - 1)] = rect
+                    cleaned[f"slicer:{key_n - 1}"] = rect
             self._slicer_geom = new_slicer_geom
             self.bridge.set("tile_geometry", cleaned)
 
@@ -3405,7 +3510,12 @@ class DashboardPage(QWidget):
             self._slicer_geom[slicer_key] = clamped
         elif kpi_uid is not None:
             key = kpi_uid
-            clamped = tile_geometry.clamp(geom)
+            # KPI_MIN_H, not the chart floor. clamp() defaults to MIN_H (120),
+            # but a KPI is a label and a number and the canvas already lets it
+            # be dragged down to KPI_MIN_H (66). Persisting the drag at 120
+            # meant every short KPI sprang back to chart height -- which the
+            # user reads as "my resize was reset".
+            clamped = tile_geometry.clamp(geom, min_h=tile_geometry.KPI_MIN_H)
         elif str(uid) == _TITLE_UID:
             key = str(uid)
             clamped = tile_geometry.clamp(geom, min_h=tile_geometry.TITLE_MIN_H)
@@ -3736,9 +3846,37 @@ class DashboardPage(QWidget):
                                 "or type.")
             return
         kpis = list(self.bridge.get("kpis", []))
+        new_index = len(kpis)
         kpis.append(kpi)
         self.bridge.set("kpis", kpis)
         self._refresh_kpis()
+        # A new card is auto-placed where it will not overlap, which on a busy
+        # board is often under something else -- and it looked exactly like
+        # every other card, so there was no way to tell which one had just
+        # appeared. Outline it, label it "just added" for a few seconds and
+        # select it, so it can be seen and picked up straight away.
+        self._reveal_new_card(f'.kpi-card[data-kpi="{new_index}"]', always=True)
+
+    def _reveal_new_card(self, selector: str, *, always: bool = False) -> None:
+        """Draw the eye to a card the user has just created.
+
+        The reveal is ALSO remembered on the canvas. Adding a card triggers a
+        rebuild (the new card's columns are fetched off-thread, then the whole
+        document is replaced), and a highlight applied to the old document
+        disappears with it -- so the card looked like every other card again
+        within half a second. The canvas re-applies it on the next load.
+        """
+        try:
+            canvas = self.report_canvas
+            # Worth re-applying only when a rebuild may follow: a slicer whose
+            # render is already live has nothing to survive.
+            if always or not canvas.is_ready():
+                canvas.remember_reveal(selector)
+            canvas.run_js(
+                "window.__lytrizeRevealNew&&window.__lytrizeRevealNew("
+                f"{selector!r});")
+        except Exception:
+            log.debug("could not reveal %s", selector, exc_info=True)
 
     def _on_edit_kpi(self, index: int) -> None:
         """Re-open an existing card on the form and store the result.
@@ -3899,7 +4037,11 @@ class DashboardPage(QWidget):
                                            for value in distinct_values(df, col_name, limit=500)]
                 except Exception:
                     log.debug("could not build options for slicer on %s", col_name, exc_info=True)
-            if widget == "slider" and dataset is not None:
+            if widget in ("slider", "date_range") and dataset is not None:
+                # B: date_range was excluded here, so a date_range slicer got NO
+                # bounds at all: two date pickers with empty min/max, and no
+                # range to filter by. It needs the same enrichment as the
+                # slider -- it just renders it as ISO days instead of epoch ms.
                 col = slicer.get("column")
                 try:
                     dtype = dataset.schema.get(col)
@@ -4006,8 +4148,13 @@ class DashboardPage(QWidget):
             QMessageBox.warning(self, "Slicer", str(exc))
             return
         slicers = list(self.bridge.get("slicers", []) or [])
+        new_index = len(slicers)
         slicers.append(slicer)
         self._set_slicers(slicers)
+        # Same reason as a new KPI: a slicer lands wherever it will not
+        # overlap, which is not where the user is looking.
+        self._reveal_new_card(f'.slicer-card[data-slicer="{new_index}"]',
+                              always=True)
 
     def _on_add_chart_slicer(self, uid: str) -> None:
         """Open the slicer form pre-scoped to a single chart.
@@ -4045,8 +4192,13 @@ class DashboardPage(QWidget):
             QMessageBox.warning(self, "Slicer", str(exc))
             return
         slicers = list(self.bridge.get("slicers", []) or [])
+        new_index = len(slicers)
         slicers.append(slicer)
         self._set_slicers(slicers)
+        # Same reason as a new KPI: a slicer lands wherever it will not
+        # overlap, which is not where the user is looking.
+        self._reveal_new_card(f'.slicer-card[data-slicer="{new_index}"]',
+                              always=True)
 
     def _on_edit_slicer(self, index: int) -> None:
         """Re-open an existing slicer and store the result."""
@@ -4420,7 +4572,11 @@ class DashboardPage(QWidget):
         self.btn_export.setText("⏳ Working…")
         self.btn_export_png.setText("⏳ Rendering…")
         snap = self._snapshot_inputs()
-        self._regen_token = snap["token"]
+        # 1c: advance ONLY the export counter. The snapshot's token is the
+        # preview's; reusing it here is what let a debounced preview regen
+        # cancel an in-flight export.
+        self._export_token += 1
+        snap["token"] = self._export_token
         self._pending_export_snap = snap
         self._pending_export_fmt = fmt
         from desktop.workers import ReportInputsWorker
@@ -4433,7 +4589,8 @@ class DashboardPage(QWidget):
 
     def _on_export_inputs_ready(self, token: int, partial: dict) -> None:
         """Stage 1 done: merge and hand the full dict to _start_export."""
-        if token != self._regen_token:
+        # 1c: the EXPORT token, not the shared preview token.
+        if token != self._export_token:
             self._reset_export_buttons()
             return
         snap = getattr(self, "_pending_export_snap", None) or {}
@@ -4490,6 +4647,10 @@ class DashboardPage(QWidget):
             report_payload=d.get("report_payload"),
             geometry_mode=d["geometry_mode"],
             pages=d.get("pages"),
+            # 1b: ExportWorker has always accepted timestamp and _start_export
+            # never passed it, so the timestamp card was dropped from saved
+            # HTML/PNG too -- not only from the canvas.
+            timestamp=d.get("timestamp"),
             parent=self,
         )
         self._export_worker.finished_ok.connect(self._on_export_finished)

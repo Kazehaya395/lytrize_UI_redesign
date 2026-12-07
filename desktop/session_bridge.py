@@ -312,10 +312,22 @@ class SessionBridge(QObject):
         }
         self._manager._state.clear()
         self._manager._state.update(preserved)
-        self._manager._df = None
         self._last_df = None
         self._polars_dataset = None
-        self.df_changed.emit(None)
+        # 1e: two bugs here.
+        #  (a) SessionManager stores the frame in self._state["df"] behind a
+        #      property -- there is no _manager._df attribute. Assigning one
+        #      created a stray attribute and left the REAL frame in
+        #      _state["df"], so a "cleared" session still held the old data.
+        #  (b) emitting df_changed(None) by hand skipped _on_df_changed, which
+        #      is what drops the Polars snapshot and invalidates the
+        #      role/distinct/mask caches. All three hold strong references to
+        #      the frame being discarded -- that is what kept the previous
+        #      pl.DataFrame pinned in RAM after a New Session.
+        # set_df(None) routes through the property AND fires the registered
+        # _on_df_changed callback, which does the invalidation and emits
+        # df_changed exactly once (no double reset on the pages).
+        self._manager.set_df(None)
         self.charts_changed.emit([])
 
     # -- Persistence --

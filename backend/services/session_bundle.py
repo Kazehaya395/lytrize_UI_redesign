@@ -75,6 +75,29 @@ def _frame_hash(df: pd.DataFrame) -> str:
         return f"{len(df)}x{df.shape[1]}"
 
 
+# 2d: identity -> already-computed content hash.
+#
+# Saving an UNCHANGED board re-wrote the Parquet artifact and re-read it end to
+# end to SHA-256 it, on the UI thread, for a file whose name is its own hash.
+# The frame object is immutable here (Polars frames are not mutated in place;
+# every transform produces a new one), so (id(frame), height, width) is a safe
+# identity for "this exact content was already hashed this session".
+#
+# Deliberately bounded to one entry: it exists to make the common repeated-save
+# case free, not to be a general cache.
+_LAST_SAVE: dict = {"key": None, "digest": "", "uri": ""}
+
+
+def _save_memo_key(frame, kind: str) -> tuple:
+    try:
+        shape = getattr(frame, "shape", None)
+        if shape is None:
+            shape = (getattr(frame, "height", -1), len(getattr(frame, "columns", ())))
+        return (kind, id(frame), int(shape[0]), int(shape[1]))
+    except Exception:
+        return (kind, id(frame), -1, -1)
+
+
 def save_dataset(df: Optional[pd.DataFrame]) -> tuple[str, str]:
     """Persist *df* as content-addressed Parquet; return ``(hash, uri)``.
 
@@ -105,6 +128,15 @@ def save_dataset(df: Optional[pd.DataFrame]) -> tuple[str, str]:
         try:
             if df.height == 0:
                 return "", ""
+            # 2d: unchanged frame already hashed this session -> no write, no
+            # hash. This is the common "save, tweak a chart, save again" case.
+            key = _save_memo_key(df, "eager")
+            cached = _LAST_SAVE
+            if cached.get("key") == key and cached.get("uri"):
+                if (_bundle_dir() / cached["uri"]).exists():
+                    log.debug("session_bundle: dataset unchanged, reusing %s",
+                              cached["uri"])
+                    return cached["digest"], cached["uri"]
             root = _bundle_dir()
             tmp = root / f".eager-{os.getpid()}-{hashlib.sha1(repr(df.shape).encode()).hexdigest()[:8]}.parquet.tmp"
             df.write_parquet(tmp)
@@ -119,6 +151,7 @@ def save_dataset(df: Optional[pd.DataFrame]) -> tuple[str, str]:
                 tmp.unlink(missing_ok=True)
             else:
                 tmp.replace(target)
+            _LAST_SAVE.update({"key": key, "digest": frame_hash, "uri": uri})
             return frame_hash, uri
         except Exception as exc:
             log.warning("session_bundle: could not persist Polars dataset: %s", exc)
@@ -158,6 +191,16 @@ def save_polars_dataset(dataset) -> tuple[str, str]:
         if not isinstance(dataset, PolarsDataset):
             return "", ""
         root = _bundle_dir()
+        # 2d: a lazy dataset carries a revision; an unchanged (source,
+        # revision) pair means the artifact is byte-identical, so reuse the
+        # digest instead of re-sinking and re-hashing the file.
+        key = _save_memo_key(dataset, f"lazy:{dataset.source}:{dataset.revision}")
+        cached = _LAST_SAVE
+        if cached.get("key") == key and cached.get("uri"):
+            if (root / cached["uri"]).exists():
+                log.debug("session_bundle: dataset unchanged, reusing %s",
+                          cached["uri"])
+                return cached["digest"], cached["uri"]
         temporary = root / (".polars-" + hashlib.sha256(
             (dataset.source + dataset.revision).encode("utf-8")).hexdigest()[:16]
             + ".parquet.tmp")
@@ -173,6 +216,7 @@ def save_polars_dataset(dataset) -> tuple[str, str]:
             temporary.unlink(missing_ok=True)
         else:
             temporary.replace(target)
+        _LAST_SAVE.update({"key": key, "digest": frame_hash, "uri": uri})
         return frame_hash, uri
     except Exception as exc:
         log.warning("session_bundle: could not persist Polars dataset: %s", exc)

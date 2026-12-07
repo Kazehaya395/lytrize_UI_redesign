@@ -328,9 +328,38 @@
     if (legendOrientation !== "vertical" && legendOrientation !== "horizontal") {
       legendOrientation = (atLeft || atRight) ? "vertical" : "horizontal";
     }
+    // A HORIZONTAL legend wraps. It used to get exactly ONE row here
+    // (font_size + 16 = 27px at 11px text), so any chart with more entries
+    // than fit that single row was forced into ECharts' scroll mode -- the
+    // "1/233" the user photographed, and still "1/4" after the case was
+    // folded down to 13 entries. The band now grows with the number of
+    // entries, up to a third of the card, and the plot is laid out above it.
+    var legendEntryCount = 0;
+    if (hasLegend) {
+      if (Array.isArray(legend.data) && legend.data.length) {
+        legendEntryCount = legend.data.length;
+      } else if (model.data && Array.isArray(model.data.series) && model.data.series.length) {
+        var _sv = model.data.series[0].values;
+        legendEntryCount = Array.isArray(_sv) ? _sv.length : 0;
+      }
+    }
+    var legendRowHeight = Math.max(16, Number(legend.font_size || 11) + 8);
+    var legendRows = legendOrientation === "vertical" ? 0 :
+      Math.max(1, Math.ceil((legendEntryCount * 92) / Math.max(160, width - 24)));
+    var legendWantedBand = Math.max(30, legendRows * legendRowHeight + 10);
+    var legendMaxBand = Math.max(30, Math.round(height / 3));
     var legendBand = !hasLegend ? 8 : legendOrientation === "vertical" ?
       Math.min(Math.max(84, height * 0.30), Math.max(84, height * 0.48)) :
-      Math.max(30, Number(legend.font_size || 11) + 16);
+      Math.min(legendMaxBand, legendWantedBand);
+    // WRAPPING beats PAGING. A "scroll" legend is a single row by design, so
+    // it always ends up as "<< 1/233 >>" no matter how tall the band is --
+    // that pager is what the user photographed. A "plain" horizontal legend
+    // WRAPS onto as many rows as the band allows. So: plain whenever the
+    // entries fit the space we are willing to give them, and scroll only for
+    // the residual case where the reader has explicitly asked for more
+    // entries than the card can list (better a pager than silent truncation).
+    var legendMustScroll = hasLegend && legendOrientation !== "vertical" &&
+      legendWantedBand > legendMaxBand;
     var legendTitleBand = hasLegend && legendTitle ? Math.max(20,
       Number(typography.legend_title_size || legend.title_font_size || 11) + 8) : 0;
     var sideLegend = atLeft || atRight;
@@ -414,7 +443,7 @@
         padding: [4, 8]
       } : undefined,
       legend: hasLegend ? {
-        type: "scroll",
+        type: legendMustScroll ? "scroll" : "plain",
         orient: legendOrientation,
         left: (atLeft || legendPos.indexOf("left") >= 0) ? 6 :
           atCenter ? "center" : (atEnd || atRight) ? undefined : 8 + legendTitleWidth,

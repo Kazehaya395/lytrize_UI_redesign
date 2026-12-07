@@ -3876,10 +3876,18 @@ def test_categorical_alignment_values_and_generation():
                             "top_n": 1, "direction": "Vertical (Column chart)",
                             "dual_y": "", "dual_y_agg": "Avg",
                             "palette": "Default"})[0][2]
+    # Batch 20: Top N now SUMMARISES instead of discarding, so the series is
+    # "N named categories + one Other bucket". With top_n=1 over two regions
+    # that is [N, 3] + Other(1) = 3 -- capped, and still totalling the frame.
+    _cnt_vals = cnt["data"]["series"][0]["values"]
     check("generation: no metric falls back to counts, Top N caps it",
-          len(cnt["data"]["series"][0]["values"]) == 1
-          and int(cnt["data"]["series"][0]["values"][0][1]) == 3,
-          f"{cnt['data']['series'][0]['values']}")
+          len(_cnt_vals) == 2
+          and int(_cnt_vals[0][1]) == 3
+          and str(_cnt_vals[1][0]).startswith("Other"),
+          f"{_cnt_vals}")
+    check("generation: the folded count still totals the frame",
+          sum(int(v) for _k, v in _cnt_vals) == 6,
+          f"{sum(int(v) for _k, v in _cnt_vals)}")
 
     # Legacy scalar callers must not be split into characters.
     sc = run_analysis_with_config(
@@ -3943,8 +3951,12 @@ def test_legend_layout_is_client_side_now():
 
     check("adapter: a legend band is computed client-side",
           "var legendBand = !hasLegend ? 8 :" in js, "")
-    check("adapter: band height tracks the legend font (floor 30px)",
-          "Math.max(30, Number(legend.font_size || 11) + 16)" in js, "")
+    # Batch 20: the horizontal band was pinned to ONE row (font_size + 16),
+    # which forced every chart with more than a few entries into scroll mode.
+    # It now grows by entry count and is capped at a third of the card.
+    check("adapter: band height tracks the entry count (floor 30px)",
+          "var legendWantedBand = Math.max(30, legendRows * legendRowHeight + 10)" in js
+          and "Math.max(30, Math.round(height / 3))" in js, "")
     check("adapter: a side legend gets a clamped pixel width",
           "Math.max(74, Math.min(150, width * 0.28))" in js
           and "var sideLegendWidth" in js, "")
@@ -3954,8 +3966,11 @@ def test_legend_layout_is_client_side_now():
           and "option.grid.right += sideLegendGutter" in js, "")
     check("adapter: grid bottom accounts for the band",
           "legendBand + 2" in js, "")
-    check("adapter: the legend is a scroll legend (overflow stays reachable)",
-          'type: "scroll"' in js, "")
+    # The legend WRAPS; it only scrolls when the entries cannot fit the band.
+    # A hard-coded "scroll" is what produced the "1/233" pager.
+    check("adapter: the legend wraps rather than always paginating",
+          'type: legendMustScroll ? "scroll" : "plain"' in js
+          and "var legendMustScroll" in js, "")
     check("adapter: orientation resolves from the position when set to auto",
           '(atLeft || atRight) ? "vertical" : "horizontal"' in js, "")
     check("adapter: legend text colour is theme-aware",
@@ -5325,8 +5340,16 @@ def test_kpi_tiles_share_the_chart_canvas() -> None:
 
     hn = generate_html_report(charts, "S", {}, kpis=kpis)
     hn_geom = re.findall(r'<section class="tile kpi-card"[^>]*style="([^"]*)"', hn)
+    # BATCH 18: the KPI floor replaced the 120px CHART floor. A KPI is a label
+    # and a number (~71px of content), so 120px of box meant 46% dead space
+    # above and below the value -- the "why still padding in KPI card"
+    # screenshot. The assertion is now that the card is the KPI height, which
+    # is the point this check was always making ("sized like KPIs, not like
+    # charts"); only the number moved.
+    from modules.canvas_geometry import KPI_MIN_H as _KPI_H
     check("auto-placed KPIs are sized like KPIs, not like charts",
-          len(hn_geom) == 2 and all("height:120.00px" in k for k in hn_geom),
+          len(hn_geom) == 2
+          and all(f"height:{_KPI_H:.2f}px" in k for k in hn_geom),
           str(hn_geom))
     check("no empty style leaves a KPI unpositioned",
           all(k.strip() for k in hn_geom), str(hn_geom))
@@ -5337,7 +5360,9 @@ def test_kpi_tiles_share_the_chart_canvas() -> None:
     check("out-of-range KPI geometry is clamped, never invalid CSS",
           bs and "NaN" not in bs[0] and "nan" not in bs[0].lower()
           and abs(_nz(bs[0], "left") - 0.0) < 1e-4
-          and _nz(bs[0], "height", 0.0) >= 120.0, str(bs))
+          # BATCH 18: an out-of-range KPI height clamps up to the KPI floor,
+          # not the 120px chart floor.
+          and _nz(bs[0], "height", 0.0) >= _KPI_H, str(bs))
 
 
 def test_export_follows_tile_geometry() -> None:
@@ -6870,10 +6895,12 @@ def test_cards_have_no_dead_padding() -> None:
         return m.group(0) if m else ""
 
     kpi = _rule(".kpi{")
-    check("the KPI row is flush (padding + no row gap at rest)",
-          "padding:8px" in kpi and "row-gap:0" in kpi, kpi)
-    check("the KPI card lays its content out in a column without slack",
-          "justify-content:center" in kpi and "min-height:0" in kpi, kpi)
+    # Batch 21: padding 8px -> 5px, and the card packs from the TOP rather than
+    # centring in whatever slack it has ("still there is padding in KPIs").
+    check("the KPI card is flush (low padding + no row gap at rest)",
+          "padding:5px" in kpi and "row-gap:0" in kpi, kpi)
+    check("the KPI card packs its content to the top instead of centring",
+          "justify-content:flex-start" in kpi and "min-height:0" in kpi, kpi)
     check("the KPI value is a single un-margined strong",
           ".kpi strong{" in html and "overflow-wrap:anywhere" in _rule(".kpi strong{"),
           _rule(".kpi strong{"))

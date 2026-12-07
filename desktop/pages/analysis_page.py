@@ -98,6 +98,8 @@ class AnalysisPage(QWidget):
         self._collect_at_generate: dict = {}           # widget values captured when Generate/Re-Generate fired
         self._collect_layout: dict = {}                # Layout Options snapshot at generate time
         self._collect_typo: dict = {}                  # Typography Options snapshot at generate time
+        self._gen_analysis: Optional[str] = None       # analysis type the in-flight worker RUNS
+        self._gen_worker = None                        # in-flight ChartGenerationWorker, if any
         self._gen_mode = "new"                         # "new" (append) | "regen" (replace in place)
         self._gen_target: Optional[str] = None         # uid to replace when _gen_mode == "regen"
         self._settings_target_uid: Optional[str] = None  # chart the settings form is bound to
@@ -724,6 +726,17 @@ class AnalysisPage(QWidget):
                         int(layout.get("histogram_bins", (old_model.get("display") or {}).get("histogram_bins", 35))) !=
                         int((old_model.get("display") or {}).get("histogram_bins", 35))):
                     dataset = self.bridge.polars_dataset(create_if_missing=False)
+                    # 1g: a transform/edit clears _polars_dataset, and
+                    # build_distribution_charts(None, ...) raises -- dragging
+                    # the histogram-bins slider right after an edit crashed the
+                    # live preview. Recreate the snapshot instead of passing
+                    # None through; if even that fails, leave the tile alone
+                    # rather than taking the page down.
+                    if dataset is None:
+                        dataset = self.bridge.polars_dataset(create_if_missing=True)
+                    if dataset is None:
+                        log.warning("histogram preview skipped: no dataset yet")
+                        return
                     config = dict((old_model.get("recipe") or {}).get("config") or {})
                     rebuilt = build_distribution_charts(
                         dataset, config, layout=layout, typography=typo)
@@ -759,18 +772,9 @@ class AnalysisPage(QWidget):
             self._update_config_chart_no()
             return
         log.error("Chart %s has no native ECharts model; cannot apply preview", uid)
-        return
-
-        # Keep the tab's tooltip (and the settings header) in sync when an
-        # explicit title was set. The VISIBLE tab label is the stable
-        # "{Type} {n}" numbering, so it never shifts under the user's cursor.
-        try:
-            idx = self._tab_order.index(uid)
-        except ValueError:
-            return
-        if final_title:
-            self.charts_tabs.setTabToolTip(idx, final_title)
-            self._update_config_chart_no()
+        # NOTE: an unreachable block used to follow this return -- it referenced
+        # an undefined `final_title`, so it had never run. The tooltip update it
+        # was reaching for already happens above with `new_title`.
 
     def _on_generate(self) -> None:
         """Generate a NEW chart (always appends)."""
@@ -792,6 +796,17 @@ class AnalysisPage(QWidget):
         """
         if self._active_analysis is None:
             return
+        # One generation at a time. Two ChartGenerationWorkers in flight used to
+        # be possible (Generate is only disabled once this returns, and the
+        # type list stays clickable), and the second start overwrote
+        # _gen_analysis/_collect_* while the first was still running -- so the
+        # first worker's charts were described and filed with the SECOND run's
+        # type. Refuse the overlap instead of corrupting both.
+        running = getattr(self, "_gen_worker", None)
+        if running is not None and running.isRunning():
+            log.info("generate ignored: a %s generation is still running",
+                     self._gen_analysis)
+            return
         df = self.bridge.df
         if df is None:
             QMessageBox.warning(self, "No Data", "Please upload a dataset first.")
@@ -800,6 +815,14 @@ class AnalysisPage(QWidget):
         self._collect_at_generate = dict(self.config_panel.collect_values())
         self._collect_layout = dict(self.config_panel.collect_layout())
         self._collect_typo = dict(self.config_panel.collect_typography())
+        # The analysis type is part of the generation REQUEST, exactly like the
+        # three settings snapshots above, so it has to be snapshotted here too.
+        # _on_generate_finished used to read self._active_analysis -- i.e. the
+        # type selected when the worker LANDED, not the one it ran. Clicking
+        # "Map Plot" while a Categorical Bar was still building therefore filed
+        # the finished bar chart under Map Plot, and it appeared in the Map Plot
+        # tab. The type is fixed at start and never re-read at finish.
+        self._gen_analysis = self._active_analysis
         self._gen_mode = mode
         self._gen_target = target
 
@@ -821,6 +844,22 @@ class AnalysisPage(QWidget):
     def _on_generate_finished(self, new_charts) -> None:
         """Handle successful chart generation from the worker."""
         self.config_panel.set_actions_busy(False)
+        # The run is over; drop the handle so the next Generate is accepted.
+        # The QThread object itself is parented to this page and reaped there.
+        self._gen_worker = None
+
+        # The type this run was STARTED under (see _start_generation). Reading
+        # self._active_analysis here instead is the "bar chart shows up in Map
+        # Plot" bug: the worker's result was attributed to whatever tab the
+        # user had clicked while it was still building.
+        gen_analysis = getattr(self, "_gen_analysis", None) or self._active_analysis
+        # True when the user moved to a different analysis type while this
+        # generation was in flight. The chart is still saved correctly, but it
+        # must NOT be auto-selected in a tab strip that now belongs to another
+        # type -- _refresh_charts would not even show it.
+        superseded = bool(self._active_analysis
+                          and gen_analysis
+                          and self._active_analysis != gen_analysis)
 
         if not new_charts:
             QMessageBox.warning(self, "No Charts",
@@ -859,7 +898,12 @@ class AnalysisPage(QWidget):
         # settings form (Generate looked like the app "reopened itself";
         # Re-Generate could rebuild mid-batch and blank the chart). One
         # explicit _refresh_charts() at the end is the only rebuild.
-        self._pending_select_uid = self._gen_target if self._gen_mode == "regen" and self._gen_target else (new_charts[0][0] if new_charts else None)
+        # When superseded, leave the pending selection alone: the tab strip now
+        # belongs to a different analysis type and the new chart is not in it.
+        self._pending_select_uid = (
+            None if superseded else
+            (self._gen_target if self._gen_mode == "regen" and self._gen_target
+             else (new_charts[0][0] if new_charts else None)))
         self._bulk_bridge_write = True
         # An explicit Layout title is what the figure shows (the worker
         # applied it), so the chart's stored title/tab label must match it
@@ -878,7 +922,7 @@ class AnalysisPage(QWidget):
                                       display_title or first_title)
             for uid, title, fig in new_charts[1:]:
                 self.bridge.add_chart(uid, display_title or title, fig,
-                                      chart_type=self._active_analysis,
+                                      chart_type=gen_analysis,
                                       meta=_meta_for_chart(fig))
             select_uid = target
         else:
@@ -886,12 +930,20 @@ class AnalysisPage(QWidget):
             # values creates a new chart instead of overwriting work.
             for uid, title, fig in new_charts:
                 self.bridge.add_chart(uid, display_title or title, fig,
-                                      chart_type=self._active_analysis,
+                                      chart_type=gen_analysis,
                                       meta=_meta_for_chart(fig))
             select_uid = new_charts[0][0]
 
         self._bulk_bridge_write = False
         self._refresh_charts()
+        if superseded:
+            # Stay on the type the user is now looking at. Re-selecting the
+            # finished chart would switch the strip out from under them -- the
+            # same surprise as the misfiled tab, from the other direction.
+            log.info(
+                "chart generated as %s finished while %s was selected; kept in "
+                "its own tab", gen_analysis, self._active_analysis)
+            select_uid = None
         if select_uid:
             # The refresh above already restored selection to the pending
             # target and bound the form to it (trailing bind); selecting
@@ -911,6 +963,7 @@ class AnalysisPage(QWidget):
 
     def _on_generate_failed(self, error: str) -> None:
         """Handle chart generation failure from the worker."""
+        self._gen_worker = None
         self.config_panel.set_actions_busy(False)
         self._update_regen_state()
         log.error("Generate failed: %s", error)

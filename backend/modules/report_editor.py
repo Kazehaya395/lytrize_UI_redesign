@@ -66,6 +66,59 @@ EDITOR_CSS = """
 .ly-sel { position: absolute; inset: -2px; pointer-events: none; display: none;
   border: 2px solid __ACCENT__; border-radius: 10px; z-index: 30; }
 .ly-selected > .ly-sel { display: block; }
+/* The card the user is working on comes to the FOREGROUND. Without this a
+   card under another one could be selected but not seen: the selection
+   outline was drawn, the card itself stayed behind, and the only way to reach
+   it was to drag the other card away first. Both the card and its tile are
+   lifted because a chart's plot can extend past its own tile box.
+   `!important` is required: the per-tile inline z-index is the baseline this
+   has to beat, and 900 sits above every baseline (visual order) and below the
+   transient chrome. */
+.ly-focus-card, .ly-focus-tile { z-index: 900 !important; }
+/* A card that was just ADDED. The board auto-places new tiles where they
+   will not overlap, which for a busy board is often under something else or
+   off at the edge -- and it looks exactly like every other card, so the user
+   has to hunt for the thing they just created. For a few seconds the new card
+   is outlined in the accent, haloed, and lifted above its neighbours, so it
+   can be seen and picked up. */
+@keyframes ly-new-arrival {
+  0%   { box-shadow: 0 0 0 0 __ACCENT__99, 0 0 0 0 __ACCENT__00; }
+  35%  { box-shadow: 0 0 0 3px __ACCENT__, 0 0 22px 6px __GLOW_STRONG__; }
+  100% { box-shadow: 0 0 0 2px __ACCENT__, 0 0 0 0 __ACCENT__00; }
+}
+/* Layer order while a card is revealing, highest first:
+     85  the card itself (a chart-card paints its plot here)
+     75  its tile            -- above selection (30) and drag handles (35)
+     40  ghost / working     -- the editor's own transient chrome
+   A tile alone was NOT enough: a chart's plot can reach past its tile and stay
+   under the neighbouring card, which is exactly how a just-added KPI vanished
+   behind a chart. */
+.ly-new { z-index: 75 !important; animation: ly-new-arrival 1.1s ease-out 2; }
+.chart-card.ly-new-inner { z-index: 85 !important; }
+.ly-new > .ly-sel {
+  display: block;
+  inset: 0;
+  border-style: dashed;
+}
+.ly-new::after {
+  content: 'just added';
+  /* The tag sits INSIDE the top edge, not above it: a .tile is
+     `overflow: hidden`, so a badge hung outside was clipped to a sliver and
+     the whole point -- being able to read it -- was lost. */
+  position: absolute;
+  top: 3px; left: 8px;
+  z-index: 31;
+  padding: 1px 7px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: .04em;
+  text-transform: uppercase;
+  border-radius: 8px;
+  background: __ACCENT__;
+  color: #fff;
+  pointer-events: none;
+  white-space: nowrap;
+}
 /* While a card is being dragged or resized the border goes hot: a bright
    outline plus an expanding accent glow, so an in-progress gesture reads as
    alive. The class lives only for the duration of the gesture. */
@@ -129,12 +182,16 @@ EDITOR_CSS = """
    now agree on KPI and slicer spacing. */
 
 /* Hover toolbar, mirroring the Qt card's on-hover action bar. */
-.ly-bar { position: absolute; top: 4px; right: 4px; display: none;
-  gap: 3px; z-index: 35; }
+.ly-bar { position: absolute; top: 3px; right: 3px; display: none;
+  gap: 2px; z-index: 35; }
 .ly-editing .ly-bar { display: flex; }
-.ly-btn { border: none; cursor: pointer; width: 22px; height: 22px;
-  border-radius: 5px; background: __ACCENT__; color: #fff;
-  font-size: 12px; line-height: 1; padding: 0; }
+/* 17px, not 22px. The bar is chrome, not content: at 22px three of them took
+   more width than the KPI card's own value, and on a small filter card they
+   covered the title. 17 still clears the minimum touch target for a one-glyph
+   button once the 3px gaps around it are counted. */
+.ly-btn { border: none; cursor: pointer; width: 17px; height: 17px;
+  border-radius: 4px; background: __ACCENT__; color: #fff;
+  font-size: 10px; line-height: 1; padding: 0; }
 .ly-btn:hover { filter: brightness(1.15); }
 /* Destructive vs. non-destructive actions on the same bar must not look
    identical. "Remove" is red and "Clear" is a neutral slate: the two used to
@@ -182,7 +239,25 @@ EDITOR_JS = r"""
    * own text, so the title card alone may be resized below the chart floor. */
   var TITLE_MIN_H = 24;
   var SLICER_MIN_H = 56;
+  /* Mirrors canvas_geometry.KPI_MIN_H: a KPI is a label and a number, so it may
+   * be resized below the CHART floor. Clamping it to MIN_H is what left a
+   * 120px box around 55px of text -- dead bands above and below the value. */
+  // 66 = 16px label line box + 38px value line box + 2 x 5px padding + 2px
+  // border. Was 76 while the card carried 8px of padding a side.
+  var KPI_MIN_H = 66;
   var bridge = null;
+
+  /* The per-card height floor. One function, because the old inline ternary
+   * was duplicated at the clamp site and the resize site and they drifted --
+   * a KPI could be clamped to 64 on drop and to 120 mid-drag. */
+  function floorFor(el) {
+    if (el && uidOf(el) === '__title__') return TITLE_MIN_H;
+    if (el && el.classList) {
+      if (el.classList.contains('slicer-card')) return SLICER_MIN_H;
+      if (el.classList.contains('kpi-card')) return KPI_MIN_H;
+    }
+    return MIN_H;
+  }
 
   function uidOf(el) {
     if (el.dataset && el.dataset.uid) return el.dataset.uid;
@@ -261,8 +336,7 @@ EDITOR_JS = r"""
     g.w = w;
     g.x = Math.max(0, Math.min(g.x, 1 - w));
     g.y = Math.max(0, g.y);
-    var minH = (el && uidOf(el) === '__title__') ? TITLE_MIN_H : (el && el.classList && el.classList.contains('slicer-card')) ? SLICER_MIN_H : MIN_H;
-    g.h = Math.max(minH, g.h);
+    g.h = Math.max(floorFor(el), g.h);
     return g;
   }
 
@@ -421,10 +495,25 @@ EDITOR_JS = r"""
   }
 
   function select(el) {
-    Array.prototype.forEach.call(document.querySelectorAll('.ly-selected'), function (n) {
-      n.classList.remove('ly-selected');
-    });
-    if (el) { el.classList.add('ly-selected'); if (el.focus) el.focus(); }
+    Array.prototype.forEach.call(
+      document.querySelectorAll('.ly-selected, .ly-focus-card, .ly-focus-tile'),
+      function (n) {
+        n.classList.remove('ly-selected');
+        n.classList.remove('ly-focus-card');
+        n.classList.remove('ly-focus-tile');
+      });
+    if (el) {
+      el.classList.add('ly-selected');
+      /* Lift the CARD as well as the outline, and lift its TILE when the card
+       * is nested one -- a chart-card's plot can extend past its own box and
+       * stay under a neighbour otherwise. DOM order alone decides who wins
+       * between two absolutely-positioned tiles, so a card placed earlier in
+       * the board could never be brought forward by clicking it. */
+      var tile = (el.closest && el.closest('.tile')) || el;
+      if (tile && tile !== el && tile.classList) tile.classList.add('ly-focus-tile');
+      el.classList.add('ly-focus-card');
+      if (el.focus) el.focus();
+    }
   }
   /* Refit ECharts after a dashboard card changes size. Single-flight per
    * card via requestAnimationFrame: called on EVERY pointermove of a resize
@@ -502,7 +591,7 @@ EDITOR_JS = r"""
       }
       clampGeom(g, el);
       if (drag.mode === 'resize') {
-        var minH = (el && uidOf(el) === '__title__') ? TITLE_MIN_H : (el && el.classList && el.classList.contains('slicer-card')) ? SLICER_MIN_H : MIN_H;
+        var minH = floorFor(el);
         if (edge.indexOf('left') >= 0) {
           var fixedRight = drag.start.x + drag.start.w;
           g.w = Math.max(MIN_W, Math.min(fixedRight, g.w));
@@ -810,6 +899,11 @@ EDITOR_JS = r"""
         delta.setAttribute('data-ly-kpi-delta', key);
         var spark = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
         spark.setAttribute('viewBox', '0 0 120 32');
+        /* The path is drawn in a fixed 120-unit space, so without this the
+         * card's own width either stretched the stroke or letterboxed the
+         * plot into the middle of the card -- the fixed gap on both sides.
+         * 'none' lets the trend fill the width it is actually given. */
+        spark.setAttribute('preserveAspectRatio', 'none');
         spark.setAttribute('role', 'img'); spark.setAttribute('aria-label', 'KPI trend');
         spark.classList.add('kpi-sparkline');
         content.appendChild(label); content.appendChild(value);
@@ -820,7 +914,10 @@ EDITOR_JS = r"""
       card.style.left = (Number(geom.x || 0) * 100) + '%';
       card.style.top = Number(geom.y || 0) + 'px';
       card.style.width = (Number(geom.w || 0.3) * 100) + '%';
-      card.style.height = Number(geom.h || 120) + 'px';
+      /* Fall back to the KPI floor, not the 120px CHART floor: a card that has
+       * never been placed should not start life half empty. */
+      card.style.height = Math.max(KPI_MIN_H, Number(geom.h || KPI_MIN_H)) + 'px';
+
       var kpiBox = card.querySelector('.kpi');
       var labelNode = card.querySelector('.kpi-label');
       var valueNode = card.querySelector('.kpi-value');
@@ -842,6 +939,7 @@ EDITOR_JS = r"""
       var kpiLabelAlign = String(kpiStyle.label_align || '').toLowerCase();
       var kpiGap = kpiStyle.gap;
       var kpiPad = kpiStyle.pad;
+      var kpiFont = String(kpiStyle.font_family || '');
 
       if (kpiCardBg) { card.style.background = kpiCardBg; card.setAttribute('data-ly-nostyle', '1'); card.setAttribute('data-ly-nostyle-bg', '1'); }
       else { card.style.background = ''; card.removeAttribute('data-ly-nostyle'); card.removeAttribute('data-ly-nostyle-bg'); }
@@ -858,6 +956,8 @@ EDITOR_JS = r"""
       }
 
       if (labelNode) {
+        if (kpiFont) { labelNode.style.fontFamily = quoteFamily(kpiFont); labelNode.setAttribute('data-ly-nostyle-font', '1'); }
+        else { labelNode.style.fontFamily = ''; labelNode.removeAttribute('data-ly-nostyle-font'); }
         if (kpiLabelColor) { labelNode.style.color = kpiLabelColor; labelNode.setAttribute('data-ly-nostyle-color', '1'); }
         else { labelNode.style.color = ''; labelNode.removeAttribute('data-ly-nostyle-color'); }
         if (kpiLabelSize !== undefined && kpiLabelSize !== null && kpiLabelSize !== '') { labelNode.style.fontSize = Math.max(7, parseInt(kpiLabelSize, 10) || 13) + 'px'; labelNode.setAttribute('data-ly-nostyle-size', '1'); }
@@ -871,7 +971,14 @@ EDITOR_JS = r"""
         else { labelNode.style.textAlign = ''; labelNode.removeAttribute('data-ly-nostyle-align'); }
       }
 
+      /* Quote the family: "Times New Roman" is two words, and an unquoted
+       * stack silently falls through to the default. */
+      function quoteFamily(name) {
+        return '"' + String(name).replace(/"/g, '') + '"';
+      }
       if (valueNode) {
+        if (kpiFont) { valueNode.style.fontFamily = quoteFamily(kpiFont); valueNode.setAttribute('data-ly-nostyle-font', '1'); }
+        else { valueNode.style.fontFamily = ''; valueNode.removeAttribute('data-ly-nostyle-font'); }
         if (kpiValueColor) { valueNode.style.color = kpiValueColor; valueNode.setAttribute('data-ly-nostyle-color', '1'); }
         else { valueNode.style.color = ''; valueNode.removeAttribute('data-ly-nostyle-color'); }
         if (kpiValSize !== undefined && kpiValSize !== null && kpiValSize !== '') { valueNode.style.fontSize = Math.max(10, parseInt(kpiValSize, 10) || 32) + 'px'; valueNode.setAttribute('data-ly-nostyle-size', '1'); }
@@ -896,8 +1003,21 @@ EDITOR_JS = r"""
       }
 
       var fullVal = String(kpi.prefix || '') + String(kpi.value == null ? '--' : kpi.value) + String(kpi.suffix || '');
+      /* The unit lives on the card's own style, like every other per-card
+       * override. Formatting happens HERE rather than in the model so the
+       * canvas and the export cannot disagree. The exact value stays in the
+       * tooltip: a shortened number is approximate by definition. */
+      var kpiUnit = kpiStyle.unit;
+      var shortVal = lyKpiShorten(kpi.value == null ? '--' : kpi.value, kpiUnit);
+      var shownVal = shortVal
+        ? String(kpi.prefix || '') + shortVal + String(kpi.suffix || '')
+        : fullVal;
       if (labelNode) labelNode.textContent = String(kpi.label || kpi.name || 'KPI');
-      if (valueNode) valueNode.textContent = fullVal;
+      if (valueNode) {
+        valueNode.textContent = shownVal;
+        if (shownVal !== fullVal) valueNode.title = fullVal;
+        else valueNode.removeAttribute('title');
+      }
       var sparkCfg = (kpi.sparkline && typeof kpi.sparkline === 'object') ? kpi.sparkline : null;
       var headNeg = String(kpi.value == null ? '' : kpi.value).trim().indexOf('-') === 0;
       if (deltaNode) {
@@ -930,6 +1050,40 @@ EDITOR_JS = r"""
           } else sparkNode.style.display = 'none';
         }
       }
+
+      /* GROW TO FIT -- and it MUST run LAST in this card's styling. The height
+       * floor fits the DEFAULT type sizes, but every per-card override above
+       * (val_size, label_size, a sparkline switched on) changes how much room
+       * the content actually needs. Measuring before those are applied read the
+       * default 32px, so a 44px number overflowed while the card still sat at
+       * its floor -- clipped, because .kpi is overflow:hidden. Same idea as
+       * fitSlicerCard: measure the real content, then take the larger of it and
+       * the requested geometry. Never shrinks: the user's own resize wins. */
+      (function fitKpiCard() {
+        try {
+          var box = card.querySelector('.kpi');
+          if (!box) return;
+          var need = 0, visible = 0;
+          Array.prototype.forEach.call(box.children, function (child) {
+            var r = child.getBoundingClientRect();
+            if (r.height > 0 && getComputedStyle(child).position !== 'absolute') {
+              need += r.height;
+              visible += 1;
+            }
+          });
+          if (!visible) return;
+          var cs = getComputedStyle(box);
+          need += parseFloat(cs.paddingTop || 0) + parseFloat(cs.paddingBottom || 0);
+          need += parseFloat(cs.rowGap || 0) * Math.max(0, visible - 1);
+          need += 4;   /* the card's own border plus a hairline of breathing room */
+          var cardH = card.getBoundingClientRect().height;
+          if (need > cardH + 0.5) {
+            card.style.height = Math.ceil(need) + 'px';
+            card.setAttribute('data-ly-selfsize', '1');
+            return;
+          }
+        } catch (e) {}
+      })();
     });
     Array.prototype.forEach.call(host.querySelectorAll('.kpi-card[data-kpi]'),
       function (card) {
@@ -937,6 +1091,69 @@ EDITOR_JS = r"""
       });
     syncCanvasHeight(host);
   }
+  /* Reveal a card the user has just created: scroll it into view, select it
+   * (which paints the outline AND gives it somewhere to be dragged from), and
+   * mark it as new so it is findable among a wall of identical cards. The mark
+   * clears itself after a few seconds -- it is a "here it is", not a badge. */
+  function revealNew(selector) {
+    var el = (typeof selector === 'string') ? document.querySelector(selector) : selector;
+    if (!el) return false;
+    el.classList.add('ly-new');
+    /* The card object: a .chart-card spans the whole tile grid cell but its
+       PLOT is only as tall as the chart, so lifting the tile alone still left
+       the visible plot underneath a neighbour. Lift the card too. */
+    var isCard = el.classList && el.classList.contains('chart-card');
+    var tile = isCard ? (el.closest('.tile') || el.parentElement) : el;
+    if (tile && tile !== el && tile.classList) tile.classList.add('ly-new');
+    if (isCard) el.classList.add('ly-new-inner');
+    try { el.scrollIntoView({block: 'nearest', inline: 'nearest', behavior: 'smooth'}); } catch (e) {}
+    select(el);
+    clearTimeout(el.__lyNewTimer);
+    el.__lyNewTimer = setTimeout(function () {
+      el.classList.remove('ly-new');
+      el.classList.remove('ly-new-inner');
+      if (tile && tile !== el && tile.classList) tile.classList.remove('ly-new');
+    }, 4200);
+    return true;
+  }
+  window.__lytrizeRevealNew = revealNew;
+  /* Shorten a headline number (K/M/B/T). The twin of modules/kpi_units.py:
+   * the canvas formats at RENDER time from the card's saved style, so the
+   * canvas and the export print one identical string from one model. */
+  function lyKpiShorten(raw, unit) {
+    unit = String(unit || 'auto').toUpperCase();
+    if (!unit || unit === 'AUTO') return '';
+    var steps = [['T', 1e12], ['B', 1e9], ['M', 1e6], ['K', 1e3]];
+    var names = steps.map(function (s) { return s[0]; });
+    if (names.indexOf(unit) < 0) return '';
+    var txt = String(raw == null ? '' : raw).replace(/[\s,\u00a0]/g, '');
+    if (txt.slice(-1) === '%') txt = txt.slice(0, -1);
+    var f = Number(txt);
+    if (!isFinite(f) || txt === '') return '';
+    function scaleOf(u) {
+      for (var i = 0; i < steps.length; i++) if (steps[i][0] === u) return steps[i][1];
+      return 1;
+    }
+    var sc = scaleOf(unit), mag = Math.abs(f) / sc;
+    if (mag >= 1e4) {
+      for (var i = 0; i < steps.length; i++) {
+        if (steps[i][0] === unit) break;
+        if (Math.abs(f) / steps[i][1] <= 9999) { unit = steps[i][0]; sc = steps[i][1]; mag = Math.abs(f) / sc; break; }
+      }
+    }
+    if (mag < 1) {
+      var found = null;
+      for (var j = steps.length - 1; j >= 0; j--) {
+        if (Math.abs(f) / steps[j][1] >= 1) { found = steps[j]; break; }
+      }
+      if (!found) return '';
+      unit = found[0]; sc = found[1]; mag = Math.abs(f) / sc;
+    }
+    var v = f / sc;
+    var out = (mag >= 1000) ? v.toFixed(0) : (mag >= 100) ? v.toFixed(1) : v.toFixed(2);
+    return out.replace(/\B(?=(\d{3})+(?!\d))/g, ',') + unit;
+  }
+  window.__lytrizeKpiShorten = lyKpiShorten;
   window.__lytrizeSyncKpis = syncKpis;
   /* Live slicer-card patch path (the counterpart of __lytrizeSyncKpis). This
    * was missing: every caller guarded on window.__lytrizeSyncSlicers, which
@@ -950,18 +1167,43 @@ EDITOR_JS = r"""
    * new definitions and supplies list options without blocking this document.
    * Python keeps the full regeneration fallback for widget families that are
    * not represented by the live select controls yet. */
-  /* Slicer cards are also content-only board changes. Rebuilding the report
-   * for add/edit/remove used to serialize the full data payload and reload all
-   * charts. Create the controls in place; the live-filter worker receives the
-   * new definitions and supplies list options without blocking this document.
-   * Python keeps the full regeneration fallback for widget families that are
-   * not represented by the live select controls yet. */
   function syncSlicers(slicers, geometry) {
     var host = document.getElementById('board');
     if (!host) return;
     slicers = Array.isArray(slicers) ? slicers : [];
     geometry = geometry || {};
     var keep = Object.create(null);
+
+    /* A range control is TALLER and WIDER than any other slicer control: two
+     * date boxes over a track. Every wrapper between it and the card has to
+     * stack and be allowed to shrink, or the row-flex layout refuses to
+     * narrow the box and the control spills out of its own tile. This runs
+     * after insertion, when the ancestors actually exist. */
+    /* Keep the WHOLE date readable. A native date field needs roughly 88px to
+     * show mm/dd/yyyy plus its picker button; below that it silently clips the
+     * year ("01/01/2"), which reads as a broken control. This has to run with
+     * the card IN the document -- measured while detached, every width is 0. */
+    function fitRangeDates(root) {
+      var host = root || document;
+      [].forEach.call(host.querySelectorAll('.ly-range-date'), function (el) {
+        var w = el.getBoundingClientRect().width;
+        if (w) el.classList.toggle('ly-range-date-tight', w < 88);
+      });
+    }
+    window.addEventListener('resize', function () { fitRangeDates(document); });
+
+    function stackRange(cardBody) {
+      if (!cardBody || !cardBody.querySelector) return;
+      var rng = cardBody.querySelector('.ly-range');
+      if (!rng) return;
+      fitRangeDates(cardBody);
+      var n = rng.parentElement;
+      while (n && n !== cardBody.parentElement) {
+        if (n.classList) n.classList.add('ly-range-body');
+        n = n.parentElement;
+      }
+      if (cardBody.classList) cardBody.classList.add('ly-range-body');
+    }
 
     function controlFor(slicer, spec, selected, key) {
       var widget = String(slicer.widget || 'list').toLowerCase();
@@ -1066,18 +1308,129 @@ EDITOR_JS = r"""
         loL.setAttribute('data-ly-role', 'low');
         var hiL = document.createElement('output');
         hiL.setAttribute('data-ly-role', 'high');
-        var dates = document.createElement('div');
-        dates.className = 'ly-range-dates';
-        dates.setAttribute('data-ly-range-dates', uidStr);
+        /* ONE BOX PER END, ABOVE THE TRACK (Power BI's component). The single
+         * "low -> high" echo underneath told you the two dates but not which
+         * handle owned which, and it could not be edited. Each end now has its
+         * own box sitting over the handle it belongs to, and both are real
+         * <input type="date"> controls: type a date and the handle moves. */
+        var loIn = document.createElement('input');
+        loIn.type = 'date';
+        loIn.className = 'ly-range-date';
+        loIn.setAttribute('data-ly-role', 'low-date');
+        loIn.setAttribute('data-ly-range-date', uidStr);
+        var hiIn = document.createElement('input');
+        hiIn.type = 'date';
+        hiIn.className = 'ly-range-date';
+        hiIn.setAttribute('data-ly-role', 'high-date');
+        hiIn.setAttribute('data-ly-range-date', uidStr);
+        var ends = document.createElement('div');
+        ends.className = 'ly-range-ends';
+        ends.setAttribute('data-ly-range-ends', uidStr);
+        ends.appendChild(loIn);
+        ends.appendChild(hiIn);
+        /* Keep the hidden outputs: other code reads them. */
+        loL.style.display = 'none';
+        hiL.style.display = 'none';
+        function lyIsoToMs(text) {
+          if (!text) return null;
+          var d = new Date(String(text) + 'T00:00:00');
+          return isNaN(d.getTime()) ? null : d.getTime();
+        }
         function lySync() {
           loL.textContent = lyFmt(lo);
           hiL.textContent = lyFmt(hi);
+          if (document.activeElement !== loIn) loIn.value = lyFmt(lo);
+          if (document.activeElement !== hiIn) hiIn.value = lyFmt(hi);
           dates.textContent = lyFmt(lo) + ' \u2192 ' + lyFmt(hi);
         }
+        loIn.addEventListener('change', function () {
+          var ms = lyIsoToMs(loIn.value);
+          if (ms == null) { lySync(); return; }
+          var clamped = Math.max(loMin, Math.min(ms, Number(hi.value)));
+          lo.value = String(clamped);
+          lySync(); lyPaintFill(); lyNotify();
+        });
+        hiIn.addEventListener('change', function () {
+          var ms = lyIsoToMs(hiIn.value);
+          if (ms == null) { lySync(); return; }
+          var clamped = Math.min(loMax, Math.max(ms, Number(lo.value)));
+          hi.value = String(clamped);
+          lySync(); lyPaintFill(); lyNotify();
+        });
+        var dates = document.createElement('div');
+        dates.className = 'ly-range-dates';
+        dates.setAttribute('data-ly-range-dates', uidStr);
+        dates.style.display = 'none';
+        /* Stack the body: date boxes above, track below (Power BI's order).
+         *
+         * The canvas wraps a control in .slicer-controls, NOT .slicer-body
+         * (that is the exporter's name). Looking only for .slicer-body found
+         * nothing, so the stack modifier was never applied: the two boxes and
+         * the track stayed in a ROW, the wrapper's intrinsic width -- two date
+         * boxes plus a track -- refused to shrink, and the control spilled
+         * straight out of the card. Both names are accepted now. */
+        /* This control's own wrapper. The card is not attached yet, so there
+         * is nothing to walk UP to from here -- the outer wrappers are marked
+         * by stackRange() once the card is in the document. */
+        if (body.classList) body.classList.add('ly-range-body');
         var rangeBox = document.createElement('div');
         rangeBox.className = 'ly-range';
         rangeBox.setAttribute('data-ly-range', uidStr);
+        /* The selected span, painted between the two handles. The track itself
+         * is .ly-range::before; the inputs draw no track of their own. */
+        var fill = document.createElement('div');
+        fill.className = 'ly-range-fill';
+        rangeBox.appendChild(fill);
         rangeBox.appendChild(lo); rangeBox.appendChild(hi);
+
+        /* Position the fill from the CURRENT thumb values. This is what makes
+         * it read as one control with two ends instead of two sliders. */
+        function lyPaintFill() {
+          var a = Number(lo.value), b = Number(hi.value);
+          var loEnd = Number(lo.min), hiEnd = Number(lo.max);
+          var span = hiEnd - loEnd;
+          if (!(span > 0) || !isFinite(a) || !isFinite(b)) {
+            fill.style.left = '0%'; fill.style.width = '0%';
+            return;
+          }
+          var p1 = Math.max(0, Math.min(1, (a - loEnd) / span));
+          var p2 = Math.max(0, Math.min(1, (b - loEnd) / span));
+          if (p2 < p1) { var t = p1; p1 = p2; p2 = t; }
+          /* Join BALL CENTRE to BALL CENTRE, not box edge to box edge. A
+           * native range thumb travels between inset and (width - inset),
+           * where inset is half a thumb, so a percentage measured across the
+           * whole box stops short of both handles. */
+          var ins = (parseFloat(getComputedStyle(rangeBox)
+            .getPropertyValue('--ly-range-thumb')) || 16) / 2;
+          fill.style.left = 'calc(' + (p1 * 100) + '% + ' +
+            ((0.5 - p1) * 2 * ins) + 'px)';
+          fill.style.width = 'calc(' + ((p2 - p1) * 100) + '% - ' +
+            ((p2 - p1) * 2 * ins) + 'px)';
+          /* Keep the thumb the user is dragging on top when the two meet, so a
+           * collapsed window can still be pulled back apart. */
+          if (p1 === p2) {
+            lo.style.zIndex = '4'; hi.style.zIndex = '3';
+          } else {
+            lo.style.zIndex = '2'; hi.style.zIndex = '3';
+          }
+        }
+        /* Report the window to the app.
+         *
+         * This was CALLED but never DEFINED: typing a date ran lySync() and
+         * lyPaintFill(), then died on a ReferenceError before anything was
+         * sent -- so the boxes moved the handles and no chart ever filtered.
+         * (It is only reachable by typing a date; dragging a handle dispatches
+         * a real `input` event that wireSlicers already listens for, which is
+         * why the defect hid for a whole round.)
+         *
+         * Rather than re-implement the bridge call, dispatch the very event the
+         * drag path fires: one notification path, so the two cannot drift. */
+        function lyNotify() {
+          [lo, hi].forEach(function (el) {
+            el.dispatchEvent(new Event('input', { bubbles: true }));
+            el.dispatchEvent(new Event('change', { bubbles: true }));
+          });
+        }
         function lyClamp(which) {
           /* The handles are independent inputs, so dragging one past the other
            * produced an inverted window that every downstream comparison then
@@ -1086,9 +1439,13 @@ EDITOR_JS = r"""
             if (which === 'lo') lo.value = hi.value; else hi.value = lo.value;
           }
         }
-        lo.addEventListener('input', function () { lyClamp('lo'); lySync(); });
-        hi.addEventListener('input', function () { lyClamp('hi'); lySync(); });
+        lo.addEventListener('input', function () { lyClamp('lo'); lySync(); lyPaintFill(); });
+        hi.addEventListener('input', function () { lyClamp('hi'); lySync(); lyPaintFill(); });
         lySync();
+        lyPaintFill();
+        window.addEventListener('resize', lyPaintFill);
+        /* Power BI's order: the two date boxes ABOVE the track. */
+        body.appendChild(ends);
         body.appendChild(rangeBox);
         body.appendChild(dates);
         /* The individual values stay in the DOM for tests and for anything
@@ -1132,6 +1489,65 @@ EDITOR_JS = r"""
         n.setAttribute('data-ly-role', 'n'); n.dataset.lySlicer = key; n.dataset.lyUid = uidStr;
         n.value = String(spec.n != null ? spec.n : 5);
         body.appendChild(mode); body.appendChild(n);
+      } else if (widget === 'date_range') {
+        /* C: DATE RANGE. This branch did not exist.
+         *
+         * The canvas handled list / dropdown / slider / search / top_n and
+         * had NO fallback, so a date_range slicer appended nothing to its
+         * body and returned an EMPTY card. The card then stayed blank until a
+         * full regeneration replaced the whole document with the exporter's
+         * markup -- which is why "date filter still hasn't showing" turned
+         * into "it shows a manual selector after 10 seconds of lag".
+         *
+         * Deliberately a DIFFERENT control from the slider: two date pickers
+         * for exact days, matching the exporter's own date_range branch so the
+         * canvas and the saved file are the same control.
+         */
+        var dMin = spec.min ? String(spec.min).slice(0, 10) : '';
+        var dMax = spec.max ? String(spec.max).slice(0, 10) : '';
+        var dLow = (spec.low != null && spec.low !== '') ? String(spec.low).slice(0, 10) : dMin;
+        var dHigh = (spec.high != null && spec.high !== '') ? String(spec.high).slice(0, 10) : dMax;
+        var dBox = document.createElement('div');
+        dBox.className = 'ly-daterange';
+        function lyDate(role, value) {
+          var el = document.createElement('input');
+          el.className = 'slicer-select';
+          el.type = 'date';
+          if (dMin) el.min = dMin;
+          if (dMax) el.max = dMax;
+          if (value) el.value = value;
+          el.setAttribute('data-ly-role', role);
+          el.dataset.lySlicer = key;
+          el.dataset.lyUid = uidStr;
+          return el;
+        }
+        var dLo = lyDate('low', dLow);
+        var dSep = document.createElement('span');
+        dSep.className = 'ly-daterange-sep';
+        dSep.textContent = '\u2192';
+        var dHi = lyDate('high', dHigh);
+        /* Same inversion guard as the slider: a low after the high is a window
+         * every downstream comparison rejects, i.e. silently selects nothing. */
+        function lyDateClamp(which) {
+          if (dLo.value && dHi.value && dLo.value > dHi.value) {
+            if (which === 'lo') dLo.value = dHi.value; else dHi.value = dLo.value;
+          }
+        }
+        dLo.addEventListener('change', function () { lyDateClamp('lo'); });
+        dHi.addEventListener('change', function () { lyDateClamp('hi'); });
+        dBox.appendChild(dLo); dBox.appendChild(dSep); dBox.appendChild(dHi);
+        body.appendChild(dBox);
+      }
+      /* C: NEVER return an empty body. An unknown widget kind must still leave
+       * the user something usable -- a blank card reads as a broken app and
+       * gives no clue which part failed. */
+      if (!body.childNodes.length) {
+        var fallback = document.createElement('div');
+        fallback.className = 'slicer-fallback';
+        fallback.setAttribute('data-ly-slicer', key);
+        fallback.setAttribute('data-ly-uid', uidStr);
+        fallback.textContent = 'Unsupported control "' + widget + '"';
+        body.appendChild(fallback);
       }
       return body;
     }
@@ -1158,6 +1574,7 @@ EDITOR_JS = r"""
         body.appendChild(controlFor(slicer, spec0, selected0, key));
         content.appendChild(title); content.appendChild(body);
         card.appendChild(content); host.appendChild(card);
+        stackRange(body);
         decorate(card);
       }
       var spec = slicer.spec && typeof slicer.spec === 'object' ? slicer.spec : {};
@@ -1171,6 +1588,7 @@ EDITOR_JS = r"""
           while (existingBody.firstChild) existingBody.removeChild(existingBody.firstChild);
           existingBody.appendChild(controlFor(slicer, spec,
             Array.isArray(spec.values) ? spec.values : [], key));
+          stackRange(existingBody);
         }
         card.dataset.lyWidgetSignature = widgetSignature;
       }
@@ -1540,9 +1958,122 @@ def _accent_variants(accent: str) -> dict[str, str]:
 # these classes; the canvas did not, so the handles stacked with no spacing and
 # the date echo had no room. Kept here so the preview and the file match.
 _EDITOR_RANGE_CSS = """
-.ly-range { display: flex; flex-direction: column; gap: 2px; }
-.ly-range input[type="range"] { width: 100%; margin: 0; }
-.ly-range-dates { font-size: 11px; opacity: 0.78; margin-top: 2px;
+/* ONE TRACK, TWO HANDLES.
+ *
+ * This used to be `flex-direction: column`: the two range inputs stacked as two
+ * full-width tracks, one above the other, each with its own thumb. The user read
+ * that -- correctly -- as "a single slider ... double slider?", which is not what
+ * a date RANGE is. Both inputs are now stacked in the SAME box and track, and
+ * only the thumbs take pointer events, so it looks and behaves like one control
+ * with a handle at each end.
+ *
+ * The track itself is a separate element (drawn by the .ly-range-fill child)
+ * because two overlaid <input type="range"> still paint two native tracks; this
+ * hides them (background: transparent) and draws one. */
+.ly-range-body {
+  /* The power-bi layout stacks: date boxes, then the track. The shared
+   * .slicer-body is a flex ROW, so without this the boxes sat beside
+   * the track and wrapped their own text. */
+  flex-direction: column; align-items: stretch; overflow: visible;
+  /* A width:auto flex item's minimum is its CONTENT's width, and two date
+   * boxes plus a track is wider than a normal slicer card. Without min-width:0
+   * the stacked control simply declines to shrink and overflows the tile. */
+  min-width: 0; max-width: 100%;
+}
+.ly-range-ends {
+  display: flex; gap: 8px; margin: 0 0 2px; flex: 0 0 auto;
+}
+.ly-range-ends .ly-range-date {
+  flex: 1 1 0; min-width: 0; font: inherit; font-size: 11px;
+  font-variant-numeric: tabular-nums; padding: 2px 5px; border-radius: 5px;
+  border: 1px solid var(--ly-range-border, rgba(148, 163, 184, 0.55));
+  background: var(--ly-range-box, transparent); color: inherit;
+  text-align: center; box-sizing: border-box; height: 22px;
+}
+.ly-range-ends .ly-range-date:focus {
+  outline: none; border-color: var(--ly-range-accent, __ACCENT__);
+}
+/* A narrow card leaves each box about 70px, and the native date input spends
+ * roughly a third of that on the calendar button -- the year was cut off
+ * ("01/01/2"). When the box cannot hold a full date, drop the button and
+ * tighten: the field is still typeable, and `change` still moves the handle. */
+.ly-range-ends .ly-range-date.ly-range-date-tight {
+  padding: 2px 2px; font-size: 10px;
+}
+.ly-range-ends .ly-range-date.ly-range-date-tight::-webkit-calendar-picker-indicator {
+  display: none;
+}
+/* The hint that this is a date control, once the button is gone. */
+.ly-range-ends .ly-range-date.ly-range-date-tight:hover {
+  border-color: var(--ly-range-accent, __ACCENT__);
+}
+.ly-range {
+  position: relative; --ly-range-h: 24px; --ly-range-thumb: 16px;
+  height: var(--ly-range-h); display: block; margin: 6px 0 2px;
+  width: 100%; max-width: 100%; box-sizing: border-box;
+  /* A flex child with no flex basis is allowed to SHRINK, and inside a
+   * 90px card the two date boxes took the room the track needed -- the
+   * track came out 19px tall with the handles clipped by its own
+   * overflow. The track is a fixed-height control, not elastic. */
+  flex: 0 0 auto; min-height: var(--ly-range-h);
+}
+/* The single visible track. */
+.ly-range::before {
+  content: ""; position: absolute; left: 0; right: 0; top: 50%;
+  height: 3px; margin-top: -1.5px; border-radius: 3px;
+  background: var(--ly-range-track, rgba(148, 163, 184, 0.45));
+}
+/* The SELECTED span between the two handles. Its width/offset are set by the
+ * builder, so it follows the thumbs as they move. */
+.ly-range-fill {
+  position: absolute; top: 50%; height: 4px; margin-top: -2px;
+  border-radius: 4px; background: var(--ly-range-accent, __ACCENT__);
+  pointer-events: none;
+}
+/* Both inputs occupy the same box; only the thumbs are hit-testable. */
+.ly-range input[type="range"] {
+  position: absolute; left: 0; top: 0; width: 100%; height: var(--ly-range-h);
+  /* A shared `input` rule adds 5px padding and a 1px border, which made this
+   * box 30px tall inside a 24px track and pushed the thumb centre 3px below
+   * the line it is supposed to sit on. */
+  margin: 0; padding: 0; border: 0; min-height: 0; box-sizing: border-box;
+  background: transparent; -webkit-appearance: none;
+  appearance: none; pointer-events: none;
+}
+.ly-range input[type="range"]::-webkit-slider-runnable-track {
+  background: transparent; border: none; height: var(--ly-range-h);
+}
+.ly-range input[type="range"]::-moz-range-track {
+  background: transparent; border: none; height: var(--ly-range-h);
+}
+.ly-range input[type="range"]::-webkit-slider-thumb {
+  -webkit-appearance: none; appearance: none; pointer-events: auto;
+  /* Dead centre of the track, by construction: the input box IS the track
+   * height, and the thumb is parked halfway down the leftover space. It used
+   * to be 18px with margin-top: 3px inside a 22px box while the line was
+   * drawn at the box's 50% -- every ball sat a few px BELOW its own line. */
+  /* The thumb's margin is measured from the TOP of the runnable track, and
+   * Chrome does NOT centre it there: with margin-top:0 the ball sat 4px ABOVE
+   * the line (measured on painted pixels: ball span 9-20, line 17-20). Park it
+   * by arithmetic instead -- (track - thumb)/2 -- so it is centred by
+   * construction whatever the track height becomes. */
+  width: var(--ly-range-thumb); height: var(--ly-range-thumb); border-radius: 50%;
+  margin-top: calc((var(--ly-range-h) - var(--ly-range-thumb)) / 2);
+  background: var(--ly-range-accent, __ACCENT__); border: 2px solid #fff;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.35); cursor: grab;
+}
+.ly-range input[type="range"]::-moz-range-thumb {
+  pointer-events: auto; width: var(--ly-range-thumb); height: var(--ly-range-thumb);
+  border-radius: 50%;
+  background: var(--ly-range-accent, __ACCENT__); border: 2px solid #fff;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.35); cursor: grab;
+}
+/* The low handle must sit ABOVE the high one so it stays grabbable when the two
+ * meet at the left end; the high handle needs its own stacking when they meet at
+ * the right. z-index is nudged by the builder as the window narrows. */
+.ly-range input[type="range"][data-ly-role="low"] { z-index: 2; }
+.ly-range input[type="range"][data-ly-role="high"] { z-index: 3; }
+.ly-range-dates { font-size: 11px; opacity: 0.78; margin-top: 4px;
   font-variant-numeric: tabular-nums; white-space: nowrap; }
 """
 
@@ -1554,7 +2085,11 @@ def editor_css(accent: str = "#6163df") -> str:
     and selection outline belong to the report the user actually chose.
     """
     safe = str(accent or "#6163df").strip() or "#6163df"
-    css = EDITOR_CSS.replace("__ACCENT__", safe) + _EDITOR_RANGE_CSS
+    # _EDITOR_RANGE_CSS must be substituted TOO -- it is appended after the
+    # EDITOR_CSS replacement, so its __ACCENT__ token used to reach the browser
+    # verbatim and the range accent simply did not apply.
+    range_css = _EDITOR_RANGE_CSS.replace("__ACCENT__", safe)
+    css = EDITOR_CSS.replace("__ACCENT__", safe) + range_css
     for token, value in _accent_variants(safe).items():
         css = css.replace(token, value)
     return css
@@ -1646,6 +2181,57 @@ def injection_js(fragments) -> str:
         "    added.forEach(function(card){ if(card.parentNode) card.parentNode.removeChild(card); });\n"
         "    try { if(window.bridge && window.bridge.actionRequested)\n"
         "      window.bridge.actionRequested('__injection__', 'failed'); } catch (e) {}\n"
+        "    return -1;\n"
+        "  }\n"
+        "})(" + payload + ");"
+    )
+
+
+def timestamp_toggle_js(tile_html: str) -> str:
+    """JavaScript that adds, replaces or removes the timestamp CARD in place.
+
+    E: toggling "Show report timestamp" used to call _schedule_regen(), which
+    rebuilds the ENTIRE document. That a) discarded every card's in-page state,
+    so ticking one checkbox reset the whole canvas, and b) took as long as a
+    full export. The timestamp is one independent card, so it is spliced in or
+    removed like any other single card.
+
+    *tile_html* is the card's markup, or an empty string to remove it.
+    """
+    payload = _json.dumps(str(tile_html or ""), ensure_ascii=False)
+    return (
+        "(function(html){\n"
+        "  try {\n"
+        "    var board = document.getElementById('board');\n"
+        "    if (!board) return -1;\n"
+        "    var UID = '__timestamp__';\n"
+        "    /* Remove any existing timestamp card first, so this is idempotent\n"
+        "     * and a re-toggle can never stack duplicates. */\n"
+        "    Array.prototype.slice.call(board.querySelectorAll('.chart-card[data-uid]'))\n"
+        "      .concat(Array.prototype.slice.call(board.querySelectorAll('[data-uid]')))\n"
+        "      .forEach(function(card){\n"
+        "        if (card.getAttribute('data-uid') === UID && card.parentNode) {\n"
+        "          card.parentNode.removeChild(card);\n"
+        "        }\n"
+        "      });\n"
+        "    if (!html) {\n"
+        "      if (window.__lytrizeSyncHeight) window.__lytrizeSyncHeight();\n"
+        "      return 0;\n"
+        "    }\n"
+        "    var tmp = document.createElement('div');\n"
+        "    tmp.innerHTML = html;\n"
+        "    var card = tmp.firstElementChild;\n"
+        "    if (!card) return -2;\n"
+        "    if (!card.getAttribute('data-uid')) card.setAttribute('data-uid', UID);\n"
+        "    board.appendChild(card);\n"
+        "    if (window.__lytrizeDecorateCard) window.__lytrizeDecorateCard(card);\n"
+        "    if (window.__lytrizeSyncHeight) window.__lytrizeSyncHeight();\n"
+        "    return 1;\n"
+        "  } catch (error) {\n"
+        "    /* Ask Python to fall back to a full rebuild rather than leaving a\n"
+        "     * half-applied toggle on screen. */\n"
+        "    try { if (window.bridge && window.bridge.actionRequested)\n"
+        "      window.bridge.actionRequested('__timestamp__', 'failed'); } catch (e) {}\n"
         "    return -1;\n"
         "  }\n"
         "})(" + payload + ");"

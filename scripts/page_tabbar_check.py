@@ -78,6 +78,11 @@ bar.set_pages([{"id": "overview", "name": "Overview"}], "overview")
 app.processEvents()
 _FakeMenu.choose = "Delete page"
 bar._on_context_menu(bar._tab_buttons["overview"].pos() + bar._tab_buttons["overview"].rect().center())
-assert _FakeMenu.last._actions[1]._enabled is False
+# Find the action BY TEXT. Indexing assumed Delete was the second entry,
+# which stopped being true when "Copy this page" was inserted above it --
+# the assertion then checked the copy action and failed for the wrong
+# reason while the real behaviour was correct.
+_del = next(a for a in _FakeMenu.last._actions if a.text() == "Delete page")
+assert _del._enabled is False, _del._enabled
 dp_mod.QMenu = real_qmenu
 print("tab bar OK:", got)

@@ -208,8 +208,14 @@ def main():
         types:inputs.map(function(i){return i.type}),
         text:(card?card.textContent:'').slice(0,120)});})()""")
     data = json.loads(counts or "{}")
-    check("no <input type=date> is rendered for a slider",
-          data.get("date") == 0, data.get("types"))
+    # Batch 21: the Power BI component puts an EDITABLE date box over each end,
+    # so two <input type="date"> are now expected. What this check was really
+    # guarding against is the OLD defect -- a datetime filter rendered as two
+    # date PICKERS and no slider at all. That is what must still be absent.
+    check("the card is not two date pickers with no slider",
+          data.get("range") == 2, data.get("types"))
+    check("each end has its own editable date box",
+          data.get("date") == 2, data.get("types"))
     check("two <input type=range> handles are rendered",
           data.get("range") == 2, data.get("types"))
     check("both handles travel over epoch milliseconds", data.get("epoch") == 2)
@@ -531,8 +537,12 @@ def main():
     check("no title repeats the chart type as a prefix",
           not _cat_title.startswith(("Column:", "Column ", "Bar:", "Bar ")),
           _cat_title)
+    # Batch 20: an unconfigured count chart now folds its tail, so the title
+    # carries the fold note. What this check is actually about is the PREFIX
+    # ("Column Counts:"), so it asserts that rather than the whole string.
     check("a count title reads as a sentence, not 'Column Counts:'",
-          _count_title == "Row count by category", _count_title)
+          _count_title.startswith("Row count by category")
+          and not _count_title.startswith(("Column", "Bar")), _count_title)
 
     view.deleteLater()
     print("\n" + "=" * 68)

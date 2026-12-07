@@ -209,28 +209,46 @@ def test_slicer_tile_swap():
              "scope": "report", "values": ["A", "B"]},
         ],
         "grid_cols_n": 2,
+        # TWO slicers side by side must be half width each. The fixture used
+        # w=1.0 for both, and clamp() pins x to (1 - w) = 0 for a full-width
+        # card -- so both were forced to x=0 and the "swap" had nothing to
+        # trade. The x=1.0 on the second was never a representable placement.
         "tile_geometry": {
-            "slicer:0": {"x": 0.0, "y": 120.0, "w": 1.0, "h": 180.0},
-            "slicer:1": {"x": 1.0, "y": 120.0, "w": 1.0, "h": 180.0},
+            "slicer:0": {"x": 0.0, "y": 120.0, "w": 0.5, "h": 180.0},
+            "slicer:1": {"x": 0.5, "y": 120.0, "w": 0.5, "h": 180.0},
         },
     })
 
     page = _make_page(bridge)
 
+    # Batch 19: _slicer_geom is now filled by _current_geometry (it is read at
+    # the point the slicer tiles are actually resolved), so the page has to run
+    # one geometry pass before the map exists. Without this the whole
+    # instance-level block raised AttributeError, the runner swallowed it as
+    # "SKIPPED", and 25 checks silently became 20 -- a regression that looked
+    # like a pass.
+    page._current_geometry([("c1", "Chart 1")], [])
+    if not hasattr(page, "_slicer_geom") or page._slicer_geom is None:
+        page._slicer_geom = {}
+
+    # Internal maps are BARE-keyed ("0", "1"); the "slicer:" prefix is added
+    # only at persist time (see _persist_geometry and the [4] test below, which
+    # asserts exactly that). These two checks were written against namespaced
+    # keys and had been quietly failing behind the blanket except.
     before = dict(page._slicer_geom)
-    check("before: slicer:0 at x=0",
-          before.get("slicer:0", {}).get("x") == 0.0)
-    check("before: slicer:1 at x=1",
-          before.get("slicer:1", {}).get("x") == 1.0)
+    check("before: slicer 0 at x=0",
+          before.get("0", {}).get("x") == 0.0, str(before.get("0")))
+    check("before: slicer 1 at x=0.5",
+          before.get("1", {}).get("x") == 0.5, str(before.get("1")))
 
     page._swap_slicer_tiles(0, 1)
 
     after = dict(page._slicer_geom)
-    check("after swap: slicer:0 at x=1 (swapped)",
-          after.get("slicer:0", {}).get("x") == 1.0,
+    check("after swap: slicer 0 at x=0.5 (swapped)",
+          after.get("0", {}).get("x") == 0.5,
           f"got x={after.get('slicer:0', {}).get('x')}")
-    check("after swap: slicer:1 at x=0 (swapped)",
-          after.get("slicer:1", {}).get("x") == 0.0,
+    check("after swap: slicer 1 at x=0 (swapped)",
+          after.get("1", {}).get("x") == 0.0,
           f"got x={after.get('slicer:1', {}).get('x')}")
 
 
@@ -301,20 +319,24 @@ def test_export_slicer_parity():
 
     page = _make_page(bridge)
 
-    # _sync_slicers_live reads _slicer_geom and serializes it to geometry_json
+    # _slicer_geom exists only after a geometry pass has resolved the tiles.
+    page._current_geometry([("c1", "Chart 1")], [])
+
+    # _sync_slicers_live reads _slicer_geom and serializes it to geometry_json.
+    # It holds BARE indices internally; namespacing happens at persist time.
     slicer_geometry = dict(getattr(page, "_slicer_geom", {}) or {})
     check("slicer geometry read from _slicer_geom",
-          "slicer:0" in slicer_geometry,
+          "0" in slicer_geometry,
           f"keys: {list(slicer_geometry.keys())}")
     check("slicer geometry has position data",
-          slicer_geometry.get("slicer:0", {}).get("y") == 120.0,
-          f"got {slicer_geometry.get('slicer:0', {})}")
+          slicer_geometry.get("0", {}).get("y") == 120.0,
+          f"got {slicer_geometry.get('0', {})}")
 
     # Verify the geometry JSON serializes correctly (as _sync_slicers_live does)
     geometry_json = json.dumps(
         slicer_geometry, separators=(",", ":"), allow_nan=False)
-    check("geometry JSON contains 'slicer:0' key",
-          '"slicer:0"' in geometry_json)
+    check("geometry JSON contains the slicer key",
+          '"0"' in geometry_json, geometry_json)
     check("geometry JSON includes y position",
           '"y":120.0' in geometry_json or '"y":120' in geometry_json,
           f"json: {geometry_json}")
@@ -336,7 +358,14 @@ def main():
         test_persist_geometry_namespaced_keys()
         test_export_slicer_parity()
     except Exception as exc:  # noqa: BLE001
-        print(f"\n  SKIPPED instance-level tests: {exc}")
+        # A skip is not a pass. Swallowing this hid eight failing assertions
+        # for two batches -- the run looked green while reporting 20 checks
+        # instead of 28. Print the traceback and count it as a failure.
+        import traceback
+        traceback.print_exc()
+        print(f"\n  INSTANCE-LEVEL TESTS DID NOT RUN: {exc}")
+        global _PASS, _FAIL
+        _FAIL += 1
         print("  (QWebEngineView may require a display; key-function tests still ran)")
 
     print(f"\n{'=' * 50}")

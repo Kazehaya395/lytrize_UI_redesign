@@ -43,6 +43,10 @@ KINDS = ("in", "not_in", "range", "search", "top_n")
 # Date formats tried, in order, when a TEXT column has to be compared as a
 # date. The first two cover the CSV shapes this app actually sees ("2019-04-22
 # 16:02:01", "2019-04-22"); the rest are the common European variants.
+# 2b: rows sampled before a text column is parsed in full when looking for
+# a datetime range. Matches the sample _series_is_datetime_text already uses.
+_BOUNDS_PROBE_ROWS = 200
+
 _DATE_FORMATS = (
     "%Y-%m-%d %H:%M:%S",
     "%Y-%m-%dT%H:%M:%S",
@@ -237,8 +241,27 @@ def _mask_in(df: pl.DataFrame, spec: dict, *, negate: bool = False) -> pl.DataFr
     if dtype == pl.Utf8 and all(isinstance(v, str) for v in values):
         expr = pl.col(column).is_in(values)
     else:
-        str_values = [str(v) for v in values if v is not None]
-        expr = pl.col(column).cast(pl.Utf8).is_in(str_values)
+        # 2b: coerce the VALUES to the column's own dtype and test natively.
+        # Casting the whole COLUMN to Utf8 allocated a full-length string
+        # vector for every membership test; casting a handful of values costs
+        # nothing. Falls back to the string comparison only when a value cannot
+        # be coerced (a genuinely mixed-type spec).
+        coerced = None
+        try:
+            if dtype.is_numeric():
+                coerced = [float(v) if isinstance(v, (int, float, str)) else v
+                           for v in values if v is not None]
+                if dtype.is_integer():
+                    coerced = [int(float(v)) for v in coerced]
+            elif dtype == pl.Boolean:
+                coerced = [bool(v) for v in values if v is not None]
+        except (TypeError, ValueError):
+            coerced = None
+        if coerced:
+            expr = pl.col(column).is_in(coerced)
+        else:
+            str_values = [str(v) for v in values if v is not None]
+            expr = pl.col(column).cast(pl.Utf8).is_in(str_values)
     if negate:
         expr = ~expr
     return df.filter(expr.fill_null(False))
@@ -622,15 +645,34 @@ def numeric_bounds(df: pl.DataFrame, column: str) -> dict:
                     "kind": "numeric"}
         # Text column that might contain dates.
         if dtype == pl.Utf8:
+            # 2b: probe a bounded HEAD SAMPLE first, exactly like
+            # _series_is_datetime_text. The old loop parsed the ENTIRE column
+            # once per format -- up to 9 full scans of a large text column --
+            # to answer a question one 200-row sample settles. Only a candidate
+            # that survives the sample is parsed in full.
+            sample = s.drop_nulls().head(_BOUNDS_PROBE_ROWS)
+            if sample.is_empty():
+                return {}
             for fmt in _DATE_FORMATS:
                 try:
+                    probe = sample.str.to_datetime(fmt, strict=False)
+                except Exception:
+                    continue
+                if probe.null_count() > len(probe) * 0.2:
+                    continue
+                try:
                     parsed = pl.col(column).str.to_datetime(fmt, strict=False)
-                    clean = df.select(parsed.alias("parsed")).drop_nulls()["parsed"]
+                    clean = (df.select(parsed.alias("parsed"))
+                             .drop_nulls()["parsed"])
                     if not clean.is_empty():
                         return {"min": str(clean.min()), "max": str(clean.max()),
                                 "kind": "datetime"}
                 except Exception:
                     continue
+            # No format fitted the sample: not a date column. The full-column
+            # scan the old code performed for all nine formats is skipped
+            # entirely, which is the case that was slow.
+            return {}
         return {}
     except Exception as exc:
         log.debug("numeric_bounds failed on %r: %s", column, exc)

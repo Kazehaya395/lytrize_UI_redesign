@@ -87,11 +87,26 @@ EXPORT_DEFAULTS = {
     "ex_accent": "#6163df", "ex_border": "#2c3564", "ex_text": "#f5f7ff",
     "ex_not_bg": "#1a1732", "ex_not_bd": "#8566fc",
     "ex_density": "Comfortable", "ex_radius": 12, "ex_chart_h": 400,
-    "ex_width": "Auto", "ex_meta": True,
-    # `ex_meta` shows/hides the "N rows embedded" chip. `ex_timestamp` owns
+    "ex_width": "Auto",
+    # `ex_meta` shows/hides the live "Interactive: N / N rows" chip.
+    #
+    # DEFAULT OFF (batch 19). The user, pointing at it on the canvas: "didn't
+    # told you purge timestamp & this dimension of data rows???". It is a debug
+    # readout -- it says how many rows are embedded and how many the selection
+    # kept -- not part of their dashboard. The slicers still filter; the numbers
+    # on the cards are still true; the chip no longer sits over the top-right
+    # corner of the board.
+    #
+    "ex_meta": False,
+    # `ex_timestamp` owns
     # the report-timestamp CARD. They were the same switch, which meant the
     # timestamp card could never be a date.
-    "ex_timestamp": True,
+    #
+    # DEFAULT OFF (user request): the card overlapped the live banner in the
+    # top-right corner and, because toggling it triggered a full document
+    # regeneration, ticking the box reset every card on the canvas. It stays
+    # available for anyone who wants it; it is just no longer forced on.
+    "ex_timestamp": False,
     "ex_kpi_text_color": "#f5f7ff", "ex_kpi_val_size": 26,
     # KPI customisation. ``ex_kpi_val_color`` empty means "use the accent",
     # which is what every report looked like before these existed.
@@ -102,7 +117,12 @@ EXPORT_DEFAULTS = {
     # padding. Empty/0 here matches the pre-settings rendering as closely as
     # the old fixed 14px padding is reduced to a tidier 8px default.
     "ex_kpi_val_align": "left", "ex_kpi_label_align": "left",
-    "ex_kpi_gap": 0, "ex_kpi_pad": 8,
+    # The KPI's own padding, in px. 8 was the old default and it is what the
+    # batch 21 report pointed at: on a card whose whole content is a label and
+    # a number, 8px a side is 16px of the card spent on nothing. This is the
+    # setting that actually reached the card (the .kpi CSS rule was being
+    # overridden by this per-card override), so it is the one that matters.
+    "ex_kpi_gap": 0, "ex_kpi_pad": 5,
     # Slicer theming (note 3: a slicer has its own design section). Empty
     # means "inherit the KPI chrome", which is what every slicer looked like
     # before these existed -- so a report without slicer colours is unchanged.
@@ -399,6 +419,7 @@ def _native_board(*, charts, kpis, slicers, slicer_values,
     board_w, board_h = 1600.0, 900.0
     from modules.canvas_geometry import (
         TITLE_UID, GAP_PX, DEFAULT_H, MIN_W, DEFAULT_W, MIN_H, SLICER_MIN_H,
+        KPI_MIN_H,
         SLICER_DEFAULT_W, auto_place, canvas_height, clamp_all, ensure_title_band,
         from_grid, is_grid_shaped, title_band_height)
     from modules.board_model import make_board
@@ -465,8 +486,14 @@ def _native_board(*, charts, kpis, slicers, slicer_values,
                         existing=merged, gap_px=gap, w=SLICER_DEFAULT_W,
                         h=max(SLICER_MIN_H, 100.0),
                         floor_px=canvas_height(merged, gap))
+    # A KPI starts at the KPI floor, not the chart floor: 120px of card around
+    # ~55px of label + value is dead space above and below the number. `min_h`
+    # MUST be passed as well as `h` -- auto_place defaults its floor to MIN_H
+    # (120), which silently overrode `h` and is why the first attempt at this
+    # fix changed nothing.
     merged = auto_place([u for u in kpi_uids if u not in merged],
-                        existing=merged, gap_px=gap, h=120.0,
+                        existing=merged, gap_px=gap, h=KPI_MIN_H,
+                        min_h=KPI_MIN_H,
                         floor_px=canvas_height(merged, gap))
     merged = auto_place([u for u in chart_uids if u not in merged],
                         existing=merged, gap_px=gap, h=DEFAULT_H,
@@ -700,6 +727,7 @@ def build_export_report(
     report_payload: Optional[dict] = None,
     pages: Optional[list] = None,
     timestamp: Optional[dict] = None,
+    defer_payload: bool = False,
 ) -> tuple[str, str]:
     """Generate an export-ready HTML report and a safe file name.
 
@@ -786,9 +814,16 @@ def build_export_report(
             for key in ("family", "header_family"):
                 if typo.get(key):
                     families.add(str(typo[key]))
-        for key in ("ex_title_font", "ex_notes_font"):
+        for key in ("ex_title_font", "ex_notes_font", "ex_kpi_font"):
             if (state or {}).get(key):
                 families.add(str(state[key]))
+        # A per-card family lives on the card's own style, so the document has
+        # to embed it too -- otherwise the export silently falls back to the
+        # default typeface and the card no longer matches the canvas.
+        for kpi in (kpis or []):
+            ov = (kpi or {}).get("style") if isinstance((kpi or {}).get("style"), dict) else {}
+            if ov.get("font_family"):
+                families.add(str(ov["font_family"]))
         caller_css = extra_css or ""
         try:
             from font_bundle import font_face_css
@@ -837,15 +872,45 @@ def build_export_report(
         # of those keys, so passing it made every full rebuild silently reset
         # those settings to the selector defaults -- which is why "Value size"
         # and "Value color" looked like dead options.
+        # EMBED THE FONTS THIS DOCUMENT ASKS FOR -- but only for the saved
+        # file. A per-card family is useless in an offline export if the reader
+        # does not have that typeface installed, and the whole promise of the
+        # file is that it looks the same anywhere. The live editor canvas is
+        # deliberately excluded: it is setHtml()'d into the preview, which
+        # fails outright above ~2 MB, and it can reach the app's fonts anyway.
+        _export_css = extra_css
+        if not editor:
+            try:
+                from font_bundle import font_face_css
+                _families = {"Inter"}
+                for kpi in (kpis or []):
+                    ov = (kpi or {}).get("style")
+                    if isinstance(ov, dict) and ov.get("font_family"):
+                        _families.add(str(ov["font_family"]))
+                for key in ("ex_kpi_font", "ex_title_font", "ex_notes_font"):
+                    if (state or {}).get(key):
+                        _families.add(str(state[key]))
+                _export_css = (extra_css or "") + font_face_css(embed=True,
+                                                                families=_families)
+            except Exception:
+                log.debug("selected KPI fonts could not be embedded", exc_info=True)
+
         return board_to_html(board, editor=editor,
                              grid_cols_n=grid_cols_n,
-                             extra_css=extra_css,
+                             extra_css=_export_css,
                              report_payload=report_payload,
                              report_slicers=slicer_defs,
                              report_kpis=kpi_defs,
                              report_specs=specs,
                              report_style=dict(state or {}),
-                             timestamp=dict(timestamp) if timestamp else None), safe_file
+                             timestamp=dict(timestamp) if timestamp else None,
+                             # Live canvas only: build the board without the
+                             # payload so the first card paints in 0.31 s
+                             # instead of 2.0 s; the canvas hands the rows to
+                             # window.__lytrizeAttachPayload once the document
+                             # is up. Saved exports keep False and stay
+                             # self-contained.
+                             defer_payload=bool(defer_payload)), safe_file
 
     raise ValueError("Dashboard export requires ECharts ChartModels")
 

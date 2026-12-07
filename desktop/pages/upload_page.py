@@ -485,7 +485,11 @@ class UploadPage(QWidget):
 
     def _on_df_changed(self, df: pl.DataFrame) -> None:
         """Handle a DataFrame change from the session bridge."""
-        self._model.set_dataframe(df)
+        # 1d: go through the preview path, not straight into the model. The
+        # combo already reads "Top 10", so pushing the raw frame rendered the
+        # whole file behind a "Top 10" label whenever df_changed fired outside
+        # _ingest_loaded. _on_preview_mode slices AND re-fits the gutter.
+        self._on_preview_mode()
         self._update_preview_label()
         self._build_filter_row(df)
         # Size the columns to the data once the column set is known, capped
@@ -520,7 +524,7 @@ class UploadPage(QWidget):
         is the source of truth). It defaults so the same method can be
         called directly to (re)apply the preview after a load/import.
         """
-        df = self.bridge.df
+        df = self._view_source()
         if df is None:
             return
 
@@ -559,9 +563,14 @@ class UploadPage(QWidget):
             self._auto_fit_index_width()
             return
         if not self._pending_search_text.strip():
+            # 1d: the per-column filter widgets live in _filter_inputs (a LIST,
+            # built by _build_filter_row). Reading a non-existent
+            # _column_filters DICT made this always False, so clearing the
+            # global search box silently reset the grid through
+            # _on_preview_mode() and threw away every active column filter.
             has_col_filters = any(
-                bool(f.text().strip())
-                for f in getattr(self, "_column_filters", {}).values()
+                bool(inp.text().strip())
+                for inp in getattr(self, "_filter_inputs", []) or []
             )
             if not has_col_filters:
                 self._on_preview_mode()
@@ -698,6 +707,41 @@ class UploadPage(QWidget):
             inp.textChanged.connect(lambda text, c=col: self._filter_timer.start())
             self._filter_inputs.append(inp)
             self.filter_row.layout().addWidget(inp)
+
+    def _view_source(self) -> Optional[pl.DataFrame]:
+        """The frame a preview slice is taken FROM: the filtered rows.
+
+        1d: "Top 10" / "Bottom 10" / "Random 10" are a viewport over what the
+        user has narrowed to, not over the whole file. Slicing the raw frame
+        meant an active column filter showed ten rows that ignored it.
+
+        Deliberately NOT _current_view_df(): that one is a superset of this
+        (it is defined in terms of the preview-independent filters) and
+        calling it from _on_preview_mode would recurse.
+        """
+        df = self.bridge.df
+        if df is None:
+            return None
+        try:
+            text = (getattr(self, "_pending_search_text", "") or "").strip()
+            if text:
+                df = self._rows_matching(df, text)
+            for inp, col in zip(getattr(self, "_filter_inputs", []) or [],
+                                df.columns):
+                col_text = inp.text().strip()
+                if not col_text:
+                    continue
+                try:
+                    df = df.filter(
+                        pl.col(col).cast(pl.Utf8)
+                        .str.contains(col_text, literal=True)
+                        .fill_null(False))
+                except Exception as exc:
+                    log.debug("column filter %r skipped: %s", col, exc)
+        except Exception as exc:
+            log.warning("view source filtering failed: %s", exc)
+            return self.bridge.df
+        return df
 
     def _current_view_df(self) -> pl.DataFrame:
         """The rows currently on screen, as a real DataFrame.

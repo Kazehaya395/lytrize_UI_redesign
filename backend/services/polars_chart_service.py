@@ -31,6 +31,50 @@ _AGGREGATIONS = {
     "sum": "sum", "median": "median", "count": "count",
     "min": "min", "max": "max",
 }
+# How many legend entries a reader can actually scan. Past this the legend is
+# a scroll widget rather than a key, pie slices are thinner than the stroke
+# that outlines them, and the palette wraps so two merchants share a colour.
+#
+# Auto (top_n = 0) folds to this many slices INCLUDING the "Other" bucket.
+AUTO_TOP_N_CAP = 12
+# Above this many categories an unfolded chart says so in its title.
+_AUTO_UNFOLDED_NOTE = 20
+
+
+def _explicit_top_n(raw) -> bool:
+    """True when the stored setting is a deliberate 1..N, not Auto."""
+    if isinstance(raw, str) and raw.strip().lower() in ("all", "none", "off"):
+        return True
+    try:
+        return int(raw or 0) > 0
+    except (TypeError, ValueError):
+        return False
+
+
+def _resolve_top_n(raw) -> Optional[int]:
+    """Turn the stored Top N setting into a fold count, or None for all.
+
+    ``0``/absent/unparseable -> Auto (fold to AUTO_TOP_N_CAP).
+    A positive int          -> that many named slices, plus an Other bucket.
+    A negative int or "all" -> None, i.e. show every category.
+
+    There is deliberately no size parameter: the chart model is built on a
+    worker thread before any card exists, so "how many entries fit in this
+    particular card" cannot be decided here without inventing a size. The
+    renderer adapts the legend band to the real card and wraps it; this
+    constant only decides how many categories are worth naming.
+    """
+    if isinstance(raw, str) and raw.strip().lower() in ("all", "none", "off"):
+        return None
+    try:
+        value = int(raw or 0)
+    except (TypeError, ValueError):
+        value = 0
+    if value < 0:
+        return None
+    return AUTO_TOP_N_CAP if value == 0 else value
+
+
 _SORTS = {
     "value (desc)": "value_desc", "value ↓": "value_desc",
     "value (asc)": "value_asc", "value ↑": "value_asc",
@@ -130,10 +174,8 @@ def _heatmap_palette(name: Any, diverging: bool) -> list[str]:
         "ylgnbu": ["#ffffd9", "#41b6c4", "#081d58"],
         "ylorrd": ["#ffffb2", "#fd8d3c", "#800026"],
         "oranges": ["#fff5eb", "#fd8d3c", "#7f2704"],
-        "greens": ["#f7fcf5", "#74c476", "#00441b"],
         "pubu": ["#fff7fb", "#67a9cf", "#023858"],
         "bupu": ["#f7fcfd", "#8c96c6", "#4d004b"],
-        "greens": ["#f7fcf5", "#74c476", "#00441b"],
         "reds": ["#fff5f0", "#fb6a4a", "#67000d"],
     }
     fallback = "rdbu" if diverging else "blues"
@@ -308,13 +350,15 @@ def build_pie_chart(dataset: PolarsDataset, config: dict, *,
     operation = _AGGREGATIONS.get(raw_agg, "mean") if metric else "count"
     sort = _SORTS.get(str(config.get("sort", "Value ↓")).strip().lower(),
                       "value_desc")
-    try:
-        top_n = int(config.get("top_n", 0) or 0) or None
-    except (ValueError, TypeError):
-        top_n = None
-    if top_n is not None and top_n < 1:
-        top_n = None
-
+    # A pie is the chart where this matters most: one slice per category means
+    # 233 hairline wedges and a paged legend. Auto folds the tail.
+    # Auto ALWAYS folds. A previous draft bailed out of folding when the tail
+    # was heavy, on the grounds that a 95% "Other" wedge is a poor summary --
+    # but not folding brings back the 233-entry legend and the "1/233" pager,
+    # which is the defect being fixed. A certain regression is worse than a
+    # label that needs reading, and the bucket is drawn with its own count
+    # ("Other (221)") so the reader is told exactly what it stands for.
+    top_n = _resolve_top_n(config.get("top_n", 0))
     palette = _palette(config.get("palette"))
     result = dataset.aggregate(
         dimension, metric, operation, sort=sort, top_n=top_n,
@@ -335,6 +379,11 @@ def build_pie_chart(dataset: PolarsDataset, config: dict, *,
         base_title = f"{agg_label} {metric} Split by {dimension}"
     if top_n and len(values) > top_n:
         base_title += f" (Top {top_n})"
+    elif top_n is None and len(values) > _AUTO_UNFOLDED_NOTE:
+        # We chose not to fold because the tail was too heavy to summarise.
+        # Say so once, in the title, instead of leaving the reader to wonder
+        # why there are 233 legend entries.
+        base_title += f" (all {len(values)})"
     title = str((layout or {}).get("title") or base_title)
     result["title"] = title
     result["recipe"] = {"version": 1, "chart_type": "pie_chart",
@@ -408,12 +457,10 @@ def build_categorical_charts(dataset: PolarsDataset, config: dict, *,
     sort = _SORTS.get(str(config.get("sort_by", "Value (Desc)")).lower(),
                       _SORTS.get(str(config.get("sort", "Value ↓")).lower(),
                                  "value_desc"))
-    try:
-        top_n = int(config.get("top_n", 0) or 0) or None
-    except (TypeError, ValueError):
-        top_n = None
-    if top_n is not None and top_n < 1:
-        top_n = None
+    # Bars get the same fold, but their legend is per-series rather than
+    # per-category, so the reason here is axis readability, not legend
+    # paging: 233 bar labels cannot be drawn without overlap.
+    top_n = _resolve_top_n(config.get("top_n", 0))
 
     direction = str(config.get("direction", "Vertical (Column chart)"))
     horizontal = "horizontal" in direction.lower()
@@ -424,7 +471,10 @@ def build_categorical_charts(dataset: PolarsDataset, config: dict, *,
             agg = operation if metric else "count"
             model = dataset.aggregate(
                 dimension, metric, agg, sort=sort, top_n=top_n,
-                include_other=False,
+                # Fold, do not drop: with include_other=False the tail simply
+                # vanished, so a Top-12 bar chart silently understated the
+                # total. The Other bar keeps the total honest.
+                include_other=True,
                 uid=str(uuid.uuid4()),
                 recipe={"chart_type": "categorical", "config": config},
             )
@@ -469,7 +519,15 @@ def build_categorical_charts(dataset: PolarsDataset, config: dict, *,
                 x_title, y_title = ((agg_label + " " + metric, dimension)
                                     if horizontal else (dimension, agg_label + " " + metric))
             if top_n:
-                title += f" (Top {top_n})"
+                # A bar chart is drawn in the ORDER the dimension was sorted,
+                # so "(Top N)" only means something when that order is by
+                # value. On a count chart sorted a-z it would read "Top 12"
+                # while showing the first twelve letters -- so the note names
+                # what was kept instead of implying a ranking.
+                if sort in ("value_desc", "value_asc"):
+                    title += f" (Top {top_n})"
+                else:
+                    title += f" ({top_n} shown)"
             display = _categorical_display(layout, typography, palette)
             display.update({"orientation": "horizontal" if horizontal else "vertical",
                             "x_title": (layout or {}).get("x_label") or x_title,
@@ -3418,7 +3476,6 @@ def build_distribution_charts(dataset: PolarsDataset, config: dict, *,
                         "histogram_overlay": bool(color_col)})
         display["legend"]["show"] = bool(color_col)
         display["labels"]["show"] = False
-        from modules.chart_model import make_chart_model
         models.append(make_chart_model(
             uid=str(uuid.uuid4()), chart_type="distribution",
             title=str((layout or {}).get("title") or title),

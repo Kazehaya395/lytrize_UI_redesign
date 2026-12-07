@@ -15,6 +15,44 @@ function numVal(v) {
   return isFinite(n) ? n : null;
 }
 function normStr(v) { return strVal(v).trim().toLowerCase(); }
+/* 2e: Date.parse is one of the most expensive things this engine does, and a
+ * datetime column holds a small number of DISTINCT strings relative to its
+ * length in the common case (a date, or a handful of timestamps). Parsing the
+ * same string once per row was the single largest cost of a date slice.
+ *
+ * _dateCache maps column -> {raw: string, ms: number} for the last lookup, and
+ * parseDateCached() consults it. Stored as two parallel arrays per column so
+ * the hit test is a string compare, not a Map hash, which matters most in the
+ * case this exists for: a long run of identical values.
+ */
+/* column -> array of parsed epoch ms. Populated by parseDateColumn() on first
+ * use of a date-range slice; reset() is available to callers that swap the
+ * payload out from under the engine. */
+var _dateCache = { reset: function () { _dateCache.store = {}; }, store: {} };
+function parseDateColumn(cache, key, arr, n) {
+  var store = cache.store || (cache.store = {});
+  var hit = store[key];
+  /* Reuse the parsed column when it is the SAME array of the same length.
+   * The payload's column arrays are stable for the life of a document, and a
+   * slicer drag re-filters the same column many times, so this turns every
+   * drag after the first into an array read instead of N Date.parse calls. */
+  if (hit && hit.arr === arr && hit.out.length === n) return hit.out;
+  var out = new Array(n);
+  var lastKey = null, lastMs = NaN;
+  for (var i = 0; i < n; i++) {
+    var raw = arr[i];
+    if (raw === null || raw === undefined || raw === "") { out[i] = NaN; continue; }
+    var sraw = typeof raw === "string" ? raw : String(raw);
+    /* Date.parse is the expensive call; a datetime column is usually long
+     * runs of a repeated value (a date, or a handful of timestamps). */
+    if (sraw === lastKey) { out[i] = lastMs; continue; }
+    lastKey = sraw;
+    lastMs = Date.parse(sraw);
+    out[i] = lastMs;
+  }
+  store[key] = {arr: arr, out: out};
+  return out;
+}
 function compileSearchMatcher(rawQuery) {
   var raw = strVal(rawQuery).trim();
   if (!raw) return null;
@@ -233,19 +271,26 @@ function filterIdx(payload, slicers, sel, uid, cache, page) {
       var lo = numVal(lo0), hi = numVal(hi0);
       var isD = (payload.dtypes || {})[s.column] === "datetime" ||
                 String(spec.bounds_kind || spec.kind_of_bounds || "").toLowerCase() === "datetime";
-      for (j = 0; j < n; j++) {
-        if (!keep[j]) continue;
-        var cell = col[j];
-        if (cell === null || cell === undefined || cell === "") { keep[j] = false; continue; }
-        if (isD) {
-          var t = Date.parse(cell);
+      if (isD) {
+        /* 2e: the bounds were Date.parsed once per ROW inside the loop, and
+         * every row's cell value was parsed with no reuse. Hoist the bounds
+         * and walk the column once with a single-pass cache. */
+        var tL = (lo0 !== null && lo0 !== undefined && lo0 !== "") ? Date.parse(lo0) : NaN;
+        var tH = (hi0 !== null && hi0 !== undefined && hi0 !== "") ? Date.parse(hi0) : NaN;
+        if (isFinite(tH) && String(hi0).trim().length === 10) tH += 86399999;
+        var dates = parseDateColumn(_dateCache, s.column, col, n);
+        for (j = 0; j < n; j++) {
+          if (!keep[j]) continue;
+          var t = dates[j];
           if (!isFinite(t)) { keep[j] = false; continue; }
-          var tL = (lo0 !== null && lo0 !== undefined && lo0 !== "") ? Date.parse(lo0) : NaN;
-          var tH = (hi0 !== null && hi0 !== undefined && hi0 !== "") ? Date.parse(hi0) : NaN;
-          if (isFinite(tH) && String(hi0).trim().length === 10) tH += 86399999;
-          if (isFinite(tL) && t < tL) keep[j] = false;
+          if (isFinite(tL) && t < tL) { keep[j] = false; continue; }
           if (isFinite(tH) && t > tH) keep[j] = false;
-        } else {
+        }
+      } else {
+        for (j = 0; j < n; j++) {
+          if (!keep[j]) continue;
+          var cell = col[j];
+          if (cell === null || cell === undefined || cell === "") { keep[j] = false; continue; }
           var q = numVal(cell);
           if (q === null) { keep[j] = false; continue; }
           if (lo !== null && q < lo) keep[j] = false;

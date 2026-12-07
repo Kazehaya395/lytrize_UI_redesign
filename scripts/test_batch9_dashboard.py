@@ -81,7 +81,14 @@ def section_c():
                             report_kpis=[], timestamp=ts_tile())
     check("export contains the timestamp card", 'class="tile timestamp-card"' in html)
     check("export contains the row counter", 'id="ly-live-banner"' in html)
-    check("the counter is labelled 'rows embedded'", "rows embedded" in html)
+    # Batch 16: the banner now also states how many COLUMNS were embedded,
+    # because the payload is column-pruned and the old label ("N rows
+    # embedded") made a pruned file indistinguishable from a full one.
+    check("the counter states the rows embedded",
+          "rows" in html and "embedded" in html
+          and "Interactive:" in html)
+    check("the counter also states the embedded column count",
+          "cols" in html, "the pruned column count is visible")
     check("the counter is a SEPARATE element from the card",
           html.index("ly-live-banner") != html.index("ly-timestamp")
           and "rows embedded" not in html[

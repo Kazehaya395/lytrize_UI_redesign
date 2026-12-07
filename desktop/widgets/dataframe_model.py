@@ -34,6 +34,10 @@ class DataFrameModel(QAbstractTableModel):
                 pass
         self._df = df if df is not None else pl.DataFrame()
         self._row_limit: Optional[int] = None
+        # 2c: computed once per frame, not once per cell paint. See data().
+        self._numeric_cols: list = []
+        self._refresh_numeric_cols()
+        self._header_font = QFont("Inter", 10, QFont.Weight.Bold)
         self._colors_cache: dict = {}
         self._colors_cache_mode: str = ""
         from desktop.theme import current_mode as _cm
@@ -50,8 +54,29 @@ class DataFrameModel(QAbstractTableModel):
             except Exception:
                 pass
         self._df = df if df is not None else pl.DataFrame()
+        self._refresh_numeric_cols()
         self._row_limit = None
         self.endResetModel()
+
+    def _refresh_numeric_cols(self) -> None:
+        """Cache which columns are numeric, so paint does not read the schema.
+
+        2c: ``data()`` looked up ``self._df.schema[col_name]`` for EVERY cell
+        that asked for TextAlignmentRole -- a schema rebuild per painted cell.
+        The dtype of a column cannot change without a new frame, so it is
+        resolved once here.
+        """
+        cols: list = []
+        try:
+            schema = self._df.schema
+            for name in self._df.columns:
+                try:
+                    cols.append(bool(schema[name].is_numeric()))
+                except Exception:
+                    cols.append(False)
+        except Exception:
+            cols = []
+        self._numeric_cols = cols
 
     # -- Row limit --------------------------------------------------------
     # A transient cap on the model's visible row count, used by the column
@@ -109,33 +134,30 @@ class DataFrameModel(QAbstractTableModel):
         if row >= self._df.height or col >= len(self._df.columns):
             return None
 
-        col_name = self._df.columns[col]
+        # 2c: answer the cheap roles FIRST. This used to pull the cell out of
+        # Polars before looking at the role, so every SizeHintRole /
+        # ToolTipRole / BackgroundRole query -- which Qt issues far more often
+        # than DisplayRole while scrolling -- paid for a value it discarded.
+        if role == Qt.TextAlignmentRole:
+            # Right-align numeric columns; the dtype was resolved once per
+            # frame in _refresh_numeric_cols, not per painted cell.
+            try:
+                numeric = bool(self._numeric_cols[col])
+            except Exception:
+                numeric = False
+            return int((Qt.AlignRight if numeric else Qt.AlignLeft)
+                       | Qt.AlignVCenter)
+
+        if role != Qt.DisplayRole and role != Qt.EditRole:
+            return None
+
         try:
             value = self._df.item(row, col)
         except Exception:
             return None
-
-        if role == Qt.DisplayRole:
-            if value is None:
-                return ""
-            return str(value)
-
-        if role == Qt.EditRole:
-            if value is None:
-                return ""
-            return str(value)
-
-        if role == Qt.TextAlignmentRole:
-            # Right-align numeric columns
-            try:
-                dtype = self._df.schema[col_name]
-                if dtype.is_numeric():
-                    return int(Qt.AlignRight | Qt.AlignVCenter)
-            except Exception:
-                pass
-            return int(Qt.AlignLeft | Qt.AlignVCenter)
-
-        return None
+        if value is None:
+            return ""
+        return str(value)
 
     def headerData(self, section: int, orientation: Qt.Orientation, role: int = Qt.DisplayRole) -> Any:  # noqa: N802
         # Column headers: make them bold (brand styling also comes from the
@@ -150,7 +172,9 @@ class DataFrameModel(QAbstractTableModel):
             if orientation == Qt.Horizontal and role in (Qt.FontRole, Qt.ForegroundRole):
                 if 0 <= section < len(self._df.columns):
                     if role == Qt.FontRole:
-                        return QFont("Inter", 10, QFont.Weight.Bold)
+                        # 2c: one shared QFont instead of a new allocation for
+                        # every header section on every repaint.
+                        return self._header_font
                     return colors.get("header_text")
             elif orientation == Qt.Vertical:
                 if role == Qt.ForegroundRole:

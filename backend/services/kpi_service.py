@@ -91,12 +91,74 @@ def _numeric_expr(col: str) -> pl.Expr:
     return pl.col(col).cast(pl.Float64, strict=False)
 
 
-def fmt_num(v) -> str:
+# Unit suffixes a KPI value can be shown in.
+#
+# "auto" is the historical behaviour -- a full number with thousands
+# separators. A fixed unit shortens a headline that would otherwise run off a
+# card: 73,937,969.98 is 12 characters and unreadable at a glance, 73.94M is 6.
+#
+# The trade is deliberate: a shortened number is APPROXIMATE, so it is rounded
+# to a precision that keeps the leading digits honest, and the exact value is
+# always available on the card's title attribute (see the renderers).
+KPI_UNITS = ("auto", "K", "M", "B", "T")
+_UNIT_STEPS = (("T", 1e12), ("B", 1e9), ("M", 1e6), ("K", 1e3))
+
+
+def _shorten(f: float, unit: str) -> str:
+    """Render ``f`` in ``unit`` ('K'/'M'/'B'/'T'), or "" if no unit applies.
+
+    Two corrections keep the label honest, because a suffix that is WRONG by
+    orders of magnitude is worse than no suffix at all:
+
+      - too SMALL a unit (73,937,969 in "K" -> "73,938K") is promoted to the
+        largest unit that still reads as a handful of digits;
+      - too LARGE a unit (73,937,969 in "B" -> "0.07B", or a loss rendering as
+        "-0.00B") is demoted, since a rounded "0.00" is not a number any more.
+    """
+    want = str(unit or "auto").strip().upper()
+    if want == "AUTO" or not want:
+        return ""
+    order = [n for n, _ in _UNIT_STEPS]              # T, B, M, K  (largest first)
+    if want not in order:
+        return ""
+    scale = dict(_UNIT_STEPS)[want]
+    a = abs(f) / scale
+    if a >= 1e4:
+        # Too many digits to read: step UP only as far as needed, never past
+        # the unit the user asked for. "K" on 73,937,969 gives "73,938K",
+        # because that is what "K" means -- not "73.94M".
+        for name, sc in _UNIT_STEPS:                 # T, B, M, K
+            if name == want:
+                break
+            if abs(f) / sc <= 9999:
+                want, scale, a = name, sc, abs(f) / sc
+                break
+    if a < 1.0:                                      # unit bigger than the value
+        for name, sc in reversed(_UNIT_STEPS):       # K, M, B, T
+            if abs(f) / sc >= 1.0:
+                want, scale, a = name, sc, abs(f) / sc
+                break
+        else:
+            return ""                                # smaller than 1K: no suffix
+    scaled = f / scale
+    # 2 decimals below 100 (73.94M), 1 below 1000 (734.0M), none above -- enough
+    # to keep the leading digits, never a wall of decimals.
+    if a >= 1000:
+        return f"{scaled:,.0f}{want}"
+    if a >= 100:
+        return f"{scaled:,.1f}{want}"
+    return f"{scaled:,.2f}{want}"
+
+
+def fmt_num(v, unit: str = None) -> str:
     """Format a number for a KPI tile.
 
     Precision is chosen from the magnitude and from whether the value is
     actually integral, so a count stays a count ("1,234") and a small decimal
     survives ("0.0123") instead of being flattened to two decimals.
+
+    ``unit`` shortens to K/M/B/T; see ``KPI_UNITS``. A caller that wants the
+    exact digits leaves it on "auto", which is the old behaviour verbatim.
     """
     if v is None:
         return "--"
@@ -108,6 +170,9 @@ def fmt_num(v) -> str:
         return "--"
     if math.isinf(f):
         return "\u221e" if f > 0 else "-\u221e"
+    shortened = _shorten(f, _CURRENT_UNIT if unit is None else unit)
+    if shortened:
+        return shortened
     if f.is_integer() and abs(f) < 1e15:
         return f"{int(f):,}"
     a = abs(f)
@@ -296,7 +361,9 @@ def _kpi_count(df: pl.DataFrame) -> Any:
 
 
 def _kpi_count_nonnull(df: pl.DataFrame, col: str) -> Any:
-    return df.select(pl.col(col).drop_nulls().len()).item()
+    # 2b: .count() counts non-null values directly; .drop_nulls().len()
+    # materialises a filtered copy of the column first.
+    return df.select(pl.col(col).count()).item()
 
 
 def _kpi_min(df: pl.DataFrame, col: str) -> Any:
@@ -798,12 +865,22 @@ def calc_kpi(df, kpi_type: str, **kwargs) -> dict:
                                     kpi_type, kwargs)
                 if not res.get("uid"):
                     res["uid"] = str(kwargs.get("uid") or new_kpi_uid())
+                # 1f: calc_polars_kpi returns "_recipe" (leading underscore),
+                # the same key validate_chart_model uses. Reading "recipe"
+                # here always missed, so sparkline and invert_polarity were
+                # silently never written back on the Polars path -- the card
+                # drew no trend line and ignored the polarity flip.
                 if isinstance(kwargs.get("sparkline"), dict):
                     res["sparkline"] = dict(kwargs["sparkline"])
-                    if isinstance(res.get("recipe"), dict):
-                        res["recipe"]["sparkline"] = dict(kwargs["sparkline"])
-                if kwargs.get("invert_polarity") is not None and isinstance(res.get("recipe"), dict):
-                    res["recipe"]["invert_polarity"] = bool(kwargs["invert_polarity"])
+                    recipe_ref = res.get("_recipe")
+                    if not isinstance(recipe_ref, dict):
+                        recipe_ref = res["_recipe"] = {}
+                    recipe_ref["sparkline"] = dict(kwargs["sparkline"])
+                if kwargs.get("invert_polarity") is not None:
+                    recipe_ref = res.get("_recipe")
+                    if not isinstance(recipe_ref, dict):
+                        recipe_ref = res["_recipe"] = {}
+                    recipe_ref["invert_polarity"] = bool(kwargs["invert_polarity"])
                 return res
             except Exception:
                 # Never let the real exception collapse into the eager path
@@ -836,8 +913,12 @@ def calc_kpi(df, kpi_type: str, **kwargs) -> dict:
         "filter_col": filter_col, "filter_val": filter_val,
         "label": label, "formula": formula,
         "baseline_period": baseline_period,
+        "unit": str(kwargs.get("unit") or "auto"),
     }
 
+    global _CURRENT_UNIT
+    _prev_unit = _CURRENT_UNIT
+    _CURRENT_UNIT = str(kwargs.get("unit") or "auto")
     try:
         value, out_label, prefix, suffix, change_pct = _evaluate(
             df, key, col, group_col, metric_col, filter_col, filter_val,
@@ -845,6 +926,8 @@ def calc_kpi(df, kpi_type: str, **kwargs) -> dict:
     except Exception as exc:              # noqa: BLE001 - a KPI never breaks the page
         log.debug("KPI %r failed", kpi_type, exc_info=True)
         value = "Err: %s" % (str(exc)[:60] or exc.__class__.__name__)
+    finally:
+        _CURRENT_UNIT = _prev_unit
 
     result = {"icon": spec["icon"], "label": out_label, "value": value,
             "prefix": prefix, "suffix": suffix, "change_pct": change_pct,
@@ -856,6 +939,16 @@ def calc_kpi(df, kpi_type: str, **kwargs) -> dict:
         log.error("Attaching trend to KPI %r failed; returning value without trend",
                   kpi_type, exc_info=True)
         return result
+
+
+# The unit in force for the evaluation currently running.
+#
+# fmt_num() is called from a dozen places inside _evaluate and threading a
+# parameter through all of them would touch every KPI type for one formatting
+# decision. A module-local set for the duration of one evaluation is the same
+# trade the codebase already makes for the report style, and it is reset in a
+# finally so a failure cannot leak a unit into the next card.
+_CURRENT_UNIT = "auto"
 
 
 def _evaluate(df: pl.DataFrame, key: str, col, group_col, metric_col,
@@ -877,7 +970,7 @@ def _evaluate(df: pl.DataFrame, key: str, col, group_col, metric_col,
         return fmt_num(df.height), label or "Total Records", "", "", None
     if key == "count_nonnull":
         name = _require(col)
-        n = df.select(pl.col(name).drop_nulls().len()).item()
+        n = df.select(pl.col(name).count()).item()
         return fmt_num(n), label or f"Count {name}", "", "", None
     if key == "nunique":
         name = _require(col)

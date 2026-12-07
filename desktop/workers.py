@@ -441,6 +441,7 @@ class ExportWorker(QThread):
                  report_specs: Optional[dict] = None,
                  geometry_mode: str = "free",
                  pages: Optional[list] = None,
+                 timestamp: Optional[dict] = None,
                  parent=None) -> None:
         super().__init__(parent)
         # ALREADY-BUILT export tuples, not the raw session charts. The session
@@ -477,8 +478,11 @@ class ExportWorker(QThread):
         # Per-page export slices (dashboard multi-page). None keeps the
         # single-page document byte-identical to before.
         self._pages = list(pages) if pages else None
-        # The report timestamp card (or None when switched off).
-        self._timestamp = dict(timestamp) if timestamp else None
+        # The report timestamp card (or None when switched off). 1b: this was
+        # read from a `timestamp` name that was never a parameter -- an
+        # unbound NameError the moment an export ran, and the reason the card
+        # vanished from saved HTML/PNG.
+        self._timestamp = dict(timestamp) if isinstance(timestamp, dict) else None
 
     def run(self) -> None:
         try:
@@ -519,8 +523,12 @@ class ReportPreviewWorker(QThread):
     render that finished after a newer one already replaced it.
     """
 
-    ready = Signal(int, str)      # token, html
-    failed = Signal(int, str)     # token, error message
+    # token, html, deferred payload text ("" = the rows are embedded)
+    # Three values, but note that a slot taking only (token, html) is still
+    # valid: PySide drops trailing arguments, and the page's own slot defaults
+    # the third. Existing two-argument callers therefore keep working.
+    ready = Signal(int, str, str)
+    failed = Signal(int, str)       # token, error message
 
     def __init__(self, export_charts, session_name: str, state: dict,
                  token: int,
@@ -534,7 +542,8 @@ class ReportPreviewWorker(QThread):
                  geometry_mode: str = "free",
                  extra_css: str = "", report_payload: Optional[dict] = None,
                  report_specs: Optional[dict] = None,
-                 timestamp: Optional[dict] = None, parent=None) -> None:
+                 timestamp: Optional[dict] = None,
+                 canvas_sidecar: bool = True, parent=None) -> None:
         super().__init__(parent)
         # ALREADY-BUILT export tuples, exactly as ExportWorker takes them, so
         # the canvas and the saved file are built from the same data. Handing
@@ -562,6 +571,46 @@ class ReportPreviewWorker(QThread):
         self._extra_css = str(extra_css or "")
         self._report_payload = dict(report_payload or {})
         self._report_specs = dict(report_specs or {})
+        # Keep the interactive payload OUT of the parsed document and hand it
+        # back as a string the canvas attaches after the paint. Measured on a
+        # 1.3 M-row board: first painted card 2.03 s -> 0.31 s. Saved exports
+        # pass False and stay one self-contained file.
+        self._canvas_sidecar = bool(canvas_sidecar)
+        # 1b: the timestamp CARD was accepted here and then dropped -- it was
+        # never stored and never forwarded to build_export_report, so the live
+        # canvas never showed a date even with "Show report timestamp" ticked.
+        # Snapshot it on the calling thread like every other geometry blob.
+        self._timestamp = dict(timestamp) if isinstance(timestamp, dict) else None
+        # 1a: `pages=` is NOT a parameter of this worker (a paged board is a
+        # static artifact; build_export_report raises when editor=True). The
+        # canvas is single-page by design -- the page tab swaps the bridge's
+        # charts and regenerates -- so the paged payload is deliberately not
+        # accepted here. Accept and ignore it so a caller that passes it cannot
+        # crash every preview with TypeError: unexpected keyword argument.
+        # Deliberately no __init__ parameter: see _pages_payload / _switch_page.
+
+    # Below this size the payload goes into the document: deferring a ~40 KB
+    # blob would only cost an extra round-trip after paint and gain nothing.
+    DEFER_MIN_BYTES = 256 * 1024
+
+    def _defer_payload(self) -> bool:
+        """Whether to build the document WITHOUT the data and attach it after.
+
+        Live canvas only, and only when the payload is big enough to matter.
+        A saved HTML/PNG export must stay one self-contained file, and a
+        canvas without QtWebEngine has nothing to attach the rows with, so
+        both get the embedded form (``canvas_sidecar`` False).
+        """
+        if not self._canvas_sidecar:
+            return False
+        payload = self._report_payload or {}
+        if not payload.get("columns"):
+            return False
+        try:
+            from modules.report_data import payload_json_size
+            return payload_json_size(payload) >= self.DEFER_MIN_BYTES
+        except Exception:
+            return False
 
     def run(self) -> None:
         try:
@@ -573,6 +622,7 @@ class ReportPreviewWorker(QThread):
                 return
             from services.export_service import build_export_report
 
+            deferred = self._defer_payload()
             html, _safe = build_export_report(
                 self._charts, self._session_name, self._state,
                 orientation=self._orientation,
@@ -593,8 +643,22 @@ class ReportPreviewWorker(QThread):
                 editor=True,
                 report_payload=self._report_payload,
                 report_specs=self._report_specs,
+                # 1b: forward the timestamp card. Without this the canvas and
+                # the saved file disagreed about whether a date was shown.
+                timestamp=self._timestamp,
+                defer_payload=deferred,
             )
-            self.ready.emit(self._token, html)
+            # Serialise the payload only when the document was built without
+            # it; "" tells the canvas everything is already inline.
+            payload_text = ""
+            if deferred:
+                try:
+                    from modules.echarts_export import _dumps_payload_cached
+                    payload_text = _dumps_payload_cached(self._report_payload)
+                except Exception as exc:
+                    log.error("deferred payload serialisation failed: %s", exc)
+                    payload_text = ""
+            self.ready.emit(self._token, html, payload_text)
         except Exception as exc:
             log.error("ReportPreviewWorker failed: %s", exc)
             self.failed.emit(self._token, str(exc))

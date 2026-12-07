@@ -407,6 +407,29 @@ def build_report_payload_polars(dataset, recipes: dict,
                     cols = sorted(set(cols) | {name})
                     break
         cols = [c for c in cols if c in schema]
+        # A board that asks for data but resolves to ZERO columns would ship a
+        # file with no rows, i.e. a "live" export whose slicers silently do
+        # nothing. That happens when a recipe arrives without its config, or
+        # when every named column is missing from the current frame.
+        #
+        # Columns are the size lever this document actually has (rows are what
+        # keep the slicers working), so the safe answer is to embed everything
+        # rather than degrade to a dead interactive file. MAX_PAYLOAD_COLS
+        # still bounds it, and the caller is told so it can warn the user.
+        if not cols and (recipes or slicers or kpis):
+            # Exclude the engine's own row-id column: it is an internal index,
+            # never a chart/slicer input, and it is the largest column in the
+            # frame (one unique integer per row).
+            try:
+                from services.polars_engine import ROW_ID as _ROW_ID
+            except Exception:
+                _ROW_ID = "__ly_row_id"
+            cols = [c for c in schema.keys() if c != _ROW_ID][:MAX_PAYLOAD_COLS]
+            log.warning(
+                "report payload: no columns could be resolved from the board "
+                "(%d recipes, %d slicers, %d kpis); embedding all %d columns so "
+                "the interactive file still filters",
+                len(recipes or {}), len(slicers or []), len(kpis or []), len(cols))
         schema_sig = tuple(sorted((name, str(dtype))
                                   for name, dtype in schema.items()))
         source_id = (dataset, str(getattr(dataset, "revision", "")))
@@ -452,11 +475,85 @@ def build_report_payload_polars(dataset, recipes: dict,
         return empty
 
 
+# 2a: rows measured when estimating the embedded payload size in an export
+# dialog. 2,000 x ~1.3M rows keeps the estimate within a few percent of the
+# true JSON length at a fraction of the cost.
+_SIZE_SAMPLE_ROWS = 2000
+
 def payload_json_size(payload: dict) -> int:
-    """Approximate serialised byte size of *payload* without building it."""
+    """Approximate serialised byte size of *payload*.
+
+    2a: this used to json.dumps the ENTIRE payload -- a second full
+    serialisation of a six-figure-row dataset, on the Qt main thread, purely to
+    print an "~N MB" note in a save dialog. On a 1.3M-row board that is a
+    visible stall on the click that starts an export.
+
+    Instead, measure a bounded sample of the rows and extrapolate. The number
+    is a courtesy estimate shown in a dialog, so sample accuracy is ample and
+    the cost is now O(sample) instead of O(payload).
+    """
     import json
+    if not isinstance(payload, dict):
+        return 0
     try:
-        return len(json.dumps(payload, separators=(",", ":"),
-                              ensure_ascii=False).encode("utf-8"))
+        cols = payload.get("columns") or []
+        rows = payload.get("rows") or []
+        total = payload.get("total_rows")
+        if not rows:
+            # No data arrays: the header is the whole document.
+            return len(json.dumps(payload, separators=(",", ":"),
+                                  ensure_ascii=False).encode("utf-8"))
+
+        header_bytes = len(json.dumps(
+            {k: v for k, v in payload.items() if k != "rows"},
+            separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+
+        # The page payload is COLUMN-MAJOR: rows[i] is a whole column. Getting
+        # this wrong made the number meaningless (it treated a 400,000-value
+        # column as if it were one row and multiplied it by total_rows).
+        #
+        # Disambiguation matters: a ROW-major list also has lists as elements.
+        # The payload always carries "columns", so the decisive test is whether
+        # the number of entries equals the number of columns (column-major) or
+        # the number of rows (row-major). Checking only `isinstance(rows[0])`
+        # silently sent a row-major payload down the column-major branch.
+        n_cols = len(cols)
+        n_entries = len(rows)
+        column_major = bool(
+            n_cols and n_entries == n_cols and isinstance(rows[0], (list, tuple))
+            and not (isinstance(total, int) and total == n_entries and n_cols != n_entries))
+        if column_major:
+            n_rows = int(total) if isinstance(total, int) and total > 0 else max(
+                (len(c) for c in rows), default=0)
+            total_bytes = 0
+            for column in rows:
+                if not isinstance(column, (list, tuple)):
+                    total_bytes += len(json.dumps(column, separators=(",", ":"),
+                                                  ensure_ascii=False).encode("utf-8"))
+                    continue
+                length = len(column)
+                if length <= _SIZE_SAMPLE_ROWS:
+                    total_bytes += len(json.dumps(column, separators=(",", ":"),
+                                                  ensure_ascii=False).encode("utf-8"))
+                    continue
+                step = max(1, length // _SIZE_SAMPLE_ROWS)
+                sample = list(column[::step])[:_SIZE_SAMPLE_ROWS]
+                sample_bytes = len(json.dumps(sample, separators=(",", ":"),
+                                              ensure_ascii=False).encode("utf-8"))
+                total_bytes += int(sample_bytes / max(1, len(sample)) * length)
+            return int(header_bytes + total_bytes)
+
+        # Row-major (one dict/list per row): sample on a stride and extrapolate.
+        # A fixed stride rather than a head slice: the first rows of a sorted
+        # frame can be atypically short, which would under-report the size.
+        n = len(rows)
+        sample_n = min(n, _SIZE_SAMPLE_ROWS)
+        step = max(1, n // sample_n)
+        sample = rows[::step][:sample_n]
+        sample_bytes = len(json.dumps(sample, separators=(",", ":"),
+                                      ensure_ascii=False).encode("utf-8"))
+        per_row = sample_bytes / max(1, len(sample))
+        row_total = int(total) if isinstance(total, int) and total >= n else n
+        return int(header_bytes + per_row * row_total)
     except Exception:
         return 0

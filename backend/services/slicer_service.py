@@ -208,8 +208,17 @@ def available_widgets(df, column: str, roles: Optional[dict] = None) -> list:
     # picker over numbers cannot work.
     if is_datetime and not bounds_are_degenerate(bounds):
         if "date_range" not in kinds:
-            kinds.insert(kinds.index("slider") + 1 if "slider" in kinds
-                         else len(kinds), "date_range")
+            kinds.append("date_range")
+        # A temporal column DEFAULTS to the draggable two-handle slider.
+        #
+        # This list is ordered and the dialog picks kinds[0]. Date-range used to
+        # be inserted right after the slider, so "Control: date_range" was the
+        # path of least resistance through the dialog -- and the user ended up
+        # with two date pickers, which is not what "add a date filter" means.
+        # Both controls stay offered (decision Q2c); only the default changes.
+        if "slider" in kinds:
+            kinds.remove("slider")
+            kinds.insert(0, "slider")
     elif "date_range" in kinds:
         kinds.remove("date_range")
     return kinds

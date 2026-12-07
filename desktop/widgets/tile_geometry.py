@@ -37,6 +37,7 @@ from modules.canvas_geometry import (  # noqa: E402,F401
     DEFAULT_W,
     GAP_FRAC,
     GAP_PX,
+    KPI_MIN_H,
     MIN_H,
     MIN_W,
     SLICER_DEFAULT_W,
