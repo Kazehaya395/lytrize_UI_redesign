@@ -42,6 +42,7 @@ from modules.canvas_geometry import (  # noqa: E402,F401
     MIN_W,
     SLICER_DEFAULT_W,
     SLICER_MIN_H,
+    STORY_MIN_H,
     TITLE_MIN_H,
     TITLE_UID,
     auto_place,
@@ -54,6 +55,7 @@ from modules.canvas_geometry import (  # noqa: E402,F401
     min_h_for_uid,
     overlaps,
     tidy,
+    tidy_dashboard,
     title_band_height,
     visual_order,
 )

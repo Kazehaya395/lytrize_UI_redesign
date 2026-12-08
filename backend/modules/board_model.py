@@ -23,7 +23,7 @@ BOARD_VERSION = 1
 # dragged, it is auto-placed and tidied) and treating it as anything else is
 # what left it as a fixed-position badge in the corner.
 OBJECT_KINDS = frozenset({"chart", "kpi", "slicer", "text", "image",
-                          "timestamp"})
+                          "timestamp", "story"})
 _GEOMETRY_KEYS = ("x", "y", "w", "h")
 
 

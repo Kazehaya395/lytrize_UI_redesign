@@ -228,7 +228,8 @@ def make_slicer(column: str, *, widget_kind: str = "list",
                 scope: str = "report", target: str = "",
                 label: str = "", values: Optional[list] = None,
                 low: Any = None, high: Any = None,
-                n: int = 10, least: bool = False) -> dict:
+                n: int = 10, least: bool = False,
+                affect_kpis: bool = True) -> dict:
     """Build one slicer definition.
 
     ``kind`` is stored alongside ``widget`` because the filter algebra needs
@@ -264,6 +265,7 @@ def make_slicer(column: str, *, widget_kind: str = "list",
         "scope":  scope,
         "target": str(target or ""),
         "label":  label or str(column),
+        "affect_kpis": bool(affect_kpis),
         "spec":   spec,
     }
 
@@ -386,8 +388,11 @@ def affected_charts(recipes: dict, slicers: Optional[list],
 
 def slicers_for_kpi(slicers: Optional[list]) -> list:
     """Active report-scoped slicers that constrain report-level KPI cards."""
-    return [s for s in active_slicers(slicers)
-            if str(s.get("scope") or "report").lower() == "report"]
+    return [
+        s for s in active_slicers(slicers)
+        if str(s.get("scope") or "report").lower() == "report"
+        and s.get("affect_kpis", True) is not False
+    ]
 
 
 def slicers_for_chart(slicers: Optional[list], uid: str) -> list:

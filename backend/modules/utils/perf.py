@@ -141,29 +141,29 @@ def read_csv_chunked(
 
 
 def get_sheet_names(file) -> list[str]:
-    """Return the list of sheet names without loading any cell data.
-
-    Polars has no native Excel reader; pandas is kept as a bare-minimum
-    legacy shim for Excel metadata only.
-    """
-    import pandas as pd  # legacy shim for Excel metadata only
-    if hasattr(file, "seek"):
-        file.seek(0)
-    with pd.ExcelFile(file) as xl:
-        return xl.sheet_names
+    """Return the list of sheet names without loading any cell data (Rust calamine first)."""
+    try:
+        from services.data_engine import excel_sheet_names
+        return excel_sheet_names(file)
+    except Exception:
+        import pandas as pd
+        if hasattr(file, "seek"):
+            file.seek(0)
+        with pd.ExcelFile(file) as xl:
+            return xl.sheet_names
 
 
 def read_excel_sheet(file, sheet_name: Any = 0) -> pl.DataFrame:
-    """Read a SINGLE sheet from an Excel file via Polars.
-
-    Polars has no native Excel reader; pandas is used as a thin shim then
-    converted to Polars immediately.
-    """
-    import pandas as pd  # legacy shim for Excel only
-    if hasattr(file, "seek"):
-        file.seek(0)
-    pdf = pd.read_excel(file, sheet_name=sheet_name)
-    return pl.from_pandas(pdf)
+    """Read a SINGLE sheet from an Excel file directly into Polars (Rust calamine first)."""
+    try:
+        from services.data_engine import read_excel_fast
+        return read_excel_fast(file, sheet_name=sheet_name)
+    except Exception:
+        import pandas as pd
+        if hasattr(file, "seek"):
+            file.seek(0)
+        pdf = pd.read_excel(file, sheet_name=sheet_name)
+        return pl.from_pandas(pdf)
 
 
 def _pivot_impl(df: pl.DataFrame, index: str, columns: str,

@@ -12,12 +12,16 @@ datas = [(str(_SPEC_ROOT / 'backend' / 'assets'), 'backend/assets')]
 if (_SPEC_ROOT / 'plugins').is_dir():
     datas.append((str(_SPEC_ROOT / 'plugins'), 'plugins'))
 binaries = []
-hiddenimports = collect_submodules('openpyxl')
+hiddenimports = collect_submodules('openpyxl') + collect_submodules('fastexcel') + collect_submodules('duckdb')
 tmp_ret = collect_all('PySide6')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 tmp_ret = collect_all('polars')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 tmp_ret = collect_all('pyarrow')
+datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
+tmp_ret = collect_all('fastexcel')
+datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
+tmp_ret = collect_all('duckdb')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 
 

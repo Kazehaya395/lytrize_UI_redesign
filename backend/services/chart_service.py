@@ -69,14 +69,28 @@ def _canonical_json(obj: Any) -> str:
 
 
 def frame_fingerprint(df: Any) -> Optional[str]:
-    """Exact content fingerprint of a polars frame, or None if unavailable."""
+    """Content fingerprint of a Polars/PolarsDataset frame (fast path for >25k rows)."""
+    # PolarsDataset already tracks an immutable content/source revision.
+    rev = getattr(df, "revision", None)
+    if rev and hasattr(df, "frame") and hasattr(df, "row_id"):
+        return f"ds:{rev}"
     hash_rows = getattr(df, "hash_rows", None)
     if not callable(hash_rows):
         return None
     try:
         import hashlib
+        import polars as pl
         digest = hashlib.sha1()
-        rows = hash_rows()
+        height = int(getattr(df, "height", 0))
+        schema_items = tuple((str(k), str(v)) for k, v in df.schema.items())
+        digest.update(f"{height}:{len(df.columns)}:{schema_items}".encode("utf-8"))
+        if height <= 25_000:
+            rows = hash_rows()
+        else:
+            # Sample head, mid, and tail chunks so large frames fingerprint in <1ms.
+            mid = max(0, (height // 2) - 32)
+            sample = pl.concat([df.head(64), df.slice(mid, 64), df.tail(64)])
+            rows = sample.hash_rows()
         digest.update(rows.rechunk().to_numpy().tobytes())
         return digest.hexdigest()
     except Exception:

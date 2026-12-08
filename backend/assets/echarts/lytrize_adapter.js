@@ -368,11 +368,27 @@
     var sideLegendWidth = (sideLegend && legendOrientation === "vertical") ?
       Math.max(74, Math.min(150, width * 0.28)) : 0;
     var sideLegendGutter = sideLegendWidth ? sideLegendWidth + 18 : 0;
+    var isRose = model.chart_type === "nightingale_rose";
+    var isPie = model.chart_type === "pie_chart" || model.chart_type === "pie" || isRose;
+    var isSunburst = model.chart_type === "sunburst";
+    var isSankey = model.chart_type === "sankey";
+    var isCalendar = model.chart_type === "calendar_heatmap";
+    var isWaterfall = model.chart_type === "waterfall";
+    var isFunnel = model.chart_type === "funnel";
+    var isGlobeMap = false;
+    var isCategorical = model.chart_type === "categorical" || model.chart_type === "bar";
+    var isScatter = model.chart_type === "scatter_plot" || model.chart_type === "scatter";
+    var isHeatmap = model.chart_type === "matrix_heatmap" || model.chart_type === "heatmap";
+    var isMap = (model.chart_type === "map_plot" || isGlobeMap) && model.data && model.data.map &&
+      !!model.data.map.asset;
+    var satellite = isMap && String(display.map_basemap || "").toLowerCase() === "satellite";
+    var isDarkMap = isMap && (satellite || String(display.map_theme || "").toLowerCase() === "dark");
     var autoValueColor = contrastColor(root, display.text_color || "#111827", display.theme_mode);
-    var axisInk = configuredColor(typography.axis_tick_color,
+    var axisInk = isDarkMap ? "#e2e8f0" : configuredColor(typography.axis_tick_color,
       contrastColor(root, display.text_color || "#111827", display.theme_mode));
     var axisTitleInk = configuredColor(typography.axis_title_color, axisInk);
-    var headerInk = configuredColor(typography.header_color, axisInk);
+    var headerInk = configuredColor(typography.header_color,
+      isDarkMap ? "#f8fafc" : axisInk);
     var oldDefaultLabelColor = ["#fff", "#ffffff", "#e2e8f0"].indexOf(
       String((labels || {}).color || "").toLowerCase()) >= 0;
     var valueLabelColor = configuredColor(typography.value_label_color,
@@ -402,31 +418,30 @@
       if (!ink || ink.toLowerCase() === "auto") return fallback;
       return autoValueColor === "#111827" ? (legendLightRemap[ink.toLowerCase()] || ink) : ink;
     };
-    var legendItemColor = themedLegendColor(typography.legend_item_color,
-      themedLegendColor(legend.item_color, autoValueColor));
-    var legendTitleColor = themedLegendColor(typography.legend_title_color,
-      themedLegendColor(legend.title_color, legendItemColor));
+    var legendItemColor = isDarkMap
+      ? configuredColor(typography.legend_item_color, configuredColor(legend.item_color, "#f1f5f9"))
+      : themedLegendColor(typography.legend_item_color,
+          themedLegendColor(legend.item_color, autoValueColor));
+    var legendTitleColor = isDarkMap
+      ? configuredColor(typography.legend_title_color, configuredColor(legend.title_color, legendItemColor))
+      : themedLegendColor(typography.legend_title_color,
+          themedLegendColor(legend.title_color, legendItemColor));
     var legendTitleWidth = legendTitle && !sideLegend ?
       Math.min(Math.max(42, legendTitle.length * Number(legend.font_size || 11) * 0.62 + 8),
         Math.max(42, width * 0.42)) : 0;
-    var isRose = model.chart_type === "nightingale_rose";
-    var isPie = model.chart_type === "pie_chart" || model.chart_type === "pie" || isRose;
-    var isSunburst = model.chart_type === "sunburst";
-    var isSankey = model.chart_type === "sankey";
-    var isCalendar = model.chart_type === "calendar_heatmap";
-    var isWaterfall = model.chart_type === "waterfall";
-    var isFunnel = model.chart_type === "funnel";
-    var isGlobeMap = false;
-    var isCategorical = model.chart_type === "categorical" || model.chart_type === "bar";
-    var isScatter = model.chart_type === "scatter_plot" || model.chart_type === "scatter";
-    var isHeatmap = model.chart_type === "matrix_heatmap" || model.chart_type === "heatmap";
-    var isMap = (model.chart_type === "map_plot" || isGlobeMap) && model.data && model.data.map &&
-      !!model.data.map.asset;
-    var satellite = isMap && String(display.map_basemap || "").toLowerCase() === "satellite";
     var color = display.palette || display.colors;
+    var animEnabled = display.animation !== false;
+    var mapBgDefault = (isDarkMap && !satellite) ? "#0f172a" : "transparent";
+    var cardBgChoice = (display.chart_background && display.chart_background !== "transparent")
+      ? display.chart_background : mapBgDefault;
     var option = {
-      backgroundColor: display.chart_background || "transparent",
-      animation: width * height < 1000000,
+      backgroundColor: isMap ? cardBgChoice : (display.chart_background || "transparent"),
+      animation: animEnabled,
+      animationThreshold: Number(display.animation_threshold || 2500),
+      animationDuration: animEnabled ? Number(display.animation_duration || 420) : 0,
+      animationEasing: display.animation_easing || "cubicOut",
+      animationDurationUpdate: animEnabled ? Number(display.animation_duration_update || 380) : 0,
+      animationEasingUpdate: display.animation_easing_update || "cubicInOut",
       textStyle: fontStyle(typography, "body", typography.axis_tick_size,
         axisInk),
       color: Array.isArray(color) ? color : undefined,
@@ -437,9 +452,12 @@
         bottom: topTitle ? undefined : (hasLegend && !atTop ? legendBand + 2 : 4),
         width: Math.max(80, width - 148),
         overflow: "truncate",
+        backgroundColor: satellite ? "rgba(15,23,42,0.58)" : undefined,
+        borderRadius: satellite ? 6 : 0,
         textStyle: Object.assign(fontStyle(typography, "header",
           typography.header_size || display.title_size,
-          headerInk), {overflow: "truncate"}),
+          headerInk), {overflow: "truncate"},
+          isDarkMap ? {textBorderColor: "rgba(15,23,42,0.88)", textBorderWidth: 2} : {}),
         padding: [4, 8]
       } : undefined,
       legend: hasLegend ? {
@@ -600,17 +618,17 @@
       option.yAxis = {type: "value", axisLabel: fontStyle(typography, "body", typography.axis_tick_size || 11, valueLabelColor),
         splitLine: {show: layout.show_grid !== false}};
       option.series = [
-        {name: "Base", type: "bar", stack: "waterfall", itemStyle: {color: "transparent", borderColor: "transparent"}, emphasis: {itemStyle: {color: "transparent"}}, data: base},
-        {name: "Increase", type: "bar", stack: "waterfall", itemStyle: {color: display.increase_color || "#10b981"}, data: rise},
-        {name: "Decrease", type: "bar", stack: "waterfall", itemStyle: {color: display.decrease_color || "#ef4444"}, data: fall},
-        {name: "Total", type: "bar", itemStyle: {color: display.total_color || "#6366f1"}, data: total}
+        {id: "wf-base", name: "Base", type: "bar", stack: "waterfall", universalTransition: animEnabled, itemStyle: {color: "transparent", borderColor: "transparent"}, emphasis: {itemStyle: {color: "transparent"}}, data: base},
+        {id: "wf-increase", name: "Increase", type: "bar", stack: "waterfall", universalTransition: animEnabled, itemStyle: {color: display.increase_color || "#10b981"}, data: rise},
+        {id: "wf-decrease", name: "Decrease", type: "bar", stack: "waterfall", universalTransition: animEnabled, itemStyle: {color: display.decrease_color || "#ef4444"}, data: fall},
+        {id: "wf-total", name: "Total", type: "bar", universalTransition: animEnabled, itemStyle: {color: display.total_color || "#6366f1"}, data: total}
       ];
     } else if (isFunnel) {
       var funnelData = (series[0] && series[0].values || []).map(function (pair) {
         return {name: String(pair[0]), value: cleanNumber(pair[1])};
       }).filter(function (point) { return point.value !== null; });
       option.tooltip.trigger = "item";
-      option.series = [{type: "funnel", data: funnelData,
+      option.series = [{id: "funnel-0", type: "funnel", universalTransition: animEnabled, data: funnelData,
         sort: display.funnel_sort || "descending", orient: display.funnel_orient || "vertical",
         left: "8%", top: titleBand + 8, bottom: 12, width: "84%",
         minSize: String(display.funnel_min_size || 0) + "%",
@@ -708,7 +726,7 @@
         // #cbd5e1 ticks on white -- effectively no colour bar at all.
         textStyle: fontStyle(typography, "body", mapDisplay.colorbar_tick_size || 10,
           configuredColor(mapDisplay.colorbar_tick_color,
-            configuredColor(mapDisplay.text_color, valueLabelColor))),
+            isDarkMap ? "#f1f5f9" : configuredColor(mapDisplay.text_color, valueLabelColor))),
         borderColor: mapDisplay.colorbar_border ? "rgba(100,116,139,.55)" : "transparent",
         borderWidth: mapDisplay.colorbar_border ? 1 : 0,
         show: mapDisplay.show_colorbar !== false,
@@ -733,7 +751,7 @@
           projection: mapProjectionFn,
           layoutCenter: ["48%", "54%"], layoutSize: "92%",
           itemStyle: {areaColor: satellite ? "rgba(0,0,0,0)" : (mapDisplay.map_land_color || "#1e293b"),
-            borderColor: mapDisplay.map_borders ? (mapDisplay.map_border_color || "rgba(203,213,225,.68)") : "transparent",
+            borderColor: mapDisplay.map_borders ? (mapDisplay.map_border_color || (isDarkMap ? "rgba(148,163,184,0.68)" : "rgba(203,213,225,.68)")) : "transparent",
             /* A 0.55-0.65px stroke is drawn but does not SURVIVE: at world zoom
                on a ~900px map that is well under one device pixel per border,
                and antialiasing dissolves it into the land fill. "Borders" was
@@ -741,23 +759,34 @@
                that reads as a line at this scale without turning the map into
                a wireframe. */
             borderWidth: mapDisplay.map_borders ? 1.2 : 0},
-          emphasis: {label: {show: true, fontSize: 10, color: mapDisplay.text_color || "#0f172a"}, itemStyle: {areaColor: "#818cf8"}},
-          select: {disabled: true}, label: {show: mapDisplay.map_show_labels !== false, fontSize: 9, color: mapDisplay.map_label_color || "rgba(71,85,105,0.75)"}}];
+          emphasis: {
+            label: {show: true, fontSize: 10, color: isDarkMap ? "#ffffff" : (mapDisplay.text_color || "#0f172a")},
+            itemStyle: {areaColor: satellite ? "rgba(129,140,248,0.32)" : "#818cf8"}
+          },
+          select: {disabled: true},
+          label: {show: mapDisplay.map_show_labels !== false, fontSize: 9,
+            color: configuredColor(mapDisplay.map_label_color, isDarkMap ? "#e2e8f0" : "rgba(71,85,105,0.75)"),
+            textBorderColor: isDarkMap ? "rgba(15,23,42,0.85)" : undefined,
+            textBorderWidth: isDarkMap ? 2 : 0}}];
       } else {
         option.geo = Object.assign({map: mapMeta.id, roam: true, center: projCenter, zoom: mapZoom,
           scaleLimit: {min: 0.5, max: 48}, projection: mapProjectionFn,
           layoutCenter: ["50%", "54%"], layoutSize: "92%",
+          silent: !isChoroplethMode,
+          select: {disabled: true},
           // A scatter map is about its POINTS. Drawing 250 ISO codes
           // ("USA", "SJM", "BMU") across the landmass was pure visual noise on
-          // top of the markers the user actually asked for, so region names
-          // are only drawn for a choropleth (where the region IS the datum).
+          // top of the markers the user actually asked for, and polygon hit-testing
+          // caused severe pan/hover flicker on satellite/dark maps.
           label: {show: isChoroplethMode && mapDisplay.map_show_labels !== false,
-            fontSize: 9, color: mapDisplay.map_label_color || "rgba(71,85,105,0.75)"},
-          emphasis: {label: {show: isChoroplethMode, fontSize: 10, color: mapDisplay.text_color || "#0f172a"}},
+            fontSize: 9, color: configuredColor(mapDisplay.map_label_color, isDarkMap ? "#e2e8f0" : "rgba(71,85,105,0.75)")},
+          emphasis: isChoroplethMode
+            ? {label: {show: true, fontSize: 10, color: isDarkMap ? "#ffffff" : (mapDisplay.text_color || "#0f172a")},
+               itemStyle: {areaColor: satellite ? "rgba(129,140,248,0.28)" : (mapDisplay.map_emphasis_color || "#cbd5e1")}}
+            : {disabled: true},
           itemStyle: {areaColor: satellite ? "rgba(0,0,0,0)" : (mapDisplay.map_land_color || "#e8edf4"),
-            borderColor: mapDisplay.map_borders ? (mapDisplay.map_border_color || "#9aa8ba") : "transparent",
-            borderWidth: mapDisplay.map_borders ? 1.2 : 0},
-          emphasis: {itemStyle: {areaColor: mapDisplay.map_emphasis_color || "#cbd5e1"}}},
+            borderColor: mapDisplay.map_borders ? (mapDisplay.map_border_color || (isDarkMap ? "rgba(148,163,184,0.62)" : "#9aa8ba")) : "transparent",
+            borderWidth: mapDisplay.map_borders ? 1.2 : 0}},
           // Imagery sits at z 0; the boundary stroke must stay visible above
           // it, so the geo component (which paints fill/borders) is lifted
           // just above the tiles but below the data series (z 2).
@@ -841,15 +870,16 @@
               label: {show: mapDisplay.map_show_labels !== false && !isDensityMap,
                 position: "right", distance: 4, fontSize: 9,
                 color: configuredColor(mapDisplay.map_label_color,
-                  satellite ? "#ffffff" : axisInk),
-                textBorderColor: satellite ? "rgba(0,0,0,.75)" : undefined,
-                textBorderWidth: satellite ? 2 : 0,
+                  isDarkMap ? "#f8fafc" : axisInk),
+                textBorderColor: isDarkMap ? "rgba(15,23,42,.88)" : undefined,
+                textBorderWidth: isDarkMap ? 2 : 0,
                 formatter: function (params) {
                   var item = params && params.data || {};
                   return String(item.displayName || item.name || "");
                 }},
               labelLayout: {hideOverlap: true},
-              emphasis: {label: {show: true, fontSize: 10},
+              animation: false,
+              emphasis: {scale: 1.2, label: {show: true, fontSize: 10, color: isDarkMap ? "#ffffff" : undefined},
                 itemStyle: {borderColor: "#fff", borderWidth: 1}},
               encode: {value: 2}, progressive: 3000, progressiveThreshold: 5000,
               z: 2};
@@ -1017,6 +1047,7 @@
       option.series = [{
         id: source.id || "series-0", name: source.name || model.title,
         type: "pie", roseType: isRose ? (display.rose_type || "area") : undefined,
+        universalTransition: animEnabled,
         radius: [display.donut ? (Number(display.donut_ratio || 38) + "%") : 0,
           outerRadius],
         center: [cx, cy], data: pieData,
@@ -1121,6 +1152,7 @@
           // control of its own, so keep the established circle instead of
           // the old dead "diamond"/"triangle" mapping off line_shape.
           type: "scatter", symbol: "circle",
+          universalTransition: animEnabled && !display.large,
           symbolSize: display.size_by_value ? function (value) {
             return Number(value && value[2] || display.symbol_size || 6);
           } : Number(display.symbol_size || 8),
@@ -1264,11 +1296,14 @@
           }}),
         emphasis: {itemStyle: {shadowBlur: 10, shadowColor: "rgba(0,0,0,.35)"}}}];
     } else {
-      var categories = [];
+      var categories = [], catIndexMap = Object.create(null);
       series.forEach(function (s) {
         (s.values || []).forEach(function (pair) {
           var category = String(pair[0] == null ? "" : pair[0]);
-          if (categories.indexOf(category) < 0) categories.push(category);
+          if (catIndexMap[category] === undefined) {
+            catIndexMap[category] = categories.length;
+            categories.push(category);
+          }
         });
       });
       var horizontal = display.orientation === "horizontal";
@@ -1376,6 +1411,7 @@
         });
         return {id: s.id || "series-" + i, name: s.name || s.id || "Series " + (i + 1),
           type: isLine ? "line" : "bar", smooth: isLine && !!display.smooth,
+          universalTransition: animEnabled,
           xAxisIndex: dualXAxis && Number(s.axis) === 1 ? 1 : 0,
           yAxisIndex: dualYAxis && Number(s.axis) === 1 ? 1 : 0,
           step: isLine && ["hv", "vh", "hvh", "vhv"].indexOf(display.line_shape) >= 0 ?
@@ -1429,7 +1465,8 @@
           // appends its series row so its colour and click-to-hide survive.
           var legendRows = orderedNames(categories, layout.legend_order).map(function (category) {
             var row = {name: category};
-            var swatch = swatchColor(categories.indexOf(category));
+            var catIdx = catIndexMap[category];
+            var swatch = swatchColor(catIdx !== undefined ? catIdx : 0);
             if (swatch) row.itemStyle = {color: swatch};
             return row;
           });
@@ -1633,8 +1670,25 @@
     if (!model || model.chart_type !== "map_plot") return;
     var display = (model && model.display) || {};
     var active = String(display.map_basemap || "").toLowerCase() === "satellite";
-    var graphics = [];
-    if (active && chart && root && typeof chart.convertToPixel === "function") {
+    var ops = [];
+    var prevIds = Array.isArray(chart && chart.__lytrizeTileIds) ? chart.__lytrizeTileIds : [];
+
+    if (!active) {
+      // Style changed away from satellite (e.g. Local boundaries Dark/Light):
+      // remove every old raster tile + Esri attribution immediately so imagery
+      // never bleeds behind vector boundaries.
+      if (prevIds.length) {
+        prevIds.forEach(function (id) { ops.push({id: id, $action: "remove"}); });
+      }
+      if (chart && chart.__lytrizeAttrShown) {
+        ops.push({id: "lytrize-imagery-attribution", $action: "remove"});
+        chart.__lytrizeAttrShown = false;
+      }
+      if (chart) {
+        chart.__lytrizeTileIds = [];
+        chart.__lytrizeTileSig = "";
+      }
+    } else if (chart && root && typeof chart.convertToPixel === "function") {
       var state = chart.getOption() || {};
       var series = state.series || [];
       var mapSeriesIndex = -1;
@@ -1650,22 +1704,8 @@
       if (win) {
         var sized = satelliteTiles(win);
         if (hasGeo || mapSeriesIndex >= 0) {
-          // Both geo-scatter AND map/choropleth basemaps draw the imagery as
-          // graphic images positioned by convertToPixel.
-          //
-          // The geo branch used to ride a `custom` series on the geo
-          // coordinate system. That series is clipped to the geo viewport as
-          // ECharts measured it at setOption time, so the first frame after a
-          // resize/zoom showed the imagery confined to a stale top-left box
-          // ("satellite style images is not merging ... with no location names
-          // showing"). Graphic images are positioned from a live
-          // convertToPixel probe of the CURRENT layout, so they always cover
-          // exactly the visible map, for every basemap kind.
-          //
-          // Stale tiles from a previous window are removed explicitly via
-          // $action -- foreign graphic elements (title, attribution) are never
-          // touched.
           var level = sized.level;
+          var sigParts = [String(level)];
           var images = [];
           for (var t = 0; t < sized.tiles.length; t++) {
             var tile = sized.tiles[t];
@@ -1674,51 +1714,41 @@
               var pSe = chart.convertToPixel(coordTarget, [tile.east, tile.south]);
               if (!pNw || !pSe || !isFinite(pNw[0]) || !isFinite(pNw[1]) ||
                   !isFinite(pSe[0]) || !isFinite(pSe[1])) continue;
-              var imgX = Math.min(pNw[0], pSe[0]), imgY = Math.min(pNw[1], pSe[1]);
-              var imgW = Math.abs(pSe[0] - pNw[0]), imgH = Math.abs(pSe[1] - pNw[1]);
-              if (imgW <= 0 || imgH <= 0) continue;
+              var imgX = Math.round(Math.min(pNw[0], pSe[0])), imgY = Math.round(Math.min(pNw[1], pSe[1]));
+              var imgW = Math.ceil(Math.abs(pSe[0] - pNw[0])) + 1, imgH = Math.ceil(Math.abs(pSe[1] - pNw[1])) + 1;
+              if (imgW <= 1 || imgH <= 1) continue;
               var tileId = "lytrize-satellite-" + level + "-" + tile.x + "-" + tile.y;
               tileIds.push(tileId);
+              sigParts.push(tileId + ":" + imgX + "," + imgY + "," + imgW + "," + imgH);
               images.push({id: tileId, type: "image", silent: true, z: 0,
                 style: {image: tile.url, x: imgX, y: imgY, width: imgW, height: imgH}});
             } catch (tileErr) { /* skip this tile */ }
           }
-          var previous = chart.__lytrizeTileIds || [];
-          var stale = previous.filter(function (id) { return tileIds.indexOf(id) < 0; });
-          try {
-            if (stale.length) {
-              chart.setOption({graphic: stale.map(function (id) {
-                return {id: id, $action: "remove"};
-              })});
+          var nextTileSig = sigParts.join("|");
+          if (nextTileSig !== chart.__lytrizeTileSig) {
+            for (var p = 0; p < prevIds.length; p++) {
+              if (tileIds.indexOf(prevIds[p]) < 0) ops.push({id: prevIds[p], $action: "remove"});
             }
-            if (images.length) {
-              chart.setOption({graphic: images});
-            }
-          } catch (e) {
-            log.error("Lytrize ECharts adapter: choropleth satellite imagery failed: " + e);
+            for (var m = 0; m < images.length; m++) ops.push(images[m]);
+            chart.__lytrizeTileIds = tileIds;
+            chart.__lytrizeTileSig = nextTileSig;
           }
-          chart.__lytrizeTileIds = tileIds;
         }
       }
-      graphics.push({id: "lytrize-imagery-attribution", type: "text",
-        right: 8, bottom: 5, z: 20, silent: true,
-        style: {text: "Powered by Esri | Imagery © Esri, Maxar, Earthstar Geographics, and the GIS User Community",
-          fill: "#fff", backgroundColor: "rgba(0,0,0,.65)", padding: [3, 5],
-          font: "11px sans-serif"}});
+      if (!chart.__lytrizeAttrShown) {
+        ops.push({id: "lytrize-imagery-attribution", type: "text",
+          right: 8, bottom: 5, z: 20, silent: true,
+          style: {text: "Powered by Esri | Imagery \u00a9 Esri, Maxar, Earthstar Geographics, and the GIS User Community",
+            fill: "#fff", backgroundColor: "rgba(0,0,0,.65)", padding: [3, 5],
+            font: "11px sans-serif"}});
+        chart.__lytrizeAttrShown = true;
+      }
     }
     if (display.map_notice) {
-      graphics.push({id: "lytrize-map-notice", type: "text", left: 8, bottom: 6,
+      ops.push({id: "lytrize-map-notice", type: "text", left: 8, bottom: 6,
         z: 20, silent: true, style: {text: String(display.map_notice),
-          // The notice is a paragraph, not a label. A fixed font with no width
-          // box drew it as ONE line that ran off the right edge of the card,
-          // where it was clipped mid-sentence. Bound it to the canvas and let
-          // it wrap. The ink is forced to a light colour because the pill's own
-          // background is dark in every theme -- inheriting the theme ink made
-          // it nearly invisible on a light board.
           fill: "#f8fafc", backgroundColor: "rgba(15,23,42,.82)",
           width: Math.max(120, (function () {
-            // This runs inside applySatelliteBasemap, which has no `width` in
-            // scope -- ask the live chart instead of guessing.
             try {
               var cw = chart && chart.getWidth ? chart.getWidth() : 0;
               if (cw) return cw - 16;
@@ -1726,13 +1756,15 @@
             return 420;
           })()), overflow: "break",
           lineHeight: 16, padding: [4, 6], font: "12px sans-serif"}});
+    } else if (chart && chart.__lytrizeNoticeShown) {
+      ops.push({id: "lytrize-map-notice", $action: "remove"});
+      chart.__lytrizeNoticeShown = false;
     }
-    if (chart && typeof chart.setOption === "function" && graphics.length) {
+    if (display.map_notice && chart) chart.__lytrizeNoticeShown = true;
+    if (chart && typeof chart.setOption === "function" && ops.length) {
       try {
-        // Merge BY ID: every element created elsewhere (colour-bar/legend
-        // titles) keeps its id, so adding the imagery attribution must not
-        // evict or collide with it. replaceMerge would wipe foreign elements.
-        chart.setOption({graphic: graphics});
+        // Single batched graphic update: avoids 3 separate canvas repaints per pan/zoom.
+        chart.setOption({graphic: ops}, {lazyUpdate: true});
       } catch (e) {
         log.error("Lytrize ECharts adapter: setOption failed: " + e);
       }

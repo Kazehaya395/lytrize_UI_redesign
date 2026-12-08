@@ -46,6 +46,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import tempfile
+import threading
 from pathlib import Path
 from typing import Optional
 
@@ -81,6 +82,22 @@ def _js_string(text: str) -> str:
 # that is only being re-arranged reuses the rows already on disk.
 _DATA_FILE = "lytrize-live-data.json"
 _WRITTEN_PAYLOAD = {"digest": "", "size": 0}
+_WRITE_LOCK = threading.Lock()
+_MAX_CACHED_HTML_FILES = 4
+
+
+def _prune_old_report_files(keep_path: Path) -> None:
+    """Keep disk bounded in _REPORT_DIR by pruning stale digest HTML files."""
+    try:
+        candidates = sorted(
+            (p for p in _REPORT_DIR.glob("report_*.html") if p != keep_path),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        for stale in candidates[_MAX_CACHED_HTML_FILES - 1:]:
+            stale.unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 class _ReportWriteSignals(QObject):
@@ -113,12 +130,13 @@ class _ReportWriteTask(QRunnable):
                 data_path = _REPORT_DIR / _DATA_FILE
                 digest = hashlib.sha1(
                     self.payload_text.encode("utf-8")).hexdigest()
-                if (digest != _WRITTEN_PAYLOAD["digest"]
-                        or not data_path.exists()):
-                    temporary = data_path.with_suffix(f".{id(self):x}.tmp")
-                    temporary.write_text(self.payload_text, encoding="utf-8")
-                    temporary.replace(data_path)
-                    _WRITTEN_PAYLOAD["digest"] = digest
+                with _WRITE_LOCK:
+                    if (digest != _WRITTEN_PAYLOAD["digest"]
+                            or not data_path.exists()):
+                        temporary = data_path.with_suffix(f".{id(self):x}.tmp")
+                        temporary.write_text(self.payload_text, encoding="utf-8")
+                        temporary.replace(data_path)
+                        _WRITTEN_PAYLOAD["digest"] = digest
                 self.payload_digest = digest
             digest = hashlib.sha1(self.html.encode("utf-8")).hexdigest()[:12]
             path = _REPORT_DIR / f"report_{digest}.html"
@@ -126,6 +144,7 @@ class _ReportWriteTask(QRunnable):
                 temporary = path.with_suffix(f".{id(self):x}.tmp")
                 temporary.write_text(self.html, encoding="utf-8")
                 temporary.replace(path)
+            _prune_old_report_files(path)
             self.signals.written.emit(self.html, str(path),
                                       self.payload_digest)
         except OSError as exc:

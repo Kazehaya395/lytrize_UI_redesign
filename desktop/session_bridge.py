@@ -336,7 +336,7 @@ class SessionBridge(QObject):
         if df is not None:
             self._manager.save_df_snapshot_async(user_id, df)
 
-    def save_draft(self) -> None:
+    def save_draft(self, *, flush_df: bool = False) -> None:
         """Persist the current draft state via the database service."""
         from services.database_service import save_draft as db_save_draft
         import json
@@ -344,6 +344,12 @@ class SessionBridge(QObject):
         user_id = self._manager.get("user_id")
         if not user_id:
             return
+
+        if flush_df and self._manager.df is not None:
+            try:
+                self._manager.save_df_snapshot(user_id, self._manager.df)
+            except Exception as exc:
+                log.warning("save_draft: flush_df failed: %s", exc)
 
         charts = self._manager.get("charts", [])
         chart_meta = {
@@ -355,13 +361,31 @@ class SessionBridge(QObject):
         # Free-canvas placement. Without this the draft restores every chart
         # but re-auto-places it, so a relaunch (autosave fires on every edit)
         # silently undid every drag -- the "canvas position resets" report.
-        tile_geometry = self._manager.get("tile_geometry", {}) or {}
+        tile_geometry = dict(self._manager.get("tile_geometry", {}) or {})
+        if tile_geometry and "__mode__" not in tile_geometry:
+            tile_geometry["__mode__"] = "free"
+
+        # Persist board/card style state (defaults overrides, chart heights, gap,
+        # preset, per-note styles) alongside the draft so closing and resuming
+        # does not revert board density/heights or styling.
+        export_style: dict = {}
+        for k, v in self._manager.items():
+            if k.startswith("ex_") and k not in (
+                "ex_bg_image", "ex_chart_image", "ex_kpi_image",
+                "ex_title_image", "ex_card_image", "ex_chart_image_overrides",
+            ):
+                export_style[k] = v
+        export_colours_json = json.dumps(export_style, default=str)
+
         # Multi-page state, assembled fresh from the live bridge keys. A
         # corrupt pages_json is never fatal: saving still persists the rest.
         try:
             from services import page_state
-            pages_json = page_state.page_state_json(
-                page_state.assemble_from_bridge(self._manager.get))
+            state = page_state.assemble_from_bridge(self._manager.get)
+            active_pid = state.get("active")
+            if active_pid and tile_geometry:
+                state.setdefault("page_geometry", {})[active_pid] = dict(tile_geometry)
+            pages_json = page_state.page_state_json(state)
         except Exception as exc:
             log.warning("save_draft: page_state assembly failed: %s", exc)
             pages_json = "{}"
@@ -401,6 +425,7 @@ class SessionBridge(QObject):
                 layout_mode=self._manager.get("layout_mode") or "portrait",
                 tile_geometry_json=json.dumps(tile_geometry),
                 pages_json=pages_json,
+                export_colours_json=export_colours_json,
             )
         except Exception as exc:
             log.error("save_draft: %s", exc)
@@ -438,26 +463,24 @@ class SessionBridge(QObject):
         except Exception as exc:
             log.warning("restore_draft: charts_from_json failed: %s", exc)
             return False
-        if not restored:
-            return False
+        try:
+            kpis = json.loads(draft.get("kpis_json") or "[]")
+        except (ValueError, TypeError):
+            kpis = []
+        raw_pages = draft.get("pages_json")
+        if not restored and not kpis:
+            has_page_content = False
+            if raw_pages:
+                try:
+                    from services import page_state
+                    st_chk = page_state.normalize_page_state(raw_pages)
+                    has_page_content = not page_state._informationless(st_chk)
+                except Exception:
+                    has_page_content = False
+            if not has_page_content:
+                return False
 
-        charts: list = []
-        for entry in restored:
-            uid, title, model = entry[0], entry[1], entry[2]
-            desc = entry[3] if len(entry) > 3 else ""
-            chart_type = entry[4] if len(entry) > 4 else ""
-            meta = entry[5] if len(entry) > 5 else {}
-            charts.append((uid, title, model))
-            if desc:
-                self._manager.set_note(uid, desc)
-            if chart_type:
-                self._manager.set(f"chart_type_{uid}", chart_type)
-            if meta:
-                self._manager.set(f"chart_meta_{uid}", dict(meta))
-
-        self._manager.set("charts", charts)
-
-        # -- Scalar page bookkeeping --
+        # -- Scalar & style state FIRST, before bulk charts_changed signal --
         for key, col in (
             ("file_name", "file_name"),
             ("editing_session_id", "editing_session_id"),
@@ -474,27 +497,56 @@ class SessionBridge(QObject):
             self._manager.set("draft_page", draft["page"])
 
         try:
-            kpis = json.loads(draft.get("kpis_json") or "[]")
+            saved_style = json.loads(draft.get("export_colours_json") or "{}")
         except (ValueError, TypeError):
-            kpis = []
+            saved_style = {}
+        if isinstance(saved_style, dict):
+            for skey, sval in saved_style.items():
+                if str(skey).startswith("ex_"):
+                    self._manager.set(str(skey), sval)
+
         if kpis:
             self._manager.set("kpis", kpis)
 
-        # -- Free-canvas placement --
+        # -- Free-canvas placement BEFORE charts_changed fires --
         try:
             tile_geometry = json.loads(draft.get("tile_geometry_json") or "{}")
         except (ValueError, TypeError):
             tile_geometry = {}
         if isinstance(tile_geometry, dict) and tile_geometry:
+            if "__mode__" not in tile_geometry:
+                tile_geometry["__mode__"] = "free"
             self._manager.set("tile_geometry", tile_geometry)
+
+        charts: list = []
+        for entry in (restored or []):
+            uid, title, model = entry[0], entry[1], entry[2]
+            desc = entry[3] if len(entry) > 3 else ""
+            chart_type = entry[4] if len(entry) > 4 else ""
+            meta = entry[5] if len(entry) > 5 else {}
+            charts.append((uid, title, model))
+            if desc:
+                self._manager.set_note(uid, desc)
+            if chart_type:
+                self._manager.set(f"chart_type_{uid}", chart_type)
+            if meta:
+                self._manager.set(f"chart_meta_{uid}", dict(meta))
+
+        self._manager.set("charts", charts)
 
         # -- Multi-page state -- (drafts saved before pages existed fall
         # back to a single Overview page carrying the restored geometry.)
         try:
             from services import page_state
-            raw_pages = draft.get("pages_json")
             if raw_pages:
-                page_state.apply_to_bridge(self._manager.set, raw_pages)
+                st = page_state.apply_to_bridge(self._manager.set, raw_pages)
+                pid = st.get("active")
+                cur_geom = dict(self._manager.get("tile_geometry", {}) or {})
+                if not cur_geom and isinstance(tile_geometry, dict) and tile_geometry:
+                    self._manager.set("tile_geometry", dict(tile_geometry))
+                elif pid and isinstance(tile_geometry, dict) and tile_geometry and not cur_geom.get("__mode__"):
+                    cur_geom["__mode__"] = "free"
+                    self._manager.set("tile_geometry", cur_geom)
             elif isinstance(tile_geometry, dict) and tile_geometry:
                 # Legacy draft: wrap everything onto one default page so the
                 # multi-page machinery finds a coherent state.

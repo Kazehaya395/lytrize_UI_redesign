@@ -139,10 +139,12 @@ def normalize_page_state(raw) -> dict:
     page_geometry = _geom(raw.get("page_geometry"))
     page_kpis = _list_map(raw.get("page_kpis"))
     page_slicers = _list_map(raw.get("page_slicers"))
+    page_cards = _list_map(raw.get("page_cards"))
     for pid in [p["id"] for p in pages]:
         page_geometry.setdefault(pid, {})
         page_kpis.setdefault(pid, [])
         page_slicers.setdefault(pid, [])
+        page_cards.setdefault(pid, [])
     page_slicers.setdefault(GLOBAL_SLICER_KEY, [])
 
     return {
@@ -153,6 +155,7 @@ def normalize_page_state(raw) -> dict:
         "page_geometry": page_geometry,
         "page_kpis": page_kpis,
         "page_slicers": page_slicers,
+        "page_cards": page_cards,
     }
 
 
@@ -211,6 +214,14 @@ def assemble_from_bridge(get) -> dict:
             adopted.append(s)
     page_slicers[active] = active_locals + adopted
 
+    page_cards = {}
+    raw_cards = get("page_cards")
+    if isinstance(raw_cards, dict):
+        for pid, items in raw_cards.items():
+            if str(pid) in ids and isinstance(items, list):
+                page_cards[str(pid)] = [dict(i) for i in items if isinstance(i, dict)]
+    page_cards[active] = [dict(c) for c in (get("story_cards") or []) if isinstance(c, dict)]
+
     return {
         "version": PAGES_VERSION,
         "active": active,
@@ -219,6 +230,7 @@ def assemble_from_bridge(get) -> dict:
         "page_geometry": page_geometry,
         "page_kpis": page_kpis,
         "page_slicers": page_slicers,
+        "page_cards": page_cards,
     }
 
 
@@ -250,6 +262,9 @@ def _informationless(st: dict) -> bool:
     for items in st["page_slicers"].values():
         if items:
             return False
+    for items in st.get("page_cards", {}).values():
+        if items:
+            return False
     return True
 
 
@@ -272,16 +287,19 @@ def apply_to_bridge(set_fn, state_raw) -> dict:
         set_fn("page_geometry", st["page_geometry"])
         set_fn("page_kpis", st["page_kpis"])
         set_fn("page_slicers", st["page_slicers"])
+        set_fn("page_cards", st["page_cards"])
         return st
     pid = st["active"]
     set_fn("page_geometry", st["page_geometry"])
     set_fn("page_kpis", st["page_kpis"])
     set_fn("page_slicers", st["page_slicers"])
+    set_fn("page_cards", st["page_cards"])
     set_fn("pages", st["pages"])
     set_fn("active_page", st["active"])
     set_fn("chart_pages", st["chart_pages"])
     set_fn("tile_geometry", st["page_geometry"].get(pid, {}))
     set_fn("kpis", st["page_kpis"].get(pid, []))
+    set_fn("story_cards", st["page_cards"].get(pid, []))
     set_fn("slicers", list(st["page_slicers"].get(GLOBAL_SLICER_KEY, []))
                      + list(st["page_slicers"].get(pid, [])))
     return st

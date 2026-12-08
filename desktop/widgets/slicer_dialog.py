@@ -19,8 +19,9 @@ import pandas as pd
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
-    QComboBox, QColorDialog, QDialog, QDialogButtonBox, QFrame, QHBoxLayout,
-    QLabel, QLineEdit, QPushButton, QSpinBox, QTabWidget, QVBoxLayout, QWidget,
+    QCheckBox, QComboBox, QColorDialog, QDialog, QDialogButtonBox, QFrame,
+    QHBoxLayout, QLabel, QLineEdit, QPushButton, QSpinBox, QTabWidget,
+    QVBoxLayout, QWidget,
 )
 
 from services import slicer_service as slicer_svc
@@ -164,6 +165,13 @@ class SlicerDialog(QDialog):
         self.le_label.setPlaceholderText("Leave blank to use the column name")
         lay.addWidget(_field_row("Card title", self.le_label,
                                  "The heading shown on the slicer card."))
+
+        self.chk_exclude_kpis = QCheckBox("Keep KPI cards excluded from this filter")
+        self.chk_exclude_kpis.setToolTip(
+            "When checked, this slicer still filters charts and cascading slicers, "
+            "while leaving KPI card values unfiltered.")
+        self._row_exclude_kpis = _field_row("KPI cards", self.chk_exclude_kpis)
+        lay.addWidget(self._row_exclude_kpis)
 
         self.lbl_affected = QLabel("")
         self.lbl_affected.setWordWrap(True)
@@ -361,6 +369,7 @@ class SlicerDialog(QDialog):
         self.cb_topn.valueChanged.connect(lambda _v: self._refresh())
         self.cb_least.currentTextChanged.connect(lambda _t: self._refresh())
         self.le_label.textChanged.connect(lambda _t: self._refresh())
+        self.chk_exclude_kpis.toggled.connect(lambda _c: self._update_affected())
         for sp in (self.sp_label_size, self.sp_value_size, self.sp_radius):
             sp.valueChanged.connect(lambda _v: self._on_style_spin_changed())
 
@@ -381,6 +390,8 @@ class SlicerDialog(QDialog):
         """Show ONLY rows relevant to the active Control and Affects scope."""
         one_chart = str(self.cb_scope.currentText()).strip().lower() == "one chart"
         self._row_target.setVisible(one_chart and bool(self._charts))
+        if hasattr(self, "_row_exclude_kpis"):
+            self._row_exclude_kpis.setVisible(not one_chart)
         is_topn = str(self.cb_widget.currentText()).strip().lower() == "top_n"
         self._row_topn.setVisible(is_topn)
         self._row_least.setVisible(is_topn)
@@ -456,9 +467,11 @@ class SlicerDialog(QDialog):
                               if u == draft["target"]), draft["target"])
                 text = f"Filters 1 chart: {title}"
         else:
+            kpi_note = ("KPI cards excluded"
+                        if self.chk_exclude_kpis.isChecked()
+                        else "KPI, and cascading slicer")
             text = (f"Filters all {len(hits)} charts "
-                    f"(a whole-report slicer applies to every chart, KPI, "
-                    f"and cascading slicer).")
+                    f"(a whole-report slicer applies to every chart, {kpi_note}).")
         lbl.setText(text)
         lbl.setVisible(True)
 
@@ -486,6 +499,7 @@ class SlicerDialog(QDialog):
             self.cb_least.setCurrentText("Smallest")
         if s.get("label"):
             self.le_label.setText(str(s["label"]))
+        self.chk_exclude_kpis.setChecked(s.get("affect_kpis", True) is False)
 
     def _current_args(self) -> dict:
         one_chart = self.cb_scope.currentText() == "One chart"
@@ -497,6 +511,7 @@ class SlicerDialog(QDialog):
             "label": self.le_label.text().strip(),
             "n": int(self.cb_topn.value()),
             "least": self.cb_least.currentText() == "Smallest",
+            "affect_kpis": not self.chk_exclude_kpis.isChecked(),
         }
 
     def _refresh(self) -> None:

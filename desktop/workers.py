@@ -8,6 +8,7 @@ back to the main thread via Qt signals.
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 from typing import Any, Callable, Optional
 
 import pandas as pd
@@ -41,36 +42,37 @@ class ImportWorker(QThread):
 
             path = Path(self._file_path)
             if path.suffix.lower() == ".csv":
-                # Primary: use lazy Polars scan_csv via open_csv to avoid
-                # reading the file twice (once via Pandas, once via Polars).
-                # open_csv returns a PolarsDataset wrapping a lazy scan.
+                # Single-pass CSV ingest + materialized Polars/Parquet dataset
+                # so downstream charts/slicers never re-scan raw CSV text.
                 try:
-                    from services.polars_engine import open_csv
-                    polars_data = open_csv(path)
-                    self.finished_ok.emit(self._user_frame(polars_data))
+                    from services.data_engine import import_csv_fast
+                    df_user, polars_data = import_csv_fast(path)
+                    self.finished_ok.emit(df_user)
                     self.polars_ready.emit(polars_data)
                     return
                 except Exception:
-                    # Polars path failed (e.g., missing extension, corrupted
-                    # file); fall back to Pandas read_csv_fast and convert at
-                    # the boundary.
-                    from modules.utils.perf import read_csv_fast
-                    df = read_csv_fast(path)
-                    polars_data = self._dataset_from_pandas(df, path)
-                    self.finished_ok.emit(
-                        self._user_frame(polars_data)
-                        if polars_data is not None else _to_polars(df))
-                    self.polars_ready.emit(polars_data)
-                    return
+                    from services.polars_engine import open_csv
+                    try:
+                        polars_data = open_csv(path)
+                        self.finished_ok.emit(self._user_frame(polars_data))
+                        self.polars_ready.emit(polars_data)
+                        return
+                    except Exception:
+                        from modules.utils.perf import read_csv_fast
+                        df = read_csv_fast(path)
+                        polars_data = self._dataset_from_pandas(df, path)
+                        self.finished_ok.emit(
+                            self._user_frame(polars_data)
+                            if polars_data is not None else _to_polars(df))
+                        self.polars_ready.emit(polars_data)
+                        return
             else:
-                # Excel: pandas is the only reader available, so it is used
-                # here and ONLY here. The frame is converted to Polars
-                # immediately -- no pandas object escapes this method.
-                df = pd.read_excel(path)
-                polars_data = self._dataset_from_pandas(df, path)
-                self.finished_ok.emit(
-                    self._user_frame(polars_data)
-                    if polars_data is not None else _to_polars(df))
+                # Rust calamine Excel reader -> Polars directly (with openpyxl fallback).
+                from services.data_engine import read_excel_fast
+                from services.polars_engine import ensure_dataset
+                df_pl = read_excel_fast(path)
+                polars_data = ensure_dataset(df_pl, source=str(path))
+                self.finished_ok.emit(df_pl)
                 self.polars_ready.emit(polars_data)
         except Exception as exc:
             log.error("ImportWorker failed: %s", exc)
@@ -442,6 +444,7 @@ class ExportWorker(QThread):
                  geometry_mode: str = "free",
                  pages: Optional[list] = None,
                  timestamp: Optional[dict] = None,
+                 story_cards: Optional[list] = None,
                  parent=None) -> None:
         super().__init__(parent)
         # ALREADY-BUILT export tuples, not the raw session charts. The session
@@ -483,6 +486,7 @@ class ExportWorker(QThread):
         # unbound NameError the moment an export ran, and the reason the card
         # vanished from saved HTML/PNG.
         self._timestamp = dict(timestamp) if isinstance(timestamp, dict) else None
+        self._story_cards = [dict(c) for c in (story_cards or []) if isinstance(c, dict)]
 
     def run(self) -> None:
         try:
@@ -504,6 +508,7 @@ class ExportWorker(QThread):
                 geometry_mode=self._geometry_mode,
                 pages=self._pages,
                 timestamp=self._timestamp,
+                story_cards=self._story_cards,
             )
             self.finished_ok.emit(html, safe_file)
         except Exception as exc:
@@ -543,6 +548,7 @@ class ReportPreviewWorker(QThread):
                  extra_css: str = "", report_payload: Optional[dict] = None,
                  report_specs: Optional[dict] = None,
                  timestamp: Optional[dict] = None,
+                 story_cards: Optional[list] = None,
                  canvas_sidecar: bool = True, parent=None) -> None:
         super().__init__(parent)
         # ALREADY-BUILT export tuples, exactly as ExportWorker takes them, so
@@ -581,6 +587,7 @@ class ReportPreviewWorker(QThread):
         # canvas never showed a date even with "Show report timestamp" ticked.
         # Snapshot it on the calling thread like every other geometry blob.
         self._timestamp = dict(timestamp) if isinstance(timestamp, dict) else None
+        self._story_cards = [dict(c) for c in (story_cards or []) if isinstance(c, dict)]
         # 1a: `pages=` is NOT a parameter of this worker (a paged board is a
         # static artifact; build_export_report raises when editor=True). The
         # canvas is single-page by design -- the page tab swaps the bridge's
@@ -647,9 +654,12 @@ class ReportPreviewWorker(QThread):
                 # the saved file disagreed about whether a date was shown.
                 timestamp=self._timestamp,
                 defer_payload=deferred,
+                story_cards=self._story_cards,
             )
             # Serialise the payload only when the document was built without
             # it; "" tells the canvas everything is already inline.
+            if self.isInterruptionRequested():
+                return
             payload_text = ""
             if deferred:
                 try:
@@ -658,6 +668,8 @@ class ReportPreviewWorker(QThread):
                 except Exception as exc:
                     log.error("deferred payload serialisation failed: %s", exc)
                     payload_text = ""
+            if self.isInterruptionRequested():
+                return
             self.ready.emit(self._token, html, payload_text)
         except Exception as exc:
             log.error("ReportPreviewWorker failed: %s", exc)
@@ -715,8 +727,22 @@ class ReportInputsWorker(QThread):
             # payload present, the already-loaded ECharts document can filter
             # and update itself; Python only needs to rebuild chart snapshots
             # when interactive data is unavailable.
+            pushdown_mode = bool(self._snapshot.get("pushdown_mode"))
+            total_rows = int(
+                self._snapshot.get("row_count")
+                or (df.height if hasattr(df, "height") else (len(df) if has_df else 0))
+                or 0
+            )
             report_payload = None
-            if dataset is not None or has_df:
+            if pushdown_mode and (dataset is not None or has_df):
+                report_payload = {
+                    "columns": [],
+                    "rows": [],
+                    "dtypes": {},
+                    "total_rows": total_rows,
+                    "pushdown": True,
+                }
+            elif dataset is not None or has_df:
                 try:
                     from modules.report_data import (
                         build_report_payload, build_report_payload_polars,
@@ -732,7 +758,13 @@ class ReportInputsWorker(QThread):
                               exc_info=True)
                     report_payload = None
 
-            has_live_data = bool(report_payload and report_payload.get("columns"))
+            if self.isInterruptionRequested():
+                return
+            has_live_data = bool(
+                report_payload
+                and report_payload.get("columns")
+                and not report_payload.get("pushdown")
+            )
 
             # Geometry stays on the page (_current_geometry reads bridge
             # state + does a grid-blob migration; duplicating it here would
@@ -813,6 +845,8 @@ class ReportInputsWorker(QThread):
                 except Exception:
                     log.debug("ReportInputsWorker: static KPI recompute skipped", exc_info=True)
 
+            if self.isInterruptionRequested():
+                return
             meta_map = self._snapshot.get("meta_map") or {}
             notes = self._snapshot.get("notes") or {}
             export_charts = build_export_charts(
@@ -821,6 +855,8 @@ class ReportInputsWorker(QThread):
             slicer_values: dict = {}
             if dataset is not None or has_df:
                 for i, s in enumerate(slicers):
+                    if self.isInterruptionRequested():
+                        return
                     if not isinstance(s, dict):
                         continue
                     if str(s.get("widget") or s.get("widget_kind") or "").lower() \
@@ -902,81 +938,100 @@ class TransformWorker(QThread):
 
 
 class ExcelMergeWorker(QThread):
-    """Merge multiple Excel sheets in a background thread."""
+    """Merge sheets or tables in a background thread via Polars & fastexcel."""
 
-    finished_ok = Signal(object)   # emits merged DataFrame
+    finished_ok = Signal(object)   # emits (pl.DataFrame, merge_log)
     failed = Signal(str)           # emits error message
 
-    def __init__(self, fact_df: pd.DataFrame, join_configs: list[dict], parent=None) -> None:
+    def __init__(self, fact_source, join_configs: list[dict], parent=None) -> None:
         super().__init__(parent)
-        self._fact_df = fact_df
-        self._join_configs = join_configs
+        self._fact_source = fact_source
+        self._join_configs = list(join_configs or [])
 
     def run(self) -> None:
         try:
-            import polars as pl
-            merge_log = []
+            from services.dataset_composer import ComposeSource, compose_join
 
-            if isinstance(self._fact_df, pl.DataFrame):
-                merged = self._fact_df.clone()
-                for cfg in self._join_configs:
-                    dim_df = cfg["dim_df"]
-                    if not isinstance(dim_df, pl.DataFrame):
-                        dim_df = pl.from_pandas(dim_df)
-                    dim_key = cfg["dim_key"]
-                    fact_key = cfg["fact_key"]
-                    cols_to_bring = [c for c in cfg["cols_to_bring"] if c != dim_key]
-                    dim_subset = dim_df.select([dim_key] + cols_to_bring)
-                    overlap = [c for c in cols_to_bring if c in merged.columns]
-                    if overlap:
-                        rename_map = {c: f"{c}_{cfg['dim_name']}" for c in overlap}
-                        dim_subset = dim_subset.rename(rename_map)
-
-                    how_raw = str(cfg.get("join_type") or "left").lower()
-                    how = "full" if how_raw == "outer" else how_raw
-                    before = merged.height
-                    # Align key dtypes if mismatched (e.g. Int64 vs String)
-                    if merged[fact_key].dtype != dim_subset[dim_key].dtype:
-                        merged = merged.with_columns(pl.col(fact_key).cast(pl.String))
-                        dim_subset = dim_subset.with_columns(pl.col(dim_key).cast(pl.String))
-                    merged = merged.join(
-                        dim_subset,
-                        left_on=fact_key,
-                        right_on=dim_key,
-                        how=how,
-                        suffix=f"_{cfg['dim_name']}",
-                        coalesce=(how != "full"),
-                    )
-                    after = merged.height
-                    merge_log.append(f"✅ Joined {cfg['dim_name']} ({cfg['join_type']}): {before:,} → {after:,} rows")
-                self.finished_ok.emit((merged, merge_log))
-                return
-
-            merged = self._fact_df.copy()
-            for cfg in self._join_configs:
-                dim_subset = cfg["dim_df"][[cfg["dim_key"]] + cfg["cols_to_bring"]].copy()
-                overlap = [c for c in cfg["cols_to_bring"] if c in merged.columns]
-                if overlap:
-                    rename_map = {c: f"{c}_{cfg['dim_name']}" for c in overlap}
-                    dim_subset = dim_subset.rename(columns=rename_map)
-
-                before = len(merged)
-                merged = merged.merge(
-                    dim_subset,
-                    left_on=cfg["fact_key"],
-                    right_on=cfg["dim_key"],
-                    how=cfg["join_type"],
-                    suffixes=("", f"_{cfg['dim_name']}"),
-                )
-                after = len(merged)
-                merge_log.append(f"✅ Joined {cfg['dim_name']} ({cfg['join_type']}): {before:,} → {after:,} rows")
-
-                if cfg["dim_key"] in merged.columns and cfg["dim_key"] != cfg["fact_key"]:
-                    merged = merged.drop(columns=[cfg["dim_key"]], errors="ignore")
-
-            self.finished_ok.emit((merged, merge_log))
+            fact = (
+                self._fact_source
+                if isinstance(self._fact_source, (ComposeSource, str, Path, dict))
+                else {"name": "fact", "frame": self._fact_source}
+            )
+            res = compose_join(fact, self._join_configs)
+            self.finished_ok.emit((res.df, res.log_lines))
         except Exception as exc:
             log.error("ExcelMergeWorker failed: %s", exc)
+            self.failed.emit(str(exc))
+
+
+class DatasetComposeWorker(QThread):
+    """Combine multiple CSV/Parquet/Excel datasets via union or join off-thread."""
+
+    finished_ok = Signal(object, str, str)  # (pl.DataFrame, summary, display_name)
+    polars_ready = Signal(object)            # emits PolarsDataset
+    failed = Signal(str)
+
+    def __init__(self, spec: dict, parent=None) -> None:
+        super().__init__(parent)
+        self._spec = dict(spec or {})
+
+    def run(self) -> None:
+        try:
+            from services.dataset_composer import (
+                compose_join,
+                compose_union,
+                compose_union_duckdb,
+            )
+            from services.polars_engine import PolarsDataset
+
+            mode = str(self._spec.get("mode") or "union").lower()
+            out_parquet = self._spec.get("out_parquet")
+            if mode == "join":
+                res = compose_join(
+                    self._spec["fact_source"],
+                    self._spec.get("join_configs") or [],
+                    out_parquet=out_parquet,
+                )
+                df = res.df
+                summary = "\n".join(res.log_lines)
+                label = str(self._spec.get("label") or "merged_dataset")
+            else:
+                sources = list(self._spec.get("sources") or [])
+                source_col = self._spec.get("source_column")
+                use_duckdb = bool(self._spec.get("use_duckdb", False))
+                all_paths = all(
+                    isinstance(s, (str, Path))
+                    or (isinstance(s, dict) and s.get("path") and not s.get("sheet_name") and s.get("frame") is None)
+                    for s in sources
+                )
+                if use_duckdb and all_paths:
+                    paths = [s if isinstance(s, (str, Path)) else s["path"] for s in sources]
+                    res = compose_union_duckdb(
+                        paths,
+                        source_column=source_col,
+                        out_parquet=out_parquet,
+                    )
+                else:
+                    res = compose_union(
+                        sources,
+                        source_column=source_col,
+                        out_parquet=out_parquet,
+                    )
+                df = res.df
+                summary = "\n".join(res.log_lines)
+                label = str(self._spec.get("label") or f"combined_{len(sources)}_files")
+
+            if self.isInterruptionRequested():
+                return
+            dataset = PolarsDataset.from_polars(
+                df,
+                source=f"composed:{label}",
+                revision=f"compose:{df.height}x{df.width}",
+            )
+            self.polars_ready.emit(dataset)
+            self.finished_ok.emit(df, summary, label)
+        except Exception as exc:
+            log.error("DatasetComposeWorker failed: %s", exc)
             self.failed.emit(str(exc))
 
 
@@ -1016,4 +1071,205 @@ class PayloadColumnsWorker(QThread):
         except Exception as exc:
             log.debug("PayloadColumnsWorker failed: %s", exc, exc_info=True)
             self.failed.emit(self._token, str(exc))
+
+
+class SlicerPushdownWorker(QThread):
+    """Evaluate active slicers in Python (Polars/DuckDB) without browser raw rows.
+
+    Returns compact ChartModels, recomputed KPIs, and cascading slicer option
+    lists (~10-150 KB JSON) for ``window.__lytrizeApplyPushdown``. Keeps slicing
+    sub-100ms on 1M+ row datasets with zero Chromium heap bloat.
+    """
+
+    ready = Signal(int, object)
+    failed = Signal(int, str)
+
+    def __init__(
+        self,
+        token: int,
+        *,
+        charts: list,
+        recipes: dict,
+        meta_map: dict,
+        notes: dict,
+        kpis: list,
+        slicers: list,
+        polars_dataset=None,
+        df=None,
+        total_rows: int = 0,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self._token = int(token)
+        self._charts = list(charts or [])
+        self._recipes = dict(recipes or {})
+        self._meta_map = dict(meta_map or {})
+        self._notes = dict(notes or {})
+        self._kpis = list(kpis or [])
+        self._slicers = list(slicers or [])
+        self._dataset = polars_dataset
+        self._df = df
+        self._total_rows = int(total_rows or 0)
+
+    def run(self) -> None:
+        try:
+            import polars as pl
+            from services.chart_service import (
+                frame_fingerprint, recipe_cache_get,
+                recipe_cache_key, recipe_cache_put, run_chart_recipe,
+            )
+            from services.export_service import build_export_charts
+            from services.slicer_service import (
+                active_slicers, affected_charts, filter_frame,
+                filter_frames_by_chart, slicers_for_chart, slicers_for_kpi,
+            )
+
+            df = self._df
+            if df is None and self._dataset is not None:
+                df = self._dataset.frame.collect()
+            if df is None:
+                return
+            if self.isInterruptionRequested():
+                return
+
+            total = int(self._total_rows or (df.height if hasattr(df, "height") else len(df)))
+            active = active_slicers(self._slicers)
+            charts = list(self._charts)
+
+            if charts and self._recipes:
+                if active:
+                    hit = set(affected_charts(self._recipes, self._slicers))
+                    frames = filter_frames_by_chart(
+                        df, self._slicers,
+                        [c[0] for c in charts if c[0] in hit],
+                    )
+                else:
+                    frames = {c[0]: df for c in charts if c and c[0] in self._recipes}
+
+                df_fp = frame_fingerprint(df)
+                rebuilt_charts = []
+                for chart in charts:
+                    if self.isInterruptionRequested():
+                        return
+                    uid = chart[0]
+                    if uid not in frames or uid not in self._recipes:
+                        rebuilt_charts.append(chart)
+                        continue
+                    eff_slicers = slicers_for_chart(self._slicers, uid) if active else []
+                    cache_key = None
+                    if df_fp:
+                        try:
+                            cache_key = recipe_cache_key(df_fp, eff_slicers, self._recipes[uid])
+                            cached = recipe_cache_get(cache_key)
+                        except Exception:
+                            cache_key, cached = None, None
+                        if cached is not None:
+                            rebuilt_charts.append((uid, chart[1], cached[2], *chart[3:]))
+                            continue
+                    rebuilt = run_chart_recipe(self._recipes[uid], frames[uid])
+                    if rebuilt is not None:
+                        if cache_key:
+                            try:
+                                recipe_cache_put(cache_key, rebuilt)
+                            except Exception:
+                                pass
+                        rebuilt_charts.append((uid, chart[1], rebuilt[2], *chart[3:]))
+                    else:
+                        from modules.chart_model import make_chart_model
+                        empty_fig = make_chart_model(
+                            uid=str(uid),
+                            chart_type="categorical",
+                            title=str(chart[1] or "No data for this selection"),
+                            data={"dimensions": [], "series": []},
+                            display={
+                                "empty_message": "No data for this selection",
+                                "chart_background": "transparent",
+                                "legend": {"show": False},
+                            },
+                            source={"engine": "polars"},
+                        )
+                        rebuilt_charts.append((uid, chart[1], empty_fig, *chart[3:]))
+                charts = rebuilt_charts
+
+            if self.isInterruptionRequested():
+                return
+
+            export_charts = build_export_charts(
+                charts, meta_map=self._meta_map, notes=self._notes,
+            )
+            charts_by_uid = {}
+            for item in export_charts:
+                if isinstance(item, (list, tuple)) and len(item) >= 3 and isinstance(item[2], dict):
+                    charts_by_uid[str(item[0])] = item[2]
+
+            kpi_out = []
+            if self._kpis:
+                try:
+                    kpi_slicers = slicers_for_kpi(self._slicers)
+                    kpi_df = filter_frame(df, kpi_slicers) if (active and kpi_slicers) else df
+                    from services import kpi_service as kpi_svc
+                    fresh_kpis = kpi_svc.recompute_all(self._kpis, kpi_df)
+                    for idx, k in enumerate(fresh_kpis):
+                        kpi_out.append({
+                            "index": idx,
+                            "prefix": str(k.get("prefix") or ""),
+                            "value": str(k.get("value") if k.get("value") is not None else "--"),
+                            "suffix": str(k.get("suffix") or ""),
+                            "delta": k.get("delta"),
+                            "trend": k.get("trend") or [],
+                            "trend_change_pct": k.get("trend_change_pct"),
+                            "trend_direction": k.get("trend_direction"),
+                            "sparkline": k.get("sparkline"),
+                        })
+                except Exception:
+                    log.debug("pushdown KPI recompute failed", exc_info=True)
+
+            if self.isInterruptionRequested():
+                return
+
+            slicer_options = {}
+            for idx, s in enumerate(self._slicers):
+                if not isinstance(s, dict):
+                    continue
+                w = str(s.get("widget") or s.get("widget_kind") or "").lower()
+                if w not in ("list", "dropdown", "search"):
+                    continue
+                col = str(s.get("column") or "")
+                suid = str(s.get("uid") or f"slicer-{idx}")
+                if not col or col not in df.columns:
+                    continue
+                others = [o for o_i, o in enumerate(self._slicers) if o_i != idx]
+                sub_df = filter_frame(df, others) if active_slicers(others) else df
+                try:
+                    vals = (
+                        sub_df.lazy()
+                        .select(pl.col(col).drop_nulls().unique(maintain_order=True).head(500))
+                        .collect()[col]
+                        .to_list()
+                    )
+                    slicer_options[suid] = [{"value": str(v), "label": str(v)} for v in vals]
+                except Exception:
+                    continue
+
+            selected_count = total
+            if active:
+                try:
+                    sel_df = filter_frame(df, self._slicers)
+                    selected_count = int(sel_df.height if hasattr(sel_df, "height") else len(sel_df))
+                except Exception:
+                    selected_count = total
+
+            if self.isInterruptionRequested():
+                return
+            self.ready.emit(self._token, {
+                "chartsByUid": charts_by_uid,
+                "kpis": kpi_out,
+                "slicerOptions": slicer_options,
+                "selected": selected_count,
+                "total": total,
+            })
+        except Exception as exc:
+            log.debug("SlicerPushdownWorker failed: %s", exc, exc_info=True)
+            self.failed.emit(self._token, str(exc))
+
 

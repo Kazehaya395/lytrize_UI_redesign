@@ -8,6 +8,7 @@ from __future__ import annotations
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QComboBox,
                              QCheckBox)
 from .base import (hint_label, cap_widget, color_swatch, slider_with_readout,
+                   legend_position_row,
                    page_root, section_box, grid_row, FlowGrid, GEN_W, HINT_GAP)
 from .correlation import CorrelationSettings
 from .statistical import NONE_SENTINEL
@@ -75,7 +76,8 @@ class MapPlotSettings(CorrelationSettings):
                      '_combo_projection', '_combo_scope',
                      '_combo_hdim1', '_combo_hdim2', '_combo_hval1',
                      '_combo_hagg1', '_combo_hval2', '_combo_hagg2',
-                     '_ck_cbar', '_ck_sizeby', '_ms_spin', '_mo_spin'):
+                     '_ck_cbar', '_ck_sizeby', '_ck_legend', '_cb_legpos',
+                     '_ms_spin', '_mo_spin'):
             if not hasattr(self, attr):
                 setattr(self, attr, None)
 
@@ -434,6 +436,20 @@ class MapPlotSettings(CorrelationSettings):
             lambda v: self._set_layout(show_colorbar=bool(v)))
         self._add_option_row(root, self._check_row(self._ck_cbar))
 
+        self._ck_legend = QCheckBox('Show legend')
+        self._ck_legend.setChecked(bool(self._layout_opts.get("show_legend", True)))
+        self._ck_legend.setToolTip('Show or hide category markers legend')
+        self._ck_legend.toggled.connect(
+            lambda v: self._set_layout(show_legend=bool(v)))
+        self._add_option_row(root, self._check_row(self._ck_legend))
+
+        leg_opts = dict(self._layout_opts or {})
+        if not leg_opts.get("legend_position"):
+            leg_opts["legend_position"] = "Bottom Left"
+        _leg_row, self._cb_legpos = legend_position_row(
+            leg_opts, self._set_layout, label='Legend pos')
+        self._add_option_row(root, _leg_row)
+
         self._ck_sizeby = QCheckBox('Size by value')
         self._ck_sizeby.setChecked(bool(self._layout_opts.get("size_by_value", False)))
         self._ck_sizeby.toggled.connect(
@@ -469,5 +485,30 @@ class MapPlotSettings(CorrelationSettings):
         # those controls would have nothing to act on.
         self._mask_rows(root, ("X-axis", "Y-axis", "Label pos", "Annotations",
                                "Ann size", "Ann color", "Precision"))
+        if getattr(self, '_le_title', None) is not None:
+            self._le_title.setPlaceholderText('Map Title')
+        if getattr(self, '_le_cb', None) is not None:
+            self._le_cb.setPlaceholderText('Value')
         self._add_map_rows(root)
         return root
+
+    def prefill_layout(self, values):
+        super().prefill_layout(values)
+        ck_leg = getattr(self, '_ck_legend', None)
+        if ck_leg is not None:
+            try:
+                ck_leg.blockSignals(True)
+                ck_leg.setChecked(bool(self._layout_opts.get('show_legend', True)))
+                ck_leg.blockSignals(False)
+            except Exception:
+                pass
+        cb_pos = getattr(self, '_cb_legpos', None)
+        if cb_pos is not None:
+            try:
+                cb_pos.blockSignals(True)
+                want = str(self._layout_opts.get('legend_position') or 'Bottom Left')
+                if want in [cb_pos.itemText(i) for i in range(cb_pos.count())]:
+                    cb_pos.setCurrentText(want)
+                cb_pos.blockSignals(False)
+            except Exception:
+                pass

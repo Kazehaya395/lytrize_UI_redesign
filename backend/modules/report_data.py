@@ -12,6 +12,7 @@ caller's responsibility; this module never samples.
 from __future__ import annotations
 
 import logging
+import threading
 from collections import OrderedDict
 from typing import Any, Optional
 
@@ -250,16 +251,17 @@ def _payload_cache_key(source_id, schema_sig, cols):
 def _payload_cache_get(source_id, schema_sig, cols):
     frame = source_id[0] if isinstance(source_id, tuple) else source_id
     key = _payload_cache_key(source_id, schema_sig, cols)
-    hit = _PAYLOAD_CACHE.get(key)
-    if hit is None:
-        return None
-    ref, payload = hit
-    if ref is not None and frame is not ref:
-        # The dict value holds a strong ref, so the live object always wins
-        # and a recycled address can never alias here -- belt and braces.
-        return None
-    _PAYLOAD_CACHE.move_to_end(key)
-    return payload
+    with _PAYLOAD_CACHE_LOCK:
+        hit = _PAYLOAD_CACHE.get(key)
+        if hit is None:
+            return None
+        ref, payload = hit
+        if ref is not None and frame is not ref:
+            # The dict value holds a strong ref, so the live object always wins
+            # and a recycled address can never alias here -- belt and braces.
+            return None
+        _PAYLOAD_CACHE.move_to_end(key)
+        return payload
 
 
 def _payload_cache_put(source_id, schema_sig, cols, payload):
@@ -269,14 +271,16 @@ def _payload_cache_put(source_id, schema_sig, cols, payload):
     # the id() in the key can never be recycled by a different frame while
     # this entry lives. Payloads are the biggest thing in the cache; 3 slots
     # is a deliberate ceiling.
-    _PAYLOAD_CACHE[key] = (frame, payload)
-    while len(_PAYLOAD_CACHE) > _PAYLOAD_CACHE_MAX:
-        _PAYLOAD_CACHE.popitem(last=False)
+    with _PAYLOAD_CACHE_LOCK:
+        _PAYLOAD_CACHE[key] = (frame, payload)
+        while len(_PAYLOAD_CACHE) > _PAYLOAD_CACHE_MAX:
+            _PAYLOAD_CACHE.popitem(last=False)
     return payload
 
 
 _PAYLOAD_CACHE: "OrderedDict[tuple, tuple]" = OrderedDict()
 _PAYLOAD_CACHE_MAX = 3
+_PAYLOAD_CACHE_LOCK = threading.RLock()
 
 
 def _polars_col_to_json_list(series, dtype) -> list:

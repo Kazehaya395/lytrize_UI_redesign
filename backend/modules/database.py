@@ -429,6 +429,7 @@ def init_db() -> None:
             layout_mode           TEXT DEFAULT 'portrait',
             tile_geometry_json    TEXT DEFAULT '{}',
             pages_json            TEXT DEFAULT '{}',
+            export_colours_json   TEXT DEFAULT '{}',
             updated_at            TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             FOREIGN KEY (user_id) REFERENCES users(id)
         )""")
@@ -482,6 +483,7 @@ def init_db() -> None:
                 # there must add it rather than lose every dragged position.
                 ("tile_geometry_json",  "TEXT DEFAULT '{}'"),
                 ("pages_json",          "TEXT DEFAULT '{}'"),
+                ("export_colours_json", "TEXT DEFAULT '{}'"),
             ],
         }
 
@@ -812,6 +814,7 @@ def save_draft(
     layout_mode: str = "portrait",
     tile_geometry_json: str = "{}",
     pages_json: str = "{}",
+    export_colours_json: str = "{}",
 ) -> None:
     """Upsert the user's current in-progress state to draft_sessions."""
     try:
@@ -821,12 +824,12 @@ def save_draft(
                         (user_id, page, charts_json, file_name, editing_session_id,
                          editing_session_name, editing_file_name, dashboard_title,
                          kpis_json, chart_meta_json, layout_mode,
-                         tile_geometry_json, pages_json, updated_at)
-                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)""",
+                         tile_geometry_json, pages_json, export_colours_json, updated_at)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)""",
                     (user_id, page, charts_json, file_name,
                      editing_session_id, editing_session_name, editing_file_name,
                      dashboard_title, kpis_json, chart_meta_json, layout_mode,
-                     tile_geometry_json, pages_json),
+                     tile_geometry_json, pages_json, export_colours_json),
                 )
     except Exception as exc:
         logging.getLogger(__name__).debug("Suppressed error: %s", exc, exc_info=True)

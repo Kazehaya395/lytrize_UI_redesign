@@ -523,8 +523,16 @@ def text_clean_preview(series: Any, ops: dict) -> Any:
     if ops.get("title"):    s = s.str.to_titlecase()
     if ops.get("rm_html"):  s = s.str.replace_all(r"<[^>]+>", "")
     if ops.get("unicode"):
-        s = pl.Series([_strip_accents(v) for v in s.to_list()],
-                      dtype=pl.Utf8)
+        # Fast-path: skip Python loop completely when column is pure ASCII.
+        try:
+            has_non_ascii = bool(s.str.contains(r"[^\x00-\x7f]", literal=False).any())
+        except Exception:
+            has_non_ascii = True
+        if has_non_ascii:
+            s = s.map_elements(
+                lambda v: _strip_accents(v) if v is not None else None,
+                return_dtype=pl.Utf8,
+            )
     if ops.get("rm_newlines"): s = s.str.replace_all(r"[\r\n\t]", " ")
     if ops.get("rm_special"):  s = s.str.replace_all(r"[^a-zA-Z0-9\s]", "")
     if ops.get("alphanumeric"): s = s.str.replace_all(r"[^a-zA-Z0-9]", "")
@@ -602,13 +610,23 @@ def validate_column(df: Any, col: str, pattern: str) -> dict:
     # A null is a null, not a failure: the nulls are counted separately.
     mask_pass = (text.str.contains(pattern, literal=False) | text.is_null())
     mask_fail = ~mask_pass
-    fail_positions = [i for i, bad in enumerate(mask_fail.to_list()) if bad]
-
-    fail_rows_pl = pldf.select(pl.col(col))[[i for i in fail_positions[:20]]]
+    n_null = int(text.is_null().sum())
+    n_fail = int(mask_fail.sum())
+    n_pass = int(pldf.height - n_fail - n_null)
+    if n_fail > 0:
+        fail_positions = (
+            pl.DataFrame({"__idx": pl.int_range(0, pldf.height, eager=True), "__fail": mask_fail})
+            .filter(pl.col("__fail"))["__idx"]
+            .to_list()
+        )
+        fail_rows_pl = pldf.filter(mask_fail).select(pl.col(col)).head(20)
+    else:
+        fail_positions = []
+        fail_rows_pl = pldf.select(pl.col(col)).head(0)
     return {
-        "n_pass": int(mask_pass.sum()) - int(text.is_null().sum()),
-        "n_fail": len(fail_positions),
-        "n_null": int(text.is_null().sum()),
+        "n_pass": n_pass,
+        "n_fail": n_fail,
+        "n_null": n_null,
         "total": pldf.height,
         "fail_rows": fail_rows_pl.to_pandas() if is_pandas else fail_rows_pl,
         "fail_index": fail_positions,
@@ -624,14 +642,18 @@ def validate_replace_failures_with_nan(df: Any, col: str,
                  if 0 <= int(i) < pldf.height]
     if not positions:
         return df
-    series = pldf[col]
-    # A null for the failing rows, the original value everywhere else. Done
-    # at the frame level so the column keeps its own dtype.
-    blanks = pl.DataFrame({"__value": series}).select(
-        pl.when(pl.Series([i in set(positions) for i in range(pldf.height)]))
-        .then(None).otherwise(pl.col("__value")).alias("__value")
-    ).to_series()
-    res = pldf.with_columns(blanks.alias(col))
+    # Vectorized Polars index membership (no Python-length list per row)
+    pos_series = pl.Series("__pos", positions, dtype=pl.Int64)
+    res = (
+        pldf.with_row_index("__ly_val_idx")
+        .with_columns(
+            pl.when(pl.col("__ly_val_idx").cast(pl.Int64).is_in(pos_series))
+            .then(None)
+            .otherwise(pl.col(col))
+            .alias(col)
+        )
+        .drop("__ly_val_idx")
+    )
     return res.to_pandas() if is_pandas else res
 
 

@@ -41,7 +41,8 @@ EDITOR_CSS = """
 .ly-editing.ly-grid-editing .chart-card,
 .ly-editing.ly-grid-editing .kpi-card,
 .ly-editing.ly-grid-editing .slicer-card,
-.ly-editing.ly-grid-editing .title-card { position: relative; }
+.ly-editing.ly-grid-editing .title-card,
+.ly-editing.ly-grid-editing .story-card { position: relative; }
 .ly-editing .grid, .ly-editing .ly-canvas { position: relative; }
 
 /* On the free canvas the whole card is a drag handle. A window manager lets you
@@ -52,14 +53,16 @@ EDITOR_CSS = """
 .ly-editing.ly-free .chart-card,
 .ly-editing.ly-free .kpi-card,
 .ly-editing.ly-free .slicer-card,
-.ly-editing.ly-free .title-card { cursor: grab; }
+.ly-editing.ly-free .title-card,
+.ly-editing.ly-free .timestamp-card,
+.ly-editing.ly-free .story-card { cursor: grab; }
 .ly-editing.ly-grid-editing .ly-grip { cursor: grab; }
 
 /* A dashed cell outline shows the snap target BEFORE the drop, so a drag is a
    decision rather than a guess. */
 .ly-ghost { position: absolute; pointer-events: none; display: none;
   border: 2px dashed __ACCENT__; border-radius: 8px;
-  background: __ACCENT__22; z-index: 40; }
+  background: __ACCENT__22; z-index: 950; }
 .ly-ghost.on { display: block; }
 
 /* Selection outline sits on the card so it draws above the plot. */
@@ -173,7 +176,19 @@ EDITOR_CSS = """
 .ly-editing.ly-free .chart-card:hover,
 .ly-editing.ly-free .kpi-card:hover,
 .ly-editing.ly-free .slicer-card:hover,
-.ly-editing.ly-free .title-card:hover { border-color: __ACCENT__; }
+.ly-editing.ly-free .title-card:hover,
+.ly-editing.ly-free .timestamp-card:hover,
+.ly-editing.ly-free .story-card:hover { border-color: __ACCENT__; }
+
+.ly-resize-se {
+  position: absolute; right: 2px; bottom: 2px; width: 14px; height: 14px;
+  display: none; align-items: center; justify-content: center;
+  z-index: 34; cursor: nwse-resize; color: __ACCENT__;
+  opacity: 0; transition: opacity .15s ease; user-select: none;
+}
+.ly-editing.ly-free .ly-resize-se { display: flex; }
+.ly-editing.ly-free .tile:hover > .ly-resize-se,
+.ly-editing.ly-free .tile.ly-selected > .ly-resize-se { opacity: 0.92; }
 
 /* No clearance offsets are needed for persistent handles any more: the only
    overlay chrome is the hover toolbar at the top-right corner (which does not
@@ -239,6 +254,7 @@ EDITOR_JS = r"""
    * own text, so the title card alone may be resized below the chart floor. */
   var TITLE_MIN_H = 24;
   var SLICER_MIN_H = 56;
+  var STORY_MIN_H = 64;
   /* Mirrors canvas_geometry.KPI_MIN_H: a KPI is a label and a number, so it may
    * be resized below the CHART floor. Clamping it to MIN_H is what left a
    * 120px box around 55px of text -- dead bands above and below the value. */
@@ -255,6 +271,7 @@ EDITOR_JS = r"""
     if (el && el.classList) {
       if (el.classList.contains('slicer-card')) return SLICER_MIN_H;
       if (el.classList.contains('kpi-card')) return KPI_MIN_H;
+      if (el.classList.contains('story-card')) return STORY_MIN_H;
     }
     return MIN_H;
   }
@@ -275,7 +292,7 @@ EDITOR_JS = r"""
        request's "same as charts, KPI and title cards". */
     return Array.prototype.slice.call(document.querySelectorAll(
       '.chart-card[data-uid], .kpi-card[data-kpi], .title-card[data-uid], ' +
-      '.slicer-card[data-slicer]'));
+      '.slicer-card[data-slicer], .timestamp-card[data-uid], .story-card[data-uid]'));
   }
   function canvasOf(el) {
     return el.closest('.ly-canvas, .grid');
@@ -288,7 +305,7 @@ EDITOR_JS = r"""
     var bottom = 0;
     Array.prototype.forEach.call(host.querySelectorAll(
       '.chart-card[data-uid], .kpi-card[data-kpi], .title-card[data-uid], ' +
-      '.slicer-card[data-slicer]'), function (el) {
+      '.slicer-card[data-slicer], .timestamp-card[data-uid], .story-card[data-uid]'), function (el) {
         bottom = Math.max(bottom, el.offsetTop + el.offsetHeight);
       });
     host.style.height = Math.ceil(Math.max(base, bottom + 32)) + 'px';
@@ -426,12 +443,19 @@ EDITOR_JS = r"""
   function overlapHit(el) {
     var r = el.getBoundingClientRect();
     if (r.width <= 0 || r.height <= 0) return false;
-    var tiles = document.querySelectorAll('.tile');
-    for (var i = 0; i < tiles.length; i++) {
-      var t = tiles[i];
-      if (t === el) continue;
-      var b = t.getBoundingClientRect();
-      if (b.width <= 0 || b.height <= 0) continue;
+    var rects = (drag && drag.otherRects) || null;
+    if (!rects) {
+      rects = [];
+      var tiles = document.querySelectorAll('.tile');
+      for (var i = 0; i < tiles.length; i++) {
+        var t = tiles[i];
+        if (t === el) continue;
+        var tb = t.getBoundingClientRect();
+        if (tb.width > 0 && tb.height > 0) rects.push(tb);
+      }
+    }
+    for (var j = 0; j < rects.length; j++) {
+      var b = rects[j];
       var ix = Math.min(r.right, b.right) - Math.max(r.left, b.left);
       var iy = Math.min(r.bottom, b.bottom) - Math.max(r.top, b.top);
       if (ix <= 0 || iy <= 0) continue;
@@ -512,7 +536,11 @@ EDITOR_JS = r"""
       var tile = (el.closest && el.closest('.tile')) || el;
       if (tile && tile !== el && tile.classList) tile.classList.add('ly-focus-tile');
       el.classList.add('ly-focus-card');
-      if (el.focus) el.focus();
+      var active = document.activeElement;
+      if (el.focus && !(active && el.contains(active) &&
+          active.matches && active.matches('input, select, textarea, [contenteditable]'))) {
+        try { el.focus({ preventScroll: true }); } catch (e) { el.focus(); }
+      }
     }
   }
   /* Refit ECharts after a dashboard card changes size. Single-flight per
@@ -543,16 +571,27 @@ EDITOR_JS = r"""
          works -- and then silently does nothing on drag, because
          closest() returns null and we return early. */
       var card = ev.currentTarget.closest(
-        '.chart-card, .kpi-card, .slicer-card, .title-card');
+        '.chart-card, .kpi-card, .slicer-card, .title-card, .timestamp-card, .story-card');
       if (!card) return;
       ev.preventDefault();
       ev.stopPropagation();
       select(card);
       var r = card.getBoundingClientRect();
+      var otherRects = [];
+      Array.prototype.forEach.call(document.querySelectorAll('.tile'), function (t) {
+        if (t === card) return;
+        var tb = t.getBoundingClientRect();
+        if (tb.width > 0 && tb.height > 0) otherRects.push(tb);
+      });
+      var host = canvasOf(card);
+      var hostMinH = host ? host.offsetHeight : 0;
       try { ev.currentTarget.setPointerCapture(ev.pointerId); } catch (e) {}
       drag = {mode: mode, edge: edge, el: card, start: readGeom(card),
               grabX: ev.clientX, grabY: ev.clientY,
-              originX: r.left, originY: r.top, pending: null};
+              originX: r.left, originY: r.top,
+              canvasW: canvasSize(card).w,
+              hostMinH: hostMinH,
+              otherRects: otherRects, pending: null};
       document.body.classList.add('ly-dragging');
       card.classList.add('ly-working');
       card.classList.remove('ly-overlap');
@@ -572,7 +611,7 @@ EDITOR_JS = r"""
        * than jumping -- the same correction the grid version needed, but here it
        * is the difference between the card following the mouse and lagging
        * behind it by half its own size. */
-      var c = canvasSize(el);
+      var c = {w: drag.canvasW || canvasSize(el).w};
       if (drag.mode === 'move') {
         g.x = drag.start.x + dx / c.w;
         g.y = drag.start.y + dy;
@@ -638,8 +677,13 @@ EDITOR_JS = r"""
      * rectangle that moves while the card stays put reads as "this will happen
      * if you let go", which is a weaker and slower way to arrange a board than
      * the window-manager behaviour people already have in their hands. */
-    writeGeom(el, g);
-    refit(el);
+    if (FREE && drag.mode === 'move') {
+      el.style.left = (g.x * 100) + '%';
+      el.style.top = g.y + 'px';
+    } else {
+      writeGeom(el, g);
+      refit(el);
+    }
     var hit = false;
     if (FREE) {
       hit = overlapHit(el);
@@ -780,18 +824,21 @@ EDITOR_JS = r"""
          glyph is an eraser (not another x) and the swatch is neutral slate
          rather than the accent, which is what Remove wears. */
       bar.appendChild(btn('\u21BA', 'Clear selection \u2014 keep the slicer', function () {
+        var triggerEl = null;
         Array.prototype.forEach.call(el.querySelectorAll('input[type="text"], input.slicer-search'), function (inp) {
           inp.value = '';
-          inp.dispatchEvent(new Event('input', {bubbles: true}));
-          inp.dispatchEvent(new Event('change', {bubbles: true}));
+          triggerEl = triggerEl || inp;
         });
         Array.prototype.forEach.call(el.querySelectorAll('input[type="range"], input[type="date"]'), function (inp) {
           var role = inp.getAttribute('data-ly-role');
-          if (inp.type === 'date') inp.value = '';
+          if (inp.type === 'date') {
+            if (role === 'low-date' && inp.min !== '') inp.value = inp.min;
+            else if (role === 'high-date' && inp.max !== '') inp.value = inp.max;
+            else inp.value = '';
+          }
           else if (role === 'low' && inp.min !== '') inp.value = inp.min;
           else if (role === 'high' && inp.max !== '') inp.value = inp.max;
-          inp.dispatchEvent(new Event('input', {bubbles: true}));
-          inp.dispatchEvent(new Event('change', {bubbles: true}));
+          triggerEl = triggerEl || inp;
         });
         Array.prototype.forEach.call(el.querySelectorAll('select'), function (sel) {
           if (sel.getAttribute('data-ly-role') === 'mode') return;
@@ -799,22 +846,26 @@ EDITOR_JS = r"""
           if (sel.multiple) {
             Array.prototype.forEach.call(sel.options, function (opt) { opt.selected = false; });
           }
-          sel.dispatchEvent(new Event('change', {bubbles: true}));
+          triggerEl = triggerEl || sel;
         });
         Array.prototype.forEach.call(el.querySelectorAll('input[type="checkbox"]'), function (cb) {
           if (cb.checked) {
             cb.checked = false;
-            cb.dispatchEvent(new Event('change', {bubbles: true}));
+            triggerEl = triggerEl || cb;
           }
         });
+        if (window.__lytrizeDrawAll) window.__lytrizeDrawAll();
+        if (triggerEl && triggerEl.tagName === 'INPUT' && (triggerEl.type === 'text' || triggerEl.type === 'search')) {
+          triggerEl.dispatchEvent(new Event('input', {bubbles: true}));
+        }
+        if (triggerEl) triggerEl.dispatchEvent(new Event('change', {bubbles: true}));
         if (bridge) bridge.actionRequested(uid, 'slicer-clear');
       }, 'clear'));
-    } else if (el.classList.contains('title-card')) {
-      /* No bar at all. Every button here is an operation ON a chart or a KPI --
-         edit its notes, restyle it, reorder it, delete it -- and the heading has
-         none of those. Showing the chart toolbar on it would offer to "remove
-         the chart" on the dashboard's title, which the page would then have to
-         refuse; the card body and its edges are the whole of its affordance. */
+    } else if (el.classList.contains('story-card')) {
+      bar.appendChild(btn('\u270E', 'Edit card', act('story-edit')));
+      bar.appendChild(btn('\u2715', 'Remove card', act('story-delete'), 'danger'));
+    } else if (el.classList.contains('title-card') || el.classList.contains('timestamp-card')) {
+      /* No bar at all for heading / timestamp cards. */
     } else {
       /* The pencil OPENS this chart in the Analysis page (bound settings
          form) -- it never edited notes inline, so the old "Edit analysis
@@ -847,10 +898,42 @@ EDITOR_JS = r"""
      * its own right and taking it away would be a regression. The grip, the
      * grip and the action bar keep their own handlers. */
     if (FREE) {
+      var se = document.createElement('div');
+      se.className = 'ly-resize-se';
+      se.title = 'Drag to resize';
+      se.innerHTML = '<svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">' +
+        '<path d="M9 1L1 9M9 5L5 9" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>';
+      se.addEventListener('pointerdown', begin('resize', 'bottomright'));
+      el.appendChild(se);
+
+      el.addEventListener('pointermove', function (ev) {
+        if (drag || pendingPointer) return;
+        var t = ev.target;
+        if (t && t.closest && t.closest('.ly-grip, .ly-bar, .ly-resize-se, button, input, select, textarea, label, [contenteditable]')) {
+          el.style.cursor = '';
+          return;
+        }
+        var rect = el.getBoundingClientRect(), pad = 9;
+        var west = ev.clientX - rect.left <= pad;
+        var east = rect.right - ev.clientX <= pad;
+        var north = ev.clientY - rect.top <= pad;
+        var south = rect.bottom - ev.clientY <= pad;
+        var edge = (north ? 'top' : (south ? 'bottom' : '')) +
+                   (west ? 'left' : (east ? 'right' : ''));
+        if (edge === 'topleft' || edge === 'bottomright') el.style.cursor = 'nwse-resize';
+        else if (edge === 'topright' || edge === 'bottomleft') el.style.cursor = 'nesw-resize';
+        else if (edge === 'left' || edge === 'right') el.style.cursor = 'ew-resize';
+        else if (edge === 'top' || edge === 'bottom') el.style.cursor = 'ns-resize';
+        else el.style.cursor = '';
+      });
+      el.addEventListener('pointerleave', function () {
+        if (!drag) el.style.cursor = '';
+      });
+
       el.addEventListener('pointerdown', function (ev) {
         if (ev.button !== 0) return;
         var t = ev.target;
-        if (t.closest && t.closest('.ly-grip, .ly-bar, .ly-sel, ' +
+        if (t.closest && t.closest('.ly-grip, .ly-bar, .ly-sel, .ly-resize-se, ' +
                                     'button, input, select, textarea, label, ' +
                                     '[contenteditable], ' +
                                     '.notes, .slicer-body')) return;
@@ -1161,6 +1244,53 @@ EDITOR_JS = r"""
    * board never showed the card until a full reload. */
   window.__lytrizeSyncSlicers = syncSlicers;
 
+  /* Live standalone story/visual-card patch path: renders text/image cards in place. */
+  function syncStories(items, geometry) {
+    var host = document.getElementById('board');
+    if (!host) return;
+    items = Array.isArray(items) ? items : [];
+    geometry = geometry || {};
+    var keep = Object.create(null);
+    items.forEach(function (item, idx) {
+      if (!item || !item.uid) return;
+      var uid = String(item.uid), html = String(item.html || '');
+      keep[uid] = true;
+      var g = geometry[uid] || {};
+      var card = null;
+      Array.prototype.some.call(host.querySelectorAll('.story-card[data-uid]'), function (c) {
+        if (c.getAttribute('data-uid') === uid) { card = c; return true; }
+        return false;
+      });
+      var isNew = !card;
+      if (html) {
+        var tmp = document.createElement('div');
+        tmp.innerHTML = html;
+        var fresh = tmp.firstElementChild;
+        if (fresh) {
+          if (g.x !== undefined) fresh.style.left = (Number(g.x) * 100) + '%';
+          if (g.y !== undefined) fresh.style.top = Number(g.y) + 'px';
+          if (g.w !== undefined) fresh.style.width = (Number(g.w) * 100) + '%';
+          fresh.style.height = (g.h !== undefined ? Math.max(STORY_MIN_H, Number(g.h)) : 180) + 'px';
+          if (isNew) {
+            fresh.classList.add('ly-new');
+            fresh.style.zIndex = String(120 + idx);
+            host.appendChild(fresh);
+            setTimeout(function () { if (fresh && fresh.classList) fresh.classList.remove('ly-new'); }, 4200);
+          } else {
+            fresh.style.zIndex = card.style.zIndex || String(120 + idx);
+            card.parentNode.replaceChild(fresh, card);
+          }
+          decorate(fresh);
+        }
+      }
+    });
+    Array.prototype.forEach.call(host.querySelectorAll('.story-card[data-uid]'), function (c) {
+      if (!keep[String(c.getAttribute('data-uid') || '')]) c.remove();
+    });
+    syncCanvasHeight(host);
+  }
+  window.__lytrizeSyncStories = syncStories;
+
   /* Slicer cards are also content-only board changes. Rebuilding the report
    * for add/edit/remove used to serialize the full data payload and reload all
    * charts. Create the controls in place; the live-filter worker receives the
@@ -1190,7 +1320,15 @@ EDITOR_JS = r"""
         if (w) el.classList.toggle('ly-range-date-tight', w < 88);
       });
     }
-    window.addEventListener('resize', function () { fitRangeDates(document); });
+    if (!window.__lyFitRangeDatesResizeBound) {
+      window.__lyFitRangeDatesResizeBound = true;
+      window.addEventListener('resize', function () {
+        fitRangeDates(document);
+        Array.prototype.forEach.call(document.querySelectorAll('.ly-range[data-ly-paint]'), function (rb) {
+          if (typeof rb.__lyPaintFill === 'function') rb.__lyPaintFill();
+        });
+      });
+    }
 
     function stackRange(cardBody) {
       if (!cardBody || !cardBody.querySelector) return;
@@ -1333,7 +1471,7 @@ EDITOR_JS = r"""
         hiL.style.display = 'none';
         function lyIsoToMs(text) {
           if (!text) return null;
-          var d = new Date(String(text) + 'T00:00:00');
+          var d = new Date(String(text) + 'T00:00:00Z');
           return isNaN(d.getTime()) ? null : d.getTime();
         }
         function lySync() {
@@ -1441,9 +1579,10 @@ EDITOR_JS = r"""
         }
         lo.addEventListener('input', function () { lyClamp('lo'); lySync(); lyPaintFill(); });
         hi.addEventListener('input', function () { lyClamp('hi'); lySync(); lyPaintFill(); });
+        rangeBox.setAttribute('data-ly-paint', '1');
+        rangeBox.__lyPaintFill = lyPaintFill;
         lySync();
         lyPaintFill();
-        window.addEventListener('resize', lyPaintFill);
         /* Power BI's order: the two date boxes ABOVE the track. */
         body.appendChild(ends);
         body.appendChild(rangeBox);
@@ -1559,23 +1698,45 @@ EDITOR_JS = r"""
         '.slicer-card[data-slicer="' + key + '"]');
       keep[key] = true;
       var defH = String(slicer.widget || 'list').toLowerCase() === 'list' ? 180 : 96;
+      var isNewCard = !card;
       if (!card) {
         card = document.createElement('section');
-        card.className = 'tile slicer-card';
+        card.className = 'tile slicer-card ly-new';
         card.setAttribute('data-slicer', key);
+        /* Apply geometry and foreground z-index BEFORE appending to the DOM so a
+         * newly added slicer never flashes at (0,0) behind existing charts. */
+        if (geom.x !== undefined) card.style.left = (Number(geom.x) * 100) + '%';
+        if (geom.y !== undefined) card.style.top = Number(geom.y) + 'px';
+        if (geom.w !== undefined) card.style.width = (Number(geom.w) * 100) + '%';
+        card.style.height = (geom.h !== undefined ? Math.max(SLICER_MIN_H, Number(geom.h)) : defH) + 'px';
+        card.style.zIndex = String(100 + index);
         var content = document.createElement('div');
         content.className = 'slicer';
+        var head = document.createElement('div');
+        head.className = 'slicer-head';
         var title = document.createElement('b');
         title.className = 'slicer-title';
+        var clr = document.createElement('button');
+        clr.type = 'button';
+        clr.className = 'slicer-clear';
+        clr.textContent = '\u21BA';
+        clr.title = 'Clear selection';
+        clr.setAttribute('aria-label', 'Clear filter');
+        clr.setAttribute('data-ly-slicer', key);
+        clr.setAttribute('data-ly-uid', uid);
+        clr.setAttribute('data-ly-role', 'clear');
+        head.appendChild(title);
+        head.appendChild(clr);
         var body = document.createElement('div');
         body.className = 'slicer-body';
         var spec0 = slicer.spec && typeof slicer.spec === 'object' ? slicer.spec : {};
         var selected0 = Array.isArray(spec0.values) ? spec0.values : [];
         body.appendChild(controlFor(slicer, spec0, selected0, key));
-        content.appendChild(title); content.appendChild(body);
+        content.appendChild(head); content.appendChild(body);
         card.appendChild(content); host.appendChild(card);
         stackRange(body);
         decorate(card);
+        setTimeout(function () { if (card && card.classList) card.classList.remove('ly-new'); }, 4200);
       }
       var spec = slicer.spec && typeof slicer.spec === 'object' ? slicer.spec : {};
       var widgetSignature = JSON.stringify([slicer.widget || 'list', slicer.column || '',
@@ -1592,11 +1753,13 @@ EDITOR_JS = r"""
         }
         card.dataset.lyWidgetSignature = widgetSignature;
       }
-      if (geom.x !== undefined) card.style.left = (Number(geom.x) * 100) + '%';
-      if (geom.y !== undefined) card.style.top = Number(geom.y) + 'px';
-      if (geom.w !== undefined) card.style.width = (Number(geom.w) * 100) + '%';
-      if (geom.h !== undefined) card.style.height = Math.max(SLICER_MIN_H, Number(geom.h)) + 'px';
-      else if (!card.style.height) card.style.height = defH + 'px';
+      if (!isNewCard) {
+        if (geom.x !== undefined) card.style.left = (Number(geom.x) * 100) + '%';
+        if (geom.y !== undefined) card.style.top = Number(geom.y) + 'px';
+        if (geom.w !== undefined) card.style.width = (Number(geom.w) * 100) + '%';
+        if (geom.h !== undefined) card.style.height = Math.max(SLICER_MIN_H, Number(geom.h)) + 'px';
+        else if (!card.style.height) card.style.height = defH + 'px';
+      }
 
       /* GROW TO FIT. A slicer body is not always one short control: a
        * two-handle range slider plus its date echo needs ~90px, and a card
@@ -1605,15 +1768,24 @@ EDITOR_JS = r"""
        * take the larger of it and the requested geometry. */
       (function fitSlicerCard() {
         try {
-          var need = 0;
-          Array.prototype.forEach.call(card.children, function (child) {
-            need += child.getBoundingClientRect().height;
+          var box = card.querySelector('.slicer');
+          if (!box) return;
+          var need = 0, visible = 0;
+          Array.prototype.forEach.call(box.children, function (child) {
+            var r = child.getBoundingClientRect();
+            if (r.height > 0 && getComputedStyle(child).position !== 'absolute') {
+              need += r.height;
+              visible += 1;
+            }
           });
-          var styled = parseFloat(getComputedStyle(card).paddingTop || 0) +
-                       parseFloat(getComputedStyle(card).paddingBottom || 0);
-          need += styled + 10;
+          if (!visible) return;
+          var boxCs = getComputedStyle(box);
+          need += parseFloat(boxCs.paddingTop || 0) + parseFloat(boxCs.paddingBottom || 0);
+          need += parseFloat(boxCs.rowGap || 0) * Math.max(0, visible - 1);
+          var cardCs = getComputedStyle(card);
+          need += parseFloat(cardCs.paddingTop || 0) + parseFloat(cardCs.paddingBottom || 0) + 6;
           var current = card.getBoundingClientRect().height;
-          if (need > current) {
+          if (need > current + 0.5) {
             card.style.height = Math.ceil(need) + 'px';
             card.setAttribute('data-ly-selfsize', '1');
           }
@@ -1707,7 +1879,8 @@ EDITOR_JS = r"""
       if (ctrl.dataset.lyWired) return;
       ctrl.dataset.lyWired = '1';
       var ev = (ctrl.tagName === 'SELECT' || ctrl.type === 'checkbox' ||
-                ctrl.type === 'range' || ctrl.type === 'number')
+                ctrl.type === 'range' || ctrl.type === 'number' ||
+                ctrl.type === 'date')
         ? 'change' : 'input';
       var timer = null;
       ctrl.addEventListener(ev, function () {
@@ -1872,6 +2045,7 @@ EDITOR_JS = r"""
    * uses. */
   window.__lytrizeDecorateCard = function (el) { if (el) decorate(el); };
   window.__lytrizeWireNotes = wireNotes;
+  window.__lytrizeWireSlicers = wireSlicers;
   window.__lytrizeSyncHeight = function () {
     syncCanvasHeight(document.querySelector('.ly-canvas, .grid'));
   };
@@ -2174,8 +2348,9 @@ def injection_js(fragments) -> str:
         "      card.classList.add('ly-working');\n"
         "      setTimeout(function(){ card.classList.remove('ly-working'); }, 1500);\n"
         "    });\n"
-        "    /* Re-apply the active slicer selection over the new model. */\n"
-        "    if(window.__lytrizeDrawAll) window.__lytrizeDrawAll();\n"
+        "    /* Re-apply an active slicer selection over the newly added chart(s) without redrawing idle charts. */\n"
+        "    if(window.__lytrizeSyncSelectionIfActive) window.__lytrizeSyncSelectionIfActive();\n"
+        "    else if(window.__lytrizeHasActiveSlicers && window.__lytrizeHasActiveSlicers() && window.__lytrizeDrawAll) window.__lytrizeDrawAll();\n"
         "    return fragments.length;\n"
         "  } catch (error) {\n"
         "    added.forEach(function(card){ if(card.parentNode) card.parentNode.removeChild(card); });\n"
@@ -2207,8 +2382,7 @@ def timestamp_toggle_js(tile_html: str) -> str:
         "    var UID = '__timestamp__';\n"
         "    /* Remove any existing timestamp card first, so this is idempotent\n"
         "     * and a re-toggle can never stack duplicates. */\n"
-        "    Array.prototype.slice.call(board.querySelectorAll('.chart-card[data-uid]'))\n"
-        "      .concat(Array.prototype.slice.call(board.querySelectorAll('[data-uid]')))\n"
+        "    Array.prototype.slice.call(board.querySelectorAll('[data-uid]'))\n"
         "      .forEach(function(card){\n"
         "        if (card.getAttribute('data-uid') === UID && card.parentNode) {\n"
         "          card.parentNode.removeChild(card);\n"
@@ -2332,7 +2506,8 @@ def update_charts_js(fragments: list[dict]) -> str:
         "    });\n"
         "    if(window.__lytrizeWireNotes) window.__lytrizeWireNotes();\n"
         "    if(window.__lytrizeSyncHeight) window.__lytrizeSyncHeight();\n"
-        "    if(window.__lytrizeDrawAll) window.__lytrizeDrawAll();\n"
+        "    if(window.__lytrizeSyncSelectionIfActive) window.__lytrizeSyncSelectionIfActive();\n"
+        "    else if(window.__lytrizeHasActiveSlicers && window.__lytrizeHasActiveSlicers() && window.__lytrizeDrawAll) window.__lytrizeDrawAll();\n"
         "    return updatedCards.length;\n"
         "  } catch(error) {\n"
         "    try { if(window.bridge && window.bridge.actionRequested)\n"

@@ -22,6 +22,13 @@ from PySide6.QtWidgets import (
     QLineEdit, QFormLayout, QProgressBar, QGroupBox,
 )
 
+from services.data_engine import (
+    excel_sheet_columns,
+    excel_sheet_names,
+    read_excel_fast,
+)
+from services.dataset_composer import ComposeSource, compose_join, suggest_join_keys
+
 log = logging.getLogger(__name__)
 
 
@@ -180,8 +187,11 @@ class ExcelLoaderPanel(QWidget):
         self._excel = None
         # Swapped for a _LazySheets view in load_file(). A plain empty dict here
         # keeps every `in` / `[]` call safe before a file has been opened.
-        self._sheets: Mapping[str, pd.DataFrame] = {}
+        self._sheets: Mapping[str, object] = {}
         self._sheet_names: list[str] = []
+        self._col_cache: dict[str, list[str]] = {}
+        self._shape_cache: dict[str, Optional[tuple[int, int]]] = {}
+        self._merge_worker = None
 
         self._build_ui()
         self._connect_signals()
@@ -273,7 +283,13 @@ class ExcelLoaderPanel(QWidget):
         step3_layout.addLayout(self.join_configs_layout)
         unified_layout.addWidget(self.step3_group)
 
-        # Build button
+        # Build button + busy bar
+        self.merge_progress = QProgressBar()
+        self.merge_progress.setRange(0, 0)
+        self.merge_progress.setFixedHeight(4)
+        self.merge_progress.setVisible(False)
+        unified_layout.addWidget(self.merge_progress)
+
         self.btn_build_merged = QPushButton("🔗 Build Merged Table →")
         self.btn_build_merged.setProperty("kind", "primary")
         unified_layout.addWidget(self.btn_build_merged)
@@ -287,7 +303,9 @@ class ExcelLoaderPanel(QWidget):
         self.btn_use_sheet.clicked.connect(self._on_use_sheet)
         self.cmb_fact.currentTextChanged.connect(self._on_fact_changed)
         self.list_dims.itemSelectionChanged.connect(self._on_dims_changed)
-        self.btn_build_merged.clicked.connect(self._on_build_merged)
+        self.btn_build_merged.clicked.connect(
+            lambda _checked=False: self._on_build_merged(async_mode=True)
+        )
 
     # -- Signal connections -------------------------------------------------
 
@@ -297,41 +315,22 @@ class ExcelLoaderPanel(QWidget):
     # -- Public API ---------------------------------------------------------
 
     def load_file(self, file_path: str) -> None:
-        """Load an Excel file and populate the sheet list.
-
-        Sheets are read LAZILY. This used to be::
-
-            self._sheets = {name: pd.read_excel(excel, sheet_name=name)
-                            for name in self._sheet_names}
-
-        which parsed every sheet in the workbook into memory before the user
-        had chosen one -- and then kept them all alive for the rest of the
-        session. A 20-sheet workbook meant 20 DataFrames resident to look at
-        a list of names, and the row counts shown in that list could only be
-        produced by parsing every sheet first.
-
-        ``_sheet_cache`` reads a sheet the first time something asks for its
-        contents and memoises it, so the list is populated from cheap header
-        reads and only the sheets actually opened are ever parsed in full.
-        Every existing ``self._sheets[name]`` call site keeps working: ``_sheets``
-        is now a mapping view that loads on ``__getitem__``.
-        """
+        """Load an Excel workbook via Rust calamine (``fastexcel``), lazily."""
         self._file_path = file_path
         self._sheet_names = []
+        self._col_cache = {}
+        self._shape_cache = {}
 
         try:
-            excel = pd.ExcelFile(file_path)
-            self._sheet_names = list(excel.sheet_names)
-            self._excel = excel
-            # Installed BEFORE the list is populated: every ``self._sheets[name]``
-            # below now goes through the lazy view.
+            self._sheet_names = list(excel_sheet_names(file_path))
+            self._excel = file_path
+            # Lazy Polars sheet mapping backed by Rust fastexcel reader.
             self._sheets = _LazySheets(
                 self._sheet_names,
-                lambda name: pd.read_excel(excel, sheet_name=name),
+                lambda name: read_excel_fast(file_path, name),
             )
 
-            # Populate sheet list. Shape comes from a header-only read, so
-            # this is O(columns) per sheet rather than O(rows x columns).
+            # Populate sheet list from header-only / zip extent probes (O(columns)).
             self.list_sheets.clear()
             for name in self._sheet_names:
                 shape = self._peek_shape(name)
@@ -344,38 +343,64 @@ class ExcelLoaderPanel(QWidget):
                 item.setData(Qt.UserRole, name)
                 self.list_sheets.addItem(item)
 
-            # Populate single sheet dropdown
+            self.cmb_single_sheet.blockSignals(True)
             self.cmb_single_sheet.clear()
             self.cmb_single_sheet.addItems(self._sheet_names)
+            self.cmb_single_sheet.blockSignals(False)
 
-            # Populate fact/dim dropdowns
+            self.cmb_fact.blockSignals(True)
             self.cmb_fact.clear()
             self.cmb_fact.addItems(self._sheet_names)
+            self.cmb_fact.blockSignals(False)
+
+            self.list_dims.blockSignals(True)
             self.list_dims.clear()
             for name in self._sheet_names:
                 self.list_dims.addItem(QListWidgetItem(name))
+            self.list_dims.blockSignals(False)
+
+            if self._sheet_names:
+                self._on_single_sheet_changed(self._sheet_names[0])
 
         except Exception as exc:
             QMessageBox.critical(self, "Load Error", f"Failed to read Excel file:\n{exc}")
             log.error("Failed to load Excel file: %s", exc)
 
-    def _peek_shape(self, name: str) -> Optional[tuple]:
-        """``(rows, cols)`` for *name* without parsing its cells.
+    def _sheet_columns(self, name: str) -> list[str]:
+        """Return *name*'s column headers without reading row data."""
+        if name in self._col_cache:
+            return self._col_cache[name]
+        cache = getattr(self._sheets, "_cache", None)
+        if isinstance(cache, dict) and name in cache:
+            cols = [str(c) for c in cache[name].columns]
+            self._col_cache[name] = cols
+            return cols
+        if self._file_path and name in self._sheet_names:
+            try:
+                cols = list(excel_sheet_columns(self._file_path, name))
+                self._col_cache[name] = cols
+                return cols
+            except Exception:
+                pass
+        df = self._sheets[name]
+        cols = [str(c) for c in df.columns]
+        self._col_cache[name] = cols
+        return cols
 
-        Returns None when the shape cannot be determined cheaply, and the
-        caller then omits the count rather than triggering a full read.
-        """
+    def _peek_shape(self, name: str) -> Optional[tuple[int, int]]:
+        """``(rows, cols)`` for *name* without parsing its cells."""
+        if name in self._shape_cache:
+            return self._shape_cache[name]
         try:
-            # ``nrows=0`` stops openpyxl after the header row, so this costs
-            # one row read per sheet rather than the whole table.
-            head = pd.read_excel(self._excel, sheet_name=name, nrows=0)
-            width = len(head.columns)
+            cols = self._sheet_columns(name)
+            width = len(cols)
             rows = _xlsx_row_count(self._file_path, name)
-            if rows is None or width == 0:
-                return None
-            return rows, width
+            res = (rows, width) if (rows is not None and width > 0) else None
+            self._shape_cache[name] = res
+            return res
         except Exception as exc:
             log.debug("_peek_shape failed for %r: %s", name, exc)
+            self._shape_cache[name] = None
             return None
 
     # -- Slots --------------------------------------------------------------
@@ -401,22 +426,42 @@ class ExcelLoaderPanel(QWidget):
         self._on_single_sheet_changed(sheet_name)
 
     def _on_single_sheet_changed(self, text: str) -> None:
-        """Update info label when single sheet selection changes."""
+        """Update info label cleanly without eagerly reading giant sheets."""
         if not text or text not in self._sheets:
             self.lbl_sheet_info.setText("")
             return
-        df = self._sheets[text]
-        if hasattr(df, "schema") and not hasattr(df, "select_dtypes"):
-            import polars as pl
-            n_num = sum(1 for dt in df.schema.values() if dt.is_numeric())
-            n_dt = sum(1 for dt in df.schema.values() if dt in (pl.Date, pl.Datetime, pl.Duration, pl.Time))
-            n_cat = len(df.columns) - n_num - n_dt
+        cache = getattr(self._sheets, "_cache", None)
+        df = cache[text] if (isinstance(cache, dict) and text in cache) else None
+        if df is not None:
+            n_rows, n_cols = df.shape[0], df.shape[1]
+            sample_df = df
         else:
-            n_num = len(df.select_dtypes(include="number").columns)
-            n_cat = len(df.select_dtypes(include="object").columns)
-            n_dt = len(df.select_dtypes(include="datetime").columns)
+            shape = self._peek_shape(text)
+            try:
+                sample_df = read_excel_fast(self._file_path, text, n_rows=50) if self._file_path else self._sheets[text]
+            except Exception:
+                sample_df = self._sheets[text]
+            n_cols = sample_df.shape[1]
+            n_rows = shape[0] if shape else sample_df.shape[0]
+            shape_prefix = f"{n_rows:,} rows" if shape else f"{len(self._sheet_columns(text))} cols"
+
+        if hasattr(sample_df, "schema") and not hasattr(sample_df, "select_dtypes"):
+            n_num = sum(1 for dt in sample_df.schema.values() if dt.is_numeric())
+            n_dt = sum(1 for dt in sample_df.schema.values()
+                       if dt in (pl.Date, pl.Datetime, pl.Duration, pl.Time))
+            n_cat = n_cols - n_num - n_dt
+        else:
+            n_num = len(sample_df.select_dtypes(include="number").columns)
+            n_cat = len(sample_df.select_dtypes(include="object").columns)
+            n_dt = len(sample_df.select_dtypes(include="datetime").columns)
+        if df is not None:
+            shape_text = f"{n_rows:,} rows × {n_cols} columns"
+        else:
+            shape = self._peek_shape(text)
+            shape_text = (f"{shape[0]:,} rows × {n_cols} columns"
+                          if shape else f"{n_cols} columns")
         self.lbl_sheet_info.setText(
-            f"{df.shape[0]:,} rows × {df.shape[1]} columns\n"
+            f"{shape_text}\n"
             f"🔢 {n_num} numeric  ·  🔤 {n_cat} text  ·  📅 {n_dt} datetime"
         )
 
@@ -427,7 +472,6 @@ class ExcelLoaderPanel(QWidget):
             QMessageBox.warning(self, "No Sheet Selected", "Please select a sheet first.")
             return
         df = self._sheets[sheet_name]
-        # Convert at the boundary: the session is Polars-native.
         self.sheet_selected.emit(_to_polars(df), sheet_name)
 
     def _on_fact_changed(self, text: str) -> None:
@@ -435,8 +479,7 @@ class ExcelLoaderPanel(QWidget):
         self._on_dims_changed()
 
     def _on_dims_changed(self) -> None:
-        """Rebuild join configuration when dimension selection changes."""
-        # Clear existing join configs
+        """Rebuild join configuration using fast header probes (zero full read)."""
         while self.join_configs_layout.count():
             item = self.join_configs_layout.takeAt(0)
             if item.widget():
@@ -450,58 +493,125 @@ class ExcelLoaderPanel(QWidget):
         if not selected_dims:
             return
 
-        fact_df = self._sheets[fact_name]
+        fact_cols = self._sheet_columns(fact_name)
 
         for dim_name in selected_dims:
             if dim_name not in self._sheets:
                 continue
-            dim_df = self._sheets[dim_name]
-
-            # Find common columns
-            common = sorted(set(fact_df.columns) & set(dim_df.columns))
+            dim_cols = self._sheet_columns(dim_name)
+            suggested_fact, suggested_dim = suggest_join_keys(fact_cols, dim_cols)
 
             group = QGroupBox(f"Join: {fact_name} ←→ {dim_name}")
-            # Store which dimension this group belongs to so the build step
-            # doesn't have to guess from list position -- the configs are
-            # rebuilt on both dim AND fact changes, so position is unreliable.
             group.setProperty("dim_name", dim_name)
             layout = QFormLayout(group)
 
-            # Fact key
+            # Row 0: Fact key
             cmb_fact_key = QComboBox()
-            cmb_fact_key.addItems(list(fact_df.columns))
+            cmb_fact_key.addItems(fact_cols)
+            if suggested_fact in fact_cols:
+                cmb_fact_key.setCurrentText(suggested_fact)
             layout.addRow("Fact key:", cmb_fact_key)
 
-            # Dim key
+            # Row 1: Dim key
             cmb_dim_key = QComboBox()
-            cmb_dim_key.addItems(list(dim_df.columns))
-            if common:
-                cmb_dim_key.setCurrentText(common[0])
+            cmb_dim_key.addItems(dim_cols)
+            if suggested_dim in dim_cols:
+                cmb_dim_key.setCurrentText(suggested_dim)
             layout.addRow("Dim key:", cmb_dim_key)
 
-            # Join type
+            # Row 2: Join type
             cmb_join = QComboBox()
-            cmb_join.addItems(["left", "inner"])
+            cmb_join.addItems(["left", "inner", "full"])
             layout.addRow("Join type:", cmb_join)
 
-            # Column selection. NOTE: setSelected() must come AFTER addItem()
-            # -- calling it on an item before it's been added to the widget
-            # is unreliable across Qt versions and silently leaves every
-            # column unselected, which made the merge drop all dimension
-            # columns (Issue 1).
+            # Row 3: Columns to import (always omits the active dim_key, NOT col[0])
             list_cols = QListWidget()
             list_cols.setSelectionMode(QListWidget.MultiSelection)
-            for col in dim_df.columns:
-                if col != dim_df.columns[0]:  # Skip the join key (will be dropped)
-                    item = QListWidgetItem(col)
-                    list_cols.addItem(item)
-                    item.setSelected(True)
+
+            def _populate_import_cols(_key=None, lw=list_cols,
+                                      cmb=cmb_dim_key, cols=dim_cols):
+                active_key = cmb.currentText()
+                lw.clear()
+                for col in cols:
+                    if col != active_key:
+                        it = QListWidgetItem(col)
+                        lw.addItem(it)
+                        it.setSelected(True)
+
+            _populate_import_cols()
+            cmb_dim_key.currentTextChanged.connect(_populate_import_cols)
             layout.addRow("Columns to import:", list_cols)
+
+            # Row 4: Duplicate safety toggle
+            chk_dedupe = QCheckBox("Deduplicate dimension keys (prevent row fan-out)")
+            chk_dedupe.setChecked(True)
+            layout.addRow("", chk_dedupe)
 
             self.join_configs_layout.addWidget(group)
 
-    def _on_build_merged(self) -> None:
-        """Build the merged table from configured joins."""
+    def _collect_join_specs(self) -> tuple[Any, list[dict]]:
+        """Collect fact source and dimension join configs without forcing eager read."""
+        fact_name = self.cmb_fact.currentText()
+        cache = getattr(self._sheets, "_cache", None)
+        if isinstance(cache, dict) and fact_name in cache:
+            fact_source: Any = ComposeSource(name=fact_name, frame=cache[fact_name])
+        elif self._file_path:
+            fact_source = ComposeSource(
+                name=fact_name, path=self._file_path, sheet_name=fact_name,
+            )
+        else:
+            fact_source = ComposeSource(name=fact_name, frame=self._sheets[fact_name])
+
+        join_configs: list[dict] = []
+        for i in range(self.join_configs_layout.count()):
+            group = self.join_configs_layout.itemAt(i).widget()
+            if not isinstance(group, QGroupBox):
+                continue
+            layout = group.layout()
+            if not isinstance(layout, QFormLayout):
+                continue
+            fact_key_w = layout.itemAt(0, QFormLayout.FieldRole).widget()
+            dim_key_w = layout.itemAt(1, QFormLayout.FieldRole).widget()
+            join_type_w = layout.itemAt(2, QFormLayout.FieldRole).widget()
+            cols_w = layout.itemAt(3, QFormLayout.FieldRole).widget()
+            dedupe_item = layout.itemAt(4, QFormLayout.FieldRole)
+            dedupe_w = dedupe_item.widget() if dedupe_item is not None else None
+
+            dim_name = group.property("dim_name")
+            if not dim_name or dim_name not in self._sheets:
+                continue
+
+            if isinstance(cache, dict) and dim_name in cache:
+                dim_source: Any = ComposeSource(name=dim_name, frame=cache[dim_name])
+            elif self._file_path:
+                dim_source = ComposeSource(
+                    name=dim_name, path=self._file_path, sheet_name=dim_name,
+                )
+            else:
+                dim_source = ComposeSource(name=dim_name, frame=self._sheets[dim_name])
+
+            fact_key = fact_key_w.currentText() if isinstance(fact_key_w, QComboBox) else ""
+            dim_key = dim_key_w.currentText() if isinstance(dim_key_w, QComboBox) else ""
+            join_type = join_type_w.currentText() if isinstance(join_type_w, QComboBox) else "left"
+            selected_cols = (
+                [cols_w.item(j).text() for j in range(cols_w.count())
+                 if cols_w.item(j).isSelected()]
+                if isinstance(cols_w, QListWidget) else []
+            )
+            dedupe_dim = bool(dedupe_w.isChecked()) if isinstance(dedupe_w, QCheckBox) else False
+            join_configs.append({
+                "dim_source": dim_source,
+                "dim_name": dim_name,
+                "fact_key": fact_key,
+                "dim_key": dim_key,
+                "join_type": join_type,
+                "cols_to_bring": selected_cols,
+                "dedupe_dim": dedupe_dim,
+            })
+        return fact_source, join_configs
+
+    def _on_build_merged(self, async_mode: bool = False) -> None:
+        """Build the merged table from configured joins via Polars & fastexcel."""
         fact_name = self.cmb_fact.currentText()
         if not fact_name or fact_name not in self._sheets:
             QMessageBox.warning(self, "No Fact Table", "Please select a fact table.")
@@ -513,83 +623,47 @@ class ExcelLoaderPanel(QWidget):
             return
 
         try:
-            merged = self._sheets[fact_name].copy()
-            merge_log = []
+            fact_source, join_configs = self._collect_join_specs()
+            if async_mode:
+                from desktop.workers import ExcelMergeWorker
+                self.btn_build_merged.setEnabled(False)
+                self.btn_build_merged.setText("⏳ Joining sheets…")
+                self.merge_progress.setVisible(True)
+                worker = ExcelMergeWorker(fact_source, join_configs, parent=self)
+                worker.finished_ok.connect(self._on_merge_worker_ok)
+                worker.failed.connect(self._on_merge_worker_failed)
+                worker.finished.connect(worker.deleteLater)
+                self._merge_worker = worker
+                worker.start()
+                return
 
-            # Collect join configs from UI
-            for i in range(self.join_configs_layout.count()):
-                group = self.join_configs_layout.itemAt(i).widget()
-                if not isinstance(group, QGroupBox):
-                    continue
-
-                layout = group.layout()
-                if not layout:
-                    continue
-
-                # Extract widgets from form layout. The form has exactly
-                # FOUR rows (Fact key / Dim key / Join type / Columns), so
-                # the fields live at indices 0..3 -- NOT 1..4 as earlier
-                # code assumed (that off-by-one read the adjacent rows and
-                # skipped the column picker entirely).
-                fact_key_widget = layout.itemAt(0, QFormLayout.FieldRole).widget()
-                dim_key_widget = layout.itemAt(1, QFormLayout.FieldRole).widget()
-                join_type_widget = layout.itemAt(2, QFormLayout.FieldRole).widget()
-                cols_widget = layout.itemAt(3, QFormLayout.FieldRole).widget()
-
-                dim_name = group.property("dim_name")
-                if not dim_name or dim_name not in self._sheets:
-                    continue
-
-                dim_df = self._sheets[dim_name]
-                fact_key = fact_key_widget.currentText() if isinstance(fact_key_widget, QComboBox) else ""
-                dim_key = dim_key_widget.currentText() if isinstance(dim_key_widget, QComboBox) else ""
-                join_type = join_type_widget.currentText() if isinstance(join_type_widget, QComboBox) else "left"
-
-                # Get selected columns
-                selected_cols = []
-                if isinstance(cols_widget, QListWidget):
-                    selected_cols = [cols_widget.item(j).text() for j in range(cols_widget.count()) if cols_widget.item(j).isSelected()]
-
-                # Build subset
-                cols_to_bring = [dim_key] + selected_cols
-                dim_subset = dim_df[cols_to_bring].copy()
-
-                # Handle overlapping column names
-                overlap = [c for c in selected_cols if c in merged.columns]
-                if overlap:
-                    rename_map = {c: f"{c}_{dim_name}" for c in overlap}
-                    dim_subset = dim_subset.rename(columns=rename_map)
-
-                # Merge
-                before = len(merged)
-                merged = merged.merge(
-                    dim_subset,
-                    left_on=fact_key,
-                    right_on=dim_key,
-                    how=join_type,
-                    suffixes=("", f"_{dim_name}"),
-                )
-                after = len(merged)
-
-                # Drop the dim key if it's not the fact key
-                if dim_key in merged.columns and dim_key != fact_key:
-                    merged = merged.drop(columns=[dim_key], errors="ignore")
-
-                merge_log.append(
-                    f"✅ Joined **{dim_name}** ({join_type}) — "
-                    f"{before:,} → {after:,} rows, +{len(selected_cols)} columns"
-                )
-
-            # Show summary
-            summary = "\n".join(merge_log)
-            QMessageBox.information(
-                self, "Merge Complete",
-                f"Merged table built:\n{summary}\n\n"
-                f"Final shape: {merged.shape[0]:,} rows × {merged.shape[1]} columns"
-            )
-
-            self.merged_table_ready.emit(_to_polars(merged), summary)
-
+            res = compose_join(fact_source, join_configs)
+            self._finish_merge_emit(res.df, res.log_lines)
         except Exception as exc:
             QMessageBox.critical(self, "Merge Failed", str(exc))
             log.error("Failed to build merged table: %s", exc)
+
+    def _on_merge_worker_ok(self, payload: tuple) -> None:
+        self.merge_progress.setVisible(False)
+        self.btn_build_merged.setEnabled(True)
+        self.btn_build_merged.setText("🔗 Build Merged Table →")
+        self._merge_worker = None
+        merged, log_lines = payload
+        self._finish_merge_emit(merged, log_lines)
+
+    def _on_merge_worker_failed(self, err: str) -> None:
+        self.merge_progress.setVisible(False)
+        self.btn_build_merged.setEnabled(True)
+        self.btn_build_merged.setText("🔗 Build Merged Table →")
+        self._merge_worker = None
+        QMessageBox.critical(self, "Merge Failed", err)
+        log.error("Failed to build merged table: %s", err)
+
+    def _finish_merge_emit(self, merged: pl.DataFrame, log_lines: list[str]) -> None:
+        summary = "\n".join(log_lines or [])
+        QMessageBox.information(
+            self, "Merge Complete",
+            f"Merged table built:\n{summary}\n\n"
+            f"Final shape: {merged.shape[0]:,} rows × {merged.shape[1]} columns",
+        )
+        self.merged_table_ready.emit(_to_polars(merged), summary)

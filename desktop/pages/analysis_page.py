@@ -91,6 +91,7 @@ class AnalysisPage(QWidget):
         self.bridge = bridge
         self._active_analysis: Optional[str] = None
         self._chart_cards: dict[str, ChartCard] = {}
+        self._mru_web_uids: list[str] = []
         self._tab_order: list[str] = []  # uid per tab index, for restore-selection-by-uid on refresh
         self._config_widgets: dict[str, Any] = {}
         self._pending_prefill: Optional[dict] = None   # config snapshot to prefill on next rebuild
@@ -322,7 +323,8 @@ class AnalysisPage(QWidget):
         # flash, no regeneration needed).
         for card in self._chart_cards.values():
             try:
-                card.plot_view.apply_theme()
+                if getattr(card, "plot_view", None) is not None:
+                    card.plot_view.apply_theme()
             except Exception:
                 log.debug("chart theme repaint failed", exc_info=True)
 
@@ -757,8 +759,10 @@ class AnalysisPage(QWidget):
             try:
                 self.bridge.replace_chart(uid, new_model, new_title, emit_signal=False)
                 recipe = dict(new_model.get("recipe") or {})
+                existing_meta = dict(self.bridge.get_chart_meta(uid) or {})
+                preserved_cfg = dict(existing_meta.get("config") or recipe.get("config") or {})
                 self.bridge.set_chart_meta(
-                    uid, config=dict(recipe.get("config") or {}),
+                    uid, config=preserved_cfg,
                     layout=dict(recipe.get("layout") or layout),
                     typography=dict(recipe.get("typography") or typo))
             finally:
@@ -1049,11 +1053,15 @@ class AnalysisPage(QWidget):
         # in-place Plotly.react().
         for uid in [u for u in list(self._chart_cards) if u not in wanted]:
             stale = self._chart_cards.pop(uid, None)
+            if hasattr(self, "_mru_web_uids") and uid in self._mru_web_uids:
+                self._mru_web_uids.remove(uid)
             if stale is None:
                 continue
             stale_idx = self.charts_tabs.indexOf(stale)
             if stale_idx >= 0:
                 self.charts_tabs.removeTab(stale_idx)
+            if hasattr(stale, "dispose_webview"):
+                stale.dispose_webview()
             stale.deleteLater()
 
         # Detach the cards of the other analysis types from the tab strip.
@@ -1171,6 +1179,10 @@ class AnalysisPage(QWidget):
             if prev_uid is not None and uid == prev_uid:
                 restore_idx = i
 
+        if charts and 0 <= restore_idx < len(self._tab_order):
+            self._touch_webview_mru(self._tab_order[restore_idx])
+        self._prune_hidden_webviews(visible_uids=visible_uids)
+
         # Re-order the tabs to match the bridge order by MOVING them: a tab
         # move keeps its page (and its already-loaded web view) alive, while
         # removeTab+addTab would drop the page and force a reload.
@@ -1231,11 +1243,51 @@ class AnalysisPage(QWidget):
         try:
             idx = self.charts_tabs.currentIndex()
             if 0 <= idx < len(self._tab_order):
-                card = self._chart_cards.get(self._tab_order[idx])
+                uid = self._tab_order[idx]
+                card = self._chart_cards.get(uid)
                 if card is not None:
+                    self._touch_webview_mru(uid)
                     card.refresh_view()
+                    self._prune_hidden_webviews(keep_uid=uid)
         except Exception:
             log.debug("tab-change view refresh failed", exc_info=True)
+
+    def _touch_webview_mru(self, uid: str) -> None:
+        mru = getattr(self, "_mru_web_uids", None)
+        if mru is None:
+            mru = []
+            self._mru_web_uids = mru
+        if uid in mru:
+            mru.remove(uid)
+        mru.append(uid)
+
+    def _prune_hidden_webviews(self, *, keep_uid: Optional[str] = None,
+                               visible_uids: Optional[set] = None,
+                               max_alive: int = 4) -> None:
+        """Keep at most *max_alive* hidden ChartCard WebEngine renderers resident."""
+        cards = getattr(self, "_chart_cards", {}) or {}
+        if len(cards) <= max_alive:
+            return
+        mru = list(getattr(self, "_mru_web_uids", []) or [])
+        protected: set[str] = set()
+        if keep_uid:
+            protected.add(str(keep_uid))
+        elif hasattr(self, "charts_tabs"):
+            cur = self.charts_tabs.currentIndex()
+            if 0 <= cur < len(getattr(self, "_tab_order", [])):
+                protected.add(str(self._tab_order[cur]))
+        # Keep the current tab plus the most recently used cards up to max_alive
+        for u in reversed(mru):
+            if len(protected) >= max_alive:
+                break
+            if u in cards:
+                protected.add(str(u))
+        for u, card in list(cards.items()):
+            if str(u) in protected or card is None:
+                continue
+            if hasattr(card, "plot_view") and card.plot_view is not None:
+                if hasattr(card, "dispose_webview"):
+                    card.dispose_webview()
 
     def _ask_delete(self, uid: str) -> bool:
         """Confirm a chart deletion. There is no undo, and the ✕ on a tab used

@@ -26,7 +26,12 @@ body{font-family:Inter,'Noto Sans','Noto Emoji',sans-serif}
 <script>
 (function(){
   let chart=null, model=null, renderer=null, activeThemeMode=null, resizeTimer=0, drawRevision=0;
-  let lastW=0, lastH=0;
+  let lastW=0, lastH=0, lastStructSig='', hasPainted=false;
+  function structSigOf(m){
+    const d=(m&&m.display)||{}, dt=(m&&m.data)||{}, mp=(dt.map)||{};
+    const ser=(dt.series||[]).map(function(s){return String(s.type||'')+':'+String(s.axis||0);}).join(',');
+    return [m&&m.chart_type||'',d.orientation||'',d.dual_axis?1:0,d.dual_axis_orientation||'',d.map_visualization||'',mp.id||'',d.map_basemap||'',d.map_theme||'',d.map_projection||'',d.map_scope||'',d.donut?1:0,ser].join('|');
+  }
   let mapLoadFailed=false;
   const pendingMaps={};
   const root=document.getElementById('lytrize-chart');
@@ -60,10 +65,11 @@ body{font-family:Inter,'Noto Sans','Noto Emoji',sans-serif}
     if(mapLoadFailed){root.textContent='';root.style.padding='';root.style.color='';root.style.whiteSpace='';mapLoadFailed=false;}
     const w=root.clientWidth, h=root.clientHeight;
     if(!w || !h) return;
+    const prevW = lastW, prevH = lastH;
     lastW = w; lastH = h;
     const mapView=String((model.display&&model.display.map_visualization)||'').toLowerCase();
     if(mapView==='globe'||mapView==='extruded'){
-      if(chart){chart.dispose();chart=null;}
+      if(chart){chart.dispose();chart=null;hasPainted=false;lastStructSig='';}
       renderer='map3d';activeThemeMode=String((model.display&&model.display.theme_mode)||'light');
       const oldCanvas=root.querySelector('canvas.lytrize-map-3d');
       const oldTip=root.querySelector('.lytrize-map-3d-tip');
@@ -85,12 +91,18 @@ body{font-family:Inter,'Noto Sans','Noto Emoji',sans-serif}
     const isMapOr3D = model.chart_type === 'map_plot';
     const requested = (isMapOr3D || (model.display && model.display.renderer === 'canvas')) ? 'canvas' : 'svg';
     const themeMode = String((model.display && model.display.theme_mode) || 'light').toLowerCase();
-    if(chart && (renderer!==requested || activeThemeMode!==themeMode)){chart.dispose();chart=null;}
-    if(!chart){chart=echarts.init(root,null,{renderer:requested});renderer=requested;activeThemeMode=themeMode;}
+    if(chart && (renderer!==requested || activeThemeMode!==themeMode)){chart.dispose();chart=null;hasPainted=false;lastStructSig='';}
+    if(!chart){chart=echarts.init(root,null,{renderer:requested});renderer=requested;activeThemeMode=themeMode;hasPainted=false;lastStructSig='';}
+    const nextSig = structSigOf(model);
+    const canMerge = hasPainted && lastStructSig === nextSig;
     try{
       chart.setOption(window.LytrizeEChartsAdapter.buildOption(model,w,h,root),
-                      {notMerge:true,lazyUpdate:true});
-      chart.resize({width:w,height:h});
+                      canMerge ? {notMerge:false,replaceMerge:['series'],lazyUpdate:true} : {notMerge:true,lazyUpdate:true});
+      if(!hasPainted || w !== prevW || h !== prevH){
+        chart.resize({width:w,height:h});
+      }
+      hasPainted = true;
+      lastStructSig = nextSig;
       window.LytrizeEChartsAdapter.applySatelliteBasemap(chart,model,root);
     }catch(error){
       // Never leave a silent blank canvas: put the real failure on screen
@@ -104,10 +116,16 @@ body{font-family:Inter,'Noto Sans','Noto Emoji',sans-serif}
     }
     if(!chart.__lytrizeMapRoamBound){
       chart.__lytrizeMapRoamBound=true;
-      chart.on('georoam',function(){clearTimeout(chart.__lytrizeMapTimer);
-        chart.__lytrizeMapTimer=setTimeout(function(){
-          if(model)window.LytrizeEChartsAdapter.applySatelliteBasemap(chart,model,root);
-        },100);});
+      chart.on('georoam',function(){
+        if(chart.__lytrizeMapRaf)cancelAnimationFrame(chart.__lytrizeMapRaf);
+        chart.__lytrizeMapRaf=requestAnimationFrame(function(){
+          chart.__lytrizeMapRaf=0;
+          clearTimeout(chart.__lytrizeMapTimer);
+          chart.__lytrizeMapTimer=setTimeout(function(){
+            if(model)window.LytrizeEChartsAdapter.applySatelliteBasemap(chart,model,root);
+          },45);
+        });
+      });
     }
   }
   function draw(){
@@ -134,7 +152,7 @@ body{font-family:Inter,'Noto Sans','Noto Emoji',sans-serif}
     root.style.whiteSpace='pre-wrap';
   });
   window.lytrizeSetChartModel=function(next){model=next;draw();};
-  window.lytrizeDispose=function(){if(chart){chart.dispose();chart=null;}renderer=null;model=null;};
+  window.lytrizeDispose=function(){if(chart){chart.dispose();chart=null;}renderer=null;model=null;hasPainted=false;lastStructSig='';};
   new ResizeObserver(function(){
     const cw = root.clientWidth, ch = root.clientHeight;
     if (cw === lastW && ch === lastH) return;

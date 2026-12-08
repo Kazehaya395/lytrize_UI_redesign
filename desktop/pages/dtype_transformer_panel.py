@@ -294,7 +294,11 @@ class DtypeTransformerPanel(QWidget):
                 self._clear_preview()
                 return
 
-            result = preview_dtype_conversion(self._df[col], target)
+            sample_series = (
+                self._df[col].gather_every(max(1, self._df.height // 20_000)).head(20_000)
+                if self._df.height > 20_000 else self._df[col]
+            )
+            result = preview_dtype_conversion(sample_series, target)
             if "error" in result:
                 QMessageBox.warning(self, "Preview Error", result["error"])
                 return

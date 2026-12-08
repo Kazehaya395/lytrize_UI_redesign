@@ -57,6 +57,7 @@ TITLE_MIN_H = 24.0
 # snapped user-resized slicer cards back to 120px on every add/remove. Keep in
 # sync with SLICER_MIN_H in ``report_editor``'s clampGeom.
 SLICER_MIN_H = 56.0
+STORY_MIN_H = 64.0
 
 # Floor for KPI cards. A KPI is a label and a number -- 3-4 lines of text, ~55px
 # of real content -- so clamping it to the CHART floor (MIN_H, 120px) left more
@@ -179,6 +180,8 @@ def min_h_for_uid(uid: object) -> float:
     if isinstance(uid, str) and (uid.startswith("slicer:") or uid.startswith("slicer-")
                                  or uid.startswith("s_")):
         return SLICER_MIN_H
+    if isinstance(uid, str) and uid.startswith("card_"):
+        return STORY_MIN_H
     return MIN_H
 
 
@@ -233,6 +236,28 @@ def overlaps(geom: dict) -> list:
     return clashes
 
 
+def _pack_ordered_rows(ordered_items: list[tuple[str, dict]], start_y: float = 0.0,
+                       gap_px: float = GAP_PX, gap_frac: float = GAP_FRAC) -> tuple[dict, float]:
+    """Pack *(uid, rect)* pairs left-to-right from *start_y*, keeping sizes."""
+    out: dict = {}
+    x = 0.0
+    lead = 0.0
+    y = float(start_y)
+    row_bottom = float(start_y)
+    for uid, g in ordered_items:
+        if x > EPS and x - lead + g["w"] > 1.0 + EPS:
+            y = row_bottom + gap_px
+            x = 0.0
+            lead = 0.0
+        out[uid] = {"x": round(x, 5), "y": round(y, 2),
+                    "w": g["w"], "h": g["h"]}
+        row_bottom = max(row_bottom, y + g["h"])
+        x += g["w"] + gap_frac
+        lead = gap_frac
+    next_y = (row_bottom + gap_px) if ordered_items else float(start_y)
+    return out, next_y
+
+
 def tidy(geom: dict, gap_px: float = GAP_PX, gap_frac: float = GAP_FRAC) -> dict:
     """Re-flow every tile into a clean board, keeping the current visual order.
 
@@ -244,27 +269,68 @@ def tidy(geom: dict, gap_px: float = GAP_PX, gap_frac: float = GAP_FRAC) -> dict
     card survives "tidy" instead of being quietly shrunk back to a cell.
     """
     clean = clamp_all(geom)
+    ordered = [(uid, clean[uid]) for uid in visual_order(clean)]
+    out, _ = _pack_ordered_rows(ordered, 0.0, gap_px=gap_px, gap_frac=gap_frac)
+    return out
+
+
+def tidy_dashboard(
+    *,
+    title_map: Optional[dict] = None,
+    kpi_map: Optional[dict] = None,
+    slicer_map: Optional[dict] = None,
+    chart_map: Optional[dict] = None,
+    story_map: Optional[dict] = None,
+    stamp_map: Optional[dict] = None,
+    gap_px: float = GAP_PX,
+    gap_frac: float = GAP_FRAC,
+) -> dict:
+    """Re-flow a single page's board in structured bands:
+
+    1. Header band (title card + optional timestamp card).
+    2. Top control/summary strip: KPI cards and Slicer cards tiled neatly side by side.
+    3. Main content band: Chart cards and Story cards packed cleanly below.
+
+    Every card retains its user-configured width and height (clamped to its
+    kind-appropriate floor), and cards never overlap.
+    """
     out: dict = {}
-    x = 0.0          # left edge the NEXT card would take
-    lead = 0.0       # gutter to apply to it; 0 for the first card in a row
-    y = 0.0
-    row_bottom = 0.0
-    for uid in visual_order(clean):
-        g = clean[uid]
-        # Fit test ignores the gutter, because a gutter belongs BETWEEN two
-        # cards -- there is none after the last one in a row. Testing the
-        # guttered position instead makes two half-width cards miss each other
-        # by 2% and stack, which is how a "fill two across" board ends up one
-        # card per row.
-        if x > EPS and x - lead + g["w"] > 1.0 + EPS:
-            y = row_bottom + gap_px
-            x = 0.0
-            lead = 0.0
-        out[uid] = {"x": round(x, 5), "y": round(y, 2),
-                    "w": g["w"], "h": g["h"]}
-        row_bottom = max(row_bottom, y + g["h"])
-        x += g["w"] + gap_frac
-        lead = gap_frac
+    y_cursor = 0.0
+
+    # Band 1: Title & optional Timestamp header
+    clean_title = clamp_all(title_map, min_h=TITLE_MIN_H) if title_map else {}
+    clean_stamp = clamp_all(stamp_map) if stamp_map else {}
+    if clean_title or clean_stamp:
+        header_items = (
+            [(u, clean_title[u]) for u in visual_order(clean_title)]
+            + [(u, clean_stamp[u]) for u in visual_order(clean_stamp)]
+        )
+        packed_hdr, y_cursor = _pack_ordered_rows(
+            header_items, y_cursor, gap_px=gap_px, gap_frac=gap_frac)
+        out.update(packed_hdr)
+
+    # Band 2: Top strip -- KPIs first, then Slicers, packed together cleanly
+    clean_kpis = clamp_all(kpi_map, min_h=KPI_MIN_H) if kpi_map else {}
+    clean_slicers = clamp_all(slicer_map, min_h=SLICER_MIN_H) if slicer_map else {}
+    top_items = (
+        [(u, clean_kpis[u]) for u in visual_order(clean_kpis)]
+        + [(u, clean_slicers[u]) for u in visual_order(clean_slicers)]
+    )
+    if top_items:
+        packed_top, y_cursor = _pack_ordered_rows(
+            top_items, y_cursor, gap_px=gap_px, gap_frac=gap_frac)
+        out.update(packed_top)
+
+    # Band 3: Charts & Story Cards below the KPI/Slicer strip
+    clean_charts = clamp_all(chart_map, min_h=MIN_H) if chart_map else {}
+    clean_stories = clamp_all(story_map, min_h=STORY_MIN_H) if story_map else {}
+    body_clean = {**clean_charts, **clean_stories}
+    body_items = [(u, body_clean[u]) for u in visual_order(body_clean)]
+    if body_items:
+        packed_body, _ = _pack_ordered_rows(
+            body_items, y_cursor, gap_px=gap_px, gap_frac=gap_frac)
+        out.update(packed_body)
+
     return out
 
 

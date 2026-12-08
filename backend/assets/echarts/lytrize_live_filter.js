@@ -196,6 +196,7 @@ function isActive(s, sel) {
   return false;
 }
 function appliesTo(s, uid) {
+  if (String(uid) === "__kpi__" && s && s.affect_kpis === false) return false;
   if (String(s.scope || "report").toLowerCase() !== "chart") return true;
   return String(s.target || getSpec(s).target || "") === String(uid);
 }
@@ -378,7 +379,14 @@ function sortP(pairs, sort, topN) {
   } else {
     s.sort(function (a, b) { return (b[1] || 0) - (a[1] || 0); });
   }
-  if (topN && topN > 0 && s.length > topN) s = s.slice(0, topN);
+  if (topN && topN > 0 && s.length > topN) {
+    var head = s.slice(0, topN);
+    var rest = s.slice(topN);
+    var sumOther = 0;
+    for (var oi = 0; oi < rest.length; oi++) sumOther += Number(rest[oi][1] || 0);
+    head.push(["Other (" + rest.length + ")", sumOther]);
+    s = head;
+  }
   return s;
 }
 function distinctSlicerOptions(payload, slicer, limit, allowedIndexes, preserveSelected) {
@@ -500,9 +508,9 @@ function dateBucket(raw, part) {
   if (raw === null || raw === undefined || raw === "") return null;
   var p = String(part || "None").trim().toLowerCase();
   if (!p || p === "none") return {label: strVal(raw), order: isFinite(Date.parse(raw)) ? Date.parse(raw) : 0};
-  var t = Date.parse(raw);
-  if (!isFinite(t)) return {label: strVal(raw), order: 0};
-  var d = new Date(t), y = d.getFullYear(), mo = d.getMonth() + 1, da = d.getDate();
+  var rawTs=Date.parse(raw);
+  if (!isFinite(rawTs)) return {label: strVal(raw), order: 0};
+  var d = new Date(rawTs), y = d.getUTCFullYear(), mo = d.getUTCMonth() + 1, da = d.getUTCDate();
   if (p === "year" || p === "y") return {label: String(y), order: y};
   if (p.indexOf("quarter") >= 0 || p === "q") {
     var qn = Math.floor((mo - 1) / 3) + 1;
@@ -516,7 +524,7 @@ function dateBucket(raw, part) {
     return {label: y + "-" + String(mo).padStart(2, "0") + "-01", order: y * 100 + mo};
   }
   if (p.indexOf("weekday") >= 0 || p.indexOf("day of week") >= 0 || p === "dow") {
-    var dw = d.getDay() === 0 ? 7 : d.getDay();
+    var dw = d.getUTCDay() === 0 ? 7 : d.getUTCDay();
     var dfull = ["Monday","Tuesday","Wednesday","Thursday","Friday","Saturday","Sunday"];
     return {label: dfull[dw - 1], order: dw};
   }
@@ -524,10 +532,10 @@ function dateBucket(raw, part) {
     return {label: y + "-" + String(mo).padStart(2, "0") + "-" + String(da).padStart(2, "0"), order: y * 10000 + mo * 100 + da};
   }
   if (p.indexOf("hour") >= 0 || p === "h") {
-    var hr = d.getHours();
-    return {label: y + "-" + String(mo).padStart(2, "0") + "-" + String(da).padStart(2, "0") + "T" + String(hr).padStart(2, "0") + ":00:00", order: t};
+    var hr = d.getUTCHours();
+    return {label: y + "-" + String(mo).padStart(2, "0") + "-" + String(da).padStart(2, "0") + "T" + String(hr).padStart(2, "0") + ":00:00", order: rawTs};
   }
-  return {label: strVal(raw), order: t};
+  return {label: strVal(raw), order: rawTs};
 }
 function buildCrossTab(payload, idx, rowCol, colCol, valCol, op, sortRows, topNRows) {
   var ri = payload.columns.indexOf(rowCol), ci = payload.columns.indexOf(colCol);
@@ -560,8 +568,13 @@ function rebuild(model, payload, idx) {
     var opRaw = cfg.agg || cfg.agg_func || "mean";
     var op = OPMAP[String(opRaw).toLowerCase()] || "mean";
     var sort = cfg.sort || cfg.sort_by || "value_desc";
+    var rawTopN = String(cfg.top_n === undefined || cfg.top_n === null ? "" : cfg.top_n).trim().toLowerCase();
     var topN = parseInt(cfg.top_n, 10);
-    if (!isFinite(topN) || topN < 1) topN = 0;
+    if (rawTopN === "all" || rawTopN === "none" || rawTopN === "off" || (isFinite(topN) && topN < 0)) {
+      topN = 0;
+    } else if (!isFinite(topN) || topN === 0) {
+      topN = 12;  // Match Python's AUTO_TOP_N_CAP = 12 with Other bucket
+    }
     var out = JSON.parse(JSON.stringify(model));
     var dim, met, pairs;
     if (ct === "pie_chart" || ct === "nightingale_rose") {
@@ -686,13 +699,17 @@ function rebuild(model, payload, idx) {
         var bc = (tsSer[0] && tsSer[0].values) ? tsSer[0].values.map(function (p) { return p[0]; }) : sp.map(function (p) { return p[0]; });
         var ogTs2 = (model.data.series || [])[tsSer.length] || {};
         tsSer.push({id: ogTs2.id || "secondary", name: ogTs2.name || tsSec,
-          type: ogTs2.type || "line", y_axis_index: 1,
-          values: bc.map(function (c) { return [c, smap[String(c)] !== undefined ? smap[String(c)] : 0]; })});
+          type: ogTs2.type || "line", axis: 1,
+          values: bc.map(function (c) { return [c, smap[String(c)] !== undefined ? smap[String(c)] : null]; })});
       }
       out.data.series = tsSer;
       return out;
     }
     if (ct === "categorical" || ct === "waterfall" || ct === "funnel") {
+      var catOp = (ct === "waterfall" || ct === "funnel")
+        ? (OPMAP[String(cfg.agg || cfg.agg_func || "sum").toLowerCase()] || "sum")
+        : op;
+      var catSort = ct === "waterfall" ? (cfg.sort || cfg.sort_by || "category_asc") : sort;
       var dims = allCols(cfg, DIMK);
       if (!dims.length && model.data.dimensions && model.data.dimensions.length) dims = [String(model.data.dimensions[0])];
       var mets = allCols(cfg, METK);
@@ -703,10 +720,10 @@ function rebuild(model, payload, idx) {
       }
       var ser = [];
       list.forEach(function (m, si) {
-        var pr = sortP(aggr(payload, idx, dim, m, m ? op : "count"), sort, topN);
+        var pr = sortP(aggr(payload, idx, dim, m, m ? catOp : "count"), catSort, (ct === "waterfall" || ct === "funnel") ? 60 : topN);
         var og = (model.data.series || [])[si] || {};
         ser.push({id: og.id || ("series-" + si), name: og.name || (m || "Count"),
-          type: og.type || "bar", y_axis_index: og.y_axis_index || 0, values: pr});
+          type: og.type || "bar", axis: og.axis || 0, values: pr});
       });
       var secCol = cfg.dual_y || cfg.dual_y_ts || cfg.dual_y_col || cfg.secondary_y_col || cfg.secondary_y || cfg.secondary_metric || null;
       if (secCol && secCol !== "None" && payload.columns.indexOf(secCol) >= 0) {
@@ -715,10 +732,10 @@ function rebuild(model, payload, idx) {
         var secMap = Object.create(null);
         secPairs.forEach(function (p) { secMap[String(p[0])] = p[1]; });
         var baseCats = (ser[0] && ser[0].values) ? ser[0].values.map(function (p) { return p[0]; }) : secPairs.map(function (p) { return p[0]; });
-        var aligned = baseCats.map(function (c) { return [c, secMap[String(c)] !== undefined ? secMap[String(c)] : 0]; });
+        var aligned = baseCats.map(function (c) { return [c, secMap[String(c)] !== undefined ? secMap[String(c)] : null]; });
         var og2 = (model.data.series || [])[ser.length] || {};
         ser.push({id: og2.id || "secondary", name: og2.name || secCol,
-          type: og2.type || "line", y_axis_index: 1, values: aligned});
+          type: og2.type || "line", axis: 1, values: aligned});
       }
       out.data.series = ser;
       return out;
@@ -905,7 +922,8 @@ function rebuild(model, payload, idx) {
             locBk[lv].vals.push(numVal(payload.rows[mvi2][r]));
           });
           var gPts = Object.keys(locBk).map(function (lv) {
-            return [locBk[lv].pt[0], locBk[lv].pt[1], calcList(locBk[lv].vals, mop2), lv, {}];
+            var v = calcList(locBk[lv].vals, mop2);
+            return {name: lv, displayName: lv, value: [locBk[lv].pt[0], locBk[lv].pt[1], v, v], details: {}};
           });
           var gms0 = (model.data.series || [])[0] || {};
           out.data.series = [{id: gms0.id || "locations", name: gms0.name || "Locations", type: gms0.type || "scatter", values: gPts}];
@@ -918,7 +936,7 @@ function rebuild(model, payload, idx) {
             if (mlon === null || mlat === null) continue;
             var mval = mvi2 >= 0 ? (numVal(payload.rows[mvi2][mr]) || 1) : 1;
             var mlbl = loci >= 0 ? strVal(payload.rows[loci][mr]) : "";
-            rawPts.push([mlon, mlat, mval, mlbl, {}]);
+            rawPts.push({name: mlbl || "Location", displayName: mlbl || "Location", value: [mlon, mlat, mval, mval], details: {}});
           }
           var gms1 = (model.data.series || [])[0] || {};
           out.data.series = [{id: gms1.id || "points", name: gms1.name || "Locations", type: gms1.type || "scatter", values: rawPts}];

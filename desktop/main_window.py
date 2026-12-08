@@ -446,6 +446,10 @@ class MainWindow(QMainWindow):
                 label = str(draft.get("file_name") or "")
         except Exception:
             label = self.bridge.get("file_name", "") or ""
+        try:
+            self.home_page.refresh()
+        except Exception:
+            log.debug("home_page initial refresh failed", exc_info=True)
         self.home_page.offer_resume(page, label)
         self.status.showMessage("Draft restored \u2014 Resume it from Home", 4000)
 
@@ -471,6 +475,11 @@ class MainWindow(QMainWindow):
 
     def _on_user_changed(self, user_id) -> None:
         self.status_user.setText(f"User: {user_id}")
+        if hasattr(self, "home_page"):
+            try:
+                self.home_page.refresh()
+            except Exception:
+                log.debug("home_page refresh on user change failed", exc_info=True)
 
     def _auto_save_draft(self) -> None:
         """Auto-save the current draft state."""
@@ -500,3 +509,18 @@ class MainWindow(QMainWindow):
     def toggle_sidebar(self) -> None:
         """Public method to toggle sidebar from other components."""
         self._toggle_sidebar()
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        """Flush in-progress draft and DataFrame snapshot synchronously on exit."""
+        try:
+            if getattr(self, "_auto_save_timer", None) is not None:
+                self._auto_save_timer.stop()
+            dash = getattr(self, "dashboard_page", None)
+            if dash is not None and getattr(dash, "_draft_save_timer", None) is not None:
+                dash._draft_save_timer.stop()
+            user_id = self.bridge.get("user_id")
+            if user_id and (self.bridge.df is not None or self.bridge.get("charts")):
+                self.bridge.save_draft(flush_df=True)
+        except Exception as exc:
+            log.warning("Draft flush on close failed: %s", exc)
+        super().closeEvent(event)

@@ -525,6 +525,14 @@ class DataCleanerPanel(QWidget):
 
     # -- Slots: Text Clean --------------------------------------------------
 
+    def _preview_slice(self) -> tuple[pl.DataFrame, bool]:
+        """Return a uniform sample up to 20k rows for responsive GUI previews."""
+        df = self._df
+        if df is None or df.height <= 20_000:
+            return df, False
+        step = max(1, df.height // 20_000)
+        return df.gather_every(step).head(20_000), True
+
     def _on_text_preview(self) -> None:
         if self._df is None:
             return
@@ -544,13 +552,16 @@ class DataCleanerPanel(QWidget):
             "empty_to_na": self.chk_emptyna.isChecked(),
         }
         try:
-            src_series = self._df[col].cast(pl.String)
+            prev_df, sampled = self._preview_slice()
+            src_series = prev_df[col].cast(pl.String)
             result = text_clean_preview(src_series, ops)
             n_changed = count_changed_values(src_series, result)
-            self.lbl_text_preview.setText(f"{n_changed:,} values will change")
+            suffix = f" (in {prev_df.height:,}-row sample)" if sampled else ""
+            self.lbl_text_preview.setText(f"{n_changed:,} values will change{suffix}")
             self._fill_preview_table(self.table_text_preview, src_series, result)
-            self.btn_text_apply.setEnabled(n_changed > 0)
-            self._apply_states["text"] = n_changed > 0
+            can_apply = n_changed > 0 or (sampled and any(ops.values()))
+            self.btn_text_apply.setEnabled(can_apply)
+            self._apply_states["text"] = can_apply
         except Exception as exc:
             QMessageBox.critical(self, "Preview Error", str(exc))
 
@@ -607,12 +618,14 @@ class DataCleanerPanel(QWidget):
         use_regex = self.chk_find_regex.isChecked()
         ci = self.chk_find_ci.isChecked()
         try:
-            src_series = self._df[col].cast(pl.String)
+            prev_df, sampled = self._preview_slice()
+            src_series = prev_df[col].cast(pl.String)
             result = find_replace_preview(src_series, find, replace, use_regex, ci)
             n_changed = count_changed_values(src_series, result)
-            self.lbl_find_preview.setText(f"{n_changed:,} values will change")
+            suffix = f" (in {prev_df.height:,}-row sample)" if sampled else ""
+            self.lbl_find_preview.setText(f"{n_changed:,} values will change{suffix}")
             self._fill_preview_table(self.table_find_preview, src_series, result)
-            self.btn_find_apply.setEnabled(n_changed > 0)
+            self.btn_find_apply.setEnabled(n_changed > 0 or sampled)
             self._apply_states["find"] = n_changed > 0
         except (re.error, ValueError) as e:
             # re.error: malformed regex; ValueError: e.g. pandas rejecting
@@ -722,12 +735,15 @@ class DataCleanerPanel(QWidget):
         if not col or col not in self._df.columns:
             return
         try:
-            result = validate_column(self._df, col, pattern)
-            self.lbl_pass.setText(f"✅ Pass: {result['n_pass']:,}")
-            self.lbl_fail.setText(f"❌ Fail: {result['n_fail']:,}")
-            self.lbl_null.setText(f"⬜ Null: {result['n_null']:,}")
-            self.btn_val_apply.setEnabled(result['n_fail'] > 0)
-            self._apply_states["validate"] = result['n_fail'] > 0
+            prev_df, sampled = self._preview_slice()
+            result = validate_column(prev_df, col, pattern)
+            suffix = " (sample)" if sampled else ""
+            self.lbl_pass.setText(f"✅ Pass{suffix}: {result['n_pass']:,}")
+            self.lbl_fail.setText(f"❌ Fail{suffix}: {result['n_fail']:,}")
+            self.lbl_null.setText(f"⬜ Null{suffix}: {result['n_null']:,}")
+            can_apply = result['n_fail'] > 0 or sampled
+            self.btn_val_apply.setEnabled(can_apply)
+            self._apply_states["validate"] = can_apply
 
             # Show failing rows
             fail_rows = result.get("fail_rows", pl.DataFrame())
@@ -861,7 +877,8 @@ class DataCleanerPanel(QWidget):
             return
         col = self.cmb_str_col.currentText()
         op = self.cmb_str_op.currentText()
-        series = self._df[col].cast(pl.String)
+        prev_df, sampled = self._preview_slice()
+        series = prev_df[col].cast(pl.String)
         new_series = series.clone()
         new_col_name = None
 
@@ -895,7 +912,7 @@ class DataCleanerPanel(QWidget):
             elif op == OP_CONCAT:
                 col2 = self.str_op_col2.currentText()
                 sep = self.str_op_sep.text()
-                new_series = self._df.select(
+                new_series = prev_df.select(
                     pl.concat_str([pl.col(col).cast(pl.String), pl.col(col2).cast(pl.String)],
                                   separator=sep)
                 ).to_series()
@@ -908,13 +925,15 @@ class DataCleanerPanel(QWidget):
                 new_col_name = self.str_op_recol.text().strip()
 
             if isinstance(new_series, pl.Expr):
-                new_series = self._df.select(new_series).to_series()
+                new_series = prev_df.select(new_series).to_series()
 
             n_changed = count_changed_values(series, new_series)
-            self.lbl_str_preview.setText(f"{n_changed:,} values will change → {new_col_name or col}")
+            suffix = f" (in {prev_df.height:,}-row sample)" if sampled else ""
+            self.lbl_str_preview.setText(f"{n_changed:,} values will change{suffix} → {new_col_name or col}")
             self._fill_preview_table(self.table_str_preview, series.head(20), new_series.head(20))
-            self.btn_str_apply.setEnabled(n_changed > 0)
-            self._apply_states["string"] = n_changed > 0
+            can_apply = n_changed > 0 or sampled
+            self.btn_str_apply.setEnabled(can_apply)
+            self._apply_states["string"] = can_apply
         except Exception as exc:
             QMessageBox.critical(self, "Preview Error", str(exc))
 
@@ -1120,15 +1139,18 @@ class DataCleanerPanel(QWidget):
             return
 
         try:
-            series = self._df[col].cast(pl.Float64, strict=False)
+            prev_df, sampled = self._preview_slice()
+            series = prev_df[col].cast(pl.Float64, strict=False)
             result = numeric_clean(series, op_key, **kwargs)
             n_changed = count_changed_values(series.round(8), result.round(8))
-            self.lbl_num_preview.setText(f"{n_changed:,} values will change")
+            suffix = f" (in {prev_df.height:,}-row sample)" if sampled else ""
+            self.lbl_num_preview.setText(f"{n_changed:,} values will change{suffix}")
             self._fill_preview_table(self.table_num_preview,
                                      series.head(20).cast(pl.String),
                                      result.head(20).round(4).cast(pl.String))
-            self.btn_num_apply.setEnabled(n_changed > 0)
-            self._apply_states["numeric"] = n_changed > 0
+            can_apply = n_changed > 0 or sampled
+            self.btn_num_apply.setEnabled(can_apply)
+            self._apply_states["numeric"] = can_apply
         except Exception as exc:
             QMessageBox.critical(self, "Preview Error", str(exc))
 

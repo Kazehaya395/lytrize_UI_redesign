@@ -409,7 +409,8 @@ def build_export_theme(state: dict) -> dict:
 
 def _native_board(*, charts, kpis, slicers, slicer_values,
                   tile_geometry, kpi_geometry, slicer_geometry,
-                  state, orientation, grid_cols_n, dash_title, geometry_mode):
+                  state, orientation, grid_cols_n, dash_title, geometry_mode,
+                  story_cards=None):
     """Build one page's semantic board.
 
     Exactly the assembly the old single-board path ran inline, extracted so a
@@ -419,7 +420,7 @@ def _native_board(*, charts, kpis, slicers, slicer_values,
     board_w, board_h = 1600.0, 900.0
     from modules.canvas_geometry import (
         TITLE_UID, GAP_PX, DEFAULT_H, MIN_W, DEFAULT_W, MIN_H, SLICER_MIN_H,
-        KPI_MIN_H,
+        KPI_MIN_H, STORY_MIN_H,
         SLICER_DEFAULT_W, auto_place, canvas_height, clamp_all, ensure_title_band,
         from_grid, is_grid_shaped, title_band_height)
     from modules.board_model import make_board
@@ -451,6 +452,8 @@ def _native_board(*, charts, kpis, slicers, slicer_values,
     def _collect(source, prefix=None):
         out = {}
         for uid, geom in (source or {}).items():
+            if not isinstance(geom, dict):
+                continue
             g = _placement(geom)
             if g is None:
                 continue
@@ -497,6 +500,12 @@ def _native_board(*, charts, kpis, slicers, slicer_values,
                         floor_px=canvas_height(merged, gap))
     merged = auto_place([u for u in chart_uids if u not in merged],
                         existing=merged, gap_px=gap, h=DEFAULT_H,
+                        floor_px=canvas_height(merged, gap))
+    story_uids = [str(c.get("uid")) for c in (story_cards or [])
+                  if isinstance(c, dict) and c.get("uid")]
+    merged = auto_place([u for u in story_uids if u not in merged],
+                        existing=merged, gap_px=gap, w=0.48, h=180.0,
+                        min_h=STORY_MIN_H,
                         floor_px=canvas_height(merged, gap))
     merged = clamp_all(merged)
 
@@ -553,6 +562,16 @@ def _native_board(*, charts, kpis, slicers, slicer_values,
         objects.append({"id": f"slicer-{index}", "kind": "slicer",
                         "geometry": final(f"slicer-{index}"),
                         "properties": props})
+
+    for card in (story_cards or []):
+        if not isinstance(card, dict) or not card.get("uid"):
+            continue
+        cid = str(card["uid"])
+        if cid not in merged:
+            continue
+        objects.append({"id": cid, "kind": "story",
+                        "geometry": final(cid),
+                        "properties": dict(card)})
 
     board_h = max([900.0] + [obj["geometry"]["y"] + obj["geometry"]["h"]
                              for obj in objects]) + 32.0
@@ -669,6 +688,7 @@ def _paged_report(*, pages, state, orientation, dash_title, grid_cols_n,
         page_doms.append({"id": pid, "name": str(spec.get("name") or pid),
                           "_charts": page_charts, "_kpis": page_kpis,
                           "_slicers": eff_slicers,
+                          "_cards": [dict(c) for c in (spec.get("cards") or []) if isinstance(c, dict)],
                           "_slicer_values": spec.get("slicer_values") or {},
                           "_tile": spec.get("tile_geometry") or {},
                           "_kpi_geom": spec.get("kpi_geometry") or {},
@@ -685,7 +705,8 @@ def _paged_report(*, pages, state, orientation, dash_title, grid_cols_n,
             tile_geometry=dom["_tile"], kpi_geometry=dom["_kpi_geom"],
             slicer_geometry=dom["_slicer_geom"],
             state=state, orientation=orientation, grid_cols_n=grid_cols_n,
-            dash_title=dash_title, geometry_mode=geometry_mode)
+            dash_title=dash_title, geometry_mode=geometry_mode,
+            story_cards=dom["_cards"])
         per_page.append({"id": dom["id"], "name": dom["name"],
                          "document": board,
                          # The timestamp is report-wide, so every page carries
@@ -728,6 +749,7 @@ def build_export_report(
     pages: Optional[list] = None,
     timestamp: Optional[dict] = None,
     defer_payload: bool = False,
+    story_cards: Optional[list] = None,
 ) -> tuple[str, str]:
     """Generate an export-ready HTML report and a safe file name.
 
@@ -845,7 +867,8 @@ def build_export_report(
             slicer_values=slicer_values, tile_geometry=tile_geometry,
             kpi_geometry=kpi_geometry, slicer_geometry=slicer_geometry,
             state=state, orientation=orientation, grid_cols_n=grid_cols_n,
-            dash_title=dash_title, geometry_mode=geometry_mode)
+            dash_title=dash_title, geometry_mode=geometry_mode,
+            story_cards=story_cards)
         specs = dict(report_specs or {})
         if not specs:
             try:

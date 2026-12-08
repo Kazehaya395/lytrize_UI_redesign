@@ -452,20 +452,13 @@ class ChartCard(QFrame):
         self._canvas_tooltip_guard = _CanvasTooltipGuard(view)
 
     def set_title(self, title: str) -> None:
-        """Record the chart's title.
-
-        There is no on-card title label any more (see _build_ui) -- the
-        title is rendered by the Plotly canvas and shown in the tab label
-        / tooltip. Keep it on the instance so the owning page can read it
-        back and refresh the tab tooltip, and mirror it onto the card's
-        own tooltip so hovering the tile still reveals the full title
-        (it can be long and is elided in the tab).
-        """
+        """Record the chart's title."""
         self._title = title
         self.setToolTip(title)
         if self._chart_model is not None:
             self._chart_model["title"] = str(title)
-            self.plot_view.set_chart_model(self._chart_model)
+            if getattr(self, "plot_view", None) is not None:
+                self.plot_view.set_chart_model(self._chart_model)
 
     def set_note(self, text: str) -> None:
         """Set the notes text without triggering the change signal."""
@@ -481,15 +474,45 @@ class ChartCard(QFrame):
         """Return the figure currently shown on this card (styled)."""
         return self._fig
 
-    def refresh_view(self) -> None:
-        """Re-push the current figure into the web view if not yet rendered."""
+    def dispose_webview(self) -> None:
+        """Release the embedded WebEngine view for hidden/evicted cards while
+        keeping the card's semantic model so switching back recreates it."""
+        view = getattr(self, "plot_view", None)
+        if view is None:
+            return
         try:
+            if hasattr(view, "clear"):
+                view.clear()
+        except Exception:
+            pass
+        try:
+            self._content_grid.removeWidget(view)
+        except Exception:
+            pass
+        self.plot_view = None
+        self._canvas_tooltip_guard = None
+        self._rendered_once = False
+        try:
+            view.close()
+            view.deleteLater()
+        except Exception:
+            pass
+
+    def refresh_view(self) -> None:
+        """Re-push the current figure into the web view, recreating it if evicted."""
+        try:
+            if getattr(self, "plot_view", None) is None:
+                spec = self._chart_model if self._chart_model is not None else {"chart_type": self._chart_type}
+                self.plot_view = self._make_model_view(spec)
+                self._install_tooltip_guard(self.plot_view)
+                self._content_grid.addWidget(self.plot_view, 0, 0)
+                self._rendered_once = False
             if getattr(self, "_rendered_once", False):
                 return
-            if self._chart_model is not None and hasattr(self, "plot_view"):
+            if self._chart_model is not None:
                 self.plot_view.set_chart_model(self._chart_model)
                 self._rendered_once = True
-            elif self._fig is not None and hasattr(self, "plot_view"):
+            elif self._fig is not None:
                 self.plot_view.set_figure(self._fig)
                 self._rendered_once = True
         except Exception:

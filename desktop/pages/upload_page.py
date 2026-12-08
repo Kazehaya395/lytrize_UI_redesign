@@ -28,7 +28,7 @@ from desktop.session_bridge import SessionBridge
 from desktop.widgets.dataframe_model import DataFrameModel
 from desktop.widgets.table_index_header import auto_fit_index_header
 from desktop.widgets.resizable_table import apply_table_defaults, fit_columns_to_content
-from desktop.workers import ImportWorker, DatabaseLoadWorker
+from desktop.workers import ImportWorker, DatabaseLoadWorker, DatasetComposeWorker
 from desktop.pages.column_classifier_panel import ColumnClassifierPanel
 from desktop.pages.column_manager_panel import ColumnManagerPanel
 from desktop.pages.data_cleaner_panel import DataCleanerPanel
@@ -115,6 +115,12 @@ class UploadPage(QWidget):
         self.btn_import = QPushButton("📁 Import CSV / Excel")
         self.btn_import.setProperty("kind", "primary")
         header.addWidget(self.btn_import)
+        self.btn_combine = QPushButton("🔗 Combine / Merge CSVs…")
+        self.btn_combine.setProperty("kind", "ghost")
+        self.btn_combine.setToolTip(
+            "Append or join multiple CSV, Parquet, or Excel datasets offline."
+        )
+        header.addWidget(self.btn_combine)
         self.btn_db = QPushButton("🗄 From database…")
         self.btn_db.setProperty("kind", "ghost")
         self.btn_db.setToolTip(
@@ -287,6 +293,7 @@ class UploadPage(QWidget):
 
     def _connect_signals(self) -> None:
         self.btn_import.clicked.connect(self._on_import)
+        self.btn_combine.clicked.connect(self._on_combine_datasets)
         self.btn_db.clicked.connect(self._on_db_import)
         self.btn_go_analysis.clicked.connect(self._on_go_analysis)
         self.preview_mode.currentIndexChanged.connect(self._on_preview_mode)
@@ -473,6 +480,7 @@ class UploadPage(QWidget):
 
         self.progress.setVisible(False)
         self.btn_import.setEnabled(True)
+        self.btn_combine.setEnabled(True)
         self.btn_db.setEnabled(True)
 
     def _on_import_failed(self, error: str) -> None:
@@ -482,6 +490,55 @@ class UploadPage(QWidget):
         self.lbl_file.setText("Import failed")
         self.progress.setVisible(False)
         self.btn_import.setEnabled(True)
+        self.btn_combine.setEnabled(True)
+        self.btn_db.setEnabled(True)
+
+    def _on_combine_datasets(self) -> None:
+        """Open multi-file Union/Join composer and run composition off-thread."""
+        from desktop.widgets.combine_dialog import CombineDatasetsDialog
+
+        dialog = CombineDatasetsDialog(self)
+        if dialog.exec() != QDialog.Accepted:
+            return
+        spec = dialog.compose_spec()
+        self.progress.setRange(0, 0)
+        self.progress.setVisible(True)
+        self.btn_import.setEnabled(False)
+        self.btn_combine.setEnabled(False)
+        self.btn_db.setEnabled(False)
+        self.lbl_file.setText(f"⏳ Combining datasets ({spec.get('mode', 'union')})…")
+
+        worker = DatasetComposeWorker(spec, self)
+        worker.finished_ok.connect(self._on_compose_finished)
+        worker.polars_ready.connect(self.bridge.set_polars_dataset)
+        worker.failed.connect(self._on_compose_failed)
+        worker.finished.connect(worker.deleteLater)
+        self._compose_worker = worker
+        worker.start()
+
+    def _on_compose_finished(self, df: pl.DataFrame, summary: str, label: str) -> None:
+        self.progress.setRange(0, 100)
+        self._ingest_loaded(
+            df,
+            source_name=f"{label}.parquet",
+            signature=f"composed:{label}:{df.height}x{df.width}",
+            is_excel=False,
+            display=label,
+        )
+        QMessageBox.information(
+            self,
+            "Combine Complete",
+            f"{summary}\n\nLoaded {df.height:,} rows × {df.width} columns.",
+        )
+
+    def _on_compose_failed(self, error: str) -> None:
+        self.progress.setRange(0, 100)
+        self.progress.setVisible(False)
+        self.btn_import.setEnabled(True)
+        self.btn_combine.setEnabled(True)
+        self.btn_db.setEnabled(True)
+        self.lbl_file.setText("Combine failed")
+        QMessageBox.critical(self, "Combine Failed", f"Failed to combine datasets:\n{error}")
 
     def _on_df_changed(self, df: pl.DataFrame) -> None:
         """Handle a DataFrame change from the session bridge."""
@@ -698,8 +755,9 @@ class UploadPage(QWidget):
         if df is None or df.height == 0:
             return
 
-        # Create a filter input for each column
-        for col in df.columns:
+        # Cap per-column inline filter widgets to 40 columns so wide tables
+        # never bloat Qt layout or stall sheet/CSV switches.
+        for col in list(df.columns)[:40]:
             inp = QLineEdit()
             inp.setPlaceholderText(f"Filter {col}")
             inp.setClearButtonEnabled(True)

@@ -9,6 +9,7 @@ Replaces the Streamlit ``page_dashboard()`` with a native Qt page that:
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import math
@@ -146,7 +147,8 @@ _STYLE_DEFAULTS = _ThemeAwareDefaults()
 # reload the report document. Layout and board-content changes still use the
 # background render pipeline.
 _LIVE_STYLE_KEYS = frozenset({
-    "ex_bg", "ex_card", "ex_kpi", "ex_accent", "ex_border", "ex_text",
+    "ex_bg", "ex_bg_image", "ex_bg_image_opacity", "ex_bg_blend",
+    "ex_card", "ex_kpi", "ex_accent", "ex_border", "ex_text",
     "ex_not_bg", "ex_not_bd", "ex_radius", "ex_meta", "ex_timestamp",
     "ex_kpi_text_color", "ex_kpi_val_size", "ex_kpi_val_color",
     "ex_kpi_label_size", "ex_kpi_label_upper",
@@ -171,6 +173,7 @@ _LIVE_STYLE_KEYS = frozenset({
 # reset marks these keys as changed. Per-chart overrides are handled separately
 # so the full image map is never part of an ordinary style message.
 _LIVE_STYLE_IMAGE_KEYS = frozenset({
+    "ex_bg_image",
     "ex_chart_image", "ex_kpi_image", "ex_title_image",
     "ex_chart_image_overrides",
 })
@@ -593,6 +596,14 @@ class DashboardPage(QWidget):
         self._inflight_payload_cols: set[str] = set()
         self._payload_col_token = 0
         self._payload_col_workers: list = []
+        self._pushdown_mode = False
+        self._pushdown_token = 0
+        self._pushdown_worker = None
+        self._pushdown_timer = QTimer(self)
+        self._pushdown_timer.setSingleShot(True)
+        self._pushdown_timer.setInterval(45)
+        self._pushdown_timer.timeout.connect(self._run_pushdown_slicers)
+        self._row_count_cache = None
         self._slicer_state_signature = self._slicer_signature(
             self.bridge.get("slicers", []) or [])
         # The in-memory slicer map is the one _persist_geometry WRITES, and it
@@ -612,6 +623,7 @@ class DashboardPage(QWidget):
         self._refresh_kpis()
         # After _build_ui, because it is what creates self.slicer_count.
         self._refresh_slicer_count()
+        self._refresh_story_ui()
 
     # -- UI construction ----------------------------------------------------
 
@@ -771,6 +783,14 @@ class DashboardPage(QWidget):
         self._style_debounce.setInterval(150)
         self._style_debounce.timeout.connect(self._flush_pending_style)
         self._pending_style: Optional[tuple] = None  # (uid, style)
+
+        # Debounced draft persistence after canvas moves/resizes or card edits,
+        # so an app close before the 2-minute main-window timer never reverts
+        # card sizes or story cards.
+        self._draft_save_timer = QTimer(self)
+        self._draft_save_timer.setSingleShot(True)
+        self._draft_save_timer.setInterval(1200)
+        self._draft_save_timer.timeout.connect(self._flush_draft_save)
         self._preview_worker: Optional[ReportPreviewWorker] = None
 
         self.lbl_empty = QLabel("No charts yet. Go to Analysis to generate some!")
@@ -892,6 +912,48 @@ class DashboardPage(QWidget):
         slicer_hint.setStyleSheet("font-size: 11px; opacity: 0.75;")
         slicer_group.add(slicer_hint)
         layout.addWidget(slicer_group)
+
+        # -- Standalone Story & Visual Cards --------------------------------
+        story_group = CollapsibleSection("\U0001F5BC\ufe0f Story & Visual Cards", expanded=False)
+        self.btn_add_story = QPushButton("＋ Add Text / Image Card")
+        self.btn_add_story.setProperty("kind", "primary")
+        self.btn_add_story.setToolTip(
+            "Add a standalone storytelling text card, image banner, or combined visual card."
+        )
+        self.btn_add_story.clicked.connect(self._on_add_story_card)
+        story_group.add(self.btn_add_story)
+
+        story_row = QWidget()
+        story_row_l = QHBoxLayout(story_row)
+        story_row_l.setContentsMargins(0, 0, 0, 0)
+        story_row_l.setSpacing(6)
+        self.story_selector = QComboBox()
+        self.btn_edit_story = QPushButton("\u270e Edit")
+        self.btn_edit_story.setProperty("kind", "ghost")
+        self.btn_edit_story.clicked.connect(self._on_edit_selected_story_card)
+        self.btn_rm_story = QPushButton("\u2715")
+        self.btn_rm_story.setProperty("kind", "ghost")
+        self.btn_rm_story.setFixedWidth(30)
+        self.btn_rm_story.setToolTip("Remove selected story card")
+        self.btn_rm_story.clicked.connect(self._on_remove_selected_story_card)
+        story_row_l.addWidget(self.story_selector, stretch=1)
+        story_row_l.addWidget(self.btn_edit_story)
+        story_row_l.addWidget(self.btn_rm_story)
+        story_group.add(story_row)
+
+        self.story_count = QLabel("No story cards yet.")
+        self.story_count.setProperty("class", "muted")
+        self.story_count.setWordWrap(True)
+        story_group.add(self.story_count)
+
+        story_hint = QLabel(
+            "Add standalone narrative text, image backgrounds, or both together "
+            "outside charts and KPIs. Drag/resize freely on canvas."
+        )
+        story_hint.setWordWrap(True)
+        story_hint.setStyleSheet("font-size: 11px; opacity: 0.75;")
+        story_group.add(story_hint)
+        layout.addWidget(story_group)
 
         # -- Quick themes --------------------------------------------------
         themes = CollapsibleSection("\U0001F3A8 Quick Themes", expanded=True)
@@ -1147,6 +1209,8 @@ class DashboardPage(QWidget):
             data = base64.b64encode(p.read_bytes()).decode("ascii")
             uri = f"data:{mime};base64,{data}"
             self._bg_image_cache[key] = uri
+            while len(self._bg_image_cache) > 16:
+                self._bg_image_cache.pop(next(iter(self._bg_image_cache)), None)
             return uri
         except (OSError, ValueError):
             log.warning("background image could not be read: %s", path,
@@ -1910,7 +1974,7 @@ class DashboardPage(QWidget):
         a deliberate colour scheme survives the switch exactly as chosen.
         """
         try:
-            self._apply_live_style(_LIVE_STYLE_KEYS)
+            self._apply_live_style(_LIVE_STYLE_KEYS - _LIVE_STYLE_IMAGE_KEYS)
         except Exception:
             log.debug("theme-change live style failed", exc_info=True)
         try:
@@ -1920,6 +1984,17 @@ class DashboardPage(QWidget):
 
     def _on_df_changed(self, _df=None) -> None:
         """Invalidate cached payload column tracking when the dataset changes."""
+        self._cancel_worker(getattr(self, "_inputs_worker", None))
+        self._cancel_worker(getattr(self, "_preview_worker", None))
+        self._cancel_worker(getattr(self, "_pushdown_worker", None))
+        for pw in list(getattr(self, "_payload_col_workers", []) or []):
+            self._cancel_worker(pw)
+        self._pending_snap = None
+        self._last_inputs_payload = None
+        self._last_render_context = None
+        self._last_board_context = None
+        self._row_count_cache = None
+        self._pushdown_mode = False
         self._rendered_uids = None
         self._rendered_fig_sigs = {}
         self._rendered_payload_cols = frozenset()
@@ -2021,6 +2096,8 @@ class DashboardPage(QWidget):
             image_key = f"{prefix}_image"
             if image_key not in changed_list:
                 style.pop(image_key, None)
+        if "ex_bg_image" not in changed_list:
+            style.pop("ex_bg_image", None)
         style.pop("ex_card_image", None)
         payload = json.dumps(style, ensure_ascii=False, separators=(",", ":"))
         changed = json.dumps(changed_list, separators=(",", ":"))
@@ -2237,15 +2314,23 @@ class DashboardPage(QWidget):
             return
         outgoing = page_state.assemble_from_bridge(self.bridge.get)
         outgoing["active"] = pid
+        self._switching_page = True
         try:
             page_state.apply_to_bridge(self.bridge.set, outgoing)
         except Exception as exc:
             log.exception("page switch failed: %s", exc)
             self._refresh_page_tabs()
             return
+        finally:
+            self._switching_page = False
+            try:
+                self._slicer_state_signature = self._slicer_signature(
+                    self.bridge.get("slicers", []) or [])
+            except Exception:
+                pass
         self._refresh_page_tabs()
         try:
-            charts = self.bridge.get("charts", []) or []
+            charts = self._active_page_charts()
             kpis = self.bridge.get("kpis", []) or []
             cols = int(self.bridge.get("grid_cols_n", 2) or 2)
             self._current_geometry(charts, kpis, cols)
@@ -2256,6 +2341,7 @@ class DashboardPage(QWidget):
         self._rendered_fig_sigs = {}
         self._refresh_kpis()
         self._refresh_slicer_count()
+        self._refresh_story_ui()
         self._schedule_regen()
 
     def _page_action_add(self) -> None:
@@ -2317,37 +2403,56 @@ class DashboardPage(QWidget):
         pages.insert(insert_at, {"id": new_pid, "name": f"{base_name} copy"})
 
         chart_pages = dict(state["chart_pages"])
-        page_kpis = {k: [dict(k2) for k2 in v] for k, v in state["page_kpis"].items()}
-        page_slicers = {k: [dict(s2) for s2 in v] for k, v in state["page_slicers"].items()}
-        page_geometry = {k: dict(v) for k, v in state["page_geometry"].items()}
+        first_pid = pages[0]["id"] if pages else pid
+        page_kpis = {k: [copy.deepcopy(k2) for k2 in v]
+                     for k, v in state["page_kpis"].items()}
+        page_slicers = {k: [copy.deepcopy(s2) for s2 in v]
+                        for k, v in state["page_slicers"].items()}
+        page_cards = {k: [copy.deepcopy(c2) for c2 in v]
+                      for k, v in state.get("page_cards", {}).items()}
+        page_geometry = {k: copy.deepcopy(v)
+                         for k, v in state["page_geometry"].items()}
 
-        owned = [uid for uid, owner in chart_pages.items() if owner == pid]
         charts = list(self.bridge.get("charts", []) or [])
+        owned = [str(c[0]) for c in charts
+                 if c and c[0] and chart_pages.get(str(c[0]), first_pid) == pid]
+        for uid in owned:
+            chart_pages.setdefault(uid, pid)
+
         note_styles = dict(self.bridge.get("ex_chart_note_styles", {}) or {})
+        image_overrides = dict(
+            self.bridge.get("ex_chart_image_overrides", {}) or {})
         source_blob = dict(page_geometry.get(pid) or {})
-        new_blob = dict(source_blob)
+        new_blob = copy.deepcopy(source_blob)
         renamed: dict[str, str] = {}
         new_charts = list(charts)
+        by_uid = {str(c[0]): c for c in charts if c and c[0]}
         for uid in owned:
             clone_uid = f"{uid}-copy-{uuid.uuid4().hex[:6]}"
             renamed[str(uid)] = clone_uid
             chart_pages[clone_uid] = new_pid
-            index = next((i for i, c in enumerate(new_charts)
-                          if c and str(c[0]) == str(uid)), None)
-            if index is not None:
-                chart = new_charts[index]
-                # Same title/model; a NEW uid, because the uid is identity.
-                new_charts[index] = (clone_uid, *[chart[1], *chart[2:]])
-            meta = dict(self.bridge.get_chart_meta(str(uid)))
+            chart = by_uid.get(str(uid))
+            if chart is not None:
+                cloned_model = copy.deepcopy(chart[2]) if len(chart) > 2 else {}
+                if isinstance(cloned_model, dict):
+                    cloned_model["uid"] = clone_uid
+                cloned_rest = [copy.deepcopy(x) for x in chart[3:]]
+                new_charts.append((clone_uid, chart[1], cloned_model, *cloned_rest))
+            ctype = self.bridge.get(f"chart_type_{uid}")
+            if ctype is not None:
+                self.bridge.set(f"chart_type_{clone_uid}", ctype)
+            meta = copy.deepcopy(self.bridge.get_chart_meta(str(uid)))
             if meta:
                 self.bridge.set_chart_meta(clone_uid, **meta)
             note = self.bridge.get_note(str(uid))
             if note:
                 self.bridge.set_note(clone_uid, note)
             if str(uid) in note_styles:
-                note_styles[clone_uid] = dict(note_styles[str(uid)])
+                note_styles[clone_uid] = copy.deepcopy(note_styles[str(uid)])
+            if str(uid) in image_overrides:
+                image_overrides[clone_uid] = copy.deepcopy(image_overrides[str(uid)])
             if str(uid) in source_blob:
-                new_blob[clone_uid] = dict(source_blob[str(uid)])
+                new_blob[clone_uid] = copy.deepcopy(source_blob[str(uid)])
 
         # Index-keyed tiles (KPI/slicer), the title card and the page mode can be
         # copied verbatim; the SOURCE chart uids cannot -- those rectangles
@@ -2356,32 +2461,55 @@ class DashboardPage(QWidget):
         for uid in owned:
             new_blob.pop(str(uid), None)
 
-        page_kpis[new_pid] = [dict(k) for k in page_kpis.get(pid, [])]
-        # Slicer dicts carry their OWN page tag. Copying them verbatim would
-        # leave the clones pointing at the source page, so both pages would
-        # claim them and the copy would lose its filters on the next assemble.
+        page_kpis[new_pid] = [copy.deepcopy(k) for k in page_kpis.get(pid, [])]
+        # Slicer dicts carry their OWN page tag and optional uid. Re-tag the
+        # cloned slicers to the copy page and mint fresh uids so multi-page
+        # HTML/JS controls never collide across pages.
         page_slicers[new_pid] = []
         for slicer in page_slicers.get(pid, []):
-            clone = dict(slicer)
+            clone = copy.deepcopy(slicer)
             if page_state.slicer_page_id(clone) is not None:
                 clone["page"] = new_pid
+            if "uid" in clone and clone["uid"]:
+                clone["uid"] = f"slicer-{uuid.uuid4().hex[:8]}"
             page_slicers[new_pid].append(clone)
+        page_cards[new_pid] = []
+        for scard in page_cards.get(pid, []):
+            old_cid = str(scard.get("uid") or "")
+            new_cid = f"card_{uuid.uuid4().hex[:8]}"
+            c_clone = copy.deepcopy(scard)
+            c_clone["uid"] = new_cid
+            page_cards[new_pid].append(c_clone)
+            if old_cid and old_cid in source_blob:
+                new_blob.pop(old_cid, None)
+                new_blob[new_cid] = copy.deepcopy(source_blob[old_cid])
         page_geometry[new_pid] = new_blob
 
-        raw = {"version": 1, "active": new_pid, "pages": pages,
+        raw = {"version": 1, "active": state["active"], "pages": pages,
                "chart_pages": chart_pages,
                "page_geometry": page_geometry,
                "page_kpis": page_kpis,
-               "page_slicers": page_slicers}
+               "page_slicers": page_slicers,
+               "page_cards": page_cards}
+        self._switching_page = True
         try:
             if renamed:
                 self.bridge.set("charts", new_charts)
                 self.bridge.set("ex_chart_note_styles", note_styles)
+                if image_overrides:
+                    self.bridge.set("ex_chart_image_overrides", image_overrides)
             page_state.apply_to_bridge(self.bridge.set, raw)
         except Exception as exc:
             log.exception("page duplicate failed: %s", exc)
             self._refresh_page_tabs()
             return
+        finally:
+            self._switching_page = False
+            try:
+                self._slicer_state_signature = self._slicer_signature(
+                    self.bridge.get("slicers", []) or [])
+            except Exception:
+                pass
         self._rendered_uids = None
         self._rendered_fig_sigs = {}
         self._refresh_page_tabs()
@@ -2436,15 +2564,23 @@ class DashboardPage(QWidget):
                "page_geometry": page_geometry,
                "page_kpis": page_kpis,
                "page_slicers": page_slicers}
+        self._switching_page = True
         try:
             page_state.apply_to_bridge(self.bridge.set, raw)
         except Exception as exc:
             log.exception("page delete failed: %s", exc)
             self._refresh_page_tabs()
             return
+        finally:
+            self._switching_page = False
+            try:
+                self._slicer_state_signature = self._slicer_signature(
+                    self.bridge.get("slicers", []) or [])
+            except Exception:
+                pass
         self._refresh_page_tabs()
         try:
-            charts = self.bridge.get("charts", []) or []
+            charts = self._active_page_charts()
             kpis = self.bridge.get("kpis", []) or []
             cols = int(self.bridge.get("grid_cols_n", 2) or 2)
             self._current_geometry(charts, kpis, cols)
@@ -2455,6 +2591,7 @@ class DashboardPage(QWidget):
         self._rendered_fig_sigs = {}
         self._refresh_kpis()
         self._refresh_slicer_count()
+        self._refresh_story_ui()
         self._schedule_regen()
 
     def _on_timestamp_toggled(self, checked: bool) -> None:
@@ -2586,6 +2723,8 @@ class DashboardPage(QWidget):
                      if chart_pages.get(str(c[0]), first_pid) == pid]
             kpis = [dict(k) for k in (state.get("page_kpis") or {}).get(pid, [])
                     if isinstance(k, dict)]
+            cards = [dict(c) for c in (state.get("page_cards") or {}).get(pid, [])
+                     if isinstance(c, dict)]
             effective = [dict(s) for s in globs]
             effective += [dict(s) for s in (state.get("page_slicers") or {}).get(pid, [])
                           if isinstance(s, dict)]
@@ -2599,12 +2738,35 @@ class DashboardPage(QWidget):
                         "charts": export_charts,
                         "timestamp": stamp,
                         "kpis": kpis,
+                        "cards": cards,
                         "slicers": effective,
                         "slicer_values": values,
                         "tile_geometry": tile_g,
                         "kpi_geometry": kpi_g,
                         "slicer_geometry": slicer_g})
         return out
+
+    def _dataset_row_count(self) -> int:
+        """Cheaply inspect dataset row count (cached per dataset object/revision)."""
+        df = self.bridge.df
+        if df is not None and not _df_is_empty(df):
+            if hasattr(df, "height"):
+                return int(df.height)
+            return int(len(df))
+        dataset = self.bridge.polars_dataset(create_if_missing=False)
+        if dataset is None:
+            return 0
+        rev = getattr(dataset, "revision", None)
+        cache = getattr(self, "_row_count_cache", None)
+        if cache is not None and cache[0] == rev:
+            return int(cache[1])
+        try:
+            import polars as pl
+            n = int(dataset.frame.select(pl.len()).collect().item())
+        except Exception:
+            n = 0
+        self._row_count_cache = (rev, n)
+        return n
 
     def _snapshot_inputs(self) -> dict:
         """Cheap bridge reads for the background input assembler.
@@ -2655,19 +2817,22 @@ class DashboardPage(QWidget):
             self._persist_geometry(tile_geom, kpi_geom, cols, regen=False)
         all_recipes = {c[0]: r for c in (all_charts or [])
                        for r in (self._chart_recipe(c[0]),) if r}
+        row_count = self._dataset_row_count()
+        pushdown_mode = bool(row_count > 50_000)
         all_kpis = list(self.bridge.get("kpis", []) or [])
         all_slicers = list(slicers)
         if len(page_state.get("pages") or []) >= 2:
-            for pid_kpis in (page_state.get("page_kpis") or {}).values():
-                if isinstance(pid_kpis, list):
+            for pid_k, pid_kpis in (page_state.get("page_kpis") or {}).items():
+                if pid_k != active_pid and isinstance(pid_kpis, list):
                     all_kpis.extend(k for k in pid_kpis if isinstance(k, dict))
-            for pid_slicers in (page_state.get("page_slicers") or {}).values():
-                if isinstance(pid_slicers, list):
+            for pid_s, pid_slicers in (page_state.get("page_slicers") or {}).items():
+                if pid_s != active_pid and pid_s != "__global__" and isinstance(pid_slicers, list):
                     all_slicers.extend(s for s in pid_slicers if isinstance(s, dict))
         return {
             "token": self._regen_token + 1,
             "charts": charts,
             "kpis": self.bridge.get("kpis", []),
+            "story_cards": list(self.bridge.get("story_cards", []) or []),
             "slicers": slicers,
             "df": self.bridge.df,
             # Use the already-imported Polars snapshot for live report data
@@ -2700,16 +2865,18 @@ class DashboardPage(QWidget):
             "page_list": page_state["pages"],
             "chart_pages": chart_pages,
             "raw_charts": raw_charts,
+            "row_count": row_count,
+            "pushdown_mode": pushdown_mode,
             # The report timestamp travels as its own card (see
             # _timestamp_tile); None when the switch is off, which is what
             # keeps a timestamp-free export byte-identical.
             "timestamp": self._timestamp_tile(),
-            # The live canvas is the SAME document as the export, so it needs
-            # the same per-page payload -- otherwise preview and file disagree
-            # about page count, which is exactly what this design exists to
-            # prevent. None for a single-page board (byte-identical, cheap).
-            "pages": (self._pages_payload(raw_charts, page_state)
-                      if len(page_state.get("pages") or []) >= 2 else None),
+            # Live canvas previews are always single-page and ReportPreviewWorker
+            # rejects pages!=None; building per-page payloads synchronously here
+            # stalled the UI thread whenever len(pages) >= 2. Multi-page export
+            # builds pages lazily in _on_export_inputs_ready (and in tests via
+            # direct _pages_payload calls).
+            "pages": None,
         }
 
     def _regen_preview(self) -> None:
@@ -2746,26 +2913,26 @@ class DashboardPage(QWidget):
         worker = ReportInputsWorker(token, snap, parent=self)
         worker.ready.connect(self._on_inputs_ready)
         worker.failed.connect(self._on_preview_failed)
+        worker.finished.connect(worker.deleteLater)
         self._inputs_worker = worker
         worker.start()
 
     @staticmethod
     def _cancel_worker(worker) -> None:
-        """Ask *worker* to stop as soon as it checks, if it is still running.
-
-        QThread has no hard kill; the worker's run() checks
-        ``isInterruptionRequested()`` at its safe points and returns early, so
-        an obsolete build stops between charts instead of running to
-        completion for a result that will be discarded.
-        """
+        """Ask *worker* to stop and detach stale callbacks, if still running."""
         if worker is None:
             return
         try:
+            for sig_name in ("ready", "failed"):
+                sig = getattr(worker, sig_name, None)
+                if sig is not None:
+                    try:
+                        sig.disconnect()
+                    except (TypeError, RuntimeError):
+                        pass
             if worker.isRunning():
                 worker.requestInterruption()
         except RuntimeError:
-            # C++ object already deleted between the check and the call; it is
-            # gone, which is exactly the state we wanted.
             pass
 
     def _on_inputs_ready(self, token: int, partial: dict) -> None:
@@ -2773,7 +2940,9 @@ class DashboardPage(QWidget):
         if token != self._regen_token:
             return
         snap = getattr(self, "_pending_snap", None) or {}
-        self._last_inputs_payload = dict(partial.get("report_payload") or {})
+        pay = dict(partial.get("report_payload") or {})
+        self._last_inputs_payload = pay
+        self._pushdown_mode = bool(pay.get("pushdown"))
         d = dict(snap)
         d.update(partial)
         # Supersede any in-flight stage-2 build before starting this one, so a
@@ -2801,6 +2970,7 @@ class DashboardPage(QWidget):
             # the saved file. Without this the "Show report timestamp" switch
             # changed nothing on screen -- only the exported HTML carried it.
             timestamp=d.get("timestamp"),
+            story_cards=d.get("story_cards"),
             # Keep the interactive payload out of the parsed document and hand
             # it back to be written beside it -- but ONLY when the canvas really
             # has a web view to fetch it with. Without one (QtWebEngine missing)
@@ -2818,6 +2988,7 @@ class DashboardPage(QWidget):
         )
         worker.ready.connect(self._on_preview_ready)
         worker.failed.connect(self._on_preview_failed)
+        worker.finished.connect(worker.deleteLater)
         self._preview_worker = worker
         worker.start()
 
@@ -2857,7 +3028,8 @@ class DashboardPage(QWidget):
                    if str(t or "").strip()}
         return (snap.get("session_name"), snap.get("dashboard_title"),
                 snap.get("orientation"), snap.get("state"),
-                snap.get("kpis"), snap.get("slicers"), notes,
+                snap.get("kpis"), snap.get("story_cards"),
+                snap.get("slicers"), notes,
                 int(snap.get("grid_cols_n") or 2),
                 snap.get("active_page"),
                 tuple(str(p.get("id")) for p in (snap.get("page_list") or ())))
@@ -2916,11 +3088,13 @@ class DashboardPage(QWidget):
         payload = getattr(self, "_last_inputs_payload", None) or {}
         if not injected:
             self._rendered_payload_cols = frozenset(payload.get("columns") or ())
-            self._rendered_has_live = bool(payload.get("columns"))
+            self._rendered_has_live = bool(payload.get("columns") or payload.get("pushdown"))
             self._inflight_payload_cols = set()
 
     def _ensure_payload_columns_async(self, needed_columns) -> None:
         """Stream any newly referenced columns into the live worker off-thread."""
+        if getattr(self, "_pushdown_mode", False):
+            return
         if not getattr(self, "_rendered_has_live", False):
             return
         canvas = getattr(self, "report_canvas", None)
@@ -2946,9 +3120,11 @@ class DashboardPage(QWidget):
         worker.ready.connect(self._on_payload_columns_ready)
         worker.failed.connect(lambda _tok, _err, cols=missing, w=worker:
                               self._on_payload_columns_failed(cols, w))
-        worker.finished.connect(lambda w=worker:
-                                self._payload_col_workers.remove(w)
-                                if w in self._payload_col_workers else None)
+        worker.finished.connect(lambda w=worker: (
+            self._payload_col_workers.remove(w)
+            if w in self._payload_col_workers else None,
+            w.deleteLater(),
+        ))
         worker.start()
 
     def _on_payload_columns_ready(self, _token: int, cols: list, payload: dict) -> None:
@@ -3216,9 +3392,15 @@ class DashboardPage(QWidget):
         # it must not be dropped by the "is this chart still here" filter below,
         # which would delete its stored placement on the very next render and
         # make the heading jump back to the top every time anything moved.
+        story_cards = [c for c in (self.bridge.get("story_cards", []) or [])
+                       if isinstance(c, dict) and c.get("uid")]
+        story_uids = [str(c["uid"]) for c in story_cards]
+        story_uid_set = set(story_uids)
+        story_map = {u: g for u, g in stored.items() if str(u) in story_uid_set}
         chart_map = {u: g for u, g in stored.items()
                      if _kpi_key(u) is None and u != _TITLE_UID
-                     and _slicer_key(u) is None}
+                     and _slicer_key(u) is None and str(u) not in story_uid_set
+                     and not str(u).startswith("card_")}
         title_map = {u: g for u, g in stored.items() if u == _TITLE_UID}
         # Normalised on read as well as on write, so a blob written before the
         # two spellings were reconciled still lands on real tiles.
@@ -3267,6 +3449,7 @@ class DashboardPage(QWidget):
         # under their bare keys.
         merged, _title_g = tile_geometry.ensure_title_band(
             {**chart_map,
+             **story_map,
              **{f"kpi:{k}": v for k, v in kpi_map.items()},
              **{f"slicer:{k}": v for k, v in slicer_map.items()},
              **title_map},
@@ -3279,9 +3462,10 @@ class DashboardPage(QWidget):
                 False),
             gap_px=gap)
         title_map = {_TITLE_UID: merged[_TITLE_UID]}
+        story_map = {u: g for u, g in merged.items() if u in story_uid_set}
         chart_map = {u: g for u, g in merged.items()
                      if _kpi_key(u) is None and _slicer_key(u) is None
-                     and u != _TITLE_UID}
+                     and u != _TITLE_UID and u not in story_uid_set}
         kpi_map = {_kpi_key(u): g for u, g in merged.items()
                    if _kpi_key(u) is not None}
         slicer_map = {_slicer_key(u): g for u, g in merged.items()
@@ -3317,15 +3501,26 @@ class DashboardPage(QWidget):
                       if str(i) not in slicer_map]
             floor_before = floor
             if wanted:
+                # Place new slicers against already-placed charts & KPIs so
+                # a wrapped newcomer never lands underneath/overlapping a chart.
+                occupied = {
+                    **chart_map,
+                    **{f"kpi:{k}": v for k, v in kpi_map.items()},
+                    **{f"slicer:{k}": v for k, v in slicer_map.items()},
+                }
                 for w_key in wanted:
                     w_idx = int(w_key)
                     s_def = slicer_defs[w_idx] if 0 <= w_idx < len(slicer_defs) and isinstance(slicer_defs[w_idx], dict) else {}
                     w_kind = str(s_def.get("widget") or "list").lower()
                     def_h = 96.0 if w_kind in ("dropdown", "search") else 172.0
-                    slicer_map = tile_geometry.auto_place(
-                        [w_key], slicer_map,
+                    placed = tile_geometry.auto_place(
+                        [f"slicer:{w_key}"], occupied,
                         gap_px=gap, h=max(tile_geometry.SLICER_MIN_H, def_h),
+                        min_h=tile_geometry.SLICER_MIN_H,
                         w=SLICER_DEFAULT_W, floor_px=floor)
+                    occupied = placed
+                    if f"slicer:{w_key}" in placed:
+                        slicer_map[w_key] = placed[f"slicer:{w_key}"]
             floor = max(floor_before,
                         tile_geometry.canvas_height(slicer_map, gap))
         else:
@@ -3343,6 +3538,24 @@ class DashboardPage(QWidget):
             chart_uids, chart_map, gap_px=gap, h=self._card_height(),
             floor_px=(tile_geometry.canvas_height(kpi_map, gap) if kpi_map
                       else floor))
+        if story_uids:
+            occupied_story = {
+                **chart_map,
+                **story_map,
+                **{f"kpi:{k}": v for k, v in kpi_map.items()},
+                **{f"slicer:{k}": v for k, v in slicer_map.items()},
+            }
+            for sc_uid in story_uids:
+                if sc_uid not in story_map:
+                    placed = tile_geometry.auto_place(
+                        [sc_uid], occupied_story, gap_px=gap,
+                        w=0.48, h=180.0, min_h=tile_geometry.STORY_MIN_H,
+                        floor_px=floor,
+                    )
+                    occupied_story = placed
+                    if sc_uid in placed:
+                        story_map[sc_uid] = placed[sc_uid]
+        chart_map.update(story_map)
         chart_map.update(title_map)
         self._slicer_geom = {
             k: tile_geometry.clamp(v, min_h=tile_geometry.SLICER_MIN_H)
@@ -3351,13 +3564,39 @@ class DashboardPage(QWidget):
         return (tile_geometry.clamp_all(chart_map),
                 tile_geometry.clamp_all(kpi_map))
 
+    def _schedule_draft_save(self) -> None:
+        """Schedule a debounced draft save so layout/card edits persist promptly."""
+        timer = getattr(self, "_draft_save_timer", None)
+        if timer is not None:
+            timer.start()
+
+    def _flush_draft_save(self) -> None:
+        """Persist current draft to SQLite if a user and data/charts exist."""
+        try:
+            bridge = getattr(self, "bridge", None)
+            if bridge is None or not hasattr(bridge, "save_draft"):
+                return
+            user_id = bridge.get("user_id")
+            if user_id and (bridge.df is not None or bridge.get("charts")):
+                bridge.save_draft()
+        except Exception:
+            log.debug("Debounced draft save skipped", exc_info=True)
+
     def _persist_geometry(self, chart_map: dict, kpi_map: dict,
                           cols: int = 2, *, regen: bool = True) -> None:
         """Store both maps in one blob and refresh the board."""
         slicer_map = getattr(self, "_slicer_geom", {}) or {}
         namespaced = {f"slicer:{k}": v for k, v in slicer_map.items()}
-        self.bridge.set("tile_geometry", {
-            **chart_map, **kpi_map, **namespaced, _MODE_KEY: _FREE_MODE})
+        blob = {**chart_map, **kpi_map, **namespaced, _MODE_KEY: _FREE_MODE}
+        self.bridge.set("tile_geometry", blob)
+        try:
+            from services import page_state
+            pid = str(self.bridge.get("active_page") or page_state.DEFAULT_PAGE_ID)
+            pg = dict(self.bridge.get("page_geometry", {}) or {})
+            pg[pid] = dict(blob)
+            self.bridge.set("page_geometry", pg)
+        except Exception:
+            pass
         self.bridge.set("grid_cols_n", cols or 2)
         if regen:
             self._schedule_regen()
@@ -3438,7 +3677,7 @@ class DashboardPage(QWidget):
         if not self.report_canvas.is_ready():
             return False
         kpis = list(self.bridge.get("kpis", []) or [])
-        charts = self.bridge.get("charts", []) or []
+        charts = self._active_page_charts()
         cols = int(self.bridge.get("grid_cols_n", 2) or 2)
         chart_map, kpi_map = self._current_geometry(charts, kpis, cols)
         self._persist_geometry(chart_map, kpi_map, cols, regen=False)
@@ -3519,13 +3758,25 @@ class DashboardPage(QWidget):
         elif str(uid) == _TITLE_UID:
             key = str(uid)
             clamped = tile_geometry.clamp(geom, min_h=tile_geometry.TITLE_MIN_H)
+        elif str(uid).startswith("card_"):
+            key = str(uid)
+            clamped = tile_geometry.clamp(geom, min_h=tile_geometry.STORY_MIN_H)
         else:
             key = str(uid)
             clamped = tile_geometry.clamp(geom)
         stored[key] = clamped
         stored[_MODE_KEY] = _FREE_MODE
         self.bridge.set("tile_geometry", stored)
+        try:
+            from services import page_state
+            pid = str(self.bridge.get("active_page") or page_state.DEFAULT_PAGE_ID)
+            pg = dict(self.bridge.get("page_geometry", {}) or {})
+            pg[pid] = dict(stored)
+            self.bridge.set("page_geometry", pg)
+        except Exception:
+            pass
         self.bridge.set("grid_cols_n", int(self.bridge.get("grid_cols_n", 2) or 2))
+        self._schedule_draft_save()
         return
 
     def _on_canvas_notes(self, uid: str, text: str) -> None:
@@ -3533,6 +3784,7 @@ class DashboardPage(QWidget):
         if not uid:
             return
         self.bridge.set_note(uid, text)
+        self._schedule_draft_save()
         uid_s = str(uid)
         sigs = getattr(self, "_rendered_fig_sigs", None)
         if (self.report_canvas.is_ready()
@@ -3574,6 +3826,74 @@ class DashboardPage(QWidget):
         slicers[idx] = updated
         self._write_slicers(slicers)
         self._refresh_slicer_count()
+        if getattr(self, "_pushdown_mode", False):
+            self._schedule_pushdown_slicers()
+
+    def _schedule_pushdown_slicers(self) -> None:
+        timer = getattr(self, "_pushdown_timer", None)
+        if timer is not None:
+            timer.start()
+        else:
+            self._run_pushdown_slicers()
+
+    def _run_pushdown_slicers(self) -> None:
+        canvas = getattr(self, "report_canvas", None)
+        if canvas is None or not canvas.is_ready():
+            return
+        charts = self._active_page_charts()
+        slicers = list(self.bridge.get("slicers", []) or [])
+        kpis = list(self.bridge.get("kpis", []) or [])
+        recipes = {
+            c[0]: r
+            for c in charts
+            for r in (self._chart_recipe(c[0]),)
+            if c and r
+        }
+        meta_map = {c[0]: self.bridge.get_chart_meta(c[0]) for c in charts if c}
+        notes = {c[0]: self.bridge.get_note(c[0]) for c in charts if c}
+        dataset = self.bridge.polars_dataset(create_if_missing=False)
+        df = self.bridge.df
+        if dataset is None and _df_is_empty(df):
+            return
+        self._cancel_worker(getattr(self, "_pushdown_worker", None))
+        tok = int(getattr(self, "_pushdown_token", 0)) + 1
+        self._pushdown_token = tok
+        from desktop.workers import SlicerPushdownWorker
+        worker = SlicerPushdownWorker(
+            tok,
+            charts=charts,
+            recipes=recipes,
+            meta_map=meta_map,
+            notes=notes,
+            kpis=kpis,
+            slicers=slicers,
+            polars_dataset=dataset,
+            df=df,
+            total_rows=self._dataset_row_count(),
+            parent=self,
+        )
+        worker.ready.connect(self._on_pushdown_ready)
+        worker.finished.connect(worker.deleteLater)
+        self._pushdown_worker = worker
+        worker.start()
+
+    def _on_pushdown_ready(self, token: int, result: dict) -> None:
+        if token != getattr(self, "_pushdown_token", 0):
+            return
+        canvas = getattr(self, "report_canvas", None)
+        if canvas is None or not canvas.is_ready() or not isinstance(result, dict):
+            return
+        encoded = json.dumps(
+            result, ensure_ascii=False, separators=(",", ":"),
+            default=str, allow_nan=False,
+        )
+        encoded = (encoded.replace("<", "\\u003c")
+                   .replace("\u2028", "\\u2028")
+                   .replace("\u2029", "\\u2029"))
+        canvas.run_js(
+            "window.__lytrizeApplyPushdown&&window.__lytrizeApplyPushdown("
+            f"{encoded});"
+        )
         # The loaded report owns the live filter engine. Its change listener
         # updates only affected ECharts instances and KPI values in-place; a
         # document rebuild here used to re-filter every recipe, serialize the
@@ -3636,6 +3956,12 @@ class DashboardPage(QWidget):
                 self._on_move_kpi_down(index)
             elif action == "kpi-edit":
                 self._on_edit_kpi(index)
+            return
+        if str(uid).startswith("card_"):
+            if action == "story-edit":
+                self._on_edit_story_card(str(uid))
+            elif action == "story-delete":
+                self._on_remove_story_card(str(uid))
             return
         if action == "delete":
             self._on_delete_chart(uid)
@@ -3970,6 +4296,8 @@ class DashboardPage(QWidget):
         self._write_slicers(slicers)
         self._refresh_slicer_count()
         if self._sync_slicers_live():
+            if getattr(self, "_pushdown_mode", False):
+                self._schedule_pushdown_slicers()
             return
         self._schedule_regen()
 
@@ -4008,17 +4336,18 @@ class DashboardPage(QWidget):
         if not self.report_canvas.is_ready():
             return False
         slicers = list(self.bridge.get("slicers", []) or [])
-        charts = self.bridge.get("charts", []) or []
+        charts = self._active_page_charts()
         kpis = self.bridge.get("kpis", []) or []
         cols = int(self.bridge.get("grid_cols_n", 2) or 2)
         chart_map, kpi_map = self._current_geometry(charts, kpis, cols)
         slicer_geometry = dict(getattr(self, "_slicer_geom", {}) or {})
         self._persist_geometry(chart_map, kpi_map, cols, regen=False)
+        enriched = self._enriched_slicer_defs(slicers)
         definitions = []
         dataset = self.bridge.polars_dataset(create_if_missing=False)
         df = self.bridge.df
         from services.filter_service import distinct_values
-        for index, source in enumerate(slicers):
+        for index, source in enumerate(enriched):
             slicer = dict(source or {})
             spec = dict(slicer.get("spec") or {})
             widget = str(slicer.get("widget") or "").lower()
@@ -4037,43 +4366,6 @@ class DashboardPage(QWidget):
                                            for value in distinct_values(df, col_name, limit=500)]
                 except Exception:
                     log.debug("could not build options for slicer on %s", col_name, exc_info=True)
-            if widget in ("slider", "date_range") and dataset is not None:
-                # B: date_range was excluded here, so a date_range slicer got NO
-                # bounds at all: two date pickers with empty min/max, and no
-                # range to filter by. It needs the same enrichment as the
-                # slider -- it just renders it as ISO days instead of epoch ms.
-                col = slicer.get("column")
-                try:
-                    dtype = dataset.schema.get(col)
-                    if dtype in (pl.Date, pl.Datetime):
-                        # Explicit aliases are MANDATORY: min() and max() of the same
-                        # column both default to that column's name, and Polars
-                        # raises DuplicateError on the duplicate projection. That
-                        # error was swallowed by the except below, so slicer
-                        # bounds were NEVER enriched -- on either the export or
-                        # the live-preview path.
-                        low, high = dataset.frame.select(
-                            pl.col(col).min().alias("__ly_lo"),
-                            pl.col(col).max().alias("__ly_hi"),
-                        ).collect().row(0)
-                        spec.update({"min": str(low) if low is not None else "",
-                                     "max": str(high) if high is not None else "",
-                                     "bounds_kind": "datetime"})
-                    elif dtype is not None and dtype.is_numeric():
-                        # Explicit aliases are MANDATORY: min() and max() of the same
-                        # column both default to that column's name, and Polars
-                        # raises DuplicateError on the duplicate projection. That
-                        # error was swallowed by the except below, so slicer
-                        # bounds were NEVER enriched -- on either the export or
-                        # the live-preview path.
-                        low, high = dataset.frame.select(
-                            pl.col(col).min().alias("__ly_lo"),
-                            pl.col(col).max().alias("__ly_hi"),
-                        ).collect().row(0)
-                        spec.update({"min": low, "max": high, "step": 1 if dtype.is_integer() else 0.01,
-                                     "bounds_kind": "numeric"})
-                except Exception:
-                    log.debug("could not prepare slicer bounds for %s", col, exc_info=True)
             slicer["spec"] = spec
             definitions.append(dict(slicer, index=index))
         try:
@@ -4118,6 +4410,133 @@ class DashboardPage(QWidget):
         else:
             self.slicer_count.setText(
                 f"{len(slicers)} slicer(s) — none filtering")
+
+    # -- Standalone Story / Visual Card management -------------------------
+
+    def _refresh_story_ui(self) -> None:
+        cards = [c for c in (self.bridge.get("story_cards", []) or [])
+                 if isinstance(c, dict) and c.get("uid")]
+        lbl = getattr(self, "story_count", None)
+        if lbl is not None:
+            lbl.setText(
+                f"{len(cards)} card(s) on this page" if cards else "No story cards yet."
+            )
+        combo = getattr(self, "story_selector", None)
+        if combo is None:
+            return
+        prev = combo.currentData()
+        combo.blockSignals(True)
+        combo.clear()
+        for idx, c in enumerate(cards):
+            title = str(c.get("title") or "").strip()
+            body = str(c.get("text") or "").strip().splitlines()[0] if str(c.get("text") or "").strip() else ""
+            has_img = bool(c.get("image_uri") or c.get("data_uri"))
+            tag = title or (body[:28] if body else ("Image Card" if has_img else f"Card {idx + 1}"))
+            combo.addItem(tag, str(c["uid"]))
+        if prev:
+            pos = combo.findData(prev)
+            if pos >= 0:
+                combo.setCurrentIndex(pos)
+        combo.blockSignals(False)
+        for btn_attr in ("btn_edit_story", "btn_rm_story"):
+            btn = getattr(self, btn_attr, None)
+            if btn is not None:
+                btn.setEnabled(combo.count() > 0)
+
+    def _sync_stories_live(self) -> bool:
+        try:
+            canvas = getattr(self, "report_canvas", None)
+            if canvas is None or not canvas.is_ready():
+                return False
+            from modules.echarts_export import story_tile_html
+            cards = [c for c in (self.bridge.get("story_cards", []) or [])
+                     if isinstance(c, dict) and c.get("uid")]
+            charts = self._active_page_charts()
+            kpis = self.bridge.get("kpis", []) or []
+            cols = int(self.bridge.get("grid_cols_n", 2) or 2)
+            chart_map, kpi_map = self._current_geometry(charts, kpis, cols)
+            self._persist_geometry(chart_map, kpi_map, cols, regen=False)
+            style = self._export_style_dict()
+            text_color = str(style.get("ex_text") or "#f5f7ff")
+            items = []
+            geom_out = {}
+            for idx, card in enumerate(cards):
+                uid = str(card["uid"])
+                g = dict(chart_map.get(uid) or {"x": 0.0, "y": 120.0, "w": 0.48, "h": 180.0})
+                geom_out[uid] = g
+                items.append({
+                    "uid": uid,
+                    "html": story_tile_html(card, g, text_color=text_color, z_index=120 + idx),
+                })
+            canvas.run_js(
+                "window.__lytrizeSyncStories&&window.__lytrizeSyncStories("
+                f"{json.dumps(items, ensure_ascii=False)},{json.dumps(geom_out)});"
+            )
+            return True
+        except Exception:
+            log.debug("live story sync failed; falling back to regen", exc_info=True)
+            return False
+
+    def _set_story_cards(self, cards: list[dict], *, new_uid: str = "") -> None:
+        self.bridge.set("story_cards", list(cards or []))
+        self._refresh_story_ui()
+        self._schedule_draft_save()
+        if self._sync_stories_live():
+            if new_uid:
+                self._reveal_new_card(f'.story-card[data-uid="{new_uid}"]', always=True)
+            return
+        self._schedule_regen()
+
+    def _on_add_story_card(self) -> None:
+        from desktop.widgets.story_card_dialog import StoryCardDialog
+
+        dlg = StoryCardDialog(self)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        card = dlg.result_card()
+        cards = [dict(c) for c in (self.bridge.get("story_cards", []) or []) if isinstance(c, dict)]
+        cards.append(card)
+        self._set_story_cards(cards, new_uid=str(card["uid"]))
+
+    def _on_edit_selected_story_card(self) -> None:
+        combo = getattr(self, "story_selector", None)
+        if combo is None:
+            return
+        uid = combo.currentData()
+        if uid:
+            self._on_edit_story_card(str(uid))
+
+    def _on_edit_story_card(self, uid: str) -> None:
+        from desktop.widgets.story_card_dialog import StoryCardDialog
+
+        cards = [dict(c) for c in (self.bridge.get("story_cards", []) or []) if isinstance(c, dict)]
+        idx = next((i for i, c in enumerate(cards) if str(c.get("uid")) == str(uid)), -1)
+        if idx < 0:
+            return
+        dlg = StoryCardDialog(self, existing=cards[idx])
+        if dlg.exec() != QDialog.Accepted:
+            return
+        updated = dlg.result_card()
+        updated["uid"] = str(uid)
+        cards[idx] = updated
+        self._set_story_cards(cards)
+
+    def _on_remove_selected_story_card(self) -> None:
+        combo = getattr(self, "story_selector", None)
+        if combo is None:
+            return
+        uid = combo.currentData()
+        if uid:
+            self._on_remove_story_card(str(uid))
+
+    def _on_remove_story_card(self, uid: str) -> None:
+        cards = [dict(c) for c in (self.bridge.get("story_cards", []) or [])
+                 if isinstance(c, dict) and str(c.get("uid")) != str(uid)]
+        stored = dict(self.bridge.get("tile_geometry", {}) or {})
+        if str(uid) in stored:
+            stored.pop(str(uid), None)
+            self.bridge.set("tile_geometry", stored)
+        self._set_story_cards(cards)
 
     def _on_add_slicer(self) -> None:
         """Open the slicer form and append the card it produces."""
@@ -4266,6 +4685,8 @@ class DashboardPage(QWidget):
         slicer["spec"] = spec
         slicers[index] = slicer
         self._set_slicers(slicers)
+        if getattr(self, "_pushdown_mode", False):
+            self._schedule_pushdown_slicers()
 
     def _on_move_slicer_up(self, index: int) -> None:
         """Move a slicer earlier -- list AND tile together."""
@@ -4476,7 +4897,7 @@ class DashboardPage(QWidget):
         exported and then edited on: there is nothing in between to differ.
         """
         import polars as pl
-        charts = self.bridge.get("charts", [])
+        charts = self._active_page_charts()
         kpis = self.bridge.get("kpis", [])
         slicers = list(self.bridge.get("slicers", []) or [])
         cols = int(self.bridge.get("grid_cols_n", 2))
@@ -4538,6 +4959,7 @@ class DashboardPage(QWidget):
             "tile_geometry": tile_geom,
             "kpi_geometry": kpi_geom,
             "slicers": slicers,
+            "story_cards": list(self.bridge.get("story_cards", []) or []),
             "slicer_geometry": slicer_geom,
             "slicer_values": self._slicer_values(slicers, self.bridge.df),
             # Specs stay None on purpose: generate_html_report derives them
@@ -4572,6 +4994,8 @@ class DashboardPage(QWidget):
         self.btn_export.setText("⏳ Working…")
         self.btn_export_png.setText("⏳ Rendering…")
         snap = self._snapshot_inputs()
+        # Self-contained HTML exports always include embedded pruned payload data
+        snap["pushdown_mode"] = False
         # 1c: advance ONLY the export counter. The snapshot's token is the
         # preview's; reusing it here is what let a debounced preview regen
         # cancel an in-flight export.
@@ -4584,6 +5008,7 @@ class DashboardPage(QWidget):
         worker.ready.connect(self._on_export_inputs_ready)
         worker.failed.connect(
             lambda _t, err: self._on_export_failed(err))
+        worker.finished.connect(worker.deleteLater)
         self._export_inputs_worker = worker
         worker.start()
 
@@ -4651,10 +5076,12 @@ class DashboardPage(QWidget):
             # never passed it, so the timestamp card was dropped from saved
             # HTML/PNG too -- not only from the canvas.
             timestamp=d.get("timestamp"),
+            story_cards=d.get("story_cards"),
             parent=self,
         )
         self._export_worker.finished_ok.connect(self._on_export_finished)
         self._export_worker.failed.connect(self._on_export_failed)
+        self._export_worker.finished.connect(self._export_worker.deleteLater)
         self._export_worker.start()
 
     def _on_export_png(self) -> None:
@@ -4789,8 +5216,7 @@ class DashboardPage(QWidget):
         try:
             from PySide6.QtWebEngineWidgets import QWebEngineView
         except ImportError:
-            self.btn_export_png.setEnabled(True)
-            self.btn_export_png.setText("📷 Export PNG")
+            self._reset_export_buttons()
             QMessageBox.critical(self, "PNG Export Unavailable",
                                  "QtWebEngine is not available in this build, "
                                  "so PNG rendering can't run. HTML export still works.")
@@ -4946,8 +5372,7 @@ class DashboardPage(QWidget):
                 pass
 
     def _finish_png_export(self, pixmap, safe_file: str) -> None:
-        self.btn_export_png.setEnabled(True)
-        self.btn_export_png.setText("📷 Export PNG")
+        self._reset_export_buttons()
 
         if pixmap is None or pixmap.isNull():
             QMessageBox.critical(self, "PNG Export Failed",
@@ -5042,8 +5467,9 @@ class DashboardPage(QWidget):
         # One blob for the whole arrangement: chart tiles keyed by uid, KPI
         # tiles keyed by their index string. Same column, so a session saved
         # before KPIs were tiles still round-trips untouched.
+        active_charts = self._active_page_charts()
         chart_geom, kpi_geom = self._current_geometry(
-            charts, self.bridge.get("kpis", []), grid_cols_n)
+            active_charts, self.bridge.get("kpis", []), grid_cols_n)
         # Persist the entire free-canvas arrangement, including slicers and
         # the mode marker. Omitting the marker caused fractional x/w values to
         # be interpreted as legacy integer grid cells on restore; omitting the
@@ -5172,6 +5598,8 @@ class DashboardPage(QWidget):
         actually altered slicer state. Local filter selections already update
         the worker and must never trigger a report rebuild.
         """
+        if getattr(self, "_switching_page", False):
+            return
         if str(key) != "slicers":
             return
         signature = self._slicer_signature(value or [])
@@ -5212,21 +5640,20 @@ class DashboardPage(QWidget):
         card reloaded its QWebEngineView and flashed the entire board -- the
         "the app reopened itself" symptom.
         """
-        charts = self.bridge.get("charts", [])
+        all_charts = self.bridge.get("charts", []) or []
+        page_charts = self._active_page_charts()
         cols = int(self.bridge.get("grid_cols_n", 2))
         self._refresh_chart_image_targets()
 
-        # Drop geometry for charts that are gone. Otherwise a restored
-        # arrangement naming a deleted chart keeps contributing cells and gets
-        # written back out on every drag, growing the saved blob each session.
-        self._prune_geometry([c[0] for c in charts])
+        # Drop geometry for charts that are gone from the active page.
+        self._prune_geometry([c[0] for c in page_charts])
 
         # The board this regen is about to render: note which charts are NEW
         # relative to the committed document. A chart generated while the
         # board is on screen gets injected into the live DOM instead of
         # forcing a full document reload.
         rendered = getattr(self, "_rendered_uids", None)
-        current_uids = [c[0] for c in charts if c and c[0]]
+        current_uids = [c[0] for c in page_charts if c and c[0]]
         if rendered is None:
             self._pending_added_uids = []
         else:
@@ -5234,7 +5661,7 @@ class DashboardPage(QWidget):
             removed = [u for u in rendered if u not in set(current_uids)]
             self._pending_added_uids = added if added and not removed else []
 
-        self.lbl_empty.setVisible(len(charts) == 0)
+        self.lbl_empty.setVisible(len(page_charts) == 0)
         if self._try_reconcile_charts_live():
             return
         self._schedule_regen()
@@ -5259,39 +5686,59 @@ class DashboardPage(QWidget):
         # gap. That is the "a card I put at the top jumps back down every time I
         # open its settings and come back" report -- the board visibly sank a
         # row on each edit round-trip.
+        story_uids = {
+            str(c["uid"]) for c in (self.bridge.get("story_cards", []) or [])
+            if isinstance(c, dict) and c.get("uid")
+        }
         keep = {u: g for u, g in stored.items() if u in set(chart_uids)
+                or u in story_uids or str(u).startswith("card_")
                 or _is_kpi_key(u) or _is_slicer_key(u)
-                or u == _MODE_KEY or u == _TITLE_UID}
+                or u == _MODE_KEY or u == _TITLE_UID or u == _TIMESTAMP_UID}
         if keep != stored:
             self.bridge.set("tile_geometry", keep)
 
     def _on_tidy_layout(self) -> None:
-        """Re-flow the whole board into a clean arrangement, keeping its order.
+        """Re-flow ONLY the active viewing page into clean banded sections.
 
-        The escape hatch for a canvas dragged into a tangle, and now the ONLY
-        layout control -- the column count went away with the grid. Both maps are
-        tidied TOGETHER because they share one canvas: tidying the KPIs against
-        the charts would interleave two separately-packed strips and undo the
-        point. Order is preserved, so this tidies rather than reorders, and each
-        card keeps the size the user gave it.
+        Places the header (title + optional timestamp) at the top, followed by
+        a neatly tiled KPI & Slicer strip across the upper band, then Charts and
+        Story Cards packed below — preserving every card's size and leaving
+        other pages' geometries completely untouched.
         """
-        charts = self.bridge.get("charts", [])
+        charts = self._active_page_charts()
         kpis = self.bridge.get("kpis", [])
         cols = int(self.bridge.get("grid_cols_n", 2))
         chart_map, kpi_map = self._current_geometry(charts, kpis, cols)
+        story_uid_set = {
+            str(c["uid"]) for c in (self.bridge.get("story_cards", []) or [])
+            if isinstance(c, dict) and c.get("uid")
+        }
+        title_map = ({_TITLE_UID: chart_map[_TITLE_UID]}
+                     if _TITLE_UID in chart_map else {})
+        story_map = {u: g for u, g in chart_map.items() if str(u) in story_uid_set}
+        pure_chart_map = {
+            u: g for u, g in chart_map.items()
+            if u != _TITLE_UID and u != _TIMESTAMP_UID and str(u) not in story_uid_set
+        }
+        slicer_defs = list(self.bridge.get("slicers", []) or [])
         slicer_ns = {
             f"slicer:{k}": v
             for k, v in (getattr(self, "_slicer_geom", {}) or {}).items()
+            if str(k).isdigit() and int(str(k)) < len(slicer_defs)
         }
         gap = self._gap_px()
-        # The timestamp card is a tile, so it must be tidied WITH the rest.
-        # Leaving it out of the input map silently discarded it: tidy() only
-        # returns what it was given, so the card vanished on the next persist.
         stamp = (self._timestamp_tile() or {})
         stamp_map = ({_TIMESTAMP_UID: dict(stamp["geometry"])}
                      if stamp.get("geometry") else {})
-        combined = tile_geometry.tidy(
-            {**chart_map, **kpi_map, **slicer_ns, **stamp_map}, gap_px=gap)
+        combined = tile_geometry.tidy_dashboard(
+            title_map=title_map,
+            kpi_map={f"kpi:{k}": v for k, v in kpi_map.items()},
+            slicer_map=slicer_ns,
+            chart_map=pure_chart_map,
+            story_map=story_map,
+            stamp_map=stamp_map,
+            gap_px=gap,
+        )
         self._slicer_geom = {
             u.split(":", 1)[1]: g
             for u, g in combined.items()
@@ -5299,10 +5746,13 @@ class DashboardPage(QWidget):
         }
         self._persist_geometry(
             {u: g for u, g in combined.items()
-             if u in chart_map or u == _TIMESTAMP_UID},
-            {u: g for u, g in combined.items() if _is_kpi_key(u)},
+             if u in pure_chart_map or u in story_map
+             or u == _TITLE_UID or u == _TIMESTAMP_UID},
+            {_kpi_key(u): g for u, g in combined.items()
+             if _kpi_key(u) is not None},
             cols,
         )
+        self._schedule_draft_save()
 
     def _on_move_up(self, uid: str) -> None:
         """Move a chart earlier via the canvas's action bar."""
@@ -5323,7 +5773,7 @@ class DashboardPage(QWidget):
         free canvas the arrangement is the user's work -- pressing "move down" on
         one card must not quietly re-lay-out the other nine.
         """
-        charts = self.bridge.get("charts", [])
+        charts = self._active_page_charts()
         kpis = self.bridge.get("kpis", [])
         cols = int(self.bridge.get("grid_cols_n", 2))
         chart_map, kpi_map = self._current_geometry(charts, kpis, cols)
@@ -5390,14 +5840,18 @@ class DashboardPage(QWidget):
 
                 sm = get_session_meta(view_sid, user_id)
                 if sm:
-                    self.dash_title.setText(sm.get("dashboard_title", ""))
-                    self.session_name.setText(
-                        view_sname or sm.get("session_name") or "Saved Session"
-                    )
-                    layout = sm.get("layout_mode", "portrait")
-                    self.layout_mode.setCurrentText(
-                        "Landscape" if layout == "landscape" else "Portrait"
-                    )
+                    self._syncing_widgets = True
+                    try:
+                        self.dash_title.setText(sm.get("dashboard_title", ""))
+                        self.session_name.setText(
+                            view_sname or sm.get("session_name") or "Saved Session"
+                        )
+                        layout = sm.get("layout_mode", "portrait")
+                        self.layout_mode.setCurrentText(
+                            "Landscape" if layout == "landscape" else "Portrait"
+                        )
+                    finally:
+                        self._syncing_widgets = False
                     try:
                         self.bridge.set("kpis", json.loads(sm.get("kpis_json", "[]")))
                     except Exception:
@@ -5516,7 +5970,7 @@ class DashboardPage(QWidget):
                         log.debug("session pages restore failed",
                                   exc_info=True)
         else:
-            # Not viewing saved — use current session state
+            # Not viewing saved — use current session state (including draft restore)
             editing_name = self.bridge.get("editing_session_name")
             if editing_name:
                 self.session_name.setText(editing_name)
@@ -5524,6 +5978,21 @@ class DashboardPage(QWidget):
                 self.session_name.setText(
                     self.bridge.get("file_name", "Analysis Session")
                 )
+            dash_title = self.bridge.get("dashboard_title")
+            if dash_title is not None and hasattr(self, "dash_title"):
+                self._syncing_widgets = True
+                try:
+                    self.dash_title.setText(str(dash_title or ""))
+                    layout = self.bridge.get("layout_mode", "portrait")
+                    self.layout_mode.setCurrentText(
+                        "Landscape" if layout == "landscape" else "Portrait"
+                    )
+                    self._sync_style_widgets_from_bridge()
+                    preset = str(self.bridge.get("ex_preset", "") or "")
+                    if preset in EXPORT_PRESETS and hasattr(self, "preset_gallery"):
+                        self.preset_gallery.select(preset)
+                finally:
+                    self._syncing_widgets = False
             # Leaving a saved session clears its missing-data notice too.
             self.data_notice.setVisible(False)
             self.btn_reupload.setVisible(False)
@@ -5533,4 +6002,5 @@ class DashboardPage(QWidget):
         # Navigating to the page must show the real count: a draft restored in
         # the background can hold slicers this page has never seen.
         self._refresh_slicer_count()
+        self._refresh_story_ui()
         self._refresh_page_tabs()

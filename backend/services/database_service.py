@@ -131,10 +131,15 @@ def get_user_sessions(user_id: int) -> list:
 
 
 def invalidate_sessions_cache() -> None:
-    """Clear the cached session listings."""
+    """Clear the cached session listings and user stats."""
     get_user_sessions.cache_clear()
+    try:
+        _db.get_user_stats.clear()
+        _db.get_user_sessions.clear()
+    except Exception:
+        pass
 
 
 def invalidate_all_caches() -> None:
     """Clear all caches in this service layer."""
-    get_user_sessions.cache_clear()
+    invalidate_sessions_cache()
