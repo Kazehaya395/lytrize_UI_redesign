@@ -311,7 +311,7 @@ class Map2026UpgradeTests(unittest.TestCase):
 
     def test_4_phase3_webgl_maplibre_rendering_and_non_map_pruning(self) -> None:
         from services.polars_engine import PolarsDataset
-        from services.polars_chart_service import build_map_plot_chart, make_chart_model
+        from services.polars_chart_service import build_map_plot_chart, make_chart_model, apply_chart_model_display_options
         from modules.echarts_export import chart_model_to_html
         from services.export_service import build_export_report
 
@@ -328,6 +328,9 @@ class Map2026UpgradeTests(unittest.TestCase):
             "location_col": "city", "color_col": "is_fraud", "value_col": "amt",
             "render_mode": "Clustered Points", "map_style": "Local boundaries (Dark)",
         })
+        m_cluster = apply_chart_model_display_options(
+            m_cluster, {}, {"tooltip_size": 24, "tooltip_color": "#22c55e", "header_size": 22, "header_color": "#ff8800"}
+        )
         html_map = chart_model_to_html(m_cluster)
         self.assertIn("maplibregl", html_map)
         self.assertIn("LytrizeGLMap", html_map)
@@ -358,7 +361,7 @@ class Map2026UpgradeTests(unittest.TestCase):
                 out = []
                 def _poll():
                     view.page().runJavaScript(
-                        "JSON.stringify({hasMl:!!window.maplibregl,wgl:window.LytrizeGLMap&&window.LytrizeGLMap.supportsWebGL(),used:!!document.querySelector('.maplibregl-canvas'),hud:!!document.querySelector('.ly-gl-hud')})",
+                        "(function(){var tip=document.querySelector('.ly-gl-tip');return JSON.stringify({hasMl:!!window.maplibregl,wgl:window.LytrizeGLMap&&window.LytrizeGLMap.supportsWebGL(),used:!!document.querySelector('.maplibregl-canvas'),hud:!!document.querySelector('.ly-gl-hud'),tipSize:tip?tip.style.fontSize:'',tipColor:tip?tip.style.color:''});})()",
                         lambda v: out.append(v) if v else None,
                     )
                 deadline = time.monotonic() + 8.0
@@ -367,7 +370,7 @@ class Map2026UpgradeTests(unittest.TestCase):
                     APP.processEvents()
                     if out:
                         parsed = json.loads(out[-1])
-                        if parsed.get("used"):
+                        if parsed.get("used") and parsed.get("tipSize"):
                             break
                     time.sleep(0.1)
                 self.assertTrue(out, "Did not receive DOM probe from WebEngine")
@@ -376,6 +379,8 @@ class Map2026UpgradeTests(unittest.TestCase):
                 self.assertTrue(probe["wgl"])
                 self.assertTrue(probe["used"], f"Expected .maplibregl-canvas, got {probe}")
                 self.assertTrue(probe["hud"])
+                self.assertEqual(probe["tipSize"], "24px", f"Expected 24px tooltip, got {probe}")
+                self.assertIn("34, 197, 94", probe["tipColor"], f"Expected green tooltip color, got {probe}")
         finally:
             _cleanup_view(view)
 

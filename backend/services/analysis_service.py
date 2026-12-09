@@ -221,21 +221,36 @@ WIDGET_SPEC = {
     ],
     "sankey": [
         ("source_col", "source_col", "scalar"), ("target_col", "target_col", "scalar"),
+        ("stage3_col", "stage3_col", "scalar"), ("stage4_col", "stage4_col", "scalar"),
+        ("entity_col", "entity_col", "scalar"),
         ("value_col", "value_col", "scalar"), ("agg", "agg", "scalar"),
-        ("palette", "palette", "palette"),
+        ("top_n", "top_n", "scalar"), ("palette", "palette", "palette"),
     ],
     "sunburst": [
         ("path_cols", "path_cols", "list"), ("value_col", "value_col", "scalar"),
-        ("agg", "agg", "scalar"), ("palette", "palette", "palette"),
+        ("agg", "agg", "scalar"), ("null_policy", "null_policy", "scalar"),
+        ("top_n", "top_n", "scalar"), ("palette", "palette", "palette"),
     ],
     "calendar_heatmap": [
         ("date_col", "date_col", "scalar"), ("value_col", "value_col", "scalar"),
-        ("agg", "agg", "scalar"), ("palette", "palette", "palette"),
+        ("agg", "agg", "scalar"), ("missing_policy", "missing_policy", "scalar"),
+        ("color_scale_mode", "color_scale_mode", "scalar"),
+        ("heatmap_colorscale", "heatmap_colorscale", "scalar"), ("palette", "palette", "palette"),
     ],
-    "waterfall": [("x", "x_cols", "scalar"), ("y", "y_cols", "scalar"),
-                  ("agg", "agg", "scalar"), ("palette", "palette", "palette")],
-    "funnel": [("x", "x_cols", "scalar"), ("y", "y_cols", "scalar"),
-               ("agg", "agg", "scalar"), ("palette", "palette", "palette")],
+    "waterfall": [
+        ("x", "x_cols", "scalar"), ("y", "y_cols", "scalar"),
+        ("value_col", "value_col", "scalar"),
+        ("order_mode", "order_mode", "scalar"), ("order_col", "order_col", "scalar"),
+        ("step_type_col", "step_type_col", "scalar"), ("breakdown_col", "breakdown_col", "scalar"),
+        ("top_n", "top_n", "scalar"), ("agg", "agg", "scalar"), ("palette", "palette", "palette"),
+    ],
+    "funnel": [
+        ("x", "x_cols", "scalar"), ("y", "y_cols", "scalar"),
+        ("value_col", "value_col", "scalar"),
+        ("order_mode", "order_mode", "scalar"), ("order_col", "order_col", "scalar"),
+        ("entity_col", "entity_col", "scalar"), ("segment_col", "segment_col", "scalar"),
+        ("top_n", "top_n", "scalar"), ("agg", "agg", "scalar"), ("palette", "palette", "palette"),
+    ],
 }
 
 
@@ -401,25 +416,53 @@ def build_analysis_config(aid: str, df: pd.DataFrame,
 
     elif aid in {"nightingale_rose", "waterfall", "funnel"}:
         x = _single_choice_value(g("x", cat[0] if cat else NONE), cat[0] if cat else NONE)
-        y = _single_choice_value(g("y", num[0] if num else NONE), num[0] if num else NONE)
-        kwargs.update(x=x, y=y, agg=AGG_FUNCS.get(g("agg", "Sum"), "sum"),
-                      sort=g("sort", "Value ↓"),
-                      sort_by=_sort_map.get(g("sort", "Value ↓"), "value_desc"),
-                      top_n=int(g("top_n", 0) or 0) or None)
+        y = _single_choice_value(g("value_col", g("y", num[0] if num else NONE)), NONE)
+        raw_agg = g("agg", "Sum")
+        kwargs.update(
+            x=x, y=y, value_col=y,
+            agg=AGG_FUNCS.get(raw_agg, str(raw_agg).lower()),
+            sort=g("sort", "Value ↓"),
+            sort_by=_sort_map.get(g("sort", "Value ↓"), "value_desc"),
+            order_mode=g("order_mode", "source"),
+            order_col=_single_choice_value(g("order_col", NONE), NONE),
+            step_type_col=_single_choice_value(g("step_type_col", NONE), NONE),
+            breakdown_col=_single_choice_value(g("breakdown_col", NONE), NONE),
+            entity_col=_single_choice_value(g("entity_col", NONE), NONE),
+            segment_col=_single_choice_value(g("segment_col", NONE), NONE),
+            top_n=g("top_n", 60),
+        )
     elif aid == "sankey":
-        kwargs.update(source_col=g("source_col", cat[0] if cat else None),
-                      target_col=g("target_col", cat[1] if len(cat) > 1 else None),
-                      value_col=_single_choice_value(g("value_col", NONE), NONE),
-                      agg=AGG_FUNCS.get(g("agg", "Sum"), "sum"))
+        raw_agg = g("agg", "Sum")
+        kwargs.update(
+            source_col=g("source_col", cat[0] if cat else None),
+            target_col=g("target_col", cat[1] if len(cat) > 1 else None),
+            stage3_col=_single_choice_value(g("stage3_col", NONE), NONE),
+            stage4_col=_single_choice_value(g("stage4_col", NONE), NONE),
+            entity_col=_single_choice_value(g("entity_col", NONE), NONE),
+            value_col=_single_choice_value(g("value_col", NONE), NONE),
+            agg=AGG_FUNCS.get(raw_agg, str(raw_agg).lower()),
+            top_n=g("top_n", 120),
+        )
     elif aid == "sunburst":
         path_cols = g("path_cols", cat[:3]) or cat[:3]
-        kwargs.update(path_cols=list(path_cols) if not isinstance(path_cols, str) else [path_cols],
-                      value_col=_single_choice_value(g("value_col", NONE), NONE),
-                      agg=AGG_FUNCS.get(g("agg", "Sum"), "sum"))
+        raw_agg = g("agg", "Sum")
+        kwargs.update(
+            path_cols=list(path_cols) if not isinstance(path_cols, str) else [path_cols],
+            value_col=_single_choice_value(g("value_col", NONE), NONE),
+            agg=AGG_FUNCS.get(raw_agg, str(raw_agg).lower()),
+            null_policy=g("null_policy", "exclude"),
+            top_n=g("top_n", 15),
+        )
     elif aid == "calendar_heatmap":
-        kwargs.update(date_col=g("date_col", dt[0] if dt else None),
-                      value_col=_single_choice_value(g("value_col", NONE), NONE),
-                      agg=AGG_FUNCS.get(g("agg", "Sum"), "sum"))
+        raw_agg = g("agg", "Sum")
+        kwargs.update(
+            date_col=g("date_col", dt[0] if dt else None),
+            value_col=_single_choice_value(g("value_col", NONE), NONE),
+            agg=AGG_FUNCS.get(raw_agg, str(raw_agg).lower()),
+            missing_policy=g("missing_policy", "blank"),
+            color_scale_mode=g("color_scale_mode", "minmax"),
+            heatmap_colorscale=g("heatmap_colorscale", "Blues"),
+        )
 
     elif aid == "outlier":
         cols = g("columns", NONE)

@@ -470,7 +470,7 @@ function cascadingSlicerOptions(payload, slicers, selection, limit, cache) {
   });
   return out;
 }
-var OPMAP = {avg:"mean",average:"mean",mean:"mean",sum:"sum",median:"median",count:"count",min:"min",max:"max"};
+var OPMAP = {avg:"mean",average:"mean",mean:"mean",sum:"sum",median:"median",count:"count","row count":"count",row_count:"count",rows:"count",min:"min",max:"max",distinct:"nunique","distinct count":"nunique",distinct_count:"nunique",nunique:"nunique"};
 var DIMK = ["x","x_cols","index_col","columns_col","geo_col","location_col","color","x_col","source_col","target_col","path_cols","date_col"];
 var METK = ["y","y_cols","values_col","value_col","color_col","size_col","y_col"];
 function firstCol(cfg, keys) {
@@ -560,6 +560,20 @@ function buildCrossTab(payload, idx, rowCol, colCol, valCol, op, sortRows, topNR
   var rowPairs = rowSet.map(function (rk) { return [rk, calcList(rowTotals[rk], op)]; });
   var sortedRows = sortP(rowPairs, sortRows || "value_desc", topNRows).map(function (p) { return p[0]; });
   return {rows: sortedRows, cols: colSet, cells: cells, rowTotals: rowTotals};
+}
+function advCalc(vals, ents, op) {
+  if (op === "nunique") {
+    var seen = Object.create(null), cnt = 0;
+    var arr = (ents && ents.length) ? ents : vals;
+    for (var i = 0; i < arr.length; i++) {
+      var v = arr[i];
+      if (v === null || v === undefined || v === "") continue;
+      var k = String(v);
+      if (!seen[k]) { seen[k] = true; cnt++; }
+    }
+    return cnt;
+  }
+  return calcList(vals, op);
 }
 function rebuild(model, payload, idx) {
   try {
@@ -1018,6 +1032,8 @@ function rebuild(model, payload, idx) {
             var b = locBk[lv];
             if (sizi >= 0) { var sr = calcList(b.siz, mop2); if (isFinite(sr)) { b.szVal = sr; lSizes.push(sr); } }
           });
+          var aggTitlePfx = mop2 === "mean" ? "AVG" : mop2.toUpperCase();
+          var vTitle = String((out.display && out.display.map_value_title) || "");
           lKeys.forEach(function (lv) {
             var b = locBk[lv], v = calcList(b.vals, mop2);
             var cLab = coli >= 0 && isCatModel ? String(b.cols.find(function (x) { return x !== null && x !== ""; }) || "Other") : "__all__";
@@ -1025,6 +1041,15 @@ function rebuild(model, payload, idx) {
             if (isFinite(cNum)) lNums.push(cNum);
             var sPx = sizi >= 0 ? _scaleSize(lSizes, b.szVal, sLo, sHi) : 8;
             var det = {};
+            if (mvCol2 && coli >= 0 && !isCatModel && mvCol2 !== colC) {
+              var mLbl = aggTitlePfx + "(" + mvCol2 + ")";
+              if (mLbl !== vTitle) det[mLbl] = v;
+            }
+            if (sizi >= 0 && sizC) {
+              var sLbl = aggTitlePfx + "(" + sizC + ")";
+              if (sLbl !== vTitle && det[sLbl] === undefined) det[sLbl] = b.szVal;
+            }
+            det.Rows = b.vals.length;
             hDims.forEach(function (dn, idxD) { if (b.dims[idxD] !== undefined) det[dn] = b.dims[idxD]; });
             hVals.forEach(function (hv, idxV) { det[hv.label] = calcList(b.ext[idxV], hv.op); });
             if (!grpMap[cLab]) { grpMap[cLab] = []; catList.push(cLab); }
@@ -1054,12 +1079,14 @@ function rebuild(model, payload, idx) {
             rRows.push({mr: mr, lon: mlon, lat: mlat, val: mval, sv: sv3});
           }
           var rGrp = Object.create(null), rCats = [];
+          var rTitle = String((out.display && out.display.map_value_title) || "");
           rRows.forEach(function (it) {
             var cLab = (coli >= 0 && isCatModel) ? String(strVal(payload.rows[coli][it.mr]) || "Other") : "__all__";
             if (!rGrp[cLab]) { rGrp[cLab] = []; rCats.push(cLab); }
             var mlbl = loci >= 0 ? strVal(payload.rows[loci][it.mr]) : "";
             var det = {};
-            if (coli >= 0 && colC) det[colC] = strVal(payload.rows[coli][it.mr]);
+            if (coli >= 0 && colC && colC !== rTitle) det[colC] = strVal(payload.rows[coli][it.mr]);
+            if (sizi >= 0 && sizC && sizC !== rTitle && it.sv !== null && det[sizC] === undefined) det[sizC] = it.sv;
             hDims.forEach(function (dn, idxD) { var dv = strVal(payload.rows[hDimIdx[idxD]][it.mr]); if (dv) det[dn] = dv; });
             hVals.forEach(function (hv) { var ev = numVal(payload.rows[hv.ci][it.mr]); if (ev !== null) det[hv.label] = ev; });
             var pt = {name: mlbl || "Location", displayName: mlbl || "Location", value: [it.lon, it.lat, it.val, sizi >= 0 ? _scaleSize(rSizes, it.sv, sLo, sHi) : 8], details: det};
@@ -1079,32 +1106,327 @@ function rebuild(model, payload, idx) {
     }
     if (ct === "sankey") {
       var src = cfg.source_col, dst = cfg.target_col, val = cfg.value_col;
-      if (!src || !dst || payload.columns.indexOf(src) < 0 || payload.columns.indexOf(dst) < 0) return null;
-      var si0 = payload.columns.indexOf(src), di0 = payload.columns.indexOf(dst), vi0 = val ? payload.columns.indexOf(val) : -1;
-      var links = {}, nodes = {};
-      idx.forEach(function (r) { var a = strVal(payload.rows[si0][r]), b = strVal(payload.rows[di0][r]); if (!a || !b) return;
-        var key = a + "\u0000" + b; if (!links[key]) links[key] = {source:a,target:b,values:[]};
-        links[key].values.push(vi0 >= 0 ? numVal(payload.rows[vi0][r]) : 1); nodes[a]=true; nodes[b]=true; });
-      var outLinks = Object.keys(links).map(function (key) { var q=links[key], ns=q.values.filter(function(v){return v!==null;});
-        var value=op==="count"?q.values.length:op==="sum"?ns.reduce(function(a,b){return a+b;},0):ns.length?ns.reduce(function(a,b){return a+b;},0)/ns.length:0;
-        return {source:q.source,target:q.target,value:value}; });
-      out.data.sankey={nodes:Object.keys(nodes).map(function(name){return {name:name};}),links:outLinks}; return out;
+      if (!src || !dst || payload.columns.indexOf(src) < 0 || payload.columns.indexOf(dst) < 0 || src === dst) return null;
+      var stCols = [src, dst];
+      ["stage3_col", "stage4_col"].forEach(function (k) {
+        var c = cfg[k];
+        if (c && c !== "None" && payload.columns.indexOf(c) >= 0 && stCols.indexOf(c) < 0) stCols.push(c);
+      });
+      var multiSt = stCols.length > 2;
+      var hasVal = !!(val && val !== "Row count" && payload.columns.indexOf(val) >= 0);
+      var vi0 = hasVal ? payload.columns.indexOf(val) : -1;
+      var entC = cfg.entity_col && cfg.entity_col !== "None" ? cfg.entity_col : null;
+      var ei0 = (entC && payload.columns.indexOf(entC) >= 0) ? payload.columns.indexOf(entC) : -1;
+      var skLinks = [];
+      for (var si = 0; si < stCols.length - 1; si++) {
+        var ciA = payload.columns.indexOf(stCols[si]), ciB = payload.columns.indexOf(stCols[si + 1]);
+        var pairMap = Object.create(null);
+        idx.forEach(function (r) {
+          var a = strVal(payload.rows[ciA][r]), b = strVal(payload.rows[ciB][r]);
+          if (!a || !b) return;
+          var sn = multiSt ? ((si + 1) + ": " + a) : a;
+          var tn = multiSt ? ((si + 2) + ": " + b) : b;
+          if (sn === tn) return;
+          var k = sn + "\u0000" + tn;
+          if (!pairMap[k]) pairMap[k] = {source: sn, target: tn, vals: [], ents: []};
+          pairMap[k].vals.push(vi0 >= 0 ? numVal(payload.rows[vi0][r]) : 1);
+          if (op === "nunique") pairMap[k].ents.push(ei0 >= 0 ? payload.rows[ei0][r] : (vi0 >= 0 ? payload.rows[vi0][r] : r));
+        });
+        Object.keys(pairMap).forEach(function (k) {
+          var q = pairMap[k], v = advCalc(q.vals, q.ents, op);
+          if (isFinite(v) && v > 0) skLinks.push({source: q.source, target: q.target, value: v, stage: si + 1});
+        });
+      }
+      skLinks.sort(function (a, b) { return b.value - a.value; });
+      var skAdj = Object.create(null), dagLinks = [];
+      function _skReaches(start, goal) {
+        var st = [start], vis = Object.create(null);
+        while (st.length) {
+          var cur = st.pop();
+          if (cur === goal) return true;
+          if (vis[cur]) continue;
+          vis[cur] = true;
+          (skAdj[cur] || []).forEach(function (nx) { st.push(nx); });
+        }
+        return false;
+      }
+      skLinks.forEach(function (lk) {
+        if (_skReaches(lk.target, lk.source)) return;
+        if (!skAdj[lk.source]) skAdj[lk.source] = [];
+        skAdj[lk.source].push(lk.target);
+        dagLinks.push(lk);
+      });
+      var rawCapS = String(cfg.top_n || "120").trim().toLowerCase();
+      var skCap = rawCapS === "all" ? null : Math.max(10, Math.min(1000, parseInt(rawCapS, 10) || 120));
+      var keptSk = skCap ? dagLinks.slice(0, skCap) : dagLinks;
+      var nodeMap = Object.create(null), skFlow = 0;
+      keptSk.forEach(function (lk) { nodeMap[lk.source] = true; nodeMap[lk.target] = true; skFlow += lk.value; });
+      out.data.sankey = {nodes: Object.keys(nodeMap).sort().map(function (n) { return {name: n}; }), links: keptSk, total_flow: skFlow};
+      return out;
     }
     if (ct === "sunburst") {
-      var paths=allCols(cfg,["path_cols"]); if(!paths.length) paths=(model.data.dimensions||[]).slice(0,3);
-      var cols=paths.map(function(c){return payload.columns.indexOf(c);}), mv=firstCol(cfg,METK), mi=mv?payload.columns.indexOf(mv):-1, groups={};
-      idx.forEach(function(r){var key=cols.map(function(c){return c<0?"":strVal(payload.rows[c][r]);});if(key.some(function(v){return !v;}))return;
-        var k=JSON.stringify(key);if(!groups[k])groups[k]={key:key,values:[]};groups[k].values.push(mi<0?1:numVal(payload.rows[mi][r]));});
-      var root={name:"All",children:[]};
-      Object.keys(groups).forEach(function(k){var g=groups[k],node=root;g.key.forEach(function(name){var child=node.children.find(function(c){return c.name===name;});if(!child){child={name:name,children:[]};node.children.push(child);}node=child;});var ns=g.values.filter(function(v){return v!==null;});node.value=op==="sum"?ns.reduce(function(a,b){return a+b;},0):op==="count"?g.values.length:ns.length?ns.reduce(function(a,b){return a+b;},0)/ns.length:0;});
-      function finish(n){if(n.children&&n.children.length){n.children.forEach(finish);n.value=n.children.reduce(function(a,b){return a+(b.value||0);},0);}else delete n.children;}
-      finish(root);out.data.tree=[root];return out;
+      var paths = allCols(cfg, ["path_cols"]);
+      if (!paths.length) paths = (model.data.dimensions || []).slice(0, 3);
+      var cols = paths.map(function (c) { return payload.columns.indexOf(c); }).filter(function (ci) { return ci >= 0; });
+      if (!cols.length) return null;
+      var mv = firstCol(cfg, METK), mi = (mv && mv !== "Row count") ? payload.columns.indexOf(mv) : -1;
+      var entSb = cfg.entity_col && cfg.entity_col !== "None" ? cfg.entity_col : null;
+      var eiSb = (entSb && payload.columns.indexOf(entSb) >= 0) ? payload.columns.indexOf(entSb) : -1;
+      var nullPol = String(cfg.null_policy || "exclude").toLowerCase();
+      var sbSort = String(cfg.sunburst_sort || (out.display && out.display.sunburst_sort) || "desc").toLowerCase();
+      var rawCapSb = String(cfg.top_n || "15").trim().toLowerCase();
+      var sbCap = rawCapSb === "all" ? null : Math.max(3, Math.min(100, parseInt(rawCapSb, 10) || 15));
+      var groups = Object.create(null), groupOrder = [];
+      idx.forEach(function (r) {
+        var key = [], bad = false;
+        for (var i = 0; i < cols.length; i++) {
+          var s = strVal(payload.rows[cols[i]][r]);
+          if (!s) { if (nullPol === "unknown") s = "Unknown"; else { bad = true; break; } }
+          key.push(s);
+        }
+        if (bad) return;
+        var k = JSON.stringify(key);
+        if (!groups[k]) { groups[k] = {key: key, values: [], ents: []}; groupOrder.push(k); }
+        groups[k].values.push(mi < 0 ? 1 : numVal(payload.rows[mi][r]));
+        if (op === "nunique") groups[k].ents.push(eiSb >= 0 ? payload.rows[eiSb][r] : (mi >= 0 ? payload.rows[mi][r] : r));
+      });
+      var root = {name: "All", children: []};
+      groupOrder.forEach(function (k) {
+        var g = groups[k], v = advCalc(g.values, g.ents, op);
+        if (!isFinite(v) || v < 0) return;
+        var node = root;
+        g.key.forEach(function (name) {
+          var child = node.children.find(function (c) { return c.name === name; });
+          if (!child) { child = {name: name, children: []}; node.children.push(child); }
+          node = child;
+        });
+        node.value = (node.value || 0) + v;
+      });
+      function finishSb(n) {
+        if (n.children && n.children.length) {
+          n.children.forEach(finishSb);
+          if (sbSort === "asc") n.children.sort(function (a, b) { return (a.value || 0) - (b.value || 0); });
+          else if (sbSort === "desc") n.children.sort(function (a, b) { return (b.value || 0) - (a.value || 0); });
+          if (sbCap && n.children.length > sbCap) {
+            var head = n.children.slice(0, sbCap - 1), tail = n.children.slice(sbCap - 1);
+            var oSum = tail.reduce(function (a, b) { return a + (b.value || 0); }, 0);
+            if (oSum > 0) head.push({name: "Other (" + tail.length + ")", value: oSum, _is_other: true});
+            n.children = head;
+          }
+          n.value = n.children.reduce(function (a, b) { return a + (b.value || 0); }, 0);
+        } else {
+          delete n.children;
+        }
+      }
+      finishSb(root);
+      out.data.tree = [root];
+      return out;
     }
     if (ct === "calendar_heatmap") {
-      var dc=cfg.date_col, dci=payload.columns.indexOf(dc), vc=firstCol(cfg,METK), vci=vc?payload.columns.indexOf(vc):-1, days={};
-      if(dci<0)return null;idx.forEach(function(r){var raw=strVal(payload.rows[dci][r]),date=raw.slice(0,10);if(!date)return;if(!days[date])days[date]=[];days[date].push(vci<0?1:numVal(payload.rows[vci][r]));});
-      var daily=Object.keys(days).sort().map(function(day){var ns=days[day].filter(function(v){return v!==null;});var value=op==="sum"?ns.reduce(function(a,b){return a+b;},0):op==="count"?days[day].length:ns.length?ns.reduce(function(a,b){return a+b;},0)/ns.length:0;return [day,value];});
-      out.data.calendar={values:daily,range:daily.length?[daily[0][0],daily[daily.length-1][0]]:[]};return out;
+      var dc = cfg.date_col, dci = payload.columns.indexOf(dc);
+      var vc = firstCol(cfg, METK), vci = (vc && vc !== "Row count") ? payload.columns.indexOf(vc) : -1;
+      var entCa = cfg.entity_col && cfg.entity_col !== "None" ? cfg.entity_col : null;
+      var eiCa = (entCa && payload.columns.indexOf(entCa) >= 0) ? payload.columns.indexOf(entCa) : -1;
+      if (dci < 0) return null;
+      var days = Object.create(null);
+      idx.forEach(function (r) {
+        var raw = strVal(payload.rows[dci][r]), date = raw.slice(0, 10);
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return;
+        if (!days[date]) days[date] = {vals: [], ents: []};
+        days[date].vals.push(vci < 0 ? 1 : numVal(payload.rows[vci][r]));
+        if (op === "nunique") days[date].ents.push(eiCa >= 0 ? payload.rows[eiCa][r] : (vci >= 0 ? payload.rows[vci][r] : r));
+      });
+      var sDays = Object.keys(days).sort(), daily = [];
+      var dayMap = Object.create(null);
+      sDays.forEach(function (d) { dayMap[d] = advCalc(days[d].vals, days[d].ents, op); });
+      if (String(cfg.missing_policy || "blank").toLowerCase() === "zero" && sDays.length) {
+        var t0 = Date.parse(sDays[0] + "T00:00:00Z"), t1 = Date.parse(sDays[sDays.length - 1] + "T00:00:00Z");
+        if (isFinite(t0) && isFinite(t1) && (t1 - t0) / 86400000 <= 3660) {
+          for (var t = t0; t <= t1; t += 86400000) {
+            var ds = new Date(t).toISOString().slice(0, 10);
+            daily.push([ds, Object.prototype.hasOwnProperty.call(dayMap, ds) ? dayMap[ds] : 0]);
+          }
+        } else {
+          sDays.forEach(function (d) { daily.push([d, dayMap[d]]); });
+        }
+      } else {
+        sDays.forEach(function (d) { daily.push([d, dayMap[d]]); });
+      }
+      if (daily.length && out.display) {
+        var sortedV = daily.map(function (p) { return p[1]; }).filter(function (v) { return isFinite(v); }).sort(function (a, b) { return a - b; });
+        var cLo = sortedV[0], cHi = sortedV[sortedV.length - 1];
+        if (String(cfg.color_scale_mode || "minmax").toLowerCase() === "robust" && sortedV.length >= 20) {
+          cLo = sortedV[Math.floor(sortedV.length * 0.05)];
+          cHi = sortedV[Math.min(sortedV.length - 1, Math.floor(sortedV.length * 0.95))];
+        }
+        out.display.heatmap_color_min = cLo;
+        out.display.heatmap_color_max = cHi <= cLo ? cLo + 1 : cHi;
+      }
+      out.data.calendar = {values: daily, range: sDays.length ? [sDays[0], sDays[sDays.length - 1]] : []};
+      return out;
+    }
+    if (ct === "waterfall") {
+      var wfDim = firstCol(cfg, ["x", "x_cols"]) || (model.data.dimensions && model.data.dimensions[0]);
+      var wdi = wfDim ? payload.columns.indexOf(wfDim) : -1;
+      if (wdi < 0) return null;
+      var wfVal = firstCol(cfg, METK), wvi = (wfVal && wfVal !== "Row count") ? payload.columns.indexOf(wfVal) : -1;
+      var wfOrdC = cfg.order_col && cfg.order_col !== "None" ? payload.columns.indexOf(cfg.order_col) : -1;
+      var wfStC = cfg.step_type_col && cfg.step_type_col !== "None" ? payload.columns.indexOf(cfg.step_type_col) : -1;
+      var wfBrkC = cfg.breakdown_col && cfg.breakdown_col !== "None" ? payload.columns.indexOf(cfg.breakdown_col) : -1;
+      var wfEntC = cfg.entity_col && cfg.entity_col !== "None" ? payload.columns.indexOf(cfg.entity_col) : -1;
+      var wfBuckets = Object.create(null), wfSrcOrder = [];
+      idx.forEach(function (r, seqPos) {
+        var dk = strVal(payload.rows[wdi][r]);
+        if (!dk) return;
+        if (!wfBuckets[dk]) {
+          wfBuckets[dk] = {name: dk, vals: [], ents: [], srcOrd: seqPos, usrOrd: null, stepType: null, brk: Object.create(null)};
+          wfSrcOrder.push(dk);
+        }
+        var b = wfBuckets[dk];
+        var v = wvi >= 0 ? numVal(payload.rows[wvi][r]) : 1;
+        b.vals.push(v);
+        if (op === "nunique") b.ents.push(wfEntC >= 0 ? payload.rows[wfEntC][r] : (wvi >= 0 ? payload.rows[wvi][r] : r));
+        if (wfOrdC >= 0 && b.usrOrd === null) b.usrOrd = payload.rows[wfOrdC][r];
+        if (wfStC >= 0 && !b.stepType) b.stepType = strVal(payload.rows[wfStC][r]);
+        if (wfBrkC >= 0) {
+          var bk = strVal(payload.rows[wfBrkC][r]);
+          if (bk) {
+            if (!b.brk[bk]) b.brk[bk] = [];
+            b.brk[bk].push(v);
+          }
+        }
+      });
+      var wfRows = wfSrcOrder.map(function (dk) {
+        var b = wfBuckets[dk];
+        var contribs = [];
+        if (wfBrkC >= 0) {
+          contribs = Object.keys(b.brk).map(function (bk) {
+            return {name: bk, value: calcList(b.brk[bk], op === "nunique" ? "count" : op)};
+          }).sort(function (a, b2) { return Math.abs(b2.value) - Math.abs(a.value); }).slice(0, 6);
+        }
+        return {name: b.name, value: advCalc(b.vals, b.ents, op), srcOrd: b.srcOrd, usrOrd: b.usrOrd, stepType: b.stepType, contributors: contribs};
+      });
+      var wfMode = String(cfg.order_mode || "source").toLowerCase();
+      if (wfMode === "order_col" && wfOrdC >= 0) {
+        wfRows.sort(function (a, b) {
+          var na = numVal(a.usrOrd), nb = numVal(b.usrOrd);
+          if (na !== null && nb !== null) return na - nb;
+          return String(a.usrOrd || "").localeCompare(String(b.usrOrd || ""));
+        });
+      } else if (wfMode === "category_asc" || wfMode === "alpha") {
+        wfRows.sort(function (a, b) { return a.name.localeCompare(b.name); });
+      } else if (wfMode === "value_desc") {
+        wfRows.sort(function (a, b) { return b.value - a.value; });
+      } else if (wfMode === "value_asc") {
+        wfRows.sort(function (a, b) { return a.value - b.value; });
+      }
+      var wfCapRaw = String(cfg.top_n || "60").trim().toLowerCase();
+      var wfCap = wfCapRaw === "all" ? null : Math.max(3, Math.min(300, parseInt(wfCapRaw, 10) || 60));
+      if (wfCap) wfRows = wfRows.slice(0, wfCap);
+      var runningWf = Number((out.display && out.display.waterfall_start) || 0);
+      var wfSteps = [], wfTotals = [], wfPairs = [];
+      wfRows.forEach(function (r) {
+        var st = String(r.stepType || "").trim().toLowerCase(), nl = r.name.trim().toLowerCase();
+        if (!st) {
+          if (nl === "start" || nl === "opening" || nl === "opening balance" || nl === "initial") st = "start";
+          else if (nl.indexOf("subtotal") >= 0) st = "subtotal";
+          else if (nl === "total" || nl === "net total" || nl === "ending balance" || nl === "closing balance" || nl === "grand total") st = "total";
+          else st = "delta";
+        }
+        var startV = 0, endV = 0, val = r.value, kindSt = "increase";
+        if (st === "start" || st === "opening" || st === "initial") {
+          kindSt = "start"; startV = 0; endV = val; runningWf = val; wfTotals.push(r.name);
+        } else if (st === "subtotal" || st === "sub-total") {
+          kindSt = "subtotal"; startV = 0; endV = runningWf; val = runningWf; wfTotals.push(r.name);
+        } else if (st === "total" || st === "end" || st === "ending") {
+          kindSt = "total";
+          endV = (wfStC >= 0 || val !== 0) ? val : runningWf;
+          val = endV; runningWf = endV; wfTotals.push(r.name);
+        } else {
+          kindSt = val >= 0 ? "increase" : "decrease";
+          startV = runningWf; runningWf += val; endV = runningWf;
+        }
+        wfSteps.push({name: r.name, value: val, step_type: kindSt, start: startV, end: endV,
+          is_total: kindSt === "start" || kindSt === "subtotal" || kindSt === "total", contributors: r.contributors});
+        wfPairs.push([r.name, val]);
+      });
+      var wfS0 = (out.data.series || [])[0] || {};
+      out.data.series = [{id: wfS0.id || "wf", name: wfS0.name || "value", type: "bar", values: wfPairs}];
+      out.data.waterfall_totals = wfTotals;
+      out.data.waterfall_steps = wfSteps;
+      return out;
+    }
+    if (ct === "funnel") {
+      var fnDim = firstCol(cfg, ["x", "x_cols"]) || (model.data.dimensions && model.data.dimensions[0]);
+      var fdi = fnDim ? payload.columns.indexOf(fnDim) : -1;
+      if (fdi < 0) return null;
+      var fnVal = firstCol(cfg, METK), fvi = (fnVal && fnVal !== "Row count") ? payload.columns.indexOf(fnVal) : -1;
+      var fnOrdC = cfg.order_col && cfg.order_col !== "None" ? payload.columns.indexOf(cfg.order_col) : -1;
+      var fnEntC = cfg.entity_col && cfg.entity_col !== "None" ? payload.columns.indexOf(cfg.entity_col) : -1;
+      var fnSegC = cfg.segment_col && cfg.segment_col !== "None" ? payload.columns.indexOf(cfg.segment_col) : -1;
+      var fnBuckets = Object.create(null), fnSrcOrder = [];
+      idx.forEach(function (r, seqPos) {
+        var dk = strVal(payload.rows[fdi][r]);
+        if (!dk) return;
+        if (!fnBuckets[dk]) {
+          fnBuckets[dk] = {name: dk, vals: [], ents: [], srcOrd: seqPos, usrOrd: null, segs: Object.create(null)};
+          fnSrcOrder.push(dk);
+        }
+        var b = fnBuckets[dk], v = fvi >= 0 ? numVal(payload.rows[fvi][r]) : 1;
+        b.vals.push(v);
+        var ent = fnEntC >= 0 ? payload.rows[fnEntC][r] : (fvi >= 0 ? payload.rows[fvi][r] : r);
+        if (op === "nunique") b.ents.push(ent);
+        if (fnOrdC >= 0 && b.usrOrd === null) b.usrOrd = payload.rows[fnOrdC][r];
+        if (fnSegC >= 0) {
+          var sg = strVal(payload.rows[fnSegC][r]);
+          if (sg) {
+            if (!b.segs[sg]) b.segs[sg] = {vals: [], ents: []};
+            b.segs[sg].vals.push(v);
+            if (op === "nunique") b.segs[sg].ents.push(ent);
+          }
+        }
+      });
+      var fnRows = fnSrcOrder.map(function (dk) {
+        var b = fnBuckets[dk], segOut = {};
+        if (fnSegC >= 0) {
+          Object.keys(b.segs).forEach(function (sg) {
+            segOut[sg] = advCalc(b.segs[sg].vals, b.segs[sg].ents, op);
+          });
+        }
+        return {name: b.name, value: advCalc(b.vals, b.ents, op), srcOrd: b.srcOrd, usrOrd: b.usrOrd, segments: segOut};
+      });
+      var fnMode = String(cfg.order_mode || (fnOrdC >= 0 ? "order_col" : "source")).toLowerCase();
+      if (fnMode === "order_col" && fnOrdC >= 0) {
+        fnRows.sort(function (a, b) {
+          var na = numVal(a.usrOrd), nb = numVal(b.usrOrd);
+          if (na !== null && nb !== null) return na - nb;
+          return String(a.usrOrd || "").localeCompare(String(b.usrOrd || ""));
+        });
+      } else if (fnMode === "value_desc") {
+        fnRows.sort(function (a, b) { return b.value - a.value; });
+      } else if (fnMode === "value_asc") {
+        fnRows.sort(function (a, b) { return a.value - b.value; });
+      }
+      var fnCapRaw = String(cfg.top_n || "60").trim().toLowerCase();
+      var fnCap = fnCapRaw === "all" ? null : Math.max(2, Math.min(200, parseInt(fnCapRaw, 10) || 60));
+      if (fnCap) fnRows = fnRows.slice(0, fnCap);
+      var fnStages = [], fnPairs = [], firstFn = null, prevFn = null;
+      fnRows.forEach(function (r) {
+        var v = r.value;
+        if (firstFn === null) firstFn = v;
+        var oc = firstFn > 0 ? Math.round(v * 10000 / firstFn) / 100 : null;
+        var sc = (prevFn !== null && prevFn > 0) ? Math.round(v * 10000 / prevFn) / 100 : (prevFn === null && v > 0 ? 100 : null);
+        var dc = prevFn !== null ? (prevFn - v) : 0;
+        var dr = (sc !== null && prevFn !== null) ? Math.round((100 - sc) * 100) / 100 : null;
+        fnStages.push({name: r.name, value: v, overall_conversion: oc, stage_conversion: sc,
+          drop_off_count: Math.round(dc * 10000) / 10000, drop_off_rate: dr, segments: r.segments});
+        fnPairs.push([r.name, v]);
+        prevFn = v;
+      });
+      var fnS0 = (out.data.series || [])[0] || {};
+      out.data.series = [{id: fnS0.id || "fn", name: fnS0.name || "value", type: "bar", values: fnPairs}];
+      out.data.funnel_stages = fnStages;
+      return out;
     }
     /* Chart types with no browser-side rebuild are left to the caller:
      * returning null tells it to keep the server-built model instead of

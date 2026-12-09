@@ -1,11 +1,15 @@
 """Generate and display controls for the new ECharts visual families."""
 from __future__ import annotations
 
-from PySide6.QtWidgets import QComboBox, QSpinBox, QWidget, QVBoxLayout
+from PySide6.QtWidgets import QCheckBox, QComboBox, QSpinBox, QWidget, QVBoxLayout
 
-from .base import FlowGrid, GEN_W, HINT_GAP, cap_widget, hint_label, multi_select_combo, section_box
+from .base import FlowGrid, GEN_W, HINT_GAP, cap_widget, color_swatch, hint_label, multi_select_combo, section_box
 from .categorical import CategoricalSettings
+from .correlation import COLORSCALES_ALL
 from .pie_chart import PieChartSettings
+
+ADV_AGGS = ["Sum", "Avg", "Median", "Count", "Min", "Max", "Distinct Count", "Row count"]
+_DFLT_PALS = ["Default Blue-Purple", "Vibrant", "Ocean", "Sunset", "Earth", "Pastel", "Colorblind Safe"]
 
 
 class AdvancedChartSettings(CategoricalSettings):
@@ -16,27 +20,71 @@ class AdvancedChartSettings(CategoricalSettings):
         self._extra_fields = {}
         self._extra_layout_fields = {}
 
+    def _palette_choices(self):
+        pals = [str(p) for p in (getattr(self, "_palette_names", None) or []) if str(p).strip()]
+        if pals:
+            return pals
+        try:
+            from modules.charts import PALETTES
+            if PALETTES:
+                return list(PALETTES.keys())
+        except Exception:
+            pass
+        return list(_DFLT_PALS)
+
     def _choices(self):
         dims = list(self._group_cols or [])
+        all_cols = list(self._all_cols or dims)
         nums = list(self._num_cols or [])
+        pals = self._palette_choices()
         if self.family == "sankey":
             return [("source_col", dims, dims[0] if dims else ""),
                     ("target_col", dims, dims[1] if len(dims) > 1 else ""),
-                    ("value_col", ["Row count"] + nums, nums[0] if nums else "Row count")]
+                    ("stage3_col", ["None"] + dims, "None"),
+                    ("value_col", ["Row count"] + nums, nums[0] if nums else "Row count"),
+                    ("agg", ADV_AGGS, "Sum"),
+                    ("entity_col", ["None"] + all_cols, "None"),
+                    ("top_n", ["30", "60", "120", "250", "All"], "120"),
+                    ("palette", pals, pals[0])]
         if self.family == "sunburst":
             return [("path_cols", dims, dims[:3]),
-                    ("value_col", ["Row count"] + nums, nums[0] if nums else "Row count")]
+                    ("value_col", ["Row count"] + nums, nums[0] if nums else "Row count"),
+                    ("agg", ADV_AGGS, "Sum"),
+                    ("null_policy", ["exclude", "unknown"], "exclude"),
+                    ("top_n", ["10", "15", "25", "50", "All"], "15"),
+                    ("palette", pals, pals[0])]
         if self.family == "calendar_heatmap":
-            dates = list(self._dt_cols or [])
+            dt = list(self._dt_cols or [])
+            dates = dt + [c for c in dims if c not in dt]
             return [("date_col", dates, dates[0] if dates else ""),
-                    ("value_col", ["Row count"] + nums, nums[0] if nums else "Row count")]
+                    ("value_col", ["Row count"] + nums, nums[0] if nums else "Row count"),
+                    ("agg", ADV_AGGS, "Sum"),
+                    ("missing_policy", ["blank", "zero"], "blank"),
+                    ("color_scale_mode", ["minmax", "robust"], "minmax"),
+                    ("heatmap_colorscale", list(COLORSCALES_ALL), "Blues")]
         if self.family == "globe_extruded_map":
             return [("location_col", dims, dims[0] if dims else ""),
                     ("value_col", ["Row count"] + nums, nums[0] if nums else "Row count")]
-        if self.family in {"waterfall", "funnel"}:
+        if self.family == "waterfall":
             return [("x", dims, dims[0] if dims else ""),
-                    ("value_col", ["Row count"] + nums,
-                     nums[0] if nums else "Row count")]
+                    ("value_col", ["Row count"] + nums, nums[0] if nums else "Row count"),
+                    ("agg", ADV_AGGS, "Sum"),
+                    ("order_mode", ["source", "order_col", "category_asc", "value_desc", "value_asc"], "source"),
+                    ("order_col", ["None"] + all_cols, "None"),
+                    ("step_type_col", ["None"] + dims, "None"),
+                    ("breakdown_col", ["None"] + dims, "None"),
+                    ("top_n", ["25", "60", "120", "All"], "60"),
+                    ("palette", pals, pals[0])]
+        if self.family == "funnel":
+            return [("x", dims, dims[0] if dims else ""),
+                    ("value_col", ["Row count"] + nums, nums[0] if nums else "Row count"),
+                    ("agg", ADV_AGGS, "Sum"),
+                    ("order_mode", ["source", "order_col", "value_desc", "value_asc"], "source"),
+                    ("order_col", ["None"] + all_cols, "None"),
+                    ("entity_col", ["None"] + all_cols, "None"),
+                    ("segment_col", ["None"] + dims, "None"),
+                    ("top_n", ["20", "60", "120", "All"], "60"),
+                    ("palette", pals, pals[0])]
         return []
 
     def _build_advanced_generate(self):
@@ -54,25 +102,47 @@ class AdvancedChartSettings(CategoricalSettings):
         rl.addWidget(hint_label('Pick the columns below. Charts are live -- Generate re-renders with the current selection.'))
         flow = FlowGrid()
         labels = {
-            'source_col': ('Source column', 'Where the flow starts (e.g. from-region)'),
-            'target_col': ('Target column', 'Where the flow goes (e.g. to-region)'),
-            'value_col': ('Value column', 'What the flow carries (Row count = link count)'),
-            'path_cols': ('Hierarchy columns', 'Outer-most to inner-most grouping'),
-            'date_col': ('Date column', 'The calendar axis for the cells'),
-            'location_col': ('Location column', 'Column holding the place names'),
-            'x': ('Category column', 'Column to split the data by'),
+            'source_col': ('Source column', 'Where the flow starts'),
+            'target_col': ('Target column', 'Where the flow goes'),
+            'stage3_col': ('Stage 3 column', 'Optional 3rd flow stage'),
+            'value_col': ('Value column', 'Flow or step metric (or Row count)'),
+            'agg': ('Aggregation', 'Sum, Avg, Median, Count, or Distinct'),
+            'entity_col': ('Entity ID (Distinct)', 'ID column for Distinct Count'),
+            'path_cols': ('Hierarchy columns', 'Outer-most to inner-most rings'),
+            'null_policy': ('Null path handling', 'Exclude or group as Unknown'),
+            'top_n': ('Max items / cap', 'Limit items kept per level'),
+            'date_col': ('Date column', 'Calendar date column'),
+            'missing_policy': ('Missing days', 'Leave blank or zero-fill days'),
+            'color_scale_mode': ('Colour scale range', 'Full Min-Max or Robust P5-P95'),
+            'location_col': ('Location column', 'Column holding place names'),
+            'x': ('Category / Stage', 'Steps or stages in sequence'),
+            'order_mode': ('Step / stage order', 'Keep source order or sort'),
+            'order_col': ('Order column', 'Column defining step sequence'),
+            'step_type_col': ('Step type column', 'Start, Delta, Subtotal, or Total'),
+            'breakdown_col': ('Driver column', 'Tooltip contributor breakdown'),
+            'segment_col': ('Segment column', 'Split stage tooltip by segment'),
+            'palette': ('Colour palette', 'Palette for chart elements'),
+            'heatmap_colorscale': ('Colour scale', 'Continuous day intensity ramp'),
         }
         for key, choices, default in self._choices():
+            want = self._pending.get(key, default)
             if key == "path_cols":
                 widget = multi_select_combo(choices)
-                widget.set_selection(default)
+                sel = [c for c in (want if isinstance(want, (list, tuple)) else [want]) if c in choices]
+                widget.set_selection(sel or default)
                 widget.selection_changed.connect(lambda selected, k=key: self._on_extra(k, selected))
+                selected_val = widget.current_selected()
             else:
                 widget = QComboBox()
-                widget.addItems([str(item) for item in choices] or [""])
-                if default in choices:
+                str_choices = [str(item) for item in choices] or [""]
+                widget.addItems(str_choices)
+                matched = next((c for c in str_choices if c.lower() == str(want).strip().lower()), None)
+                if matched is not None:
+                    widget.setCurrentText(matched)
+                elif str(default) in str_choices:
                     widget.setCurrentText(str(default))
                 widget.currentTextChanged.connect(lambda selected, k=key: self._on_extra(k, selected))
+                selected_val = widget.currentText()
             cap_widget(widget, GEN_W)
             self._extra_fields[key] = widget
             body = QWidget()
@@ -81,9 +151,9 @@ class AdvancedChartSettings(CategoricalSettings):
             lay.setSpacing(HINT_GAP)
             lay.addWidget(widget)
             lay.addStretch()
-            title, hint = labels.get(key, (key.replace("_", " ").title(), 'Choose fields for this visual'))
+            title, hint = labels.get(key, (key.replace("_", " ").title(), 'Choose field for this visual'))
             flow.add_section(section_box(title, body, hint))
-            self._pending[key] = list(default) if key == "path_cols" else default
+            self._pending[key] = selected_val
         rl.addWidget(flow)
         rl.addStretch()
         return root
@@ -104,7 +174,12 @@ class AdvancedChartSettings(CategoricalSettings):
 
     def collect_values(self):
         values = dict(super().collect_values())
-        for key in ("source_col", "target_col", "value_col", "path_cols", "date_col", "location_col", "x"):
+        for key in ("source_col", "target_col", "stage3_col", "stage4_col",
+                    "value_col", "agg", "entity_col", "null_policy",
+                    "missing_policy", "color_scale_mode", "order_mode",
+                    "order_col", "step_type_col", "breakdown_col",
+                    "segment_col", "top_n", "path_cols", "date_col",
+                    "location_col", "x", "palette", "heatmap_colorscale"):
             if key in self._pending:
                 value = self._pending[key]
                 values[key] = (None if value in ("", "Row count") and key == "x"
@@ -116,6 +191,13 @@ class AdvancedChartSettings(CategoricalSettings):
         values = dict(values or {})
         for key, widget in self._extra_fields.items():
             selected = values.get(key)
+            if key == "palette" and isinstance(selected, (list, tuple)):
+                try:
+                    from modules.charts import PALETTES
+                    sel_list = list(selected)
+                    selected = next((k for k, v in PALETTES.items() if list(v) == sel_list), None)
+                except Exception:
+                    selected = None
             try:
                 if widget is None:
                     continue
@@ -125,8 +207,12 @@ class AdvancedChartSettings(CategoricalSettings):
                         widget.set_selection(selected)
                     self._pending[key] = widget.current_selected()
                 else:
-                    if selected and widget.findText(str(selected)) >= 0:
-                        widget.setCurrentText(str(selected))
+                    if selected is not None and str(selected).strip():
+                        want = str(selected).strip().lower()
+                        items = [widget.itemText(i) for i in range(widget.count())]
+                        match = next((t for t in items if t.lower() == want), None)
+                        if match is not None:
+                            widget.setCurrentText(match)
                     self._pending[key] = widget.currentText()
             except RuntimeError:
                 # The Generate page was rebuilt and the widget's C++ object is
@@ -147,7 +233,11 @@ class AdvancedChartSettings(CategoricalSettings):
                 continue
             try:
                 widget.blockSignals(True)
-                if isinstance(widget, QSpinBox):
+                if hasattr(widget, "_retint"):
+                    widget._retint(str(values[key] or ""))
+                elif isinstance(widget, QCheckBox):
+                    widget.setChecked(bool(values[key]))
+                elif isinstance(widget, QSpinBox):
                     widget.setValue(int(values[key]))
                 else:
                     widget.setCurrentText(str(values[key]))
@@ -176,65 +266,99 @@ class AdvancedChartSettings(CategoricalSettings):
         _AXIS_FAMILY = {"Y-axis (left)", "Y-axis (right)",
                         "Value labels", "Secondary labels",
                         "Primary Y-axis labels", "Secondary Y-axis labels"}
-        # Units / Decimals are the categorical family's number-format pair. It
-        # is wired through the categorical builder's display dict only, so on
-        # these reused-shell types the controls would appear to work and change
-        # nothing -- mask them rather than ship a dead row.
-        _NUMFMT = {"Units", "Decimals"}
         irrelevant = {
             "sankey": {"X-axis", "Legend title", "Legend position",
                        "Legend layout", "Click", "Label pos",
                        "Bar mode", "Bar gap", "Show grid", "Show border",
-                       "Line width"} | _AXIS_FAMILY | _NUMFMT,
+                       "Line width"} | _AXIS_FAMILY,
             "sunburst": {"X-axis", "Legend title", "Legend position",
                          "Legend layout", "Click", "Label pos",
                          "Bar mode", "Bar gap", "Show grid", "Show border",
-                         "Line width"} | _AXIS_FAMILY | _NUMFMT,
+                         "Line width"} | _AXIS_FAMILY,
             "calendar_heatmap": {"X-axis", "Legend title", "Legend position",
                                  "Legend layout", "Click", "Label pos",
                                  "Bar mode", "Bar gap", "Show grid", "Show border",
-                                 "Line width"} | _AXIS_FAMILY | _NUMFMT,
+                                 "Line width"} | _AXIS_FAMILY,
             "waterfall": {"Legend title", "Legend position", "Legend layout",
                           "Click", "Label pos", "Bar mode", "Bar gap",
                           "Show border", "Line width",
                           "Y-axis (right)", "Secondary labels",
                           "Secondary Y-axis labels",
-                          "Value labels", "Primary Y-axis labels"} | _NUMFMT,
+                          "Value labels", "Primary Y-axis labels"},
             "funnel": {"X-axis", "Legend title", "Legend position",
                        "Legend layout", "Click", "Label pos", "Bar mode", "Bar gap",
-                       "Show grid", "Show border", "Line width"} | _AXIS_FAMILY | _NUMFMT,
+                       "Show grid", "Show border", "Line width"} | _AXIS_FAMILY,
         }
         self._mask_rows(root, irrelevant.get(self.family, set()))
+        pals = self._palette_choices()
         extras = {
-            "sankey": [("sankey_orient", "Orientation", ["horizontal", "vertical"]),
-                       ("sankey_align", "Node alignment", ["justify", "left", "right"]),
-                       ("sankey_node_gap", "Node gap (px)", []),
-                       ("sankey_node_width", "Node width (px)", []),
-                       ("sankey_iterations", "Layout iterations", [])],
-            "sunburst": [("sunburst_node_click", "Drill behavior", ["rootToNode", "link", "false"]),
-                         ("sunburst_inner_radius", "Inner radius (%)", []),
-                         ("sunburst_sort", "Slice order", ["desc", "asc"]),
-                         ("sunburst_label_rotate", "Label rotation", ["radial", "tangential", "horizontal"])],
-            "calendar_heatmap": [("calendar_orient", "Orientation", ["horizontal", "vertical"]),
-                                 ("calendar_cell_height", "Cell height (px)", [])],
-            "waterfall": [("waterfall_start", "Starting value", [])],
-            "funnel": [("funnel_sort", "Stage order", ["descending", "ascending", "none"]),
-                       ("funnel_orient", "Orientation", ["vertical", "horizontal"]),
-                       ("funnel_label_position", "Label placement", ["inside", "insideLeft", "insideRight", "outside"]),
-                       ("funnel_gap", "Stage gap (px)", []),
-                       ("funnel_min_size", "Minimum width (%)", []),
-                       ("funnel_max_size", "Maximum width (%)", [])],
-            "nightingale_rose": [("rose_type", "Rose mode", ["area", "radius"])],
+            "sankey": [("palette", "Colour palette", pals, "Node & gradient colour palette"),
+                       ("sankey_orient", "Orientation", ["horizontal", "vertical"], "Flow direction"),
+                       ("sankey_align", "Node alignment", ["justify", "left", "right"], "Horizontal node alignment"),
+                       ("sankey_link_color", "Link colour", ["gradient", "source", "target"], "How flow ribbons are coloured"),
+                       ("sankey_node_gap", "Node gap (px)", [], "Vertical gap between nodes"),
+                       ("sankey_node_width", "Node width (px)", [], "Width of node bars"),
+                       ("sankey_iterations", "Layout iterations", [], "Edge-crossing relaxation passes")],
+            "sunburst": [("palette", "Colour palette", pals, "Hierarchical slice palette"),
+                         ("sunburst_node_click", "Drill behavior", ["rootToNode", "link", "false"], "Click zooms in or disables drill"),
+                         ("sunburst_inner_radius", "Inner radius (%)", [], "Center hole size in percent"),
+                         ("sunburst_sort", "Slice order", ["desc", "asc", "source"], "Sort slices by value or source"),
+                         ("sunburst_label_rotate", "Label rotation", ["radial", "tangential", "horizontal"], "Orientation of ring labels")],
+            "calendar_heatmap": [("heatmap_colorscale", "Colour scale", list(COLORSCALES_ALL), "Continuous day intensity scale"),
+                                 ("calendar_orient", "Orientation", ["horizontal", "vertical"], "Calendar strip direction"),
+                                 ("calendar_week_start", "Week starts on", ["Monday", "Sunday"], "First day of each week"),
+                                 ("calendar_cell_height", "Cell height (px)", [], "Day cell size in pixels"),
+                                 ("show_colorbar", "Colour scale bar", "bool", "Show continuous colour scale")],
+            "waterfall": [("increase_color", "Increase colour", "color", "Positive step bar colour"),
+                          ("decrease_color", "Decrease colour", "color", "Negative step bar colour"),
+                          ("total_color", "Total colour", "color", "Start, subtotal & total bar colour"),
+                          ("waterfall_start", "Starting value", [], "Opening baseline before step 1"),
+                          ("waterfall_connectors", "Connector lines", "bool", "Draw dashed bridge connectors"),
+                          ("waterfall_labels", "Show step labels", "bool", "Show formatted values on bars")],
+            "funnel": [("palette", "Colour palette", pals, "Stage slice colour palette"),
+                       ("funnel_border_color", "Stage border", "color", "Border colour around stages"),
+                       ("funnel_sort", "Stage order", ["none", "descending", "ascending"], "Keep sequence or sort by size"),
+                       ("funnel_orient", "Orientation", ["vertical", "horizontal"], "Vertical pyramid or horizontal"),
+                       ("funnel_label_mode", "Label content", ["val_pct_first", "value", "pct_first", "pct_prev", "dropoff"], "Value and conversion ratio shown"),
+                       ("funnel_label_position", "Label placement", ["inside", "insideLeft", "insideRight", "outside"], "Where stage labels appear"),
+                       ("funnel_gap", "Stage gap (px)", [], "Gap between stages"),
+                       ("funnel_min_size", "Minimum width (%)", [], "Narrowest stage percentage"),
+                       ("funnel_max_size", "Maximum width (%)", [], "Widest stage percentage")],
+            "nightingale_rose": [("rose_type", "Rose mode", ["area", "radius"], "Area = equal angle; Radius = scaled radius")],
         }.get(self.family, [])
         if not extras:
             return root
         flow = FlowGrid()
         self._extra_layout_fields = {}
-        for key, label, choices in extras:
-            widget = QSpinBox() if not choices else QComboBox()
-            if choices:
-                widget.addItems(choices)
+        bool_defaults = {"show_colorbar": True, "waterfall_connectors": True, "waterfall_labels": True}
+        color_defaults = {"increase_color": "#10b981", "decrease_color": "#ef4444",
+                          "total_color": "#6366f1", "funnel_border_color": "#ffffff"}
+        numeric_defaults = {"sankey_node_gap": 10, "sankey_node_width": 18,
+                            "sankey_iterations": 32,
+                            "sunburst_inner_radius": 0, "waterfall_start": 0,
+                            "calendar_cell_height": 18, "funnel_gap": 2,
+                            "funnel_min_size": 0, "funnel_max_size": 100}
+        for key, label, spec, hint_txt in extras:
+            if spec == "color":
+                default = str(self._layout_opts.get(key, color_defaults.get(key, "#6366f1")))
+                widget = color_swatch(default, lambda c, k=key: self._set_extra_layout(k, c))
+            elif spec == "bool":
+                widget = QCheckBox(label)
+                default = bool(self._layout_opts.get(key, bool_defaults.get(key, True)))
+                widget.setChecked(default)
+                widget.toggled.connect(lambda v, k=key: self._set_extra_layout(k, bool(v)))
+            elif isinstance(spec, list) and spec:
+                widget = QComboBox()
+                widget.addItems(spec)
+                fb_val = self._pending.get(key, spec[0]) if key in {"palette", "heatmap_colorscale"} else spec[0]
+                if key == "heatmap_colorscale" and not fb_val:
+                    fb_val = "Blues"
+                default = self._layout_opts.get(key, fb_val)
+                if str(default) in spec:
+                    widget.setCurrentText(str(default))
+                widget.currentTextChanged.connect(lambda v, k=key: self._set_extra_layout(k, v))
             else:
+                widget = QSpinBox()
                 if key == "sunburst_inner_radius":
                     widget.setRange(0, 70)
                 elif key.startswith("sankey_"):
@@ -248,25 +372,17 @@ class AdvancedChartSettings(CategoricalSettings):
                     widget.setRange(0, 40)
                 else:
                     widget.setRange(-1000000000, 1000000000)
-            numeric_defaults = {"sankey_node_gap": 10, "sankey_node_width": 18,
-                                "sankey_iterations": 32,
-                                "sunburst_inner_radius": 0, "waterfall_start": 0,
-                                "calendar_cell_height": 18, "funnel_gap": 2,
-                                "funnel_min_size": 0, "funnel_max_size": 100}
-            default = self._layout_opts.get(key, numeric_defaults.get(key, 0) if not choices else choices[0])
-            if choices:
-                widget.setCurrentText(str(default))
-                widget.currentTextChanged.connect(lambda v, k=key: self._set_extra_layout(k, v))
-            else:
+                default = self._layout_opts.get(key, numeric_defaults.get(key, 0))
                 widget.setValue(int(default))
                 widget.valueChanged.connect(lambda v, k=key: self._set_extra_layout(k, v))
-            cap_widget(widget, GEN_W)
+            if spec != "color":
+                cap_widget(widget, GEN_W)
             self._extra_layout_fields[key] = widget
             body = QWidget()
             lay = QVBoxLayout(body)
             lay.setContentsMargins(0, 0, 0, 0)
             lay.addWidget(widget)
-            flow.add_section(section_box(label, body, "Family-specific display control"))
+            flow.add_section(section_box(label, body, hint_txt))
         root.layout().insertWidget(max(0, root.layout().count() - 1), flow)
         return root
 
@@ -285,7 +401,11 @@ class AdvancedChartSettings(CategoricalSettings):
         opts = super().collect_layout()
         for key, widget in getattr(self, "_extra_layout_fields", {}).items():
             try:
-                if isinstance(widget, QSpinBox):
+                if hasattr(widget, "_color_value"):
+                    opts[key] = str(widget._color_value or "").strip()
+                elif isinstance(widget, QCheckBox):
+                    opts[key] = bool(widget.isChecked())
+                elif isinstance(widget, QSpinBox):
                     opts[key] = widget.value()
                 else:
                     opts[key] = str(widget.currentText() or "").strip()
@@ -306,6 +426,9 @@ class RoseSettings(PieChartSettings):
 
     def build_layout(self):
         root = super().build_layout()
+        self._mask_rows(root, {"Donut", "Centre total"})
+        self._layout_opts["donut_hole"] = 0.0
+        self._layout_opts["donut_center_total"] = False
         flow = FlowGrid()
         choices = ["area", "radius"]
         widget = QComboBox()
@@ -317,14 +440,20 @@ class RoseSettings(PieChartSettings):
         lay = QVBoxLayout(body)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.addWidget(widget)
-        flow.add_section(section_box("Rose mode", body, "Area = equal angle; Radius = value-scaled radius"))
+        flow.add_section(section_box("Rose mode", body, "Area = slice area (recommended); Radius = linear radius"))
         root.layout().insertWidget(max(0, root.layout().count() - 1), flow)
         self._rose_mode = widget
         return root
 
+    def build_typography(self):
+        root = super().build_typography()
+        self._mask_rows(root, {"Donut total size", "Donut total color"})
+        return root
+
     def prefill_layout(self, values):
-        super().prefill_layout(values)
-        mode = str((values or {}).get("rose_type", "area"))
+        sanitized = {**dict(values or {}), "donut_hole": 0.0, "donut_center_total": False}
+        super().prefill_layout(sanitized)
+        mode = str(sanitized.get("rose_type", "area"))
         w = getattr(self, "_rose_mode", None)
         if w is not None:
             try:
@@ -334,9 +463,13 @@ class RoseSettings(PieChartSettings):
             except Exception:
                 pass
         self._layout_opts["rose_type"] = mode
+        self._layout_opts["donut_hole"] = 0.0
+        self._layout_opts["donut_center_total"] = False
 
     def collect_layout(self):
         opts = super().collect_layout()
+        opts["donut_hole"] = 0.0
+        opts["donut_center_total"] = False
         if getattr(self, "_rose_mode", None) is not None:
             try:
                 opts["rose_type"] = str(self._rose_mode.currentText() or "").strip()

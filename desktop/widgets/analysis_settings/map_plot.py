@@ -71,8 +71,7 @@ ROUTE_ONLY_SECTIONS = ("Route ID", "Time / Seq")
 GEOM_ONLY_SECTIONS = ("Geometry Col", "GeoJSON File")
 ADVANCED_ONLY_SECTIONS = (
     "Classification", "Normalization", "Denominator",
-    "Hover Dim 1", "Hover Dim 2", "Hover Value 1", "Agg 1",
-    "Hover Value 2", "Agg 2", "Radius / Grid", "Opacity", "Options",
+    "Radius / Grid", "Opacity", "Options",
 )
 
 

@@ -264,6 +264,116 @@ class MapAndHomeFixesTests(unittest.TestCase):
                 database_service.invalidate_all_caches()
                 db_mod.DB_PATH = orig_db
 
+    def test_5_real_fraud_map_accuracy_tooltips_and_hover_controls(self) -> None:
+        from services.polars_engine import PolarsDataset
+        from services.polars_chart_service import (
+            build_map_plot_chart, build_advanced_chart, build_nightingale_rose_chart,
+        )
+        from desktop.widgets.analysis_settings.map_plot import MapPlotSettings
+        from desktop.widgets.analysis_settings.advanced import CalendarHeatmapSettings
+
+        # 1) Extra Hover Dim / Value / Agg controls must be directly visible in Basic Scatter mode
+        mps = MapPlotSettings()
+        mps.set_context(
+            num_cols=["lat", "long", "amt", "is_fraud"],
+            cat_cols=["city", "category", "merchant"],
+            all_cols=["lat", "long", "city", "category", "merchant", "amt", "is_fraud"],
+        )
+        gen = mps.build_generate()
+        gen.show()
+        APP.processEvents()
+        for title in ("Hover Dim 1", "Hover Dim 2", "Hover Value 1", "Agg 1", "Hover Value 2", "Agg 2"):
+            self.assertFalse(mps._gen_sections[title].isHidden(), f"{title} should be visible without toggling Advanced")
+        mps.deleteLater()
+
+        # 2) Real fraudTrain.csv accuracy check (exact screenshot scenarios)
+        fraud_path = ROOT / "extra(Do Not Delete)" / "fraudTrain.csv"
+        if fraud_path.exists():
+            df = pl.read_csv(str(fraud_path))
+            ds = PolarsDataset.from_polars(df, source="fraudTrain", revision="r1")
+
+            # Image 1: Density (all points) preserves all unique (lat, long, is_fraud) points across 1.29M rows
+            m1 = build_map_plot_chart(ds, {
+                "lat_col": "lat", "lon_col": "long", "location_col": "city",
+                "color_col": "is_fraud", "render_mode": "Density (all points)",
+            })
+            counts = {s["name"]: len(s["values"]) for s in m1["data"]["series"]}
+            self.assertGreaterEqual(counts.get("1", 0), 700, f"Too few fraud city markers: {counts}")
+            self.assertEqual(m1["display"]["map_point_count"], df.height)
+
+            # Image 1b: merch_lat/merch_long stratified cap preserves all 7,506 fraud rows
+            m1b = build_map_plot_chart(ds, {
+                "lat_col": "merch_lat", "lon_col": "merch_long",
+                "color_col": "is_fraud", "render_mode": "Density (all points)",
+            })
+            counts_b = {s["name"]: len(s["values"]) for s in m1b["data"]["series"]}
+            self.assertEqual(counts_b.get("1", 0), 7506)
+
+            # Image 2: Size = amt shows AVG(amt) and Rows in tooltip details
+            m2 = build_map_plot_chart(ds, {
+                "lat_col": "lat", "lon_col": "long", "location_col": "city",
+                "color_col": "is_fraud", "size_col": "amt", "agg_func": "Avg",
+                "render_mode": "Density (all points)",
+            })
+            manville = [p for s in m2["data"]["series"] for p in s["values"] if p.get("displayName") == "Manville"]
+            self.assertTrue(manville)
+            self.assertIn("AVG(amt)", manville[0]["details"])
+            self.assertIn("Rows", manville[0]["details"])
+
+            # Image 3: Value = amt + Size = amt + Colour = is_fraud has NO duplicate keys
+            m3 = build_map_plot_chart(ds, {
+                "lat_col": "lat", "lon_col": "long", "location_col": "city",
+                "value_col": "amt", "size_col": "amt", "color_col": "is_fraud",
+                "agg_func": "Avg", "render_mode": "Density (all points)",
+            })
+            self.assertEqual(m3["display"]["map_value_title"], "AVG(is_fraud)")
+            cd = [p for s in m3["data"]["series"] for p in s["values"] if p.get("displayName") == "Coulee Dam"]
+            self.assertTrue(cd)
+            self.assertEqual(cd[0]["value"][2], 1.0)
+            self.assertIn("AVG(amt)", cd[0]["details"])
+            self.assertAlmostEqual(cd[0]["details"]["AVG(amt)"], 431.187333, places=3)
+            self.assertEqual(cd[0]["details"]["Rows"], 15)
+
+        # 3) Real Coffee Shop Sales.csv accuracy + string-date fallback in CalendarHeatmapSettings
+        coffee_path = ROOT / "extra(Do Not Delete)" / "Coffee Shop Sales.csv"
+        if coffee_path.exists():
+            cdf = pl.read_csv(str(coffee_path))
+            cds = PolarsDataset.from_polars(cdf, source="coffee", revision="r1")
+            cal_panel = CalendarHeatmapSettings()
+            cal_panel.set_context(
+                num_cols=["transaction_qty", "unit_price"],
+                cat_cols=["transaction_date", "store_location", "product_category"],
+                dt_cols=[],
+                all_cols=list(cdf.columns),
+            )
+            cal_panel.build_generate()
+            self.assertEqual(cal_panel.collect_values()["date_col"], "transaction_date")
+            cal_panel.deleteLater()
+
+            m_sb = build_advanced_chart(cds, {
+                "chart_type": "sunburst",
+                "path_cols": ["store_location", "product_category"],
+                "value_col": "transaction_qty",
+                "agg": "Sum",
+            })
+            self.assertEqual(m_sb["data"]["tree"][0]["value"], float(cdf["transaction_qty"].sum()))
+            m_cal = build_advanced_chart(cds, {
+                "chart_type": "calendar_heatmap",
+                "date_col": "transaction_date",
+                "value_col": "transaction_qty",
+                "agg": "Sum",
+            })
+            self.assertEqual(m_cal["data"]["calendar"]["observed_days"], 181)
+            m_fn = build_advanced_chart(cds, {
+                "chart_type": "funnel",
+                "x": "store_location",
+                "value_col": "transaction_qty",
+                "agg": "Distinct Count",
+                "entity_col": "transaction_id",
+            })
+            self.assertEqual(sum(s["value"] for s in m_fn["data"]["funnel_stages"]), float(cdf["transaction_id"].n_unique()))
+
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

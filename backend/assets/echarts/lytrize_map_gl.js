@@ -390,30 +390,82 @@
     return { version: 8, sources: sources, layers: layers };
   }
 
+  function readTypo(model) {
+    return (model && model.recipe && model.recipe.typography) || (model && model.display && model.display.typography) || {};
+  }
+
+  function hexOrRgbLuma(color) {
+    var s = String(color || "").trim();
+    var m = s.match(/^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i);
+    var r, g, b;
+    if (m) {
+      r = Number(m[1]); g = Number(m[2]); b = Number(m[3]);
+    } else {
+      var h = s.replace(/^#/, "");
+      if (/^[0-9a-f]{3}$/i.test(h)) h = h.split("").map(function (c) { return c + c; }).join("");
+      if (!/^[0-9a-f]{6}$/i.test(h)) return 1;
+      r = parseInt(h.slice(0, 2), 16); g = parseInt(h.slice(2, 4), 16); b = parseInt(h.slice(4, 6), 16);
+    }
+    return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+  }
+
+  function applyTipStyle(tip, model) {
+    if (!tip) return;
+    var typ = readTypo(model);
+    var sz = Math.max(8, Math.min(48, Number(typ.tooltip_size || 12)));
+    var rawClr = String(typ.tooltip_color || "").trim();
+    var clr = (rawClr && rawClr.toLowerCase() !== "auto") ? rawClr : "#f8fafc";
+    var fam = String(typ.family || "Inter").trim() || "Inter";
+    var fst = String(typ.font_style || "").toLowerCase();
+    var darkText = rawClr && rawClr.toLowerCase() !== "auto" && hexOrRgbLuma(clr) < 0.35;
+    tip.style.color = clr;
+    tip.style.fontSize = sz + "px";
+    tip.style.fontFamily = '"' + fam + '",sans-serif';
+    tip.style.fontStyle = fst.indexOf("italic") >= 0 ? "italic" : "normal";
+    tip.style.fontWeight = fst.indexOf("bold") >= 0 ? "700" : "400";
+    tip.style.lineHeight = "1.4";
+    tip.style.maxWidth = Math.max(260, Math.round(sz * 17)) + "px";
+    tip.style.background = darkText ? "rgba(255,255,255,0.96)" : "rgba(15,23,42,0.95)";
+    tip.style.border = darkText ? "1px solid rgba(148,163,184,0.45)" : "1px solid rgba(148,163,184,0.28)";
+  }
+
   function ensureHud(root, model, state) {
+    var typ = readTypo(model);
+    var bodyFam = String(typ.family || "Inter").trim() || "Inter";
     var hud = state.hud;
     if (!hud) {
       hud = document.createElement("div");
       hud.className = "ly-gl-hud";
-      hud.style.cssText = "position:absolute;inset:0;pointer-events:none;z-index:12;font-family:Inter,'Noto Sans',sans-serif;";
+      hud.style.cssText = "position:absolute;inset:0;pointer-events:none;z-index:12;";
       root.appendChild(hud);
       state.hud = hud;
     }
+    hud.style.fontFamily = '"' + bodyFam + '","Noto Sans",sans-serif';
     var disp = model.display || {};
     var dark = String(disp.map_theme || "").toLowerCase() === "dark" || String(disp.map_basemap || "").toLowerCase() === "satellite";
     var cardLight = String(disp.theme_mode || "light").toLowerCase() === "light";
     var ink = (dark || !cardLight) ? "#f8fafc" : "#0f172a";
     var pillBg = (dark || !cardLight) ? "rgba(15,23,42,0.78)" : "rgba(255,255,255,0.88)";
+    var hdrClr = String(typ.header_color || "").trim();
+    var hdrInk = (hdrClr && hdrClr.toLowerCase() !== "auto") ? hdrClr : ink;
+    var hdrFam = String(typ.header_family || bodyFam).trim() || bodyFam;
+    var hdrSt = String(typ.header_font_style || "bold").toLowerCase();
+    var hdrSize = Math.max(10, Math.min(36, Number(typ.header_size || disp.title_size || 15)));
+    var hdrAlign = String(typ.header_align || "left").toLowerCase();
+    var hdrPos = hdrAlign === "center" ? "left:50%;transform:translateX(-50%);" : (hdrAlign === "right" ? "right:12px;" : "left:12px;");
     var html = "";
     if (model.title) {
-      html += '<div style="position:absolute;top:8px;left:12px;max-width:75%;padding:3px 8px;border-radius:6px;background:' + pillBg + ';color:' + ink + ';font-size:' + Math.max(12, Math.min(20, Number(disp.title_size || 15))) + 'px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">' + esc(model.title) + '</div>';
+      html += '<div style="position:absolute;top:8px;' + hdrPos + 'max-width:75%;padding:3px 8px;border-radius:6px;background:' + pillBg + ';color:' + esc(hdrInk) + ';font-family:\'' + esc(hdrFam) + '\',sans-serif;font-size:' + hdrSize + 'px;font-weight:' + (hdrSt.indexOf("bold") >= 0 ? "700" : "500") + ';font-style:' + (hdrSt.indexOf("italic") >= 0 ? "italic" : "normal") + ';white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">' + esc(model.title) + '</div>';
     }
     var legend = disp.legend || {};
     var series = (model.data && model.data.series) || [];
     if (legend.show && series.length > 1 && series.length <= 25) {
       var lpos = String(legend.position || "bottom left");
       var lStyle = (lpos.indexOf("top") >= 0 ? "top:38px;" : "bottom:26px;") + (lpos.indexOf("right") >= 0 ? "right:10px;" : "left:10px;");
-      html += '<div style="position:absolute;' + lStyle + 'display:flex;flex-wrap:wrap;gap:6px;max-width:60%;padding:4px 8px;border-radius:6px;background:' + pillBg + ';color:' + ink + ';font-size:11px;">';
+      var legSz = Math.max(8, Math.min(24, Number(typ.legend_item_size || legend.font_size || 11)));
+      var legRawClr = String(typ.legend_item_color || "").trim();
+      var legInk = (legRawClr && legRawClr.toLowerCase() !== "auto") ? legRawClr : ink;
+      html += '<div style="position:absolute;' + lStyle + 'display:flex;flex-wrap:wrap;gap:6px;max-width:60%;padding:4px 8px;border-radius:6px;background:' + pillBg + ';color:' + esc(legInk) + ';font-size:' + legSz + 'px;">';
       series.forEach(function (s) {
         var c = ((s.values && s.values[0] && s.values[0].itemColor) || "#6366f1");
         html += '<span style="display:inline-flex;align-items:center;gap:4px;"><span style="width:9px;height:9px;border-radius:50%;background:' + esc(c) + ';display:inline-block;"></span>' + esc(s.name) + '</span>';
@@ -481,7 +533,12 @@
     if (showLabels && map.getLayer("ly-points")) {
       var pts = map.queryRenderedFeatures({ layers: ["ly-points"] }) || [];
       var dark = String(disp.map_theme || "").toLowerCase() === "dark" || String(disp.map_basemap || "").toLowerCase() === "satellite";
-      ctx.font = "500 10px Inter, sans-serif";
+      var typLbl = readTypo(m);
+      var lblSz = Math.max(8, Math.min(22, Number(typLbl.axis_tick_size || 10)));
+      var lblFam = String(typLbl.family || "Inter").trim() || "Inter";
+      var rawAxClr = String(typLbl.axis_tick_color || "").trim();
+      var axClr = (rawAxClr && rawAxClr.toLowerCase() !== "auto") ? rawAxClr : (dark ? "#f8fafc" : "#0f172a");
+      ctx.font = "500 " + lblSz + "px '" + lblFam + "', sans-serif";
       ctx.textAlign = "left";
       ctx.textBaseline = "middle";
       var boxes = [];
@@ -502,10 +559,8 @@
           ctx.lineWidth = 2.6;
           ctx.strokeStyle = "rgba(15,23,42,0.88)";
           ctx.strokeText(lbl, bx, p.y, 110);
-          ctx.fillStyle = "#f8fafc";
-        } else {
-          ctx.fillStyle = "#0f172a";
         }
+        ctx.fillStyle = axClr;
         ctx.fillText(lbl, bx, p.y, 110);
       }
     }
@@ -518,7 +573,8 @@
     map.on("render", function () { drawLabelsOverlay(root, state); });
     var tip = document.createElement("div");
     tip.className = "ly-gl-tip";
-    tip.style.cssText = "position:absolute;display:none;pointer-events:none;z-index:20;padding:7px 10px;border-radius:6px;background:rgba(15,23,42,0.95);color:#f8fafc;font:12px Inter,sans-serif;box-shadow:0 8px 20px rgba(2,6,23,.4);max-width:260px;";
+    tip.style.cssText = "position:absolute;display:none;pointer-events:none;z-index:20;padding:7px 10px;border-radius:6px;box-shadow:0 8px 20px rgba(2,6,23,.4);";
+    applyTipStyle(tip, state.model);
     root.appendChild(tip);
     state.tip = tip;
 
@@ -539,6 +595,7 @@
         return;
       }
       map.getCanvas().style.cursor = "pointer";
+      applyTipStyle(tip, state.model);
       var lines = [];
       if (props.cluster) {
         lines.push("<strong>Cluster</strong>");
@@ -559,8 +616,9 @@
       tip.innerHTML = lines.join("<br>");
       tip.style.display = "block";
       var rw = root.clientWidth || 400, rh = root.clientHeight || 300;
-      tip.style.left = Math.max(6, Math.min(rw - 240, e.point.x + 12)) + "px";
-      tip.style.top = Math.max(6, Math.min(rh - 110, e.point.y + 12)) + "px";
+      var twTip = tip.offsetWidth || 220, thTip = tip.offsetHeight || 110;
+      tip.style.left = Math.max(6, Math.min(rw - twTip - 6, e.point.x + 12)) + "px";
+      tip.style.top = Math.max(6, Math.min(rh - thTip - 6, e.point.y + 12)) + "px";
     });
     map.on("mouseleave", function () { tip.style.display = "none"; });
 
@@ -662,6 +720,7 @@
     }
 
     st.model = model;
+    if (st.tip) applyTipStyle(st.tip, model);
     ensureHud(root, model, st);
     var camSig = JSON.stringify([camCenter, disp.map_scope, meta.id]);
     if (st.styleKey !== styleKey) {

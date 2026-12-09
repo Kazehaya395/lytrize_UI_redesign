@@ -3845,17 +3845,36 @@ class DashboardPage(QWidget):
         cross_filters = dict(getattr(self, "_map_cross_filters", {}) or {})
         for src_uid, cf in cross_filters.items():
             if cf and cf.get("col") and cf.get("values"):
-                slicers.append({
-                    "uid": f"__cf_{src_uid}",
-                    "column": cf["col"],
-                    "kind": "in",
-                    "widget": "list",
-                    "scope": "report",
-                    "values": list(cf["values"]),
-                    "spec": {"kind": "in", "column": cf["col"], "values": list(cf["values"])},
-                    "affect_kpis": True,
-                    "exclude_target": str(src_uid),
-                })
+                cf_kind = str(cf.get("kind") or "in").lower()
+                if cf_kind == "range":
+                    lo_v = str(cf.get("low") or cf["values"][0])
+                    hi_v = str(cf.get("high") or cf["values"][0])
+                    if len(hi_v.strip()) == 10:
+                        hi_v = f"{hi_v.strip()} 23:59:59"
+                    slicers.append({
+                        "uid": f"__cf_{src_uid}",
+                        "column": cf["col"],
+                        "kind": "range",
+                        "widget": "slider",
+                        "scope": "report",
+                        "low": lo_v,
+                        "high": hi_v,
+                        "spec": {"kind": "range", "column": cf["col"], "low": lo_v, "high": hi_v},
+                        "affect_kpis": True,
+                        "exclude_target": str(src_uid),
+                    })
+                else:
+                    slicers.append({
+                        "uid": f"__cf_{src_uid}",
+                        "column": cf["col"],
+                        "kind": "in",
+                        "widget": "list",
+                        "scope": "report",
+                        "values": list(cf["values"]),
+                        "spec": {"kind": "in", "column": cf["col"], "values": list(cf["values"])},
+                        "affect_kpis": True,
+                        "exclude_target": str(src_uid),
+                    })
         kpis = list(self.bridge.get("kpis", []) or [])
         recipes = {
             c[0]: r
@@ -3996,7 +4015,12 @@ class DashboardPage(QWidget):
             cf_map = dict(getattr(self, "_map_cross_filters", {}) or {})
             vals = cf_payload.get("values") or []
             if vals and cf_payload.get("col"):
-                cf_map[str(uid)] = {"col": str(cf_payload["col"]), "values": [str(v) for v in vals]}
+                entry = {"col": str(cf_payload["col"]), "values": [str(v) for v in vals]}
+                if cf_payload.get("kind") == "range":
+                    entry["kind"] = "range"
+                    entry["low"] = str(cf_payload.get("low") or vals[0])
+                    entry["high"] = str(cf_payload.get("high") or vals[0])
+                cf_map[str(uid)] = entry
             else:
                 cf_map.pop(str(uid), None)
             self._map_cross_filters = cf_map

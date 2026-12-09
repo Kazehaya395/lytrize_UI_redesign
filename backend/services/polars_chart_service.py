@@ -117,6 +117,8 @@ def _numeric_values_expr(name: str, schema) -> "pl.Expr":
 
 
 def _palette(name: Any) -> list[str]:
+    if isinstance(name, (list, tuple)) and name:
+        return [str(c) for c in name if c]
     try:
         from modules.charts import COLORS, PALETTES
         return list(PALETTES.get(str(name), COLORS))
@@ -2707,44 +2709,40 @@ def build_map_plot_chart(dataset: PolarsDataset, config: dict, *,
     # map draws one marker per row, which is what makes "absolute per-point
     # value" true. Marker opacity is lowered for that case further down.
     color_only_mode = bool(location and color_col and not value_col)
-    # A colour column that is not a continuous number (a flag, a category) can
-    # only be drawn as one marker per row: the 45x45 density grid collapses
-    # categories into cells and loses the very thing being coloured. Scatter
-    # per row it is -- bounded by the ordinary stride sampler, never by
-    # grouping, because grouping is what deleted the per-point values.
     _colour_continuous = False
+    _colour_is_flag = False
     try:
         _colour_dtype = schema.get(color_col) if color_col else None
         _colour_continuous = bool(_colour_dtype is not None
                                   and _colour_dtype.is_numeric()
                                   and _colour_dtype != pl.Boolean)
+        _colour_is_flag = bool(
+            color_col is not None and (
+                _colour_dtype == pl.Boolean or
+                (_colour_dtype is not None and _colour_dtype.is_integer()
+                 and _map_binary_flag(frame, color_col))
+            )
+        )
     except Exception:
         _colour_continuous = False
-    # A colour-only map always draws ROWS. The density grid averages rows into
-    # 45x45 cells, so "colour by amt" came back as AVG(amt) per cell -- the
-    # aggregate the user explicitly said they did not want. Row scatter,
-    # bounded by the ordinary stride sampler, keeps every value its own.
-    if color_only_mode:
-        density = False
-        sampled = True
+        _colour_is_flag = False
+    _colour_is_categorical = bool(color_col and (not _colour_continuous or _colour_is_flag))
     group_location = bool(location and metric_col) and not color_only_mode and not hexbin_mode and not kde_mode and not clustered_mode
-    # A colour column that is an ATTRIBUTE of a row (a flag, a category, an
-    # amount) must be shown at its own value, never averaged.
+    grid_density = bool(density and not group_location and not color_only_mode and not _colour_is_categorical)
+    exact_coord_scatter = bool(density and not group_location and not grid_density)
+    if color_only_mode and not density:
+        sampled = True
+
     aggregated_colour = bool(group_location and color_col == metric_col)
     absolute_colour = bool(color_col and not aggregated_colour)
-    # value[2] (the tooltip number + colorbar) carries the colour aggregate
-    # when a numeric colour column owns the colorbar, else the metric. The
-    # tooltip label must say which, or the number is meaningless.
     colour_drives_value = bool(group_location and colour_is_numeric
                                and color_col != metric_col
                                and _metric_is_flag)
     if colour_drives_value:
         metric_title = f"{agg_label}({color_col})"
     elif metric_col:
-        metric_title = f"{agg_label}({metric_col})" if (density or group_location) else str(metric_col)
+        metric_title = f"{agg_label}({metric_col})" if (grid_density or exact_coord_scatter or group_location) else str(metric_col)
     elif color_only_mode and color_col:
-        # A colour-only map's number IS the colour column, at its own value --
-        # never wrapped in an aggregate, because no aggregation happened.
         metric_title = str(color_col)
     else:
         metric_title = "Count"
@@ -2756,12 +2754,55 @@ def build_map_plot_chart(dataset: PolarsDataset, config: dict, *,
     elif clustered_mode:
         map_render_kind = "cluster"
     else:
-        map_render_kind = "density" if density and not group_location else "scatter"
-    # The render kind decides the point count, so it must be final before
-    # sampling is measured against it (a categorical colour switches the map
-    # to a bounded row scatter above).
-    effective_sampled = sampled and not group_location
-    if effective_sampled:
+        map_render_kind = "density" if grid_density else "scatter"
+
+    def _cap_scatter_frame(lf: pl.LazyFrame, cap: int, cat_col: Optional[str]) -> tuple[pl.LazyFrame, bool, int]:
+        total_n = int(lf.select(pl.len()).collect().item())
+        if total_n <= cap:
+            return lf, False, total_n
+        if cat_col and _colour_is_categorical:
+            try:
+                counts_df = lf.group_by(cat_col).agg(pl.len().alias("__n")).collect()
+                if 1 <= counts_df.height <= 25:
+                    pairs = sorted(
+                        [(row[cat_col], int(row["__n"])) for row in counts_df.to_dicts()],
+                        key=lambda kv: kv[1],
+                    )
+                    rem_cap = cap
+                    rem_groups = len(pairs)
+                    stride_map: dict[str, int] = {}
+                    for k_val, cnt in pairs:
+                        share = max(1, rem_cap // max(1, rem_groups))
+                        if cnt <= share:
+                            stride_map[str(k_val)] = 1
+                            rem_cap -= cnt
+                        else:
+                            stride_map[str(k_val)] = max(1, (cnt + share - 1) // share)
+                            rem_cap = max(0, rem_cap - share)
+                        rem_groups -= 1
+                    strat = (
+                        lf.with_columns(
+                            pl.int_range(pl.len()).over(cat_col).alias("__grp_idx"),
+                            pl.col(cat_col).cast(pl.String).replace_strict(
+                                stride_map, default=max(1, total_n // cap), return_dtype=pl.Int64
+                            ).alias("__grp_stride"),
+                        )
+                        .filter((pl.col("__grp_idx") % pl.col("__grp_stride")) == 0)
+                        .limit(cap)
+                        .drop(["__grp_idx", "__grp_stride"])
+                    )
+                    return strat, True, total_n
+            except Exception:
+                pass
+        stride = max((total_n + cap - 1) // cap, 1)
+        return (
+            lf.with_row_index(row_index).filter((pl.col(row_index) % stride) == 0).limit(cap),
+            True,
+            total_n,
+        )
+
+    effective_sampled = False
+    if sampled and not group_location:
         if coord_diag.get("valid_rows") is not None:
             input_count = int(coord_diag["valid_rows"])
         else:
@@ -2779,6 +2820,7 @@ def build_map_plot_chart(dataset: PolarsDataset, config: dict, *,
         group_aggs = [
             pl.col("__ly_lon").first(), pl.col("__ly_lat").first(),
             _metric_expr.alias("__ly_metric"),
+            pl.len().alias("__ly_count"),
         ]
         if color_col:
             # The colour column must survive the GROUP BY: with
@@ -2870,13 +2912,40 @@ def build_map_plot_chart(dataset: PolarsDataset, config: dict, *,
         hex_rows = [{"__ly_lon": p["value"][0], "__ly_lat": p["value"][1], "__ly_count": p["details"]["Rows in hex"]} for p in hex_pts]
         numeric_values = hex_vals
         categorical = False
+    elif exact_coord_scatter:
+        # Collapse exact duplicate (lat, lon[, categorical colour]) points in Polars
+        # so 100% of rows and rare category markers (e.g. fraud points at city coords)
+        # survive without dropping 99% to naive striding, while applying Aggregation to Size/Value.
+        input_count = int(coord_diag.get("valid_rows") or frame.select(pl.len()).collect().item())
+        coord_keys = ["__ly_lat", "__ly_lon"] + ([color_col] if (color_col and _colour_is_categorical) else [])
+        coord_aggs = [pl.len().alias("__ly_count")]
+        if location and location not in coord_keys:
+            coord_aggs.append(pl.col(location).drop_nulls().first().alias(location))
+        if metric_col and metric_col not in coord_keys:
+            coord_aggs.append(_map_agg_expr(metric_col, agg_normalized, schema).alias("__ly_metric"))
+        if color_col and color_col not in coord_keys:
+            if _colour_continuous:
+                coord_aggs.append(_map_agg_expr(color_col, agg_normalized, schema).alias("__ly_color"))
+            else:
+                coord_aggs.append(pl.col(color_col).drop_nulls().first().alias("__ly_color"))
+        _coord_size = config.get("size_col")
+        if _coord_size in schema and schema.get(_coord_size) != pl.Boolean and _coord_size != dataset.row_id:
+            coord_aggs.append(_map_agg_expr(_coord_size, agg_normalized, schema).alias("__ly_size"))
+        for i, (column, fn, _label) in enumerate(extras):
+            coord_aggs.append(
+                pl.col(column).drop_nulls().first().alias(f"__ly_extra_{i}")
+                if fn == "first" else
+                _map_agg_expr(column, fn, schema).alias(f"__ly_extra_{i}")
+            )
+        frame = frame.group_by(coord_keys).agg(coord_aggs)
+        frame, effective_sampled, _coord_unique = _cap_scatter_frame(frame, 30000, color_col if _colour_is_categorical else None)
     elif sampled or clustered_mode or kde_mode:
         cap = 5000 if sampled else 30000
-        total_curr = int(coord_diag.get("valid_rows") or frame.select(pl.len()).collect().item())
-        stride = max((total_curr + cap - 1) // cap, 1)
-        if stride > 1:
-            frame = frame.with_row_index(row_index).filter((pl.col(row_index) % stride) == 0).limit(cap)
-    elif density:
+        frame, effective_sampled, input_count = _cap_scatter_frame(
+            frame, cap, color_col if (_colour_is_categorical and not kde_mode) else None
+        )
+        effective_sampled = bool(effective_sampled and sampled)
+    elif grid_density:
         # A bounded 45x45 grid means all source rows contribute while the
         # resulting model remains small enough for interactive Qt WebEngine.
         density_size_col = config.get("size_col")
@@ -2914,7 +2983,7 @@ def build_map_plot_chart(dataset: PolarsDataset, config: dict, *,
     # Must happen BEFORE the collect: a column added to `frame` afterwards is
     # not in `rows` and the whole thing becomes a no-op.
     flag_colour_categorical = False
-    if (color_col is not None and not group_location and density is False
+    if (color_col is not None and not group_location and not grid_density
             and map_render_kind == "scatter"):
         try:
             _distinct = (frame.select(pl.col(color_col).drop_nulls().unique().sort())
@@ -2942,7 +3011,7 @@ def build_map_plot_chart(dataset: PolarsDataset, config: dict, *,
     effective_size_by_value = bool(layout.get("size_by_value", False) or explicit_size_col is not None)
     if hexbin_mode:
         pass
-    elif density and not group_location:
+    elif grid_density and not group_location:
         data = []
         raw_d_sizes = []
         if explicit_size_col:
@@ -2996,26 +3065,32 @@ def build_map_plot_chart(dataset: PolarsDataset, config: dict, *,
             except Exception:
                 return False
 
-        # The colour source is always the (possibly re-aggregated) __ly_color
-        # whenever a location aggregation ran and a colour column was picked;
-        # otherwise it is the raw column.
-        color_source = "__ly_color" if group_location and color_col else color_col
+        color_source = "__ly_color" if (group_location and color_col) or (exact_coord_scatter and color_col and "__ly_color" in rows[0]) else color_col
         numeric_color_column = bool(color_col and _schema_is_numeric(color_col))
         if flag_colour_categorical:
-            # The label column was materialised BEFORE the collect (a frame
-            # modified after `rows = frame.collect()` never reaches `rows`,
-            # which is what silently made this a no-op the first time).
             color_source = "__ly_color_label"
             numeric_color_column = False
         if color_col is not None:
-            # A numeric colour column feeds the continuous colorbar directly;
-            # anything else (strings, booleans, mixed) colours via categorical
-            # groups and never touches the colorbar. Without a numeric colour
-            # the colorbar follows the aggregated metric when there is one.
             metric_key = color_source if numeric_color_column else (
-                "__ly_metric" if group_location else None)
+                "__ly_metric" if (group_location or (exact_coord_scatter and metric_col)) else None)
         else:
-            metric_key = "__ly_metric" if group_location else value_col
+            metric_key = "__ly_metric" if (group_location or (exact_coord_scatter and metric_col)) else value_col
+
+        # Keep map_value_title aligned with whatever value metric_key actually emits
+        # so the tooltip never repeats the Value column's key over Colour's number!
+        if metric_key == color_source and color_col and numeric_color_column:
+            if group_location:
+                _is_pos_sum = bool(_colour_is_flag and agg_normalized == "sum")
+                metric_title = f"Positive({color_col})" if _is_pos_sum else f"{agg_label}({color_col})"
+            elif exact_coord_scatter:
+                metric_title = f"{agg_label}({color_col})" if "__ly_color" in rows[0] else str(color_col)
+            else:
+                metric_title = str(color_col)
+        elif metric_key == "__ly_metric" and metric_col:
+            metric_title = f"{agg_label}({metric_col})"
+        elif metric_key and metric_key == value_col:
+            metric_title = str(value_col)
+
         categories = []
         for row in rows:
             candidate = row.get(color_source) if color_source else None
@@ -3033,8 +3108,9 @@ def build_map_plot_chart(dataset: PolarsDataset, config: dict, *,
             size_col = requested_size if requested_size in schema else None
         numeric_values, series = [], []
         groups = categories if categorical else [None]
-        size_key = ("__ly_size" if group_location and size_col and
-                    size_col not in {value_col, "__ly_metric"} else size_col)
+        has_ly_size = bool(rows and "__ly_size" in rows[0])
+        size_key = ("__ly_size" if has_ly_size and size_col else
+                    ("__ly_metric" if (group_location or exact_coord_scatter) and size_col and size_col == metric_col and metric_col else size_col))
         raw_sizes = []
         if size_key:
             for row in rows:
@@ -3103,18 +3179,29 @@ def build_map_plot_chart(dataset: PolarsDataset, config: dict, *,
                 else:
                     size_value = max(size_low, 8)
                 details = {}
-                if (group_location and metric_col
-                        and metric_key != "__ly_metric"
-                        and metric_col != color_col):
-                    details[f"{agg_label}({metric_col})"] = _json_scalar(row.get("__ly_metric"))
-                if color_only_mode and color_col:
-                    # The colour column IS the number on this marker. Name it
-                    # with its own value -- "is_fraud: 1", not an aggregate of
-                    # a column that was collapsed away.
-                    details[str(color_col)] = _json_scalar(row.get(color_col))
-                details.update(
-                    {label: _json_scalar(row.get(f"__ly_extra_{i}") if group_location else row.get(col))
-                     for i, (col, fn, label) in enumerate(extras)})
+                if (group_location or exact_coord_scatter) and metric_col and metric_key != "__ly_metric":
+                    v_lbl = f"{agg_label}({metric_col})"
+                    if v_lbl != metric_title and row.get("__ly_metric") is not None:
+                        details[v_lbl] = _json_scalar(row.get("__ly_metric"))
+                if (color_only_mode or exact_coord_scatter) and color_col:
+                    raw_col_val = row.get(color_col if flag_colour_categorical else color_source)
+                    c_lbl = str(color_col)
+                    if raw_col_val is not None and c_lbl != metric_title and c_lbl not in details:
+                        details[c_lbl] = _json_scalar(raw_col_val)
+                if explicit_size_col and size_key:
+                    sz_raw = row.get(size_key)
+                    if sz_raw is not None:
+                        sz_lbl = (f"{agg_label}({explicit_size_col})"
+                                  if (group_location or exact_coord_scatter)
+                                  else str(explicit_size_col))
+                        if sz_lbl != metric_title and sz_lbl not in details:
+                            details[sz_lbl] = _json_scalar(sz_raw)
+                if "__ly_count" in row and row.get("__ly_count") is not None and "Rows" not in details:
+                    details["Rows"] = int(row.get("__ly_count"))
+                for i, (col, fn, label) in enumerate(extras):
+                    ev = _json_scalar(row.get(f"__ly_extra_{i}") if (group_location or exact_coord_scatter) else row.get(col))
+                    if ev is not None and label != metric_title:
+                        details[label] = ev
                 point_name = row.get(location) if location else None
                 if point_name is None:
                     point_name = row.get(row_index)
@@ -3260,9 +3347,9 @@ def build_map_plot_chart(dataset: PolarsDataset, config: dict, *,
             if colour_is_constant and color_col else ""),
         "map_numeric_color": bool(numeric_values and not categorical
                                   and map_render_kind not in {"density", "kde", "hexbin"}),
-        "map_point_count": int(input_count if effective_sampled else
+        "map_point_count": int(input_count if (effective_sampled or exact_coord_scatter) else
                                 (sum(int(r.get("__ly_count") or 0) for r in rows)
-                                 if (density or hexbin_mode) and not group_location else len(rows))),
+                                 if (grid_density or hexbin_mode or group_location) else len(rows))),
         "map_value_title": metric_title,
         # Say out loud which of the two colour semantics this map is using,
         # so the card, the tooltip and any legend agree instead of each
@@ -3437,22 +3524,93 @@ def build_nightingale_rose_chart(dataset: PolarsDataset, config: dict, *,
                                 layout: Optional[dict] = None,
                                 typography: Optional[dict] = None,
                                 uid: Optional[str] = None) -> Optional[dict]:
-    """Build a polar-area rose chart from the same aggregated data as a pie."""
+    """Build a polar-area rose chart from the same aggregated data as a pie.
+
+    Validates non-negative magnitudes (radial sectors require non-negative
+    values) and keeps Generate / live-edit display parity locked with
+    ``donut: False`` so live editing cannot accidentally re-enable a donut hole.
+    """
+    config = dict(config or {})
+    layout = dict(layout or {})
+    typography = dict(typography or {})
+    layout["donut_hole"] = 0.0
     model = build_pie_chart(dataset, config, roles=roles, layout=layout,
                             typography=typography, uid=uid)
     if not model:
         return None
+    raw_vals = ((model.get("data") or {}).get("series") or [{}])[0].get("values") or []
+    neg_count = sum(1 for _k, v in raw_vals if v is not None and float(v) < 0.0)
+    pos_sum = sum(float(v) for _k, v in raw_vals if v is not None and float(v) > 0.0)
+    if neg_count > 0 or pos_sum <= 0.0:
+        msg = (
+            f"Nightingale Rose requires non-negative values (found {neg_count} negative "
+            f"category total(s)). Use Categorical Bar or Waterfall for signed values."
+            if neg_count > 0 else
+            "Nightingale Rose requires at least one positive value (all totals are zero)."
+        )
+        return make_chart_model(
+            uid=uid or str(uuid.uuid4()),
+            chart_type="nightingale_rose",
+            title=str(layout.get("title") or model.get("title") or "Nightingale Rose"),
+            data={"dimensions": (model.get("data") or {}).get("dimensions") or [],
+                  "series": [{"id": "main", "name": "value", "type": "pie", "values": []}]},
+            recipe={"version": 1, "chart_type": "nightingale_rose", "config": config,
+                    "layout": layout, "typography": typography},
+            display={**_display(layout, typography, _palette(config.get("palette"))),
+                     "donut": False, "rose_type": str(layout.get("rose_type", "area")),
+                     "empty_message": msg, "legend": {"show": False}},
+            source={"engine": "polars", "revision": dataset.revision},
+        )
     model["chart_type"] = "nightingale_rose"
-    model["title"] = str((layout or {}).get("title") or
+    model["title"] = str(layout.get("title") or
                          model.get("title", "Nightingale Rose"))
     model["display"] = {**dict(model.get("display") or {}),
                          "donut": False,
-                         "rose_type": str((layout or {}).get("rose_type", "area"))}
+                         "inner_radius": 0.0,
+                         "rose_type": str(layout.get("rose_type", "area")),
+                         "rose_diagnostics": {"total": float(pos_sum), "categories": len(raw_vals)}}
     model["recipe"] = {**dict(model.get("recipe") or {}),
                        "chart_type": "nightingale_rose",
-                       "layout": dict(layout or {}),
-                       "typography": dict(typography or {})}
+                       "layout": layout,
+                       "typography": typography}
     return validate_chart_model(model)
+
+
+def _resolve_adv_agg(dataset: PolarsDataset, config: dict, schema: dict,
+                     metric: Optional[str], entity_col: Optional[str]) -> tuple[str, pl.Expr, Optional[str]]:
+    """Return (normalized_op, agg_expr, error_message_if_invalid)."""
+    raw_agg = str(config.get("agg") or "Sum").strip().lower()
+    if raw_agg in {"row count", "row_count", "rows"}:
+        return "count", pl.len().alias("__value"), None
+    if raw_agg in {"distinct", "distinct count", "distinct_count", "nunique"}:
+        key = entity_col if (entity_col and entity_col in schema) else metric
+        if key and key in schema:
+            return "nunique", pl.col(key).drop_nulls().n_unique().alias("__value"), None
+        return "count", pl.len().alias("__value"), None
+    op = _AGGREGATIONS.get(raw_agg, "sum")
+    if metric is None:
+        return "count", pl.len().alias("__value"), None
+    if metric not in schema:
+        return op, pl.len().alias("__value"), f"Selected metric column '{metric}' is missing from the dataset."
+    dtype = schema.get(metric)
+    if dtype == pl.Boolean and op in {"sum", "mean", "median"}:
+        return op, pl.col(metric).cast(pl.Float64, strict=False).alias("__value").sum() if op == "sum" else _aggregate_expression(op, metric).alias("__value"), None
+    try:
+        is_num = bool(dtype is not None and dtype.is_numeric())
+    except Exception:
+        is_num = False
+    if not is_num and op != "count":
+        valid_n = int(dataset.frame.select(_numeric_values_expr(metric, schema).is_not_null().sum()).collect().item())
+        if valid_n == 0:
+            return op, pl.len().alias("__value"), (
+                f"Metric '{metric}' contains no valid numeric values for {op.upper()} "
+                f"(switch Value to 'Row count' or Aggregation to 'Count' / 'Distinct Count')."
+            )
+        val_expr = _numeric_values_expr(metric, schema)
+        mapping = {"sum": val_expr.sum(), "mean": val_expr.mean(), "median": val_expr.median(),
+                   "min": val_expr.min(), "max": val_expr.max(), "count": val_expr.count()}
+        return op, mapping[op].alias("__value"), None
+    return op, _aggregate_expression(op, metric).alias("__value"), None
 
 
 def build_advanced_chart(dataset: PolarsDataset, config: dict, *,
@@ -3460,132 +3618,573 @@ def build_advanced_chart(dataset: PolarsDataset, config: dict, *,
                          layout: Optional[dict] = None,
                          typography: Optional[dict] = None,
                          uid: Optional[str] = None) -> Optional[dict]:
-    """Build Sankey, Sunburst, Calendar, Waterfall, Funnel, or map models.
+    """Build enterprise-grade Sankey, Sunburst, Calendar, Waterfall, or Funnel ChartModels.
 
-    Aggregation stays in Polars. Only the already-grouped rows are collected
-    into JSON-safe arrays for the ECharts renderer.
+    All grouping, ordering, conversion math, subtotal steps, and diagnostics are
+    computed in Polars; only bounded JSON-safe semantic structures leave Python.
     """
     config, layout, typography = dict(config or {}), dict(layout or {}), dict(typography or {})
     kind = str(config.get("chart_type") or "").strip()
     schema = dataset.schema
     roles = roles or dataset.roles()
-    operation = _AGGREGATIONS.get(str(config.get("agg", "sum")).lower(), "sum")
     metric = config.get("value_col") or config.get("y")
-    if metric in ("", "None") or metric not in schema:
+    if metric in ("", "None", "Row count") or metric not in schema or metric == dataset.row_id:
         metric = None
-    palette = _palette(config.get("palette"))
+    entity_col = config.get("entity_col")
+    if entity_col in ("", "None") or entity_col not in schema or entity_col == dataset.row_id:
+        entity_col = None
+
+    operation, metric_agg_expr, agg_err = _resolve_adv_agg(dataset, config, schema, metric, entity_col)
+    palette = _palette(layout.get("palette") or config.get("palette"))
     chart_uid = uid or str(uuid.uuid4())
+    num_fmt = _number_format(layout)
 
-    def agg_expr(col):
-        if col is None:
-            return pl.len().alias("__value")
-        return _aggregate_expression(operation, col).alias("__value")
+    def _empty_adv(title_text: str, msg: str, dims: list) -> dict:
+        disp = {**_display(layout, typography, palette),
+                "empty_message": msg, "legend": {"show": False}}
+        return make_chart_model(
+            uid=chart_uid, chart_type=kind, title=str(layout.get("title") or title_text),
+            data={"dimensions": dims, "series": []},
+            recipe={"version": 1, "chart_type": kind, "config": config,
+                    "layout": layout, "typography": typography},
+            display=disp,
+            source={"engine": "polars", "revision": dataset.revision},
+        )
 
-    def category_values(dimension):
-        if dimension not in schema or dimension == dataset.row_id:
-            return None
-        result = dataset.frame.filter(pl.col(dimension).is_not_null()).group_by(
-            dimension).agg(agg_expr(metric))
-        result = result.sort(dimension if kind == "waterfall" else "__value",
-                             descending=kind != "waterfall")
-        try:
-            cap = max(5, min(200, int(config.get("top_n") or 60)))
-        except (TypeError, ValueError):
-            cap = 60
-        result = result.limit(cap).collect()
-        return [[_json_scalar(a), _json_scalar(b)] for a, b in result.iter_rows()]
+    if agg_err:
+        return _empty_adv(kind.replace("_", " ").title(), agg_err, [])
+
+    agg_lbl = {"sum": "Sum", "mean": "Avg", "median": "Median",
+               "min": "Min", "max": "Max", "count": "Count",
+               "nunique": "Distinct"}.get(operation, operation.upper())
+    metric_name = f"{agg_lbl}({entity_col or metric or 'Rows'})"
 
     if kind == "sankey":
         dimensions = list(roles.get("categorical", []))
         source = config.get("source_col") or (dimensions[0] if dimensions else None)
         target = config.get("target_col") or (dimensions[1] if len(dimensions) > 1 else None)
-        if source not in schema or target not in schema or source == target:
-            return None
-        grouped = (dataset.frame.filter(pl.col(source).is_not_null() & pl.col(target).is_not_null())
-                   .group_by([source, target]).agg(agg_expr(metric))
-                   .sort("__value", descending=True).limit(120).collect())
-        links, names = [], set()
-        for src, dst, value in grouped.iter_rows():
-            src, dst, value = str(_json_scalar(src)), str(_json_scalar(dst)), float(_json_scalar(value) or 0)
-            names.update((src, dst))
-            links.append({"source": src, "target": dst, "value": value})
-        data = {"dimensions": [source, target], "series": [],
-                "sankey": {"nodes": [{"name": name} for name in sorted(names)], "links": links}}
-        # "Flow:" only restated the chart type (a Sankey); the arrow already
-        # says what the chart shows. Name the two dimensions instead.
-        title = f"{source} → {target}"
+        if source not in schema or target not in schema:
+            return _empty_adv("Sankey Diagram", "Select distinct Source and Target columns.", [])
+        if source == target:
+            return _empty_adv(f"{source} → {target}",
+                              f"Source and Target cannot be the same column ('{source}').", [source])
+        stage_cols = [source, target]
+        for extra_k in ("stage3_col", "stage4_col"):
+            sc = config.get(extra_k)
+            if sc in schema and sc != dataset.row_id and sc not in stage_cols:
+                stage_cols.append(sc)
+        multi_stage = len(stage_cols) > 2
+
+        total_rows = int(dataset.frame.select(pl.len()).collect().item())
+        null_rows = 0
+        self_loops = 0
+        neg_weights = 0
+        cycle_edges = 0
+        raw_links = []
+        seen_cols = stage_cols + ([metric] if metric else []) + ([entity_col] if entity_col and entity_col not in stage_cols else [])
+        base_lf = dataset.frame.select(list(dict.fromkeys(seen_cols)))
+
+        for si in range(len(stage_cols) - 1):
+            c_a, c_b = stage_cols[si], stage_cols[si + 1]
+            sub = base_lf.filter(pl.col(c_a).is_not_null() & pl.col(c_b).is_not_null())
+            grp = sub.group_by([c_a, c_b]).agg(metric_agg_expr).collect()
+            for a_raw, b_raw, v_raw in grp.iter_rows():
+                sa = str(_json_scalar(a_raw))
+                sb = str(_json_scalar(b_raw))
+                val = float(_json_scalar(v_raw) or 0.0)
+                if not sa or not sb:
+                    null_rows += 1
+                    continue
+                if not math.isfinite(val) or val <= 0.0:
+                    if val < 0.0:
+                        neg_weights += 1
+                    continue
+                src_node = f"{si + 1}: {sa}" if multi_stage else sa
+                dst_node = f"{si + 2}: {sb}" if multi_stage else sb
+                if src_node == dst_node:
+                    self_loops += 1
+                    continue
+                raw_links.append({"source": src_node, "target": dst_node, "value": val, "stage": si + 1})
+
+        if not raw_links:
+            return _empty_adv(" → ".join(stage_cols),
+                              "No positive valid flows found between the selected columns.", stage_cols)
+
+        # Deterministic sort by descending weight, then source/target tie-break
+        raw_links.sort(key=lambda lk: (-lk["value"], lk["source"], lk["target"]))
+        # Detect and break cycles cleanly so ECharts DAG layout never fails silently
+        adj: dict[str, set[str]] = {}
+        dag_links = []
+        def _reaches(start: str, goal: str) -> bool:
+            stack, visited = [start], set()
+            while stack:
+                cur = stack.pop()
+                if cur == goal:
+                    return True
+                if cur in visited:
+                    continue
+                visited.add(cur)
+                stack.extend(adj.get(cur, ()))
+            return False
+
+        for lk in raw_links:
+            if _reaches(lk["target"], lk["source"]):
+                cycle_edges += 1
+                continue
+            adj.setdefault(lk["source"], set()).add(lk["target"])
+            dag_links.append(lk)
+
+        try:
+            raw_cap = str(config.get("top_n") or "120").strip().lower()
+            max_links = None if raw_cap == "all" else max(10, min(1000, int(raw_cap)))
+        except (TypeError, ValueError):
+            max_links = 120
+
+        total_flow = sum(lk["value"] for lk in dag_links)
+        kept_links = dag_links[:max_links] if max_links is not None else dag_links
+        dropped_links = max(0, len(dag_links) - len(kept_links))
+        dropped_flow = sum(lk["value"] for lk in dag_links[len(kept_links):]) if dropped_links else 0.0
+        kept_flow = sum(lk["value"] for lk in kept_links)
+        names = sorted({lk["source"] for lk in kept_links} | {lk["target"] for lk in kept_links})
+        diag_notes = []
+        if dropped_links:
+            diag_notes.append(f"Top {len(kept_links)} of {len(dag_links)} links ({dropped_links} omitted, flow={dropped_flow:,.2f})")
+        if self_loops or cycle_edges:
+            diag_notes.append(f"Excluded {self_loops} self-loop(s), {cycle_edges} cycle(s)")
+        if neg_weights:
+            diag_notes.append(f"Ignored {neg_weights} non-positive edge(s)")
+        data = {
+            "dimensions": stage_cols,
+            "series": [],
+            "sankey": {
+                "nodes": [{"name": name} for name in names],
+                "links": kept_links,
+                "total_flow": kept_flow,
+                "full_flow": total_flow,
+                "diagnostics": {
+                    "total_rows": total_rows,
+                    "kept_links": len(kept_links),
+                    "total_links": len(dag_links),
+                    "dropped_links": dropped_links,
+                    "dropped_flow": round(dropped_flow, 4),
+                    "self_loops": self_loops,
+                    "cycles_removed": cycle_edges,
+                    "negative_excluded": neg_weights,
+                },
+            },
+        }
+        title = " → ".join(stage_cols)
+        if dropped_links:
+            title += f" (Top {len(kept_links)} links)"
+        notice_str = " · ".join(diag_notes)
+
     elif kind == "sunburst":
         raw_paths = config.get("path_cols") or roles.get("dimensions", [])[:3]
         if isinstance(raw_paths, str):
             raw_paths = [raw_paths]
         paths = [c for c in raw_paths if c in schema and c != dataset.row_id][:5]
         if not paths:
-            return None
-        grouped = (dataset.frame.filter(pl.all_horizontal([pl.col(c).is_not_null() for c in paths]))
-                   .group_by(paths).agg(agg_expr(metric))
-                   .sort("__value", descending=True).limit(150).collect())
-        root = {"name": "All", "children": [], "_map": {}}
-        for row in grouped.iter_rows(named=True):
+            return _empty_adv("Sunburst Chart", "Select one or more hierarchy columns.", [])
+        null_policy = str(config.get("null_policy") or "exclude").strip().lower()
+        sort_pref = str(config.get("sunburst_sort") or layout.get("sunburst_sort") or "desc").strip().lower()
+        try:
+            raw_cap = str(config.get("top_n") or "15").strip().lower()
+            max_per_level = None if raw_cap == "all" else max(3, min(100, int(raw_cap)))
+        except (TypeError, ValueError):
+            max_per_level = 15
+
+        total_rows = int(dataset.frame.select(pl.len()).collect().item())
+        lf = dataset.frame
+        if null_policy == "unknown":
+            lf = lf.with_columns([
+                pl.col(c).cast(pl.String, strict=False).fill_null("Unknown").alias(c)
+                for c in paths
+            ])
+            null_rows = 0
+        else:
+            valid_mask = pl.all_horizontal([pl.col(c).is_not_null() for c in paths])
+            lf = lf.filter(valid_mask)
+            valid_cnt = int(lf.select(pl.len()).collect().item())
+            null_rows = max(0, total_rows - valid_cnt)
+
+        # Preserve source order when sort_pref == "source"
+        if sort_pref in {"source", "none"}:
+            grouped_df = (
+                lf.with_row_index("__src_idx")
+                .group_by(paths)
+                .agg([metric_agg_expr, pl.col("__src_idx").min().alias("__ord")])
+                .sort("__ord")
+                .collect()
+            )
+        else:
+            grouped_df = lf.group_by(paths).agg(metric_agg_expr).collect()
+
+        root = {"name": "All", "children": [], "_map": {}, "_order": 0}
+        neg_excluded = 0
+        for row_idx, row in enumerate(grouped_df.iter_rows(named=True)):
+            val = float(_json_scalar(row.get("__value")) or 0.0)
+            if not math.isfinite(val) or val < 0.0:
+                if val < 0.0:
+                    neg_excluded += 1
+                continue
             node = root
             for depth, col in enumerate(paths):
-                name = str(_json_scalar(row[col]))
+                name = str(_json_scalar(row[col]) or "Unknown")
                 cmap = node["_map"]
                 child = cmap.get(name)
                 if child is None:
-                    child = {"name": name, "children": [], "_map": {}}
+                    child = {"name": name, "children": [], "_map": {}, "_order": int(row.get("__ord", row_idx))}
                     cmap[name] = child
                     node["children"].append(child)
                 node = child
-            node["value"] = float(_json_scalar(row["__value"]) or 0)
+            node["value"] = node.get("value", 0.0) + val
+
+        folded_branches = 0
         def finalize(node):
+            nonlocal folded_branches
             node.pop("_map", None)
-            if node.get("children"):
-                node["children"] = [finalize(child) for child in node["children"]]
-                node["value"] = sum(float(child.get("value", 0)) for child in node["children"])
+            node.pop("_order", None)
+            children = node.get("children") or []
+            if children:
+                children = [finalize(c) for c in children]
+                if sort_pref == "asc":
+                    children.sort(key=lambda c: (float(c.get("value", 0)), str(c.get("name", ""))))
+                elif sort_pref == "desc":
+                    children.sort(key=lambda c: (-float(c.get("value", 0)), str(c.get("name", ""))))
+                if max_per_level is not None and len(children) > max_per_level:
+                    head = children[:max_per_level - 1]
+                    tail = children[max_per_level - 1:]
+                    other_sum = sum(float(c.get("value", 0)) for c in tail)
+                    if other_sum > 0.0:
+                        head.append({"name": f"Other ({len(tail)})", "value": other_sum, "_is_other": True})
+                    folded_branches += len(tail)
+                    children = head
+                node["children"] = children
+                node["value"] = sum(float(child.get("value", 0)) for child in children)
             else:
                 node.pop("children", None)
             return node
-        data = {"dimensions": paths, "series": [], "tree": [finalize(root)]}
-        title = " / ".join(paths)
+
+        final_tree = finalize(root)
+        if not final_tree.get("children") or float(final_tree.get("value", 0)) <= 0.0:
+            return _empty_adv(" / ".join(paths), "No positive hierarchical totals available for Sunburst.", paths)
+        diag_notes = []
+        if null_rows:
+            diag_notes.append(f"{null_rows:,} null-path row(s) excluded")
+        if neg_excluded:
+            diag_notes.append(f"{neg_excluded} negative group(s) excluded")
+        if folded_branches:
+            diag_notes.append(f"Folded {folded_branches} tail node(s) into Other (totals preserved)")
+        data = {
+            "dimensions": paths, "series": [], "tree": [final_tree],
+            "sunburst_diagnostics": {
+                "total_rows": total_rows, "null_rows": null_rows,
+                "negative_excluded": neg_excluded, "folded_children": folded_branches,
+                "root_total": float(final_tree.get("value", 0)),
+            },
+        }
+        title = f"{metric_name}: " + " / ".join(paths)
+        notice_str = " · ".join(diag_notes)
+
     elif kind == "calendar_heatmap":
         date_col = config.get("date_col") or next(iter(roles.get("datetime", [])), None)
         if date_col not in schema:
-            return None
+            return _empty_adv("Calendar Heatmap", "Select a valid Date/Datetime column.", [])
+        total_rows = int(dataset.frame.select(pl.len()).collect().item())
         date_expr = _parse_dates(dataset, date_col).cast(pl.Date, strict=False).alias("__date")
         grouped = (dataset.frame.with_columns(date_expr).filter(pl.col("__date").is_not_null())
-                   .group_by("__date").agg(agg_expr(metric)).sort("__date").collect())
-        values = [[str(_json_scalar(day)), _json_scalar(value)] for day, value in grouped.iter_rows()]
-        if not values:
-            return None
-        data = {"dimensions": [date_col], "series": [],
-                "calendar": {"values": values, "range": [values[0][0], values[-1][0]]}}
-        title = f"Daily {metric or 'row count'}"
-    elif kind in {"waterfall", "funnel"}:
+                   .group_by("__date").agg(metric_agg_expr).sort("__date").collect())
+        day_map: dict[str, float] = {}
+        for day, value in grouped.iter_rows():
+            sv = _json_scalar(value)
+            if day is not None and sv is not None and math.isfinite(float(sv)):
+                day_map[str(_json_scalar(day))] = float(sv)
+        if not day_map:
+            return _empty_adv("Calendar Heatmap", f"No parseable calendar dates in '{date_col}'.", [date_col])
+
+        sorted_days = sorted(day_map.keys())
+        missing_policy = str(config.get("missing_policy") or "blank").strip().lower()
+        values = []
+        if missing_policy == "zero":
+            import datetime as _dt
+            d0 = _dt.date.fromisoformat(sorted_days[0])
+            d1 = _dt.date.fromisoformat(sorted_days[-1])
+            span_days = (d1 - d0).days
+            if span_days <= 3660:
+                cur = d0
+                while cur <= d1:
+                    ds_str = cur.isoformat()
+                    values.append([ds_str, day_map.get(ds_str, 0.0)])
+                    cur += _dt.timedelta(days=1)
+            else:
+                values = [[d, day_map[d]] for d in sorted_days]
+        else:
+            values = [[d, day_map[d]] for d in sorted_days]
+
+        raw_nums = sorted(float(v[1]) for v in values)
+        cmin, cmax = raw_nums[0], raw_nums[-1]
+        if cmax <= cmin:
+            cmax = cmin + 1.0
+        scale_mode = str(config.get("color_scale_mode") or "minmax").strip().lower()
+        rob_lo, rob_hi = cmin, cmax
+        if scale_mode == "robust" and len(raw_nums) >= 20:
+            rob_lo = raw_nums[max(0, int(len(raw_nums) * 0.05))]
+            rob_hi = raw_nums[min(len(raw_nums) - 1, int(len(raw_nums) * 0.95))]
+            if rob_hi <= rob_lo:
+                rob_lo, rob_hi = cmin, cmax
+        data = {
+            "dimensions": [date_col], "series": [],
+            "calendar": {
+                "values": values, "range": [sorted_days[0], sorted_days[-1]],
+                "observed_days": len(day_map), "missing_policy": missing_policy,
+            },
+        }
+        title = f"Daily {metric_name} ({date_col})"
+        notice_str = f"{len(day_map):,} active day(s) · {sorted_days[0]} → {sorted_days[-1]}"
+
+    elif kind == "waterfall":
         dimension = config.get("x")
         if isinstance(dimension, (list, tuple)):
             dimension = dimension[0] if dimension else None
-        if dimension not in schema:
-            return None
-        values = category_values(dimension)
-        if not values:
-            return None
-        data = {"dimensions": [dimension],
-                "series": [{"id": metric or "count", "name": metric or "Count",
-                            "type": "bar", "values": values}]}
-        if kind == "waterfall":
-            data["waterfall_totals"] = [str(pair[0]) for pair in values
-                if str(pair[0]).strip().lower() in {"total", "subtotal", "net total", "ending balance"}]
-        title = f"{kind.title()}: {metric or 'Count'} by {dimension}"
+        if dimension not in schema or dimension == dataset.row_id:
+            return _empty_adv("Waterfall", "Select a category / step column.", [])
+
+        order_col = config.get("order_col")
+        if order_col in ("", "None") or order_col not in schema or order_col == dataset.row_id:
+            order_col = None
+        step_type_col = config.get("step_type_col")
+        if step_type_col in ("", "None") or step_type_col not in schema or step_type_col == dataset.row_id:
+            step_type_col = None
+        breakdown_col = config.get("breakdown_col")
+        if breakdown_col in ("", "None") or breakdown_col not in schema or breakdown_col in (dataset.row_id, dimension):
+            breakdown_col = None
+        order_mode = str(config.get("order_mode") or "source").strip().lower()
+
+        lf = dataset.frame.filter(pl.col(dimension).is_not_null()).with_row_index("__src_idx")
+        aggs = [metric_agg_expr, pl.col("__src_idx").min().alias("__src_ord")]
+        if order_col and order_col != dimension:
+            aggs.append(pl.col(order_col).drop_nulls().min().alias("__usr_ord"))
+        if step_type_col and step_type_col != dimension:
+            aggs.append(pl.col(step_type_col).drop_nulls().first().alias("__step_type"))
+
+        grouped_lf = lf.group_by(dimension).agg(aggs)
+        if order_mode in {"order_col"} and order_col:
+            grouped_lf = grouped_lf.sort("__usr_ord" if order_col != dimension else dimension)
+        elif order_mode in {"category_asc", "alpha"}:
+            grouped_lf = grouped_lf.sort(dimension)
+        elif order_mode in {"value_desc"}:
+            grouped_lf = grouped_lf.sort("__value", descending=True)
+        elif order_mode in {"value_asc"}:
+            grouped_lf = grouped_lf.sort("__value", descending=False)
+        else:
+            grouped_lf = grouped_lf.sort("__src_ord")
+
+        all_rows = grouped_lf.collect().to_dicts()
+        if not all_rows:
+            return _empty_adv("Waterfall", f"No non-null categories in '{dimension}'.", [dimension])
+        try:
+            raw_cap = str(config.get("top_n") or "60").strip().lower()
+            cap = None if raw_cap == "all" else max(3, min(300, int(raw_cap)))
+        except (TypeError, ValueError):
+            cap = 60
+        kept_rows = all_rows[:cap] if cap is not None else all_rows
+        omitted_steps = max(0, len(all_rows) - len(kept_rows))
+
+        contrib_map: dict[str, list[dict[str, Any]]] = {}
+        if breakdown_col:
+            c_df = (lf.filter(pl.col(breakdown_col).is_not_null())
+                    .group_by([dimension, breakdown_col]).agg(metric_agg_expr)
+                    .sort("__value", descending=True).collect())
+            for r in c_df.to_dicts():
+                dk = str(_json_scalar(r[dimension]))
+                bk = str(_json_scalar(r[breakdown_col]))
+                bv = float(_json_scalar(r["__value"]) or 0.0)
+                contrib_map.setdefault(dk, []).append({"name": bk, "value": bv})
+
+        running = float(layout.get("waterfall_start", 0) or 0.0)
+        steps, values, totals_names = [], [], []
+        for r in kept_rows:
+            name = str(_json_scalar(r[dimension]))
+            val = float(_json_scalar(r["__value"]) or 0.0)
+            if not math.isfinite(val):
+                continue
+            raw_st = str(_json_scalar(r.get("__step_type")) or "").strip().lower()
+            if not raw_st:
+                nl = name.strip().lower()
+                if nl in {"start", "opening", "opening balance", "initial"}:
+                    raw_st = "start"
+                elif "subtotal" in nl:
+                    raw_st = "subtotal"
+                elif nl in {"total", "net total", "ending balance", "closing balance", "grand total"}:
+                    raw_st = "total"
+                else:
+                    raw_st = "delta"
+            if raw_st in {"start", "opening", "initial"}:
+                st = "start"
+                start_v, end_v = 0.0, val
+                running = val
+                totals_names.append(name)
+            elif raw_st in {"subtotal", "sub-total"}:
+                st = "subtotal"
+                start_v, end_v = 0.0, running
+                val = running
+                totals_names.append(name)
+            elif raw_st in {"total", "end", "ending"}:
+                st = "total"
+                start_v, end_v = 0.0, val if step_type_col or val != 0.0 else running
+                if not step_type_col and nl in {"total", "net total", "ending balance"} and val == 0.0:
+                    end_v = running
+                    val = running
+                running = end_v
+                totals_names.append(name)
+            else:
+                st = "increase" if val >= 0.0 else "decrease"
+                start_v = running
+                running += val
+                end_v = running
+            steps.append({
+                "name": name, "value": val, "step_type": st,
+                "start": start_v, "end": end_v,
+                "is_total": st in {"start", "subtotal", "total"},
+                "contributors": contrib_map.get(name, [])[:6],
+            })
+            values.append([name, val])
+        if not steps:
+            return _empty_adv("Waterfall", "No finite Waterfall steps produced.", [dimension])
+        data = {
+            "dimensions": [dimension],
+            "series": [{"id": metric or "count", "name": metric_name, "type": "bar", "values": values}],
+            "waterfall_totals": totals_names,
+            "waterfall_steps": steps,
+            "waterfall_diagnostics": {"kept_steps": len(steps), "total_steps": len(all_rows), "omitted_steps": omitted_steps},
+        }
+        title = f"Waterfall: {metric_name} by {dimension}"
+        notice_str = f"{omitted_steps} step(s) omitted (cap={cap})" if omitted_steps else ""
+
+    elif kind == "funnel":
+        dimension = config.get("x")
+        if isinstance(dimension, (list, tuple)):
+            dimension = dimension[0] if dimension else None
+        if dimension not in schema or dimension == dataset.row_id:
+            return _empty_adv("Funnel", "Select a stage column.", [])
+
+        order_col = config.get("order_col")
+        if order_col in ("", "None") or order_col not in schema or order_col == dataset.row_id:
+            order_col = None
+        segment_col = config.get("segment_col")
+        if segment_col in ("", "None") or segment_col not in schema or segment_col in (dataset.row_id, dimension):
+            segment_col = None
+        order_mode = str(config.get("order_mode") or ("order_col" if order_col else "source")).strip().lower()
+
+        lf = dataset.frame.filter(pl.col(dimension).is_not_null()).with_row_index("__src_idx")
+        aggs = [metric_agg_expr, pl.col("__src_idx").min().alias("__src_ord")]
+        if order_col and order_col != dimension:
+            aggs.append(pl.col(order_col).drop_nulls().min().alias("__usr_ord"))
+        grouped_lf = lf.group_by(dimension).agg(aggs)
+        if order_mode == "order_col" and order_col:
+            grouped_lf = grouped_lf.sort("__usr_ord" if order_col != dimension else dimension)
+        elif order_mode == "value_desc":
+            grouped_lf = grouped_lf.sort("__value", descending=True)
+        elif order_mode == "value_asc":
+            grouped_lf = grouped_lf.sort("__value", descending=False)
+        else:
+            grouped_lf = grouped_lf.sort("__src_ord")
+
+        all_rows = grouped_lf.collect().to_dicts()
+        if not all_rows:
+            return _empty_adv("Funnel", f"No valid stages in '{dimension}'.", [dimension])
+        try:
+            raw_cap = str(config.get("top_n") or "60").strip().lower()
+            cap = None if raw_cap == "all" else max(2, min(200, int(raw_cap)))
+        except (TypeError, ValueError):
+            cap = 60
+        kept_rows = all_rows[:cap] if cap is not None else all_rows
+        omitted_stages = max(0, len(all_rows) - len(kept_rows))
+
+        seg_map: dict[str, dict[str, float]] = {}
+        if segment_col:
+            s_df = (lf.filter(pl.col(segment_col).is_not_null())
+                    .group_by([dimension, segment_col]).agg(metric_agg_expr)
+                    .sort("__value", descending=True).collect())
+            for r in s_df.to_dicts():
+                st_k = str(_json_scalar(r[dimension]))
+                sg_k = str(_json_scalar(r[segment_col]))
+                sv = float(_json_scalar(r["__value"]) or 0.0)
+                seg_map.setdefault(st_k, {})[sg_k] = sv
+
+        stages, values = [], []
+        first_val = None
+        prev_val = None
+        for r in kept_rows:
+            name = str(_json_scalar(r[dimension]))
+            val = float(_json_scalar(r["__value"]) or 0.0)
+            if not math.isfinite(val):
+                continue
+            if first_val is None:
+                first_val = val
+            overall_conv = (val * 100.0 / first_val) if (first_val is not None and first_val > 0.0) else None
+            stage_conv = (val * 100.0 / prev_val) if (prev_val is not None and prev_val > 0.0) else (100.0 if prev_val is None and val > 0.0 else None)
+            drop_cnt = (prev_val - val) if prev_val is not None else 0.0
+            drop_rate = (100.0 - stage_conv) if (stage_conv is not None and prev_val is not None) else None
+            stages.append({
+                "name": name, "value": val,
+                "overall_conversion": round(overall_conv, 2) if overall_conv is not None else None,
+                "stage_conversion": round(stage_conv, 2) if stage_conv is not None else None,
+                "drop_off_count": round(drop_cnt, 4),
+                "drop_off_rate": round(drop_rate, 2) if drop_rate is not None else None,
+                "segments": seg_map.get(name, {}),
+            })
+            values.append([name, val])
+            prev_val = val
+        if not stages:
+            return _empty_adv("Funnel", "No finite stages produced.", [dimension])
+        data = {
+            "dimensions": [dimension],
+            "series": [{"id": metric or "count", "name": metric_name, "type": "bar", "values": values}],
+            "funnel_stages": stages,
+            "funnel_diagnostics": {"kept_stages": len(stages), "total_stages": len(all_rows), "omitted_stages": omitted_stages},
+        }
+        title = f"Funnel: {metric_name} by {dimension}"
+        notice_str = f"{omitted_stages} stage(s) omitted (cap={cap})" if omitted_stages else ""
     else:
         return None
 
-    model = make_chart_model(uid=chart_uid, chart_type=kind,
+    cs_name = str(layout.get("heatmap_colorscale") or config.get("heatmap_colorscale") or "Blues")
+    cs_div = cs_name.strip().lower() in {"rdbu", "rdylgn", "rdylbu", "prgn", "piyg", "brbg", "spectral"}
+    base_disp = {
+        **_display(layout, typography, palette),
+        "palette": palette,
+        "text_color": typography.get("axis_tick_color", "auto"),
+        "heatmap_colors": _heatmap_palette(cs_name, cs_div),
+        "x_title": str(layout.get("x_label") or (data.get("dimensions") or [""])[0]),
+        "y_title": str(layout.get("y_label") or metric_name),
+        "value_title": metric_name,
+        "units": num_fmt["units"],
+        "decimals": num_fmt["decimals"],
+        "adv_notice": notice_str,
+    }
+    if kind == "calendar_heatmap":
+        base_disp["heatmap_color_min"] = rob_lo
+        base_disp["heatmap_color_max"] = rob_hi
+    if kind == "waterfall":
+        default_pal = _palette(None)
+        if palette and palette != default_pal and len(palette) >= 3:
+            base_disp.setdefault("increase_color", palette[0])
+            base_disp.setdefault("decrease_color", palette[1])
+            base_disp.setdefault("total_color", palette[2])
+    if kind == "funnel" and "funnel_sort" not in layout:
+        # Preserve sequential business process order when sorted by source/order_col
+        base_disp["funnel_sort"] = "none" if order_mode in {"source", "order_col"} else (
+            "ascending" if order_mode == "value_asc" else "descending"
+        )
+    model = make_chart_model(
+        uid=chart_uid, chart_type=kind,
         title=str(layout.get("title") or title), data=data,
         recipe={"version": 1, "chart_type": kind, "config": config,
                 "layout": layout, "typography": typography},
-        display={**_display(layout, typography, palette),
-                 "palette": palette, "text_color": typography.get("axis_tick_color", "auto"),
-                 "heatmap_colors": _heatmap_palette(layout.get("heatmap_colorscale", "Blues"), False)})
+        display=base_disp,
+        source={"engine": "polars", "revision": dataset.revision},
+    )
     return apply_chart_model_display_options(model, layout, typography)
 
 
@@ -3627,6 +4226,8 @@ def apply_chart_model_display_options(model: dict, layout: dict,
     if model.get("chart_type") in {"pie_chart", "pie", "nightingale_rose"}:
         result = apply_pie_display_options(model, layout, typography)
         if result.get("chart_type") == "nightingale_rose":
+            result["display"]["donut"] = False
+            result["display"]["inner_radius"] = 0.0
             result["display"]["rose_type"] = str((layout or {}).get(
                 "rose_type", (result.get("display") or {}).get("rose_type", "area")))
             result["recipe"] = {**dict(result.get("recipe") or {}),
@@ -3638,10 +4239,12 @@ def apply_chart_model_display_options(model: dict, layout: dict,
                                    "waterfall", "funnel", }:
         result = dict(model)
         previous = dict(model.get("display") or {})
+        num_fmt = _number_format(layout)
         result["display"] = {
             **previous,
             "sankey_orient": str((layout or {}).get("sankey_orient", previous.get("sankey_orient", "horizontal"))),
             "sankey_align": str((layout or {}).get("sankey_align", previous.get("sankey_align", "justify"))),
+            "sankey_link_color": str((layout or {}).get("sankey_link_color", previous.get("sankey_link_color", "gradient"))),
             "sankey_node_gap": int((layout or {}).get("sankey_node_gap", previous.get("sankey_node_gap", 10))),
             "sankey_node_width": int((layout or {}).get("sankey_node_width", previous.get("sankey_node_width", 18))),
             "sankey_iterations": max(0, min(64, int((layout or {}).get("sankey_iterations", previous.get("sankey_iterations", 32))))),
@@ -3650,22 +4253,45 @@ def apply_chart_model_display_options(model: dict, layout: dict,
             "sunburst_sort": str((layout or {}).get("sunburst_sort", previous.get("sunburst_sort", "desc"))),
             "sunburst_label_rotate": str((layout or {}).get("sunburst_label_rotate", previous.get("sunburst_label_rotate", "radial"))),
             "calendar_orient": str((layout or {}).get("calendar_orient", previous.get("calendar_orient", "horizontal"))),
+            "calendar_first_day": int(1 if str((layout or {}).get("calendar_week_start", previous.get("calendar_week_start", "Monday"))).lower() != "sunday" else 0),
+            "calendar_week_start": str((layout or {}).get("calendar_week_start", previous.get("calendar_week_start", "Monday"))),
             "calendar_cell_size": (
                 ["auto", max(8, min(48, int(layout["calendar_cell_height"])))]
                 if "calendar_cell_height" in (layout or {})
                 else previous.get("calendar_cell_size", ["auto", 18])
             ),
+            "show_colorbar": bool(layout.get("show_colorbar", previous.get("show_colorbar", True))),
             "waterfall_start": float((layout or {}).get("waterfall_start", previous.get("waterfall_start", 0))),
-            "funnel_sort": str((layout or {}).get("funnel_sort", previous.get("funnel_sort", "descending"))),
+            "waterfall_connectors": bool(layout.get("waterfall_connectors", previous.get("waterfall_connectors", True))),
+            "waterfall_labels": bool(layout.get("waterfall_labels", previous.get("waterfall_labels", True))),
+            "increase_color": str(layout.get("increase_color", previous.get("increase_color", "#10b981"))),
+            "decrease_color": str(layout.get("decrease_color", previous.get("decrease_color", "#ef4444"))),
+            "total_color": str(layout.get("total_color", previous.get("total_color", "#6366f1"))),
+            "funnel_border_color": str(layout.get("funnel_border_color", previous.get("funnel_border_color", "#ffffff"))),
+            "x_title": layout["x_label"] if "x_label" in layout else previous.get("x_title", ""),
+            "y_title": layout["y_label"] if "y_label" in layout else previous.get("y_title", ""),
+            "show_grid": bool(layout.get("show_grid", previous.get("show_grid", True))),
+            "units": num_fmt["units"],
+            "decimals": num_fmt["decimals"],
+            "funnel_sort": str((layout or {}).get("funnel_sort", previous.get("funnel_sort", "none"))),
             "funnel_orient": str((layout or {}).get("funnel_orient", previous.get("funnel_orient", "vertical"))),
+            "funnel_label_mode": str((layout or {}).get("funnel_label_mode", previous.get("funnel_label_mode", "val_pct_first"))),
             "funnel_label_position": str((layout or {}).get("funnel_label_position", previous.get("funnel_label_position", "inside"))),
             "funnel_gap": max(0, min(40, int((layout or {}).get("funnel_gap", previous.get("funnel_gap", 2))))),
             "funnel_min_size": max(0, min(100, int((layout or {}).get("funnel_min_size", previous.get("funnel_min_size", 0))))),
             "funnel_max_size": max(1, min(100, int((layout or {}).get("funnel_max_size", previous.get("funnel_max_size", 100))))),
+            "heatmap_colors": (
+                _heatmap_palette(
+                    layout["heatmap_colorscale"],
+                    str(layout["heatmap_colorscale"]).strip().lower() in {"rdbu", "rdylgn", "rdylbu", "prgn", "piyg", "brbg", "spectral"},
+                )
+                if "heatmap_colorscale" in layout and layout["heatmap_colorscale"]
+                else previous.get("heatmap_colors")
+            ),
             "map_projection": str((layout or {}).get("map_projection", previous.get("map_projection", "natural earth"))),
             "title_size": int((typography or {}).get("header_size", previous.get("title_size", 20))),
             "text_color": str((typography or {}).get("axis_tick_color", previous.get("text_color", "auto"))),
-            "palette": previous.get("palette", _palette(None)),
+            "palette": _palette(layout["palette"]) if layout.get("palette") else previous.get("palette", _palette(None)),
         }
         title = str((layout or {}).get("title") or "").strip()
         if title:
@@ -3722,6 +4348,7 @@ def apply_chart_model_display_options(model: dict, layout: dict,
             "text_color": str(typography.get("axis_tick_color",
                                                previous.get("text_color", "auto"))),
             "title_size": int(typography.get("header_size", previous.get("title_size", 20))),
+            "typography": dict(typography),
             "heatmap_colors": palette,
             "legend": {
                 **prev_legend,

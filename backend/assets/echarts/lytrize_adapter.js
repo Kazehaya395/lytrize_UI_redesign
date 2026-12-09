@@ -126,8 +126,12 @@
   /* The value formatter for a given chart surface: the chart-level format,
      unless the layout overrode it for labels or tooltips specifically. */
   function lyNumberFormat(display, layout, scope) {
+    var dUnits = display && display.units;
+    var dDec = display && display.decimals;
     var base = (layout && (layout.number_format || layout.value_format)) ||
-      (display && (display.number_format || display.value_format)) || {};
+      (display && (display.number_format || display.value_format)) ||
+      ((dUnits !== undefined || dDec !== undefined) ?
+        {units: dUnits || "auto", decimals: dDec !== undefined ? dDec : "auto"} : {});
     if (!base || typeof base !== "object") base = {};
     if (!scope) return base;
     var override = (layout && layout[scope + "_format"]) ||
@@ -135,6 +139,12 @@
     if (!override || typeof override !== "object") return base;
     return {units: override.units || base.units || "auto",
             decimals: override.decimals !== undefined ? override.decimals : base.decimals};
+  }
+
+  function escHtml(v) {
+    return String(v == null ? "" : v)
+      .replace(/&/g, "&amp;").replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;").replace(/"/g, "&quot;");
   }
 
   function fontStyle(typography, part, size, color) {
@@ -535,16 +545,55 @@
     }
     var series = (model.data && model.data.series) || [];
 
+    if ((isSunburst || isSankey || isCalendar || isWaterfall || isFunnel) &&
+        display.adv_notice && width >= 360 && height >= 180) {
+      pushGraphic(option, {type: "text", id: "lytrize-adv-notice", silent: true,
+        style: {text: String(display.adv_notice).slice(0, 88),
+          x: width - 10, y: 14, textAlign: "right", textVerticalAlign: "middle",
+          fill: axisInk, opacity: 0.72,
+          font: "400 10px \"" + String(typography.family || "Inter") + "\""}});
+    }
+
     if (isSunburst) {
-      var tree = model.data && model.data.tree || [];
+      var treeRaw = model.data && model.data.tree || [];
+      var sbPal = Array.isArray(color) && color.length ? color : null;
+      var tree = !sbPal ? treeRaw : treeRaw.map(function (rootNode) {
+        if (!rootNode || !Array.isArray(rootNode.children)) return rootNode;
+        var outRoot = Object.assign({}, rootNode);
+        outRoot.children = rootNode.children.map(function (child, ci) {
+          return Object.assign({}, child, {itemStyle: Object.assign({}, child.itemStyle || {}, {color: (child.itemStyle && child.itemStyle.color) || sbPal[ci % sbPal.length]})});
+        });
+        return outRoot;
+      });
+      var rootTotal = Number((tree[0] && tree[0].value) || 0);
       var sunburstAvailable = Math.max(80, Math.min(width, height - (topTitle ? titleBand : 8)));
       var sunburstRadius = Math.max(32, Math.min(92, 88 * sunburstAvailable / Math.max(1, Math.min(width, height))));
       var sunburstCenterY = Math.min(58, 50 + (topTitle && titleText ? titleBand * 34 / Math.max(1, height) : 0));
+      var sbSortMode = String(display.sunburst_sort || "desc").toLowerCase();
+      var sbSort = sbSortMode === "asc" ? "asc" : (sbSortMode === "source" || sbSortMode === "none" ? null : "desc");
+      option.legend = {show: false};
       option.tooltip.trigger = "item";
+      option.tooltip.formatter = function (params) {
+        var path = (params && params.treePathInfo) || [];
+        var crumb = path.slice(1).map(function (n) { return escHtml(n.name); }).join(" &rsaquo; ");
+        if (!crumb) crumb = escHtml(params && params.name || "All");
+        var val = cleanNumber(params && params.value);
+        var valTxt = val !== null ? escHtml(tooltipValueFormatter(val)) : "0";
+        var parentNode = path.length >= 2 ? path[path.length - 2] : null;
+        var parentVal = parentNode ? cleanNumber(parentNode.value) : rootTotal;
+        var parts = ["<b>" + crumb + "</b>", "Value: " + valTxt];
+        if (val !== null && parentVal > 0 && path.length > 1) {
+          parts.push("Share of parent: " + (val * 100 / parentVal).toFixed(1) + "%");
+        }
+        if (val !== null && rootTotal > 0) {
+          parts.push("Share of total: " + (val * 100 / rootTotal).toFixed(1) + "%");
+        }
+        return parts.join("<br/>");
+      };
       option.series = [{type: "sunburst", data: tree,
         center: ["50%", sunburstCenterY + "%"],
         radius: [Number(display.sunburst_inner_radius || 0) + "%", sunburstRadius + "%"],
-        sort: display.sunburst_sort === "desc" ? "desc" : undefined,
+        sort: sbSort,
         nodeClick: display.sunburst_node_click || "rootToNode",
         emphasis: {focus: "ancestor"},
         label: Object.assign(fontStyle(typography, "body",
@@ -555,87 +604,290 @@
           borderColor: option.backgroundColor || "#fff"}}]}];
     } else if (isSankey) {
       var flow = model.data && model.data.sankey || {};
+      var totalFlow = Number(flow.total_flow || 0);
+      var skOrient = display.sankey_orient || "horizontal";
+      option.legend = {show: false};
       option.tooltip.trigger = "item";
-      option.series = [{type: "sankey", data: flow.nodes || [], links: flow.links || [],
-        orient: display.sankey_orient || "horizontal",
+      option.tooltip.formatter = function (params) {
+        if (!params) return "";
+        var val = cleanNumber(params.value);
+        var valTxt = val !== null ? escHtml(tooltipValueFormatter(val)) : "0";
+        var pctTxt = (val !== null && totalFlow > 0) ? (" (" + (val * 100 / totalFlow).toFixed(1) + "% of visible flow)") : "";
+        if (params.dataType === "edge" && params.data) {
+          return "<b>" + escHtml(params.data.source) + " &rarr; " + escHtml(params.data.target) + "</b><br/>Flow: " + valTxt + pctTxt;
+        }
+        return "<b>" + escHtml(params.name) + "</b><br/>Total: " + valTxt + pctTxt;
+      };
+      var skPal = Array.isArray(color) && color.length ? color : null;
+      var skNodes = (flow.nodes || []).map(function (node, idx) {
+        if (!skPal) return node;
+        return Object.assign({}, node, {itemStyle: Object.assign({}, node.itemStyle || {}, {color: (node.itemStyle && node.itemStyle.color) || skPal[idx % skPal.length]})});
+      });
+      option.series = [{type: "sankey", data: skNodes, links: flow.links || [],
+        orient: skOrient,
         nodeAlign: display.sankey_align || "justify",
         nodeWidth: Math.max(8, Number(display.sankey_node_width || 18)),
         nodeGap: Math.max(4, Number(display.sankey_node_gap || 10)),
         layoutIterations: Math.max(0, Math.min(64, Number(display.sankey_iterations || 32))),
         draggable: display.sankey_draggable !== false,
         label: Object.assign(fontStyle(typography, "body",
-          typography.axis_tick_size || 11, valueLabelColor), {position: "right"}),
-        lineStyle: {color: "gradient", curveness: 0.5},
+          typography.axis_tick_size || 11, valueLabelColor), {position: skOrient === "vertical" ? "top" : "right"}),
+        lineStyle: {color: display.sankey_link_color || "gradient", curveness: 0.5, opacity: 0.48},
         emphasis: {focus: "adjacency"}}];
     } else if (isCalendar) {
       var calendar = model.data && model.data.calendar || {};
       var values = calendar.values || [];
       var dates = values.map(function (point) { return cleanNumber(point[1]); })
         .filter(function (value) { return value !== null; });
-      var dateMin = dates.length ? Math.min.apply(null, dates) : 0;
-      var dateMax = dates.length ? Math.max.apply(null, dates) : 1;
-      if (dateMax <= dateMin) dateMax = dateMin + 1;
+      var dateMin = cleanNumber(display.heatmap_color_min);
+      var dateMax = cleanNumber(display.heatmap_color_max);
+      if (dateMin === null || dateMax === null || dateMax <= dateMin) {
+        dateMin = dates.length ? Math.min.apply(null, dates) : 0;
+        dateMax = dates.length ? Math.max.apply(null, dates) : 1;
+        if (dateMax <= dateMin) dateMax = dateMin + 1;
+      }
+      var showBar = display.show_colorbar !== false;
+      var firstDay = display.calendar_first_day === 0 ? 0 : 1;
+      option.legend = {show: false};
       option.tooltip.trigger = "item";
+      option.tooltip.formatter = function (params) {
+        var pair = params && params.value;
+        if (!Array.isArray(pair)) return "";
+        return "<b>" + escHtml(pair[0]) + "</b><br/>" + escHtml(display.value_title || "Value") + ": " + escHtml(tooltipValueFormatter(pair[1]));
+      };
       option.calendar = {top: (topTitle ? titleBand : 12) + 8,
-        left: 48, right: 24, bottom: 24, range: calendar.range || [],
+        left: 48, right: 24, bottom: showBar ? 38 : 20, range: calendar.range || [],
         cellSize: display.calendar_cell_size || ["auto", 18],
         orient: display.calendar_orient || "horizontal",
         yearLabel: {show: display.calendar_year_label !== false,
           color: axisInk},
         monthLabel: {color: axisInk,
           fontSize: Number(typography.axis_tick_size || 11)},
-        dayLabel: {firstDay: 1, color: axisInk,
+        dayLabel: {firstDay: firstDay, color: axisInk,
           fontSize: Number(typography.axis_tick_size || 10)}};
       option.visualMap = {min: dateMin, max: dateMax, calculable: false,
-        orient: "horizontal", left: "center", bottom: 0,
+        orient: "horizontal", left: "center", bottom: 4,
         inRange: {color: display.heatmap_colors || ["#e2e8f0", "#2563eb"]},
-        show: display.show_colorbar !== false,
+        show: showBar,
         textStyle: fontStyle(typography, "body", typography.axis_tick_size || 10, valueLabelColor)};
       option.series = [{type: "heatmap", coordinateSystem: "calendar",
         data: values.map(function (point) { return [point[0], cleanNumber(point[1])]; })
           .filter(function (point) { return point[1] !== null; })}];
     } else if (isWaterfall) {
-      var water = (series[0] && series[0].values || []).map(function (pair) {
-        return [String(pair[0]), cleanNumber(pair[1])];
-      }).filter(function (pair) { return pair[1] !== null; });
-      var running = Number(display.waterfall_start || 0), base = [], rise = [], fall = [], total = [];
-      water.forEach(function (pair, index) {
-        var name = pair[0], value = pair[1], isTotal = (model.data.waterfall_totals || []).indexOf(name) >= 0;
-        if (isTotal) { base.push(0); rise.push(0); fall.push(0); total.push(value); running = value; }
-        else if (value >= 0) { base.push(running); rise.push(value); fall.push(0); total.push(0); running += value; }
-        else { base.push(running + value); rise.push(0); fall.push(-value); total.push(0); running += value; }
+      var wfSteps = Array.isArray(model.data && model.data.waterfall_steps) && model.data.waterfall_steps.length
+        ? model.data.waterfall_steps : null;
+      if (!wfSteps) {
+        var runningFb = Number(display.waterfall_start || 0);
+        wfSteps = (series[0] && series[0].values || []).map(function (pair) {
+          var nm = String(pair[0]), v = cleanNumber(pair[1]);
+          if (v === null) return null;
+          var isT = (model.data && model.data.waterfall_totals || []).indexOf(nm) >= 0;
+          var st = isT ? "total" : (v >= 0 ? "increase" : "decrease");
+          var s0 = isT ? 0 : runningFb;
+          runningFb = isT ? v : runningFb + v;
+          return {name: nm, value: v, step_type: st, start: s0, end: runningFb, is_total: isT, contributors: []};
+        }).filter(function (item) { return item !== null; });
+      }
+      var wfNames = [], baseArr = [], riseArr = [], fallArr = [], totArr = [], negTailRise = [], negTailFall = [];
+      var wfShowLabels = display.waterfall_labels !== false;
+      var wfConnPairs = [];
+      wfSteps.forEach(function (st, index) {
+        wfNames.push(String(st.name));
+        var lo = Math.min(Number(st.start || 0), Number(st.end || 0));
+        var hi = Math.max(Number(st.start || 0), Number(st.end || 0));
+        var span = hi - lo;
+        var mkItem = function (barVal, meta) {
+          return {value: barVal, wfStep: meta};
+        };
+        if (st.is_total) {
+          baseArr.push(0);
+          riseArr.push(null);
+          fallArr.push(null);
+          negTailRise.push(null);
+          negTailFall.push(null);
+          totArr.push(mkItem(Number(st.end || 0), st));
+        } else if (lo >= 0) {
+          baseArr.push(lo);
+          totArr.push(null);
+          negTailRise.push(null);
+          negTailFall.push(null);
+          if (st.value >= 0) { riseArr.push(mkItem(span, st)); fallArr.push(null); }
+          else { fallArr.push(mkItem(span, st)); riseArr.push(null); }
+        } else if (hi <= 0) {
+          baseArr.push(hi);
+          totArr.push(null);
+          negTailRise.push(null);
+          negTailFall.push(null);
+          if (st.value >= 0) { riseArr.push(mkItem(-span, st)); fallArr.push(null); }
+          else { fallArr.push(mkItem(-span, st)); riseArr.push(null); }
+        } else {
+          // Bridge crosses zero: draw [0, hi] positive and [lo, 0] negative seamlessly
+          baseArr.push(0);
+          totArr.push(null);
+          if (st.value >= 0) {
+            riseArr.push(mkItem(hi, st)); fallArr.push(null);
+            negTailRise.push(mkItem(lo, st)); negTailFall.push(null);
+          } else {
+            fallArr.push(mkItem(lo, st)); riseArr.push(null);
+            negTailFall.push(mkItem(hi, st)); negTailRise.push(null);
+          }
+        }
+        if (index + 1 < wfSteps.length) {
+          wfConnPairs.push([index, Number(st.end || 0), index + 1]);
+        }
       });
+      var wfLblFmt = function (params) {
+        var meta = params && params.data && params.data.wfStep;
+        if (!meta) return "";
+        var prefix = (!meta.is_total && meta.value > 0) ? "+" : "";
+        return prefix + formatLyValue(meta.value, labelNumberFormat);
+      };
       option.legend = {show: display.legend && display.legend.show !== false,
         data: ["Increase", "Decrease", "Total"], left: "center", bottom: 2,
         textStyle: fontStyle(typography, "body", typography.legend_item_size || 11, legendItemColor)};
+      option.tooltip.trigger = "axis";
+      option.tooltip.axisPointer = {type: "shadow"};
+      option.tooltip.formatter = function (paramsList) {
+        var list = Array.isArray(paramsList) ? paramsList : [paramsList];
+        var hit = null;
+        for (var k = 0; k < list.length; k++) {
+          if (list[k] && list[k].data && list[k].data.wfStep) { hit = list[k].data.wfStep; break; }
+        }
+        if (!hit) return "";
+        var badge = String(hit.step_type || "delta").toUpperCase();
+        var deltaTxt = (!hit.is_total && hit.value > 0 ? "+" : "") + formatLyValue(hit.value, tooltipNumberFormat);
+        var lines = [
+          "<b>" + escHtml(hit.name) + "</b> <span style='opacity:0.75'>[" + escHtml(badge) + "]</span>",
+          (hit.is_total ? "Balance: " : "Change: ") + escHtml(deltaTxt),
+          "Running total: " + escHtml(formatLyValue(hit.end, tooltipNumberFormat))
+        ];
+        if (!hit.is_total) {
+          lines.push("Bridge: " + escHtml(formatLyValue(hit.start, tooltipNumberFormat)) + " &rarr; " + escHtml(formatLyValue(hit.end, tooltipNumberFormat)));
+        }
+        if (Array.isArray(hit.contributors) && hit.contributors.length) {
+          lines.push("<span style='opacity:0.75'>Top drivers:</span>");
+          hit.contributors.slice(0, 4).forEach(function (c) {
+            var sign = c.value > 0 ? "+" : "";
+            lines.push("&nbsp;&nbsp;" + escHtml(c.name) + ": " + escHtml(sign + formatLyValue(c.value, tooltipNumberFormat)));
+          });
+        }
+        return lines.join("<br/>");
+      };
       option.grid = {left: 58, right: 22, top: titleBand + 8,
-        bottom: Math.max(legendBand, 28) + (!topTitle ? titleBand : 8), containLabel: true};
+        bottom: Math.max(legendBand, 28) + (!topTitle ? titleBand : 8) + (display.x_title ? 16 : 0), containLabel: true};
       if (sideLegendGutter) {
         if (atLeft) option.grid.left += sideLegendGutter; else option.grid.right += sideLegendGutter;
       }
-      option.xAxis = {type: "category", data: water.map(function (pair) { return pair[0]; }),
+      option.xAxis = {type: "category", data: wfNames,
+        name: display.x_title || "", nameLocation: "middle", nameGap: 26,
+        nameTextStyle: fontStyle(typography, "body", typography.axis_title_size, axisTitleInk),
         axisLabel: Object.assign(fontStyle(typography, "body", typography.axis_tick_size || 11, valueLabelColor), {hideOverlap: true})};
-      option.yAxis = {type: "value", axisLabel: fontStyle(typography, "body", typography.axis_tick_size || 11, valueLabelColor),
-        splitLine: {show: layout.show_grid !== false}};
-      option.series = [
-        {id: "wf-base", name: "Base", type: "bar", stack: "waterfall", universalTransition: animEnabled, itemStyle: {color: "transparent", borderColor: "transparent"}, emphasis: {itemStyle: {color: "transparent"}}, data: base},
-        {id: "wf-increase", name: "Increase", type: "bar", stack: "waterfall", universalTransition: animEnabled, itemStyle: {color: display.increase_color || "#10b981"}, data: rise},
-        {id: "wf-decrease", name: "Decrease", type: "bar", stack: "waterfall", universalTransition: animEnabled, itemStyle: {color: display.decrease_color || "#ef4444"}, data: fall},
-        {id: "wf-total", name: "Total", type: "bar", universalTransition: animEnabled, itemStyle: {color: display.total_color || "#6366f1"}, data: total}
+      option.yAxis = {type: "value",
+        name: display.y_title || "",
+        nameTextStyle: fontStyle(typography, "body", typography.axis_title_size, axisTitleInk),
+        axisLabel: Object.assign(fontStyle(typography, "body", typography.axis_tick_size || 11, valueLabelColor),
+          {formatter: function (v) { return formatLyValue(v, axisNumberFormat); }}),
+        splitLine: {show: display.show_grid !== false, lineStyle: {opacity: 0.18, color: axisInk}}};
+      var wfBarLbl = {show: wfShowLabels, position: "top", formatter: wfLblFmt,
+        fontSize: Number(typography.value_label_size || typography.axis_tick_size || 10), color: valueLabelColor};
+      var wfSeriesList = [
+        {id: "wf-base", name: "Base", type: "bar", stack: "waterfall", silent: true, tooltip: {show: false},
+          universalTransition: animEnabled, itemStyle: {color: "transparent", borderColor: "transparent"},
+          emphasis: {disabled: true}, data: baseArr},
+        {id: "wf-increase", name: "Increase", type: "bar", stack: "waterfall", universalTransition: animEnabled,
+          itemStyle: {color: display.increase_color || "#10b981"}, label: wfBarLbl, data: riseArr},
+        {id: "wf-decrease", name: "Decrease", type: "bar", stack: "waterfall", universalTransition: animEnabled,
+          itemStyle: {color: display.decrease_color || "#ef4444"}, label: wfBarLbl, data: fallArr},
+        {id: "wf-total", name: "Total", type: "bar", stack: "waterfall", universalTransition: animEnabled,
+          itemStyle: {color: display.total_color || "#6366f1"}, label: wfBarLbl, data: totArr}
       ];
+      if (negTailRise.some(function (x) { return x !== null; })) {
+        wfSeriesList.push({id: "wf-inc-neg", name: "Increase", type: "bar", stack: "waterfall",
+          universalTransition: animEnabled, itemStyle: {color: display.increase_color || "#10b981"}, data: negTailRise});
+      }
+      if (negTailFall.some(function (x) { return x !== null; })) {
+        wfSeriesList.push({id: "wf-dec-neg", name: "Decrease", type: "bar", stack: "waterfall",
+          universalTransition: animEnabled, itemStyle: {color: display.decrease_color || "#ef4444"}, data: negTailFall});
+      }
+      if (display.waterfall_connectors !== false && wfConnPairs.length) {
+        wfSeriesList.push({
+          id: "wf-connectors", name: "__connectors", type: "custom", silent: true, z: 3, tooltip: {show: false},
+          renderItem: function (params, api) {
+            var p1 = api.coord([api.value(0), api.value(1)]);
+            var p2 = api.coord([api.value(2), api.value(1)]);
+            var halfW = Math.min(24, api.size([1, 0])[0] * 0.28);
+            return {type: "line", shape: {x1: p1[0] + halfW, y1: p1[1], x2: p2[0] - halfW, y2: p2[1]},
+              style: {stroke: axisInk, lineWidth: 1, lineDash: [3, 3], opacity: 0.55}};
+          },
+          data: wfConnPairs
+        });
+      }
+      option.series = wfSeriesList;
     } else if (isFunnel) {
-      var funnelData = (series[0] && series[0].values || []).map(function (pair) {
-        return {name: String(pair[0]), value: cleanNumber(pair[1])};
-      }).filter(function (point) { return point.value !== null; });
+      var fnStages = Array.isArray(model.data && model.data.funnel_stages) && model.data.funnel_stages.length
+        ? model.data.funnel_stages
+        : (series[0] && series[0].values || []).map(function (pair) {
+            return {name: String(pair[0]), value: cleanNumber(pair[1])};
+          }).filter(function (point) { return point.value !== null; });
+      var fnFirstVal = fnStages.length ? cleanNumber(fnStages[0].value) : null;
+      var fnPal = Array.isArray(color) && color.length ? color : null;
+      var funnelData = fnStages.map(function (st, idx) {
+        var v = cleanNumber(st.value);
+        var prev = idx > 0 ? cleanNumber(fnStages[idx - 1].value) : null;
+        var stNorm = Object.assign({}, st, {
+          overall_conversion: st.overall_conversion != null ? st.overall_conversion : (v !== null && fnFirstVal > 0 ? Math.round(v * 10000 / fnFirstVal) / 100 : null),
+          stage_conversion: st.stage_conversion != null ? st.stage_conversion : (v !== null && prev > 0 ? Math.round(v * 10000 / prev) / 100 : (idx === 0 && v > 0 ? 100 : null)),
+          drop_off_count: st.drop_off_count != null ? st.drop_off_count : (prev !== null && v !== null ? (prev - v) : 0),
+          drop_off_rate: st.drop_off_rate != null ? st.drop_off_rate : (prev > 0 && v !== null ? Math.round((prev - v) * 10000 / prev) / 100 : null)
+        });
+        var item = {name: String(st.name), value: v, funnelStage: stNorm};
+        if (fnPal) item.itemStyle = {color: st.itemColor || fnPal[idx % fnPal.length]};
+        return item;
+      }).filter(function (p) { return p.value !== null; });
+      var fnLblMode = String(display.funnel_label_mode || "val_pct_first");
+      option.legend = {show: false};
       option.tooltip.trigger = "item";
+      option.tooltip.formatter = function (params) {
+        var st = params && params.data && params.data.funnelStage;
+        if (!st) return "";
+        var lines = [
+          "<b>" + escHtml(st.name) + "</b>",
+          "Value: " + escHtml(tooltipValueFormatter(st.value))
+        ];
+        if (st.overall_conversion != null) lines.push("Overall conversion: " + Number(st.overall_conversion).toFixed(1) + "%");
+        if (st.stage_conversion != null) lines.push("Step conversion: " + Number(st.stage_conversion).toFixed(1) + "%");
+        if (st.drop_off_rate != null) {
+          lines.push("Drop-off: " + escHtml(tooltipValueFormatter(st.drop_off_count || 0)) + " (" + Number(st.drop_off_rate).toFixed(1) + "%)");
+        }
+        if (st.segments && typeof st.segments === "object") {
+          var segKeys = Object.keys(st.segments).slice(0, 4);
+          if (segKeys.length) {
+            lines.push("<span style='opacity:0.75'>Segments:</span>");
+            segKeys.forEach(function (sk) {
+              lines.push("&nbsp;&nbsp;" + escHtml(sk) + ": " + escHtml(tooltipValueFormatter(st.segments[sk])));
+            });
+          }
+        }
+        return lines.join("<br/>");
+      };
       option.series = [{id: "funnel-0", type: "funnel", universalTransition: animEnabled, data: funnelData,
-        sort: display.funnel_sort || "descending", orient: display.funnel_orient || "vertical",
+        sort: display.funnel_sort || "none", orient: display.funnel_orient || "vertical",
         left: "8%", top: titleBand + 8, bottom: 12, width: "84%",
         minSize: String(display.funnel_min_size || 0) + "%",
         maxSize: String(display.funnel_max_size || 100) + "%",
         gap: Math.max(0, Number(display.funnel_gap || 2)),
         label: Object.assign(fontStyle(typography, "body", typography.axis_tick_size || 11, valueLabelColor),
-          {show: labels.show !== false, position: display.funnel_label_position || "inside", formatter: "{b}: {c}"}),
+          {show: labels.show !== false, position: display.funnel_label_position || "inside",
+           formatter: function (params) {
+             var st = params && params.data && params.data.funnelStage;
+             if (!st) return String(params.name || "");
+             var vTxt = formatLyValue(st.value, labelNumberFormat);
+             if (fnLblMode === "value") return st.name + ": " + vTxt;
+             if (fnLblMode === "pct_first") return st.name + ": " + (st.overall_conversion != null ? Number(st.overall_conversion).toFixed(1) + "%" : vTxt);
+             if (fnLblMode === "pct_prev") return st.name + ": " + (st.stage_conversion != null ? Number(st.stage_conversion).toFixed(1) + "%" : vTxt);
+             if (fnLblMode === "dropoff") return st.name + ": " + (st.drop_off_rate != null ? "-" + Number(st.drop_off_rate).toFixed(1) + "%" : vTxt);
+             return st.name + ": " + vTxt + (st.overall_conversion != null ? " (" + Number(st.overall_conversion).toFixed(1) + "%)" : "");
+           }}),
         labelLine: {show: display.funnel_label_position === "outside"},
         itemStyle: {borderColor: display.funnel_border_color || "#fff", borderWidth: Number(display.funnel_border_width || 1)},
         emphasis: {label: {fontWeight: "bold"}}}];
@@ -1158,7 +1410,7 @@
         id: source.id || "series-0", name: source.name || model.title,
         type: "pie", roseType: isRose ? (display.rose_type || "area") : undefined,
         universalTransition: animEnabled,
-        radius: [display.donut ? (Number(display.donut_ratio || 38) + "%") : 0,
+        radius: [!isRose && display.donut ? (Number(display.donut_ratio || 38) + "%") : 0,
           outerRadius],
         center: [cx, cy], data: pieData,
         // boolean true means 'single' in ECharts 6; the Pull option pulls ALL slices.
@@ -1180,7 +1432,7 @@
         labelLine: {show: labels.show !== false && pieLabelPosition === "outside",
           length: compactPie ? 6 : 10, length2: compactPie ? 5 : 8, smooth: 0.15}
       }];
-      if (display.donut && display.donut_center_total && outerRadius >= 18) {
+      if (!isRose && display.donut && display.donut_center_total && outerRadius >= 18) {
         var centerTotal = pieData.reduce(function (sum, point) {
           return sum + (Number.isFinite(point.value) ? point.value : 0);
         }, 0);

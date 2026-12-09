@@ -53,7 +53,9 @@ _DIMENSION_KEYS = ("x", "x_cols", "index_col", "columns_col", "lat_col",
                    "group_col", "hover_dim1", "hover_dim2", "origin_col",
                    "dest_col", "origin_lat_col", "origin_lon_col",
                    "dest_lat_col", "dest_lon_col", "route_id_col",
-                   "time_col", "geometry_col")
+                   "time_col", "geometry_col", "stage3_col", "stage4_col",
+                   "entity_col", "order_col", "step_type_col", "breakdown_col",
+                   "segment_col")
 _MEASURE_KEYS = ("y", "y_cols", "values_col", "value_col", "color_col",
                  "size_col", "y_col", "columns", "cols", "dual_y",
                  "dual_y_ts", "dual_y_col", "hover_val1", "hover_val2",
