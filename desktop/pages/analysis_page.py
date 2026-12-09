@@ -421,6 +421,27 @@ class AnalysisPage(QWidget):
             scalar_options_fn=self._column_scalar_options,
             field_group_fn=self._field_group_of,
         )
+        geo_prof = None
+        if aid == "map_plot":
+            try:
+                ds = self.bridge.polars_dataset(create_if_missing=True)
+                if ds is not None:
+                    rev = getattr(ds, "revision", None)
+                    cached = getattr(self, "_geo_profile_cache", None)
+                    if isinstance(cached, tuple) and cached[0] == rev:
+                        geo_prof = cached[1]
+                    else:
+                        from services.geo_engine import profile_geo_columns
+                        from services.polars_chart_service import _natural_earth_lookup
+                        geo_prof = profile_geo_columns(
+                            ds.frame, ds.schema,
+                            lookup=_natural_earth_lookup(),
+                            row_id=getattr(ds, "row_id", None),
+                        )
+                        self._geo_profile_cache = (rev, geo_prof)
+            except Exception:
+                geo_prof = None
+
         self.config_panel.set_context(
             num_cols=self._num, cat_cols=self._cat, dt_cols=self._dt,
             palette_names=list(PALETTES.keys()), all_cols=self._all_cols,
@@ -430,6 +451,7 @@ class AnalysisPage(QWidget):
             # choices, while the *default* pool (cat_cols alone) hid the
             # category/string/bool columns entirely.
             dim_cols=self._dims,
+            geo_profile=geo_prof,
         )
         self.config_panel.set_active(aid, name, editing=(target_uid is not None))
 

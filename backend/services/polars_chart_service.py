@@ -1787,8 +1787,16 @@ def build_choropleth_chart(dataset: PolarsDataset, config: dict, *,
         return coordinate_fallback() or empty_model(
             f"No bundled boundary matches {geo_col}. Choose a country or state/province column, or switch to coordinate scatter.")
 
-    source_to_key = {str(value): resolver(_geo_norm(value))
-                     for value in unique_values}
+    source_to_key = {}
+    custom_aliases = {
+        _geo_norm(k): str(v)
+        for k, v in (config.get("geo_aliases") or {}).items()
+        if str(v or "").strip()
+    }
+    for value in unique_values:
+        norm_val = _geo_norm(value)
+        mapped_val = custom_aliases.get(norm_val) or resolver(norm_val)
+        source_to_key[str(value)] = mapped_val
     resolved_keys = {key for key in source_to_key.values() if key}
     unresolved = sorted(str(value) for value, key in source_to_key.items() if not key)
     if not resolved_keys:
@@ -1859,14 +1867,67 @@ def build_choropleth_chart(dataset: PolarsDataset, config: dict, *,
     if value_col and not numeric_value:
         mapped = mapped.filter(pl.col(value_col).is_not_null())
 
+    denom_col = config.get("denominator_col")
+    if denom_col not in schema or denom_col in (dataset.row_id, geo_col):
+        denom_col = None
+    norm_mode = str(config.get("normalization") or "none").strip().lower()
+    use_denom = bool(denom_col and norm_mode in {"rate_per_denominator", "per_1k", "rate"})
+    if use_denom:
+        aggregations.append(
+            _map_agg_expr(denom_col, "sum", schema).alias("__ly_denom")
+        )
+
+    try:
+        total_choropleth_rows = int(dataset.frame.select(pl.len()).collect().item())
+    except Exception:
+        total_choropleth_rows = 0
+    matched_rows = 0
+    try:
+        matched_rows = int(mapped.select(pl.len()).collect().item())
+    except Exception:
+        matched_rows = 0
+
     try:
         result = mapped.group_by("__ly_map_key").agg(aggregations).collect()
     except Exception as exc:
         log.warning("Polars choropleth aggregation failed: %s", exc)
         return None
+    raw_rows = result.to_dicts()
+    # Apply rate / % of total / benchmark normalization AFTER regional aggregation
+    if use_denom:
+        scale = 1000.0 if norm_mode == "per_1k" else 1.0
+        for row in raw_rows:
+            num = _json_scalar(row.get("__ly_value"))
+            den = _json_scalar(row.get("__ly_denom"))
+            if num is None or den is None or float(den) == 0.0:
+                row["__ly_value"] = None
+            else:
+                row["__ly_value"] = (float(num) / float(den)) * scale
+    elif norm_mode in {"pct_total", "% of total"}:
+        total_sum = sum(
+            float(row["__ly_value"])
+            for row in raw_rows
+            if row.get("__ly_value") is not None and math.isfinite(float(row["__ly_value"]))
+        )
+        if total_sum != 0.0:
+            for row in raw_rows:
+                if row.get("__ly_value") is not None:
+                    row["__ly_value"] = (float(row["__ly_value"]) * 100.0) / total_sum
+    elif norm_mode in {"index_benchmark", "index"}:
+        vals = [
+            float(row["__ly_value"])
+            for row in raw_rows
+            if row.get("__ly_value") is not None and math.isfinite(float(row["__ly_value"]))
+        ]
+        avg_bench = (sum(vals) / len(vals)) if vals else 0.0
+        if avg_bench != 0.0:
+            for row in raw_rows:
+                if row.get("__ly_value") is not None:
+                    row["__ly_value"] = (float(row["__ly_value"]) * 100.0) / avg_bench
+
     rows = []
     values_for_scale = []
-    for row in result.to_dicts():
+    for row in raw_rows:
         value = _json_scalar(row.get("__ly_value"))
         if value is None:
             continue
@@ -1889,6 +1950,12 @@ def build_choropleth_chart(dataset: PolarsDataset, config: dict, *,
     minimum, maximum = min(values_for_scale), max(values_for_scale)
     if minimum == maximum:
         maximum = minimum + 1
+    classification = str(config.get("classification") or "linear").strip().lower()
+    cls_classes = max(2, min(9, int(config.get("classification_classes") or 5)))
+    heatmap_breaks = []
+    if classification != "linear" and values_for_scale:
+        from services.geo_engine import classify_values
+        heatmap_breaks = classify_values(values_for_scale, classification, cls_classes)
     projection = str(config.get("choropleth_projection") or "natural earth").lower()
     if projection not in {"natural earth", "mercator", "equirectangular"}:
         projection = "natural earth"
@@ -1927,6 +1994,8 @@ def build_choropleth_chart(dataset: PolarsDataset, config: dict, *,
         "map_unresolved": unresolved,
         "map_value_title": f"{operation.upper()}({value_col or 'Rows'})",
         "heatmap_min": minimum, "heatmap_max": maximum,
+        "heatmap_breaks": heatmap_breaks,
+        "heatmap_classification": classification,
         "heatmap_colors": colors,
         "show_colorbar": bool(layout.get("show_colorbar", True)),
         "colorbar_title": str(layout.get("colorbar_title") or
@@ -1942,6 +2011,17 @@ def build_choropleth_chart(dataset: PolarsDataset, config: dict, *,
         "legend": {"show": False},
         "labels": {"show": False},
     }
+    unresolved_row_count = max(0, total_choropleth_rows - matched_rows)
+    choro_diag = {
+        "total_rows": int(total_choropleth_rows),
+        "valid_rows": int(matched_rows),
+        "matched_rows": int(matched_rows),
+        "excluded_rows": int(unresolved_row_count),
+        "excluded_pct": round((unresolved_row_count * 100.0 / total_choropleth_rows), 2)
+        if total_choropleth_rows > 0 else 0.0,
+        "unmatched_keys": int(len(unresolved)),
+        "unresolved_names": unresolved[:50],
+    }
     return make_chart_model(
         uid=str(uuid.uuid4()), chart_type="map_plot", title=title,
         data={"dimensions": [geo_col, value_col or "Rows"],
@@ -1951,14 +2031,369 @@ def build_choropleth_chart(dataset: PolarsDataset, config: dict, *,
                   "mode": "choropleth",
                   "key_map": {str(k): str(v) for k, v in source_to_key.items() if v},
                   "name_map": {str(k): str(names.get(k, k)) for k in resolved_keys},
+                  "diagnostics": choro_diag,
               },
               "series": [{"id": "choropleth", "name": title,
                           "type": "map", "values": rows}]},
         recipe={"version": 1, "chart_type": "map_plot", "config": config,
                 "layout": layout, "typography": typography},
-        display=display,
+        display={
+            **display,
+            "map_diagnostics_notice": (
+                f"{len(unresolved):,} unmatched {geo_col} value(s) "
+                f"({unresolved_row_count:,} of {total_choropleth_rows:,} rows)"
+                if unresolved else ""
+            ),
+        },
         source={"engine": "polars", "revision": dataset.revision,
                 "boundary_dataset": "Natural Earth", "boundary_version": lookup["version"]},
+    )
+
+
+def _haversine_km(lon1: float, lat1: float, lon2: float, lat2: float) -> float:
+    r = 6371.0
+    phi1, phi2 = math.radians(lat1), math.radians(lat2)
+    dphi = math.radians(lat2 - lat1)
+    dl = math.radians(lon2 - lon1)
+    a = math.sin(dphi / 2.0) ** 2 + math.cos(phi1) * math.cos(phi2) * math.sin(dl / 2.0) ** 2
+    return 2.0 * r * math.asin(min(1.0, math.sqrt(max(0.0, a))))
+
+
+def _build_extended_geo_layer(
+    dataset: PolarsDataset,
+    config: dict,
+    *,
+    layout: Optional[dict] = None,
+    typography: Optional[dict] = None,
+) -> Optional[dict]:
+    """Build ChartModels for Flow / OD Arcs, Routes / Paths, and GeoJSON layers."""
+    from services.geo_engine import parse_coordinate_expr, parse_wkt_or_geojson_geometry
+
+    layout = dict(layout or {})
+    typography = dict(typography or {})
+    schema = dataset.schema
+    map_mode = str(config.get("map_mode", "")).strip().lower()
+    lookup = _natural_earth_lookup()
+    map_id, map_asset = "lytrize_ne_countries_50m", "countries-50m"
+    dark = "dark" in str(config.get("map_style", "")).lower()
+    satellite = "satellite" in str(config.get("map_style", "")).lower()
+    palette_name = str(layout.get("heatmap_colorscale") or config.get("choropleth_colorscale") or "Plasma")
+    colors = _heatmap_palette(palette_name, diverging=palette_name.lower() in {"rdbu", "rdylgn"})
+    if bool(config.get("invert_colorscale")):
+        colors.reverse()
+
+    value_col = config.get("value_col")
+    if value_col not in schema or value_col == dataset.row_id:
+        value_col = None
+    agg = str(config.get("agg_func") or "sum").strip().lower()
+    agg = {"avg": "mean", "average": "mean"}.get(agg, agg)
+    if agg not in {"sum", "mean", "median", "count", "min", "max"}:
+        agg = "sum"
+
+    base_display = {
+        "title_size": int(typography.get("header_size", 20)),
+        "text_color": str(typography.get("axis_tick_color", "auto")),
+        "chart_background": "transparent",
+        "legend": {"show": False},
+        "map_asset": map_asset,
+        "map_id": map_id,
+        "map_projection": str(config.get("choropleth_projection") or "natural earth"),
+        "map_scope": str(config.get("choropleth_scope") or "world").lower(),
+        "map_borders": bool(config.get("show_borders", True)),
+        "map_basemap": "satellite" if satellite else "boundaries",
+        "map_theme": "dark" if dark else "light",
+        "map_land_color": "#1e293b" if dark else "#e8edf4",
+        "map_border_color": "#64748b" if dark else "#9aa8ba",
+        "heatmap_colors": colors,
+        "show_colorbar": bool(layout.get("show_colorbar", bool(value_col))),
+        "colorbar_title": str(layout.get("colorbar_title") or value_col or "Count"),
+        "colorbar_title_size": int(layout.get("colorbar_title_size", 11)),
+        "colorbar_title_color": str(layout.get("colorbar_title_color", "auto")),
+        "colorbar_tick_color": str(layout.get("colorbar_tick_color", "auto")),
+        "colorbar_tick_size": int(layout.get("colorbar_tick_size", 10)),
+        "colorbar_position": str(layout.get("colorbar_position", "right")).lower(),
+        "colorbar_orientation": str(layout.get("colorbar_orientation", "auto")).lower(),
+        "colorbar_border": bool(layout.get("show_border", False)),
+        "map_marker_opacity": float(config.get("marker_opacity", 0.82)),
+    }
+
+    if map_mode.startswith("flow"):
+        olat, olon = config.get("origin_lat_col"), config.get("origin_lon_col")
+        dlat, dlon = config.get("dest_lat_col"), config.get("dest_lon_col")
+        ocol, dcol = config.get("origin_col"), config.get("dest_col")
+        has_coords = all(c in schema for c in (olat, olon, dlat, dlon) if c)
+        has_coord_cols = bool(olat in schema and olon in schema and dlat in schema and dlon in schema)
+        if has_coord_cols and has_coords:
+            sel = [olat, olon, dlat, dlon]
+            if ocol in schema and ocol not in sel:
+                sel.append(ocol)
+            if dcol in schema and dcol not in sel:
+                sel.append(dcol)
+            if value_col and value_col not in sel:
+                sel.append(value_col)
+            lf = dataset.frame.select(sel).with_columns(
+                parse_coordinate_expr(olat, schema.get(olat)).alias("__olat"),
+                parse_coordinate_expr(olon, schema.get(olon)).alias("__olon"),
+                parse_coordinate_expr(dlat, schema.get(dlat)).alias("__dlat"),
+                parse_coordinate_expr(dlon, schema.get(dlon)).alias("__dlon"),
+            ).filter(
+                pl.col("__olat").is_between(-90, 90) & pl.col("__olon").is_between(-180, 180)
+                & pl.col("__dlat").is_between(-90, 90) & pl.col("__dlon").is_between(-180, 180)
+            )
+            group_cols = [ocol, dcol] if (ocol in schema and dcol in schema) else ["__olon", "__olat", "__dlon", "__dlat"]
+            aggs = [
+                pl.col("__olon").first().alias("__olon"),
+                pl.col("__olat").first().alias("__olat"),
+                pl.col("__dlon").first().alias("__dlon"),
+                pl.col("__dlat").first().alias("__dlat"),
+                pl.len().alias("__ly_count"),
+            ] if group_cols == [ocol, dcol] else [pl.len().alias("__ly_count")]
+            if value_col:
+                aggs.append(_map_agg_expr(value_col, agg, schema).alias("__ly_metric"))
+            grouped = (
+                lf.group_by(group_cols).agg(aggs)
+                .sort("__ly_metric" if value_col else "__ly_count", descending=True)
+                .limit(250).collect().to_dicts()
+            )
+        elif ocol in schema and dcol in schema:
+            all_centers = {**lookup.get("country_centers", {}), **lookup.get("admin1_centers", {})}
+            all_aliases = {**lookup.get("country_aliases", {}), **lookup.get("admin1_aliases", {}), **lookup.get("us_state_aliases", {})}
+            sel = [ocol, dcol] + ([value_col] if value_col and value_col not in (ocol, dcol) else [])
+            aggs = [pl.len().alias("__ly_count")]
+            if value_col:
+                aggs.append(_map_agg_expr(value_col, agg, schema).alias("__ly_metric"))
+            raw_pairs = (
+                dataset.frame.select(sel)
+                .filter(pl.col(ocol).is_not_null() & pl.col(dcol).is_not_null())
+                .group_by([ocol, dcol]).agg(aggs)
+                .sort("__ly_metric" if value_col else "__ly_count", descending=True)
+                .limit(350).collect().to_dicts()
+            )
+            grouped = []
+            for row in raw_pairs:
+                ok = all_aliases.get(_geo_norm(row[ocol]))
+                dk = all_aliases.get(_geo_norm(row[dcol]))
+                oc = all_centers.get(ok) if ok else None
+                dc = all_centers.get(dk) if dk else None
+                if oc and dc:
+                    grouped.append({
+                        ocol: row[ocol], dcol: row[dcol],
+                        "__olon": oc[0], "__olat": oc[1], "__dlon": dc[0], "__dlat": dc[1],
+                        "__ly_count": row["__ly_count"], "__ly_metric": row.get("__ly_metric"),
+                    })
+                if len(grouped) >= 250:
+                    break
+        else:
+            return None
+        if not grouped:
+            return None
+        items, lons, lats, vals = [], [], [], []
+        for row in grouped:
+            v = float(row.get("__ly_metric") if row.get("__ly_metric") is not None else row.get("__ly_count", 1))
+            if not math.isfinite(v):
+                continue
+            o_pt = [float(row["__olon"]), float(row["__olat"])]
+            d_pt = [float(row["__dlon"]), float(row["__dlat"])]
+            o_lbl = str(row.get(ocol) or f"{o_pt[1]:.2f},{o_pt[0]:.2f}")
+            d_lbl = str(row.get(dcol) or f"{d_pt[1]:.2f},{d_pt[0]:.2f}")
+            dist = _haversine_km(o_pt[0], o_pt[1], d_pt[0], d_pt[1])
+            items.append({
+                "name": f"{o_lbl} → {d_lbl}",
+                "fromName": o_lbl, "toName": d_lbl,
+                "coords": [o_pt, d_pt],
+                "value": v,
+                "details": {"Origin": o_lbl, "Destination": d_lbl,
+                            "Trips": int(row.get("__ly_count") or 0),
+                            "Distance (km)": round(dist, 1)},
+            })
+            lons.extend((o_pt[0], d_pt[0]))
+            lats.extend((o_pt[1], d_pt[1]))
+            vals.append(v)
+        if not items:
+            return None
+        lo, hi = min(vals), max(vals)
+        if lo == hi:
+            hi = lo + 1.0
+        span = max(max(lons) - min(lons), (max(lats) - min(lats)) * 1.35, 10.0)
+        base_display.update({
+            "map_mode": "flows",
+            "map_center": [(min(lons) + max(lons)) / 2.0, (min(lats) + max(lats)) / 2.0],
+            "map_zoom": max(1.5, min(10.0, 240.0 / span)),
+            "map_frame_span": float(span),
+            "heatmap_min": lo, "heatmap_max": hi,
+            "map_numeric_color": True,
+            "map_value_title": f"{agg.upper()}({value_col or 'Trips'})",
+        })
+        title = str(layout.get("title") or f"Flow Map: {ocol or olat} → {dcol or dlat}")
+        return make_chart_model(
+            uid=str(uuid.uuid4()), chart_type="map_plot", title=title,
+            data={"dimensions": [ocol or olat or "origin", dcol or dlat or "dest"],
+                  "map": {"id": map_id, "asset": map_asset, "mode": "flows",
+                          "diagnostics": {"total_flows": len(items), "capped_at": 250}},
+                  "series": [{"id": "flows", "name": title, "type": "lines", "values": items}]},
+            recipe={"version": 1, "chart_type": "map_plot", "config": config,
+                    "layout": layout, "typography": typography},
+            display=base_display,
+            source={"engine": "polars", "revision": dataset.revision},
+        )
+
+    if map_mode.startswith("routes"):
+        lat, lon = config.get("lat_col"), config.get("lon_col")
+        if lat not in schema or lon not in schema:
+            return None
+        route_col = config.get("route_id_col") if config.get("route_id_col") in schema else None
+        time_col = config.get("time_col") if config.get("time_col") in schema else None
+        sel = [lat, lon]
+        for c in (route_col, time_col, value_col):
+            if c and c not in sel:
+                sel.append(c)
+        lf = dataset.frame.select(sel).with_columns(
+            parse_coordinate_expr(lat, schema.get(lat)).alias("__ly_lat"),
+            parse_coordinate_expr(lon, schema.get(lon)).alias("__ly_lon"),
+        ).filter(pl.col("__ly_lat").is_between(-90, 90) & pl.col("__ly_lon").is_between(-180, 180))
+        if time_col:
+            lf = lf.sort([route_col, time_col] if route_col else [time_col])
+        elif route_col:
+            lf = lf.sort(route_col)
+        # Bound memory cleanly while preserving route geometry
+        total_pts = int(lf.select(pl.len()).collect().item())
+        stride = max(1, (total_pts + 29999) // 30000)
+        if stride > 1:
+            lf = lf.with_row_index("__ridx").filter((pl.col("__ridx") % stride) == 0)
+        rows = lf.collect().to_dicts()
+        tracks: dict[str, list[dict]] = {}
+        for r in rows:
+            rk = str(r.get(route_col) or "Route 1") if route_col else "Route 1"
+            tracks.setdefault(rk, []).append(r)
+        items, lons, lats, vals = [], [], [], []
+        for rk, pts in list(tracks.items())[:100]:
+            if len(pts) < 2:
+                continue
+            coords = [[float(p["__ly_lon"]), float(p["__ly_lat"])] for p in pts]
+            dist = sum(_haversine_km(coords[i][0], coords[i][1], coords[i + 1][0], coords[i + 1][1])
+                       for i in range(len(coords) - 1))
+            val = float(len(coords))
+            if value_col:
+                nums = [float(p[value_col]) for p in pts if p.get(value_col) is not None and math.isfinite(float(p[value_col]))]
+                if nums:
+                    val = (sum(nums) / len(nums)) if agg == "mean" else sum(nums)
+            items.append({
+                "name": rk, "coords": coords, "value": val,
+                "details": {"Route": rk, "Waypoints": len(coords), "Distance (km)": round(dist, 2)},
+            })
+            for c in coords:
+                lons.append(c[0]); lats.append(c[1])
+            vals.append(val)
+        if not items:
+            return None
+        lo, hi = min(vals), max(vals)
+        if lo == hi:
+            hi = lo + 1.0
+        span = max(max(lons) - min(lons), (max(lats) - min(lats)) * 1.35, 5.0)
+        base_display.update({
+            "map_mode": "routes",
+            "map_center": [(min(lons) + max(lons)) / 2.0, (min(lats) + max(lats)) / 2.0],
+            "map_zoom": max(1.5, min(12.0, 240.0 / span)),
+            "map_frame_span": float(span),
+            "heatmap_min": lo, "heatmap_max": hi,
+            "map_numeric_color": True,
+            "map_value_title": value_col or "Waypoints",
+        })
+        title = str(layout.get("title") or f"Routes: {route_col or 'Path'}")
+        return make_chart_model(
+            uid=str(uuid.uuid4()), chart_type="map_plot", title=title,
+            data={"dimensions": [lat, lon],
+                  "map": {"id": map_id, "asset": map_asset, "mode": "routes",
+                          "diagnostics": {"routes": len(items), "total_waypoints": total_pts}},
+                  "series": [{"id": "routes", "name": title, "type": "lines", "values": items}]},
+            recipe={"version": 1, "chart_type": "map_plot", "config": config,
+                    "layout": layout, "typography": typography},
+            display=base_display,
+            source={"engine": "polars", "revision": dataset.revision},
+        )
+
+    # GeoJSON / Geometry column layer
+    geom_col = config.get("geometry_col")
+    custom_path = str(config.get("custom_geojson_path") or "").strip()
+    features, values_list, lons, lats = [], [], [], []
+    if custom_path and Path(custom_path).is_file():
+        try:
+            raw_gj = json.loads(Path(custom_path).read_text(encoding="utf-8"))
+            if isinstance(raw_gj, dict) and raw_gj.get("type") == "FeatureCollection":
+                for idx_f, feat in enumerate((raw_gj.get("features") or [])[:5000]):
+                    if isinstance(feat, dict) and feat.get("geometry"):
+                        fcopy = dict(feat)
+                        props = dict(fcopy.get("properties") or {})
+                        props.setdefault("name", props.get("NAME") or props.get("id") or f"Feature {idx_f + 1}")
+                        fcopy["properties"] = props
+                        features.append(fcopy)
+        except Exception as exc:
+            log.warning("Could not parse GeoJSON file %s: %s", custom_path, exc)
+    elif geom_col in schema:
+        loc_col = config.get("location_col") if config.get("location_col") in schema else None
+        sel = [geom_col] + ([loc_col] if loc_col else []) + ([value_col] if value_col else [])
+        raw_rows = dataset.frame.select(list(dict.fromkeys(sel))).limit(4000).collect().to_dicts()
+        for idx_r, row in enumerate(raw_rows):
+            geom = parse_wkt_or_geojson_geometry(row.get(geom_col))
+            if not geom:
+                continue
+            fname = str(row.get(loc_col) or f"Feature {idx_r + 1}") if loc_col else f"Feature {idx_r + 1}"
+            val = None
+            if value_col and row.get(value_col) is not None:
+                try:
+                    fv = float(row[value_col])
+                    if math.isfinite(fv):
+                        val = fv
+                        values_list.append(fv)
+                except (TypeError, ValueError):
+                    val = None
+            features.append({
+                "type": "Feature",
+                "id": fname,
+                "properties": {"name": fname, "value": val if val is not None else 1.0},
+                "geometry": geom,
+            })
+    if not features:
+        return None
+    def _collect_coords(obj):
+        if isinstance(obj, list):
+            if len(obj) >= 2 and isinstance(obj[0], (int, float)) and isinstance(obj[1], (int, float)):
+                lons.append(float(obj[0])); lats.append(float(obj[1]))
+            else:
+                for sub in obj:
+                    _collect_coords(sub)
+    for ft in features[:500]:
+        _collect_coords((ft.get("geometry") or {}).get("coordinates"))
+    if lons and lats:
+        span = max(max(lons) - min(lons), (max(lats) - min(lats)) * 1.35, 5.0)
+        center = [(min(lons) + max(lons)) / 2.0, (min(lats) + max(lats)) / 2.0]
+        zoom = max(1.5, min(12.0, 240.0 / span))
+    else:
+        center, zoom, span = [0.0, 0.0], 1.5, 180.0
+    fc = {"type": "FeatureCollection", "features": features}
+    lo, hi = (min(values_list), max(values_list)) if values_list else (0.0, 1.0)
+    if lo == hi:
+        hi = lo + 1.0
+    base_display.update({
+        "map_mode": "geojson",
+        "map_center": center, "map_zoom": zoom, "map_frame_span": float(span),
+        "heatmap_min": lo, "heatmap_max": hi, "map_numeric_color": bool(values_list),
+        "map_value_title": value_col or "Feature",
+    })
+    title = str(layout.get("title") or f"Geometry Layer ({len(features):,} features)")
+    return make_chart_model(
+        uid=str(uuid.uuid4()), chart_type="map_plot", title=title,
+        data={"dimensions": [geom_col or "geometry"],
+              "map": {"id": f"lytrize_custom_{uuid.uuid4().hex[:8]}",
+                      "asset": "custom-geojson", "mode": "geojson",
+                      "custom_geojson": fc,
+                      "diagnostics": {"features": len(features)}},
+              "series": [{"id": "geojson", "name": title, "type": "map",
+                          "values": [[f["properties"]["name"], f["properties"].get("value", 1.0), f["properties"]["name"], {}] for f in features]}]},
+        recipe={"version": 1, "chart_type": "map_plot", "config": config,
+                "layout": layout, "typography": typography},
+        display=base_display,
+        source={"engine": "polars", "revision": dataset.revision},
     )
 
 
@@ -1977,6 +2412,8 @@ def build_map_plot_chart(dataset: PolarsDataset, config: dict, *,
     config, layout, typography = (dict(config or {}), dict(layout or {}),
                                   dict(typography or {}))
     map_mode = str(config.get("map_mode", "")).strip().lower()
+    if map_mode.startswith("flow") or map_mode.startswith("routes") or map_mode.startswith("geojson"):
+        return _build_extended_geo_layer(dataset, config, layout=layout, typography=typography)
     is_3d_map = map_mode.startswith("3d globe") or map_mode.startswith("extruded map")
     if (map_mode.startswith("choropleth") or is_3d_map or
             (config.get("geo_col") and not config.get("lat_col") and
@@ -1989,11 +2426,35 @@ def build_map_plot_chart(dataset: PolarsDataset, config: dict, *,
             model["display"]["map_interaction"] = (
                 "drag-to-rotate" if map_mode.startswith("3d globe") else "wheel-to-zoom")
         return model
+    from services.geo_engine import (
+        compute_coordinate_diagnostics,
+        is_coordinate_dtype_valid,
+        parse_coordinate_expr,
+    )
+
     schema = dataset.schema
     names = list(schema)
 
+    def _ly_coord_ok(name):
+        if name not in schema or name == dataset.row_id:
+            return False
+        dtype = schema.get(name)
+        if not is_coordinate_dtype_valid(dtype):
+            return False
+        try:
+            if dtype.is_numeric():
+                return True
+        except Exception:
+            return False
+        try:
+            return bool(dataset.frame.select(
+                parse_coordinate_expr(name, dtype).is_not_null().sum()
+            ).collect().item())
+        except Exception:
+            return False
+
     def _ly_numeric_ok(name):
-        if name not in schema:
+        if name not in schema or name == dataset.row_id:
             return False
         try:
             if schema[name].is_numeric() or schema[name] == pl.Boolean:
@@ -2009,13 +2470,15 @@ def build_map_plot_chart(dataset: PolarsDataset, config: dict, *,
 
     lat = config.get("lat_col")
     lon = config.get("lon_col")
-    if not _ly_numeric_ok(lat):
-        lat = next((c for c in names if "lat" in c.lower() and _ly_numeric_ok(c)), None)
-    if not _ly_numeric_ok(lon) or lon == lat:
+    if not _ly_coord_ok(lat):
+        lat = next((c for c in names if "lat" in c.lower() and _ly_coord_ok(c)), None)
+    if not _ly_coord_ok(lon) or lon == lat:
         # A numeric pick that resolves to the SAME column as latitude is
         # unusable (kept as-is it stretched the whole map onto one axis).
         lon = next((c for c in names if any(k in c.lower() for k in ("lon", "lng", "long"))
-                    and _ly_numeric_ok(c) and c != lat), None)
+                    and _ly_coord_ok(c) and c != lat), None)
+    if bool(config.get("swap_lat_lon")) and lat in schema and lon in schema:
+        lat, lon = lon, lat
     location = config.get("location_col")
     location = location if location in schema else None
     if location in (lat, lon):
@@ -2048,7 +2511,10 @@ def build_map_plot_chart(dataset: PolarsDataset, config: dict, *,
     color_col = color_col if color_col in schema else None
     mode = str(config.get("render_mode") or "Density (all points)").lower()
     sampled = mode.startswith("sample")
-    density = not sampled
+    clustered_mode = mode.startswith("cluster")
+    hexbin_mode = mode.startswith("hex")
+    kde_mode = mode.startswith("kde")
+    density = mode.startswith("density")
     input_count = None
     map_id, map_asset = "lytrize_ne_countries_50m", "countries-50m"
     lookup = _natural_earth_lookup()
@@ -2131,14 +2597,43 @@ def build_map_plot_chart(dataset: PolarsDataset, config: dict, *,
     row_index = "__ly_map_row"
     while row_index in selected_cols:
         row_index = "_" + row_index
+    coord_diag: dict[str, Any] = {}
     if lat in schema and lon in schema:
+        lat_expr = parse_coordinate_expr(lat, schema.get(lat))
+        lon_expr = parse_coordinate_expr(lon, schema.get(lon))
+        try:
+            coord_diag = compute_coordinate_diagnostics(frame, lat_expr, lon_expr)
+        except Exception:
+            coord_diag = {}
+        # Preserve valid zero coordinates including (0, 0) -- never reject on zero equality.
         frame = frame.with_columns(
-            _numeric_values_expr(lat, schema).alias("__ly_lat"),
-            _numeric_values_expr(lon, schema).alias("__ly_lon"),
+            lat_expr.alias("__ly_lat"),
+            lon_expr.alias("__ly_lon"),
         ).filter(pl.col("__ly_lat").is_finite() & pl.col("__ly_lon").is_finite()
-                 & pl.col("__ly_lat").is_between(-90, 90)
-                 & pl.col("__ly_lon").is_between(-180, 180)
-                 & ~((pl.col("__ly_lat") == 0) & (pl.col("__ly_lon") == 0)))
+                 & pl.col("__ly_lat").is_between(-90.0, 90.0)
+                 & pl.col("__ly_lon").is_between(-180.0, 180.0))
+        if coord_diag.get("valid_rows", 1) == 0 and coord_diag.get("total_rows", 0) > 0:
+            msg = (
+                f"Coordinates in {lat}/{lon} appear swapped ({coord_diag['swapped_candidate_rows']:,} "
+                f"rows have {lat} outside [-90, 90] and {lon} inside [-90, 90]). "
+                "Enable Swap Lat/Lon to plot them."
+                if coord_diag.get("swap_likely") else
+                f"All {coord_diag['total_rows']:,} rows in {lat}/{lon} have null, "
+                f"unparseable, or out-of-range coordinates."
+            )
+            return make_chart_model(
+                uid=str(uuid.uuid4()), chart_type="map_plot",
+                title=f"Map: {lat} / {lon}",
+                data={"dimensions": [lat, lon], "map": {"diagnostics": coord_diag}, "series": []},
+                recipe={"version": 1, "chart_type": "map_plot", "config": config,
+                        "layout": layout, "typography": typography},
+                display={"empty_message": msg,
+                         "text_color": typography.get("axis_tick_color", "auto"),
+                         "title_size": typography.get("header_size", 20),
+                         "legend": {"show": False},
+                         "map_diagnostics_notice": msg},
+                source={"engine": "polars", "revision": dataset.revision},
+            )
     else:
         frame = frame.with_columns(
             pl.col(location).cast(pl.String).replace_strict(
@@ -2232,7 +2727,7 @@ def build_map_plot_chart(dataset: PolarsDataset, config: dict, *,
     if color_only_mode:
         density = False
         sampled = True
-    group_location = bool(location and metric_col) and not color_only_mode
+    group_location = bool(location and metric_col) and not color_only_mode and not hexbin_mode and not kde_mode and not clustered_mode
     # A colour column that is an ATTRIBUTE of a row (a flag, a category, an
     # amount) must be shown at its own value, never averaged.
     aggregated_colour = bool(group_location and color_col == metric_col)
@@ -2254,13 +2749,23 @@ def build_map_plot_chart(dataset: PolarsDataset, config: dict, *,
     else:
         metric_title = "Count"
 
-    map_render_kind = "density" if density and not group_location else "scatter"
+    if kde_mode:
+        map_render_kind = "kde"
+    elif hexbin_mode:
+        map_render_kind = "hexbin"
+    elif clustered_mode:
+        map_render_kind = "cluster"
+    else:
+        map_render_kind = "density" if density and not group_location else "scatter"
     # The render kind decides the point count, so it must be final before
     # sampling is measured against it (a categorical colour switches the map
     # to a bounded row scatter above).
     effective_sampled = sampled and not group_location
     if effective_sampled:
-        input_count = int(frame.select(pl.len()).collect().item())
+        if coord_diag.get("valid_rows") is not None:
+            input_count = int(coord_diag["valid_rows"])
+        else:
+            input_count = int(frame.select(pl.len()).collect().item())
     if group_location:
         agg = agg_normalized
         if _metric_is_flag and agg == "sum":
@@ -2334,20 +2839,64 @@ def build_map_plot_chart(dataset: PolarsDataset, config: dict, *,
                 _map_agg_expr(column, fn, schema).alias(f"__ly_extra_{i}"))
         frame = frame.group_by(location).agg(group_aggs)
         lat, lon = "__ly_lat", "__ly_lon"
-    elif sampled:
-        stride = max((input_count + 4999) // 5000, 1)
-        frame = frame.with_row_index(row_index).filter((pl.col(row_index) % stride) == 0).limit(5000)
+    elif hexbin_mode:
+        from services.geo_engine import aggregate_hexbin_polars
+        hex_deg = float(config.get("hex_radius") or 1.5)
+        hex_metric_expr = _map_agg_expr(metric_col, agg_normalized, schema) if metric_col else None
+        extra_aggs = []
+        for idx_ex, (col_ex, fn_ex, _lbl_ex) in enumerate(extras):
+            extra_aggs.append(
+                pl.col(col_ex).drop_nulls().first().alias(f"__ly_extra_{idx_ex}")
+                if fn_ex == "first" else
+                _map_agg_expr(col_ex, fn_ex, schema).alias(f"__ly_extra_{idx_ex}")
+            )
+        hex_bins = aggregate_hexbin_polars(frame, hex_metric_expr, hex_deg=hex_deg, extra_aggs=extra_aggs)
+        hex_pts = []
+        hex_vals = []
+        for hb in hex_bins:
+            det = {"Rows in hex": hb["count"]}
+            for idx_ex, (_c, _f, lbl_ex) in enumerate(extras):
+                det[lbl_ex] = _json_scalar(hb["row"].get(f"__ly_extra_{idx_ex}"))
+            hex_pts.append({
+                "name": f"Hex ({hb['lat']:.2f}, {hb['lon']:.2f})",
+                "value": [hb["lon"], hb["lat"], hb["value"]],
+                "ring": hb["ring"],
+                "details": det,
+            })
+            hex_vals.append(hb["value"])
+        if not hex_pts:
+            return None
+        series = [{"id": "hexbin", "name": metric_title, "type": "hexbin", "values": hex_pts}]
+        hex_rows = [{"__ly_lon": p["value"][0], "__ly_lat": p["value"][1], "__ly_count": p["details"]["Rows in hex"]} for p in hex_pts]
+        numeric_values = hex_vals
+        categorical = False
+    elif sampled or clustered_mode or kde_mode:
+        cap = 5000 if sampled else 30000
+        total_curr = int(coord_diag.get("valid_rows") or frame.select(pl.len()).collect().item())
+        stride = max((total_curr + cap - 1) // cap, 1)
+        if stride > 1:
+            frame = frame.with_row_index(row_index).filter((pl.col(row_index) % stride) == 0).limit(cap)
     elif density:
         # A bounded 45x45 grid means all source rows contribute while the
         # resulting model remains small enough for interactive Qt WebEngine.
+        density_size_col = config.get("size_col")
+        if density_size_col not in schema or schema.get(density_size_col) == pl.Boolean:
+            density_size_col = None
         density_metric = metric_col
         density_aggs = [pl.col("__ly_lat").mean(), pl.col("__ly_lon").mean(),
                         pl.len().alias("__ly_count")]
         if density_metric:
             density_aggs.append(
                 _map_agg_expr(density_metric, agg_normalized, schema).alias("__ly_metric"))
-        if color_col and not schema[color_col].is_numeric() and color_col not in (location,):
-            density_aggs.append(pl.col(color_col).drop_nulls().first().alias("__ly_color"))
+        if density_size_col:
+            density_aggs.append(
+                _map_agg_expr(density_size_col, agg_normalized, schema).alias("__ly_size"))
+        if color_col and color_col not in (location,):
+            if _colour_continuous:
+                density_aggs.append(
+                    _map_agg_expr(color_col, agg_normalized, schema).alias("__ly_color"))
+            else:
+                density_aggs.append(pl.col(color_col).drop_nulls().first().alias("__ly_color"))
         for index, (column, operation, _label) in enumerate(extras):
             density_aggs.append(
                 pl.col(column).drop_nulls().first().alias(f"__ly_extra_{index}")
@@ -2383,12 +2932,29 @@ def build_map_plot_chart(dataset: PolarsDataset, config: dict, *,
         frame = frame.with_columns(
             pl.col(color_col).cast(pl.String).alias("__ly_color_label"))
 
-    rows = frame.collect().to_dicts()
+    rows = hex_rows if hexbin_mode else frame.collect().to_dicts()
     if not rows:
         return None
     # Normalize model inputs to finite JSON numbers and a compact row schema.
-    if density and not group_location:
+    explicit_size_col = config.get("size_col")
+    if explicit_size_col not in schema or schema.get(explicit_size_col) == pl.Boolean or explicit_size_col == dataset.row_id:
+        explicit_size_col = None
+    effective_size_by_value = bool(layout.get("size_by_value", False) or explicit_size_col is not None)
+    if hexbin_mode:
+        pass
+    elif density and not group_location:
         data = []
+        raw_d_sizes = []
+        if explicit_size_col:
+            for row in rows:
+                try:
+                    sv = float(row.get("__ly_size"))
+                    if math.isfinite(sv):
+                        raw_d_sizes.append(sv)
+                except (TypeError, ValueError):
+                    continue
+        d_smin, d_smax = ((min(raw_d_sizes), max(raw_d_sizes)) if raw_d_sizes else (0.0, 0.0))
+        d_low, d_high = float(config.get("marker_size_min", 6)), float(config.get("marker_size_max", 28))
         for row in rows:
             raw_measure = row.get("__ly_metric")
             if raw_measure is None:
@@ -2398,10 +2964,18 @@ def build_map_plot_chart(dataset: PolarsDataset, config: dict, *,
                 details = {"Rows in cell": row.get("__ly_count")}
                 if color_col and row.get("__ly_color") is not None:
                     details[color_col] = _json_scalar(row.get("__ly_color"))
+                if explicit_size_col and row.get("__ly_size") is not None:
+                    details[explicit_size_col] = _json_scalar(row.get("__ly_size"))
                 for index, (_column, _operation, label) in enumerate(extras):
                     details[label] = _json_scalar(row.get(f"__ly_extra_{index}"))
-                data.append({"name": "Density", "value": [float(row["__ly_lon"]),
-                    float(row["__ly_lat"]), measure], "details": details})
+                pt_val = [float(row["__ly_lon"]), float(row["__ly_lat"]), measure]
+                if explicit_size_col and raw_d_sizes and d_smax > d_smin:
+                    sv = float(row.get("__ly_size") or d_smin)
+                    t = max(0.0, min(1.0, (sv - d_smin) / (d_smax - d_smin)))
+                    pt_val.append(d_low + math.sqrt(t) * (d_high - d_low))
+                elif explicit_size_col:
+                    pt_val.append(max(d_low, 10.0))
+                data.append({"name": "Density", "value": pt_val, "details": details})
         series = [{"id": "density", "name": "Density", "type": "heatmap", "values": data}]
         numeric_values = [x["value"][2] for x in data]
         categorical = False
@@ -2524,7 +3098,8 @@ def build_map_plot_chart(dataset: PolarsDataset, config: dict, *,
                 except (TypeError, ValueError):
                     size_value = 1.0
                 if raw_sizes and size_max_raw > size_min_raw:
-                    size_value = size_low + (size_value - size_min_raw) * (size_high - size_low) / (size_max_raw - size_min_raw)
+                    t = max(0.0, min(1.0, (size_value - size_min_raw) / (size_max_raw - size_min_raw)))
+                    size_value = size_low + math.sqrt(t) * (size_high - size_low)
                 else:
                     size_value = max(size_low, 8)
                 details = {}
@@ -2616,6 +3191,26 @@ def build_map_plot_chart(dataset: PolarsDataset, config: dict, *,
         max_value = max_value + span * 0.5
         if min_value == max_value:
             max_value = min_value + 1
+    if kde_mode:
+        map_point_mode_label = "kde"
+    elif hexbin_mode:
+        map_point_mode_label = "hexbin"
+    elif clustered_mode:
+        map_point_mode_label = "cluster"
+    elif color_only_mode:
+        map_point_mode_label = "row"
+    elif group_location:
+        map_point_mode_label = "location"
+    else:
+        map_point_mode_label = "density"
+
+    classification = str(config.get("classification") or "linear").strip().lower()
+    cls_classes = max(2, min(9, int(config.get("classification_classes") or 5)))
+    heatmap_breaks = []
+    if classification != "linear" and numeric_values and not categorical:
+        from services.geo_engine import classify_values
+        heatmap_breaks = classify_values(numeric_values, classification, cls_classes)
+
     display = {
         "title_size": int(typography.get("header_size", 20)),
         "text_color": str(typography.get("axis_tick_color", "auto")),
@@ -2635,6 +3230,11 @@ def build_map_plot_chart(dataset: PolarsDataset, config: dict, *,
         "map_land_color": "#1e293b" if "dark" in str(config.get("map_style", "")).lower() else "#e8edf4",
         "map_border_color": "#64748b" if "dark" in str(config.get("map_style", "")).lower() else "#9aa8ba",
         "map_mode": map_render_kind, "map_sampled": effective_sampled,
+        "map_cluster_radius": int(config.get("cluster_radius") or 42),
+        "map_kde_radius": int(config.get("kde_radius") or 24),
+        "map_hex_radius": float(config.get("hex_radius") or 1.5),
+        "heatmap_breaks": heatmap_breaks,
+        "heatmap_classification": classification,
         "map_unresolved": unresolved_names,
         # NOTE: `density` stays True for the grid aggregation path only; a
         # grouped location map (rendered as geo scatter) must still be able
@@ -2659,17 +3259,16 @@ def build_map_plot_chart(dataset: PolarsDataset, config: dict, *,
             f"separate them. Pick a colour column with more than one value."
             if colour_is_constant and color_col else ""),
         "map_numeric_color": bool(numeric_values and not categorical
-                                  and map_render_kind != "density"),
+                                  and map_render_kind not in {"density", "kde", "hexbin"}),
         "map_point_count": int(input_count if effective_sampled else
                                 (sum(int(r.get("__ly_count") or 0) for r in rows)
-                                 if density and not group_location else len(rows))),
+                                 if (density or hexbin_mode) and not group_location else len(rows))),
         "map_value_title": metric_title,
         # Say out loud which of the two colour semantics this map is using,
         # so the card, the tooltip and any legend agree instead of each
         # inventing its own reading of the same number.
         "map_colour_absolute": bool(absolute_colour),
-        "map_point_mode": ("row" if color_only_mode else
-                           ("location" if group_location else "density")),
+        "map_point_mode": map_point_mode_label,
         # A per-ROW scatter stacks thousands of markers on one city; at the
         # default 0.82 opacity that is a solid blob where density cannot be
         # seen. Grouped (one marker per place) keeps the user's setting.
@@ -2678,7 +3277,14 @@ def build_map_plot_chart(dataset: PolarsDataset, config: dict, *,
                                float(config.get("marker_opacity", 0.45)) * 0.5),
         "map_marker_min": int(config.get("marker_size_min", 4)), "map_marker_max": int(config.get("marker_size_max", 22)),
         "map_marker_size": int(layout.get("marker_size", 6)),
-        "map_size_by_value": bool(layout.get("size_by_value", False)),
+        "map_size_by_value": effective_size_by_value,
+        "map_diagnostics_notice": (
+            f"Possible swapped lat/lon ({coord_diag['swapped_candidate_rows']:,} rows)"
+            if coord_diag.get("swap_likely") else
+            (f"{coord_diag['excluded_rows']:,} of {coord_diag['total_rows']:,} invalid rows excluded "
+             f"({coord_diag['excluded_pct']}%)"
+             if coord_diag.get("excluded_rows", 0) > 0 else "")
+        ),
         "heatmap_min": min_value, "heatmap_max": max_value,
         # The domain the RAMP is fitted to (may be tighter than min..max so a
         # single outlier cannot flatten every other marker), plus the true
@@ -2712,7 +3318,24 @@ def build_map_plot_chart(dataset: PolarsDataset, config: dict, *,
     if effective_sampled:
         default_title += f" of {input_count:,} valid rows"
     title = str(layout.get("title") or default_title)
-    map_meta = {"id": map_id, "asset": map_asset, "mode": map_render_kind}
+    if coord_diag and coord_diag.get("excluded_rows", 0) > 0:
+        diag_summary = dict(coord_diag)
+    elif coord_diag:
+        diag_summary = dict(coord_diag)
+    else:
+        diag_summary = {
+            "total_rows": len(rows),
+            "valid_rows": len(rows),
+            "excluded_rows": 0,
+            "excluded_pct": 0.0,
+            "unmatched_keys": len(unresolved_names),
+        }
+    if effective_sampled:
+        diag_summary["sampled"] = True
+        diag_summary["sample_size"] = sum(len(s.get("values") or []) for s in series)
+        diag_summary["sampling_method"] = "deterministic_stride"
+    map_meta = {"id": map_id, "asset": map_asset, "mode": map_render_kind,
+                "diagnostics": diag_summary}
     if point_lookup:
         map_meta["center_map"] = {
             str(k): [float(pt[0]), float(pt[1])]
@@ -3117,7 +3740,7 @@ def apply_chart_model_display_options(model: dict, layout: dict,
             "colorbar_border": bool(layout.get("show_border", previous.get("colorbar_border", False))),
             "map_marker_size": int(layout.get("marker_size", previous.get("map_marker_size", 6))),
             "map_marker_opacity": float(layout.get("marker_opacity", previous.get("map_marker_opacity", 0.82))),
-            "map_size_by_value": bool(layout.get("size_by_value", previous.get("map_size_by_value", False))),
+            "map_size_by_value": bool(layout.get("size_by_value") or recipe_config.get("size_col") or previous.get("map_size_by_value", False)),
         }
         title = str(layout.get("title") or "").strip()
         if title:

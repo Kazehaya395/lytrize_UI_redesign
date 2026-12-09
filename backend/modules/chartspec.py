@@ -50,10 +50,14 @@ SPEC_VERSION = 1
 _DIMENSION_KEYS = ("x", "x_cols", "index_col", "columns_col", "lat_col",
                    "lon_col", "geo_col", "location_col", "color", "x_col",
                    "source_col", "target_col", "path_cols", "date_col",
-                   "group_col", "hover_dim1", "hover_dim2")
+                   "group_col", "hover_dim1", "hover_dim2", "origin_col",
+                   "dest_col", "origin_lat_col", "origin_lon_col",
+                   "dest_lat_col", "dest_lon_col", "route_id_col",
+                   "time_col", "geometry_col")
 _MEASURE_KEYS = ("y", "y_cols", "values_col", "value_col", "color_col",
                  "size_col", "y_col", "columns", "cols", "dual_y",
-                 "dual_y_ts", "dual_y_col", "hover_val1", "hover_val2")
+                 "dual_y_ts", "dual_y_col", "hover_val1", "hover_val2",
+                 "denominator_col")
 
 
 def _values(config: dict, key: str) -> list:

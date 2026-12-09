@@ -378,10 +378,11 @@ def affected_charts(recipes: dict, slicers: Optional[list],
         if not isinstance(recipe, dict):
             continue
         if universal or uid in targets:
-            out.append(uid)
+            if slicers_for_chart(slicers, uid):
+                out.append(uid)
         elif col_slicers:
             rcols = recipe_columns(recipe)
-            if any(c in rcols for c in col_slicers):
+            if any(c in rcols for c in col_slicers) and slicers_for_chart(slicers, uid):
                 out.append(uid)
     return out
 
@@ -406,6 +407,8 @@ def slicers_for_chart(slicers: Optional[list], uid: str) -> list:
     """
     out = []
     for s in active_slicers(slicers):
+        if s.get("exclude_target") and str(s.get("exclude_target")) == str(uid):
+            continue
         scope = str(s.get("scope") or "report").lower()
         if scope == "report" or str(s.get("target") or "") == str(uid):
             out.append(s)

@@ -903,43 +903,176 @@ function rebuild(model, payload, idx) {
         }
         return out;
       }
-      var latC = cfg.lat_col, lonC = cfg.lon_col, locC = cfg.location_col || cfg.geo_col;
+      var latC = cfg.swap_lat_lon ? cfg.lon_col : cfg.lat_col;
+      var lonC = cfg.swap_lat_lon ? cfg.lat_col : cfg.lon_col;
+      var locC = cfg.location_col || cfg.geo_col;
+      var colC = cfg.color_col && cfg.color_col !== "None" && payload.columns.indexOf(cfg.color_col) >= 0 ? cfg.color_col : null;
+      var sizC = cfg.size_col && cfg.size_col !== "None" && payload.columns.indexOf(cfg.size_col) >= 0 ? cfg.size_col : null;
       var lati = latC ? payload.columns.indexOf(latC) : -1, loni = lonC ? payload.columns.indexOf(lonC) : -1;
-      var loci = locC ? payload.columns.indexOf(locC) : -1;
+      var loci = locC ? payload.columns.indexOf(locC) : -1, coli = colC ? payload.columns.indexOf(colC) : -1;
+      var sizi = sizC ? payload.columns.indexOf(sizC) : -1;
       var cmap = mapMeta.center_map || null;
+      var hDims = [cfg.hover_dim1, cfg.hover_dim2].filter(function (c) { return c && c !== "None" && payload.columns.indexOf(c) >= 0; });
+      var hDimIdx = hDims.map(function (c) { return payload.columns.indexOf(c); });
+      var hVals = [];
+      [["hover_val1", "hover_val1_agg"], ["hover_val2", "hover_val2_agg"]].forEach(function (pair) {
+        var vc = cfg[pair[0]];
+        if (vc && vc !== "None" && payload.columns.indexOf(vc) >= 0) {
+          var opk = OPMAP[String(cfg[pair[1]] || "sum").toLowerCase()] || "sum";
+          hVals.push({col: vc, ci: payload.columns.indexOf(vc), op: opk, label: opk.toUpperCase() + "(" + vc + ")"});
+        }
+      });
+      // Map category -> existing itemColor from baseline model so filtered slices keep identical hues
+      var catColorMap = Object.create(null), isCatModel = false;
+      (model.data.series || []).forEach(function (ser) {
+        var pts = ser && ser.values;
+        if (Array.isArray(pts) && pts.length && pts[0] && pts[0].itemColor) {
+          isCatModel = true;
+          catColorMap[String(ser.name)] = pts[0].itemColor;
+        }
+      });
+      var fallbackCatPalette = ["#4361ee", "#f72585", "#06d6a0", "#ffbe0b", "#7209b7", "#fb5607", "#3a86ff", "#8338ec"];
+      function _validCoord(lon, lat) {
+        return lon !== null && lat !== null && isFinite(lon) && isFinite(lat) && lat >= -90 && lat <= 90 && lon >= -180 && lon <= 180;
+      }
+      function _scaleSize(vals, v, loPx, hiPx) {
+        if (!vals.length || v === null || !isFinite(v)) return Math.max(loPx, 8);
+        var slo = Math.min.apply(null, vals), shi = Math.max.apply(null, vals);
+        if (shi <= slo) return Math.max(loPx, 8);
+        var t = Math.max(0, Math.min(1, (v - slo) / (shi - slo)));
+        return loPx + Math.sqrt(t) * (hiPx - loPx);
+      }
       if ((lati >= 0 && loni >= 0) || (loci >= 0 && cmap)) {
         var mvCol2 = cfg.value_col && cfg.value_col !== "None" && payload.columns.indexOf(cfg.value_col) >= 0 ? cfg.value_col : null;
         var mvi2 = mvCol2 ? payload.columns.indexOf(mvCol2) : -1;
         var mop2 = OPMAP[String(cfg.agg_func || cfg.agg || "mean").toLowerCase()] || "mean";
-        if (loci >= 0 && mvCol2) {
+        var sLo = Number((out.display && out.display.map_marker_min) || 4), sHi = Number((out.display && out.display.map_marker_max) || 22);
+        var metricKeyCol = mvCol2 || (coli >= 0 && !isCatModel ? colC : null);
+        var meti2 = mvi2 >= 0 ? mvi2 : (coli >= 0 && !isCatModel ? coli : -1);
+        var grpLoc = !!(loci >= 0 && metricKeyCol && !(loci >= 0 && colC && !mvCol2));
+
+        if (mapMeta.mode === "density" && !grpLoc && lati >= 0 && loni >= 0) {
+          var cells = Object.create(null);
+          idx.forEach(function (r) {
+            var mlon = numVal(payload.rows[loni][r]), mlat = numVal(payload.rows[lati][r]);
+            if (!_validCoord(mlon, mlat)) return;
+            var yb = Math.max(0, Math.min(44, Math.floor((Math.max(-90, Math.min(90, mlat)) + 90) * 0.25)));
+            var xb = Math.max(0, Math.min(44, Math.floor((Math.max(-180, Math.min(180, mlon)) + 180) * 0.125)));
+            var ck = yb + ":" + xb;
+            if (!cells[ck]) {
+              cells[ck] = {latSum: 0, lonSum: 0, n: 0, met: [], siz: [], ext: hVals.map(function () { return []; }), dim0: {}};
+            }
+            var c = cells[ck];
+            c.latSum += mlat; c.lonSum += mlon; c.n += 1;
+            if (meti2 >= 0) { var mv = numVal(payload.rows[meti2][r]); if (mv !== null) c.met.push(mv); }
+            if (sizi >= 0) { var sv = numVal(payload.rows[sizi][r]); if (sv !== null) c.siz.push(sv); }
+            hDimIdx.forEach(function (di, idxD) {
+              if (c.dim0[idxD] === undefined) { var dv = strVal(payload.rows[di][r]); if (dv) c.dim0[idxD] = dv; }
+            });
+            hVals.forEach(function (hv, idxV) {
+              var ev = numVal(payload.rows[hv.ci][r]); if (ev !== null) c.ext[idxV].push(ev);
+            });
+          });
+          var dKeys = Object.keys(cells), dMetrics = [], dSizes = [];
+          var dItems = dKeys.map(function (ck) {
+            var c = cells[ck], val = meti2 >= 0 ? calcList(c.met, mop2) : c.n;
+            var sv = sizi >= 0 ? calcList(c.siz, mop2) : null;
+            if (isFinite(val)) dMetrics.push(val);
+            if (sv !== null && isFinite(sv)) dSizes.push(sv);
+            var det = {"Rows in cell": c.n};
+            hDims.forEach(function (dn, idxD) { if (c.dim0[idxD] !== undefined) det[dn] = c.dim0[idxD]; });
+            hVals.forEach(function (hv, idxV) { det[hv.label] = calcList(c.ext[idxV], hv.op); });
+            return {lon: c.lonSum / c.n, lat: c.latSum / c.n, val: val, sv: sv, det: det};
+          });
+          var dPts = dItems.map(function (it) {
+            var vArr = [it.lon, it.lat, it.val];
+            if (sizi >= 0) vArr.push(_scaleSize(dSizes, it.sv, 6, 28));
+            return {name: "Density", value: vArr, details: it.det};
+          });
+          out.data.series = [{id: "density", name: "Density", type: "heatmap", values: dPts}];
+          if (dMetrics.length && out.display) {
+            var dlo = Math.min.apply(null, dMetrics), dhi = Math.max.apply(null, dMetrics);
+            out.display.heatmap_min = dlo; out.display.heatmap_max = dhi === dlo ? dlo + 1 : dhi;
+            out.display.heatmap_color_min = dlo; out.display.heatmap_color_max = out.display.heatmap_max;
+          }
+          return out;
+        }
+
+        if (grpLoc) {
           var locBk = Object.create(null);
           idx.forEach(function (r) {
             var lv = strVal(payload.rows[loci][r]);
             if (!lv) return;
             var lonLat = (lati >= 0 && loni >= 0) ? [numVal(payload.rows[loni][r]), numVal(payload.rows[lati][r])] : (cmap ? cmap[lv] : null);
-            if (!lonLat || lonLat[0] === null || lonLat[1] === null) return;
-            if (!locBk[lv]) locBk[lv] = {pt: lonLat, vals: []};
-            locBk[lv].vals.push(numVal(payload.rows[mvi2][r]));
+            if (!lonLat || !_validCoord(lonLat[0], lonLat[1])) return;
+            if (!locBk[lv]) locBk[lv] = {pt: lonLat, vals: [], cols: [], siz: [], dims: {}, ext: hVals.map(function () { return []; })};
+            var b = locBk[lv];
+            b.vals.push(meti2 >= 0 ? (numVal(payload.rows[meti2][r]) || 0) : 1);
+            if (coli >= 0) b.cols.push(isCatModel ? strVal(payload.rows[coli][r]) : numVal(payload.rows[coli][r]));
+            if (sizi >= 0) { var sv2 = numVal(payload.rows[sizi][r]); if (sv2 !== null) b.siz.push(sv2); }
+            hDimIdx.forEach(function (di, idxD) { if (b.dims[idxD] === undefined) { var dv = strVal(payload.rows[di][r]); if (dv) b.dims[idxD] = dv; } });
+            hVals.forEach(function (hv, idxV) { var ev = numVal(payload.rows[hv.ci][r]); if (ev !== null) b.ext[idxV].push(ev); });
           });
-          var gPts = Object.keys(locBk).map(function (lv) {
-            var v = calcList(locBk[lv].vals, mop2);
-            return {name: lv, displayName: lv, value: [locBk[lv].pt[0], locBk[lv].pt[1], v, v], details: {}};
+          var lKeys = Object.keys(locBk), lSizes = [], lNums = [], grpMap = Object.create(null), catList = [];
+          lKeys.forEach(function (lv) {
+            var b = locBk[lv];
+            if (sizi >= 0) { var sr = calcList(b.siz, mop2); if (isFinite(sr)) { b.szVal = sr; lSizes.push(sr); } }
           });
-          var gms0 = (model.data.series || [])[0] || {};
-          out.data.series = [{id: gms0.id || "locations", name: gms0.name || "Locations", type: gms0.type || "scatter", values: gPts}];
+          lKeys.forEach(function (lv) {
+            var b = locBk[lv], v = calcList(b.vals, mop2);
+            var cLab = coli >= 0 && isCatModel ? String(b.cols.find(function (x) { return x !== null && x !== ""; }) || "Other") : "__all__";
+            var cNum = (coli >= 0 && !isCatModel) ? calcList(b.cols, mop2) : v;
+            if (isFinite(cNum)) lNums.push(cNum);
+            var sPx = sizi >= 0 ? _scaleSize(lSizes, b.szVal, sLo, sHi) : 8;
+            var det = {};
+            hDims.forEach(function (dn, idxD) { if (b.dims[idxD] !== undefined) det[dn] = b.dims[idxD]; });
+            hVals.forEach(function (hv, idxV) { det[hv.label] = calcList(b.ext[idxV], hv.op); });
+            if (!grpMap[cLab]) { grpMap[cLab] = []; catList.push(cLab); }
+            var ptObj = {name: lv, displayName: lv, value: [b.pt[0], b.pt[1], cNum, sPx], details: det};
+            if (isCatModel) ptObj.itemColor = catColorMap[cLab] || fallbackCatPalette[catList.indexOf(cLab) % fallbackCatPalette.length];
+            grpMap[cLab].push(ptObj);
+          });
+          out.data.series = catList.map(function (cLab, ci2) {
+            return {id: "locations-" + ci2, name: isCatModel ? cLab : (colC || "Locations"), type: "scatter", values: grpMap[cLab]};
+          }).sort(function (a, b) { return (b.values ? b.values.length : 0) - (a.values ? a.values.length : 0); });
+          if (lNums.length && out.display && !isCatModel) {
+            var llo = Math.min.apply(null, lNums), lhi = Math.max.apply(null, lNums);
+            out.display.heatmap_min = llo; out.display.heatmap_max = lhi === llo ? llo + 1 : lhi;
+          }
           return out;
         }
         if (lati >= 0 && loni >= 0) {
-          var mStep = idx.length > 3500 ? Math.ceil(idx.length / 3500) : 1, rawPts = [];
+          var mStep = idx.length > 3500 ? Math.ceil(idx.length / 3500) : 1;
+          var rSizes = [], rNums = [], rRows = [];
           for (var mi3 = 0; mi3 < idx.length; mi3 += mStep) {
             var mr = idx[mi3], mlon = numVal(payload.rows[loni][mr]), mlat = numVal(payload.rows[lati][mr]);
-            if (mlon === null || mlat === null) continue;
-            var mval = mvi2 >= 0 ? (numVal(payload.rows[mvi2][mr]) || 1) : 1;
-            var mlbl = loci >= 0 ? strVal(payload.rows[loci][mr]) : "";
-            rawPts.push({name: mlbl || "Location", displayName: mlbl || "Location", value: [mlon, mlat, mval, mval], details: {}});
+            if (!_validCoord(mlon, mlat)) continue;
+            var mval = (coli >= 0 && !isCatModel) ? numVal(payload.rows[coli][mr]) : (mvi2 >= 0 ? numVal(payload.rows[mvi2][mr]) : 1);
+            var sv3 = sizi >= 0 ? numVal(payload.rows[sizi][mr]) : null;
+            if (sv3 !== null && isFinite(sv3)) rSizes.push(sv3);
+            if (mval !== null && isFinite(mval) && !isCatModel) rNums.push(mval);
+            rRows.push({mr: mr, lon: mlon, lat: mlat, val: mval, sv: sv3});
           }
-          var gms1 = (model.data.series || [])[0] || {};
-          out.data.series = [{id: gms1.id || "points", name: gms1.name || "Locations", type: gms1.type || "scatter", values: rawPts}];
+          var rGrp = Object.create(null), rCats = [];
+          rRows.forEach(function (it) {
+            var cLab = (coli >= 0 && isCatModel) ? String(strVal(payload.rows[coli][it.mr]) || "Other") : "__all__";
+            if (!rGrp[cLab]) { rGrp[cLab] = []; rCats.push(cLab); }
+            var mlbl = loci >= 0 ? strVal(payload.rows[loci][it.mr]) : "";
+            var det = {};
+            if (coli >= 0 && colC) det[colC] = strVal(payload.rows[coli][it.mr]);
+            hDims.forEach(function (dn, idxD) { var dv = strVal(payload.rows[hDimIdx[idxD]][it.mr]); if (dv) det[dn] = dv; });
+            hVals.forEach(function (hv) { var ev = numVal(payload.rows[hv.ci][it.mr]); if (ev !== null) det[hv.label] = ev; });
+            var pt = {name: mlbl || "Location", displayName: mlbl || "Location", value: [it.lon, it.lat, it.val, sizi >= 0 ? _scaleSize(rSizes, it.sv, sLo, sHi) : 8], details: det};
+            if (isCatModel) pt.itemColor = catColorMap[cLab] || fallbackCatPalette[rCats.indexOf(cLab) % fallbackCatPalette.length];
+            rGrp[cLab].push(pt);
+          });
+          out.data.series = rCats.map(function (cLab, ci3) {
+            return {id: "locations-" + ci3, name: isCatModel ? cLab : (colC || "Locations"), type: "scatter", values: rGrp[cLab]};
+          }).sort(function (a, b) { return (b.values ? b.values.length : 0) - (a.values ? a.values.length : 0); });
+          if (rNums.length && out.display && !isCatModel) {
+            var rlo = Math.min.apply(null, rNums), rhi = Math.max.apply(null, rNums);
+            out.display.heatmap_min = rlo; out.display.heatmap_max = rhi === rlo ? rlo + 1 : rhi;
+          }
           return out;
         }
       }

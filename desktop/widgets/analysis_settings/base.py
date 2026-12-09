@@ -4,7 +4,7 @@ import math
 import logging
 from PySide6.QtCore import QPoint, QRect, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QPalette, QStandardItem, QStandardItemModel
-from PySide6.QtWidgets import (QApplication, QColorDialog, QCheckBox, QComboBox, QDoubleSpinBox, QFrame, QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QLineEdit, QPushButton, QSizePolicy, QSlider, QSpinBox, QStyle, QStyledItemDelegate, QStyleOptionButton, QStyleOptionViewItem, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QApplication, QColorDialog, QCheckBox, QComboBox, QDoubleSpinBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QLineEdit, QPushButton, QSizePolicy, QSlider, QSpinBox, QStyle, QStyledItemDelegate, QStyleOptionButton, QStyleOptionViewItem, QVBoxLayout, QWidget)
 from desktop.theme import group_label_style, label_style, resolve_color, input_style, PAGE_MARGINS
 
 log = logging.getLogger(__name__)
@@ -308,29 +308,35 @@ class FlowGrid(QWidget):
         self._gap = int(gap)
         self._items = []
         self._hidden = set()
-        self._lines = []
+        self._rows = 0
         self._cols = 0
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
-        outer.setSpacing(PAGE_SPACING)
-        self._outer = outer
-        # One column's worth is the floor, NOT the current layout's minimum.
-        # Qt refuses to shrink a widget below the minimum its CURRENT layout
-        # needs, so a line of six sections would pin the page at ~1470px and
-        # the pane could never get small enough to trigger the re-flow that
-        # would have broken those six into fewer columns -- the exact
-        # chicken-and-egg that leaves a page wider than its viewport. An
-        # explicit minimum lets the resize land; the line break is then
-        # recomputed from the new width.
+        grid = QGridLayout(self)
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setHorizontalSpacing(self._gap)
+        grid.setVerticalSpacing(PAGE_SPACING)
+        self._grid = grid
         try:
             self.setMinimumWidth(self._min_col)
         except Exception:
             pass
 
+    @staticmethod
+    def _is_alive(widget):
+        try:
+            import shiboken6
+            return bool(shiboken6.isValid(widget))
+        except Exception:
+            try:
+                widget.isVisible()
+                return True
+            except RuntimeError:
+                return False
+
     # -- Content -----------------------------------------------------------
     def add_section(self, widget):
-        """Add one section box, in slot order, and re-flow the lines."""
+        """Add one section box, in slot order, and re-flow the grid."""
         try:
+            widget.setParent(self)
             widget.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         except Exception:
             pass
@@ -338,30 +344,29 @@ class FlowGrid(QWidget):
         self._relayout(force=True)
         return widget
 
-    def set_section_hidden(self, widget, hidden):
-        """Show or hide one section box and re-flow the survivors.
-
-        A hidden box must leave the LINE MATHS as well as the screen: the
-        re-flow divides the visible boxes into equal-width slots per line, so a
-        box that merely had ``setVisible(False)`` would still be counted and
-        every surviving section on its line would keep a hole where it was.
-        This is what lets the map form show only the fields the selected mode
-        actually reads without the remaining rows packing unevenly.
-        """
+    def set_section_hidden(self, widget, hidden, relayout=True):
+        """Show or hide one section box and re-flow the survivors."""
+        if not self._is_alive(widget):
+            return
         was = widget in self._hidden
         now = bool(hidden)
         if was == now:
             return
         if now:
             self._hidden.add(widget)
+            widget.hide()
         else:
             self._hidden.discard(widget)
-        widget.setVisible(not now)
+        if relayout:
+            self._relayout(force=True)
+
+    def relayout(self):
+        """Force a single synchronous re-flow after batched visibility changes."""
         self._relayout(force=True)
 
     def visible_sections(self):
-        """The boxes currently shown, in slot order (what the maths uses)."""
-        return tuple(w for w in self._items if w not in self._hidden)
+        """The live boxes currently shown, in slot order."""
+        return tuple(w for w in self._items if w not in self._hidden and self._is_alive(w))
 
     def columns(self):
         """Columns per line at the last re-flow (0 before the first one)."""
@@ -369,28 +374,20 @@ class FlowGrid(QWidget):
 
     def sections(self):
         """The section boxes, in slot order (what ``add_section`` took)."""
-        return tuple(self._items)
+        return tuple(w for w in self._items if self._is_alive(w))
 
     def line_count(self):
-        return len(self._lines)
+        return self._rows
 
     # -- Layout ------------------------------------------------------------
     def _col_count(self):
-        # Only VISIBLE sections count: a hidden box takes no slot on screen, so
-        # counting it would leave a hole at the end of every line it touched.
         n = len(self.visible_sections())
         if n <= 0:
             return 1
         avail = self.width() if self.isVisible() else 0
         if avail <= 0:
-            # Not on screen yet (an unshown page reports a meaningless
-            # width): assume a typical pane rather than one item per line.
-            # The first real resize re-flows against the true width.
             avail = FLOW_ASSUMED_W
         fit = int((avail + self._gap) // (self._min_col + self._gap))
-        # Never more columns than there are sections: empty columns would
-        # take a share of the width and leave the rest of the pane blank
-        # again, which is the very thing this replaces.
         return max(1, min(int(fit), n))
 
     def resizeEvent(self, event):
@@ -399,59 +396,36 @@ class FlowGrid(QWidget):
 
     def showEvent(self, event):
         super().showEvent(event)
-        self._relayout()
-
-    def _ensure_line(self, index):
-        while len(self._lines) <= index:
-            row = QWidget()
-            lay = QHBoxLayout(row)
-            lay.setContentsMargins(0, 0, 0, 0)
-            lay.setSpacing(self._gap)
-            self._lines.append((row, lay))
-            self._outer.addWidget(row)
-        return self._lines[index]
+        self._relayout(force=True)
 
     def _relayout(self, force=False):
-        # The re-flow maths runs over the VISIBLE boxes; hidden ones stay
-        # registered in ``_items`` (so showing one again restores its slot in
-        # the original order) but are simply not placed.
         items = self.visible_sections()
         n = len(items)
-        if n <= 0:
-            # Everything hidden: drop the lines rather than leaving the last
-            # layout's boxes stranded on screen.
-            for _row, lay in self._lines:
-                while lay.count():
-                    lay.takeAt(0)
-            return
-        cols = self._col_count()
-        rows = (n + cols - 1) // cols
-        if not force and cols == self._cols and len(self._lines) == rows:
+        cols = self._col_count() if n > 0 else 0
+        rows = ((n + cols - 1) // cols) if n > 0 else 0
+        if not force and cols == self._cols and rows == self._rows:
             return
         self._cols = cols
-        # Empty every line first: a widget lives in exactly one layout, and
-        # re-adding it is what moves it. The sections themselves are never
-        # destroyed -- the page keeps the controls it built.
-        for _row, lay in self._lines:
-            while lay.count():
-                lay.takeAt(0)
-        for line in range(rows):
-            _row, lay = self._ensure_line(line)
-            in_line = items[line * cols:(line + 1) * cols]
-            for w in in_line:
-                lay.addWidget(w, 1)
-            # Pad the last line with the slots it does not use, so its
-            # sections keep the same width as every line above: the leftover
-            # options stay in the left-hand columns instead of stretching
-            # across a line of their own.
-            for _ in range(cols - len(in_line)):
-                lay.addStretch(1)
-        for index in range(len(self._lines) - 1, rows - 1, -1):
-            row, _lay = self._lines.pop(index)
-            self._outer.removeWidget(row)
-            row.hide()
-            row.setParent(None)
-            row.deleteLater()
+        self._rows = rows
+
+        # Sections stay owned directly by FlowGrid (self) -- taking layout
+        # items never reparents or deletes child widgets, and hidden widgets
+        # stay hidden cleanly instead of overlapping at (0, 0).
+        while self._grid.count():
+            self._grid.takeAt(0)
+        for w in self._items:
+            if w in self._hidden and self._is_alive(w):
+                w.hide()
+
+        prev_cols = self._grid.columnCount()
+        for c in range(max(prev_cols, cols)):
+            self._grid.setColumnStretch(c, 1 if c < cols else 0)
+
+        for idx, w in enumerate(items):
+            r = idx // cols
+            c = idx % cols
+            w.show()
+            self._grid.addWidget(w, r, c)
 
 
 def grid_row(label, widget, label_w=PILL_W):
@@ -809,13 +783,14 @@ class AnalysisSettingsBase(QWidget):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
-    def set_context(self, num_cols=None, cat_cols=None, dt_cols=None, palette_names=None, all_cols=None, trace_names=None, group_cols=None, dim_cols=None):
+    def set_context(self, num_cols=None, cat_cols=None, dt_cols=None, palette_names=None, all_cols=None, trace_names=None, group_cols=None, dim_cols=None, geo_profile=None):
         self._num_cols = list(num_cols or [])
         self._cat_cols = list(cat_cols or [])
         self._dt_cols = list(dt_cols or [])
         self._palette_names = list(palette_names or [])
         self._all_cols = list(all_cols or [])
         self._trace_names = list(trace_names or [])
+        self._geo_profile = dict(geo_profile) if isinstance(geo_profile, dict) else None
         if dim_cols is not None:
             # Explicit dimension pool from the page (text + datetime, minus
             # whatever the user classified as a metric).

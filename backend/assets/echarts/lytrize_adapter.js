@@ -643,8 +643,11 @@
       var mapMeta = model.data.map || {};
       var mapDisplay = display;
       var mapSeries = series[0] || {values: []};
-      var isChoropleth = mapMeta.mode === "choropleth";
-      var isDensityMap = mapMeta.mode === "density";
+      var isChoropleth = mapMeta.mode === "choropleth" || mapMeta.mode === "geojson";
+      var isFlowMap = mapMeta.mode === "flows";
+      var isRouteMap = mapMeta.mode === "routes";
+      var isHexMap = mapMeta.mode === "hexbin";
+      var isDensityMap = mapMeta.mode === "density" || mapMeta.mode === "kde";
       var isChoroplethMode = isChoropleth;
       var mapValues = (mapSeries.values || []).map(function (item) {
         if (item && !Array.isArray(item)) return item;
@@ -704,35 +707,65 @@
       if (!isFinite(rampMin) || !isFinite(rampMax) || rampMax <= rampMin) {
         rampMin = mapMin; rampMax = mapMax;
       }
-      option.visualMap = {type: "continuous", min: rampMin,
-        max: rampMax, calculable: false,
-        orient: colorbarVertical ? "vertical" : "horizontal",
-        left: colorbarVertical ? (colorbarPosition === "left" ? 8 : undefined) : "center",
-        right: colorbarVertical && colorbarPosition === "right" ? 8 : undefined,
-        top: colorbarVertical
-          ? Math.max(44, titleBand + 6 + (Number(mapDisplay.colorbar_tick_size || 10) + 6))
-          :
-          (colorbarPosition === "top" ? Math.max(4, titleBand) : undefined),
-        bottom: !colorbarVertical && colorbarPosition !== "top" ? 6 : undefined,
-        itemWidth: colorbarVertical ? 12 : undefined,
-        itemHeight: colorbarVertical ? Math.max(70, height * 0.58) : 10,
-        // Top label says "and above" when outliers were folded into the top
-        // colour, so the bar cannot be misread as the absolute maximum.
-        text: [String(Number(rampMax.toPrecision(4))) +
-                 (Number(mapDisplay.heatmap_outliers || 0) > 0 ? "+" : ""),
-               String(Number(rampMin.toPrecision(4)))],
-        // "auto" (the Python default) means "whatever reads on THIS card".
-        // The old fallback chain ended at a pale slate, so a light report got
-        // #cbd5e1 ticks on white -- effectively no colour bar at all.
-        textStyle: fontStyle(typography, "body", mapDisplay.colorbar_tick_size || 10,
-          configuredColor(mapDisplay.colorbar_tick_color,
-            isDarkMap ? "#f1f5f9" : configuredColor(mapDisplay.text_color, valueLabelColor))),
-        borderColor: mapDisplay.colorbar_border ? "rgba(100,116,139,.55)" : "transparent",
-        borderWidth: mapDisplay.colorbar_border ? 1 : 0,
-        show: mapDisplay.show_colorbar !== false,
-        inRange: {color: mapDisplay.heatmap_colors || ["#eff6ff", "#1d4ed8"]}};
+      var paletteArr = mapDisplay.heatmap_colors || ["#eff6ff", "#1d4ed8"];
+      var breaks = Array.isArray(mapDisplay.heatmap_breaks) ? mapDisplay.heatmap_breaks : [];
+      var usePiecewise = breaks.length >= 3 && !isFlowMap && !isRouteMap && mapDisplay.map_numeric_color !== false;
+      if (usePiecewise) {
+        var pieces = [];
+        for (var bi = 0; bi < breaks.length - 1; bi++) {
+          var b0 = Number(breaks[bi]), b1 = Number(breaks[bi + 1]);
+          if (!isFinite(b0) || !isFinite(b1)) continue;
+          var tCol = (bi + 0.5) / Math.max(1, breaks.length - 1);
+          var cIdx = Math.min(paletteArr.length - 1, Math.floor(tCol * paletteArr.length));
+          var piece = {min: b0, max: b1, color: paletteArr[cIdx],
+            label: fmtLyNumber(b0) + " – " + fmtLyNumber(b1)};
+          if (bi === 0) piece.gte = b0;
+          pieces.push(piece);
+        }
+        option.visualMap = {
+          type: "piecewise", pieces: pieces.length ? pieces : undefined,
+          orient: colorbarVertical ? "vertical" : "horizontal",
+          left: colorbarVertical ? (colorbarPosition === "left" ? 8 : undefined) : "center",
+          right: colorbarVertical && colorbarPosition === "right" ? 8 : undefined,
+          top: colorbarVertical
+            ? Math.max(44, titleBand + 6 + (Number(mapDisplay.colorbar_tick_size || 10) + 6))
+            : (colorbarPosition === "top" ? Math.max(4, titleBand) : undefined),
+          bottom: !colorbarVertical && colorbarPosition !== "top" ? 6 : undefined,
+          textStyle: fontStyle(typography, "body", mapDisplay.colorbar_tick_size || 10,
+            configuredColor(mapDisplay.colorbar_tick_color,
+              isDarkMap ? "#f1f5f9" : configuredColor(mapDisplay.text_color, valueLabelColor))),
+          borderColor: mapDisplay.colorbar_border ? "rgba(100,116,139,.55)" : "transparent",
+          borderWidth: mapDisplay.colorbar_border ? 1 : 0,
+          show: mapDisplay.show_colorbar !== false && pieces.length > 0,
+        };
+      } else {
+        option.visualMap = {type: "continuous", min: rampMin,
+          max: rampMax, calculable: false,
+          orient: colorbarVertical ? "vertical" : "horizontal",
+          left: colorbarVertical ? (colorbarPosition === "left" ? 8 : undefined) : "center",
+          right: colorbarVertical && colorbarPosition === "right" ? 8 : undefined,
+          top: colorbarVertical
+            ? Math.max(44, titleBand + 6 + (Number(mapDisplay.colorbar_tick_size || 10) + 6))
+            :
+            (colorbarPosition === "top" ? Math.max(4, titleBand) : undefined),
+          bottom: !colorbarVertical && colorbarPosition !== "top" ? 6 : undefined,
+          itemWidth: colorbarVertical ? 12 : undefined,
+          itemHeight: colorbarVertical ? Math.max(70, height * 0.58) : 10,
+          // Top label says "and above" when outliers were folded into the top
+          // colour, so the bar cannot be misread as the absolute maximum.
+          text: [String(Number(rampMax.toPrecision(4))) +
+                   (Number(mapDisplay.heatmap_outliers || 0) > 0 ? "+" : ""),
+                 String(Number(rampMin.toPrecision(4)))],
+          textStyle: fontStyle(typography, "body", mapDisplay.colorbar_tick_size || 10,
+            configuredColor(mapDisplay.colorbar_tick_color,
+              isDarkMap ? "#f1f5f9" : configuredColor(mapDisplay.text_color, valueLabelColor))),
+          borderColor: mapDisplay.colorbar_border ? "rgba(100,116,139,.55)" : "transparent",
+          borderWidth: mapDisplay.colorbar_border ? 1 : 0,
+          show: mapDisplay.show_colorbar !== false,
+          inRange: {color: paletteArr}};
+      }
       option.visualMap.show = mapDisplay.show_colorbar !== false &&
-        (isChoropleth || isDensityMap || mapDisplay.map_numeric_color === true ||
+        (isChoropleth || isDensityMap || isHexMap || isFlowMap || isRouteMap || mapDisplay.map_numeric_color === true ||
          rampMax > rampMin);
       // Keep the caption (it explains WHY) but drop the empty gradient. This
       // runs AFTER the gate above: the gate recomputes `show` from scratch, so
@@ -796,7 +829,7 @@
         // even with show:false. Bind it only when the model really carries a
         // numeric colour dimension (or this is a density grid, whose cells
         // always carry a count); otherwise drop it and let itemStyle paint.
-        if (isDensityMap || mapDisplay.map_numeric_color === true) {
+        if (isDensityMap || isHexMap || mapDisplay.map_numeric_color === true) {
           option.visualMap.dimension = 2;
           option.visualMap.seriesIndex = 0;
           // Belt and braces: an out-of-range colour so null cells paint gray
@@ -805,7 +838,79 @@
         } else {
           option.visualMap = undefined;
         }
-        if (isDensityMap) {
+        if (isFlowMap || isRouteMap) {
+          option.visualMap = undefined;
+          var lineColors = mapDisplay.heatmap_colors || ["#38bdf8", "#f43f5e"];
+          var lineHiColor = lineColors[lineColors.length - 1] || "#6366f1";
+          var lineLo = Number(mapDisplay.heatmap_min || 0), lineHi = Number(mapDisplay.heatmap_max || 1);
+          var flowItems = (mapSeries.values || []).map(function (it) {
+            var val = Number(it.value || 1);
+            var t = lineHi > lineLo ? Math.max(0, Math.min(1, (val - lineLo) / (lineHi - lineLo))) : 0.5;
+            return {
+              name: it.name || "Flow", displayName: it.name || "Flow",
+              coords: it.coords || [], value: val, details: it.details || {},
+              lineStyle: {
+                width: isFlowMap ? (1.2 + t * 4.5) : 2.5,
+                opacity: Number(mapDisplay.map_marker_opacity || 0.78),
+                color: lineColors[Math.min(lineColors.length - 1, Math.floor(t * lineColors.length))] || lineHiColor,
+              },
+            };
+          });
+          option.series = [{
+            id: mapSeries.id || (isFlowMap ? "flows" : "routes"),
+            name: mapSeries.name || model.title,
+            type: "lines", coordinateSystem: "geo",
+            polyline: !!isRouteMap,
+            data: flowItems,
+            effect: isFlowMap ? {show: true, period: 5, trailLength: 0.25, symbol: "arrow", symbolSize: 5} : undefined,
+            lineStyle: {curveness: isFlowMap ? 0.25 : 0, opacity: Number(mapDisplay.map_marker_opacity || 0.78)},
+            emphasis: {lineStyle: {width: 4, opacity: 1}},
+            z: 3,
+          }];
+          if (isFlowMap && flowItems.length) {
+            var epSeen = Object.create(null), epPts = [];
+            flowItems.forEach(function (fl) {
+              (fl.coords || []).forEach(function (pt, idxP) {
+                var lbl = idxP === 0 ? (fl.details && fl.details.Origin) : (fl.details && fl.details.Destination);
+                var k = (lbl || pt.join(","));
+                if (!epSeen[k] && Array.isArray(pt) && pt.length >= 2) {
+                  epSeen[k] = true;
+                  epPts.push({name: k, displayName: k, value: [pt[0], pt[1], fl.value], details: fl.details || {}});
+                }
+              });
+            });
+            option.series.push({
+              id: "flow-endpoints", name: "Hubs", type: "scatter", coordinateSystem: "geo",
+              data: epPts, symbolSize: 6,
+              itemStyle: {color: lineHiColor, borderColor: "#fff", borderWidth: 1},
+              label: {show: true, position: "right", fontSize: 9, color: isDarkMap ? "#f8fafc" : axisInk,
+                formatter: function (p) { return (p && p.data && p.data.displayName) || ""; }},
+              labelLayout: {hideOverlap: true}, z: 4,
+            });
+          }
+        } else if (isHexMap) {
+          option.visualMap.dimension = 2;
+          option.visualMap.seriesIndex = 0;
+          var hexPath = "path://M 50 0 L 93.3 25 L 93.3 75 L 50 100 L 6.7 75 L 6.7 25 Z";
+          var hexValues = (mapSeries.values || []).map(function (item) {
+            return {name: item.name || "Hexbin", value: item.value,
+              details: item.details || {}, displayName: item.displayName || item.name};
+          });
+          option.series = [{
+            id: mapSeries.id || "map-hexbin", name: mapSeries.name || "Hexbin",
+            type: "scatter", coordinateSystem: "geo", data: hexValues,
+            symbol: hexPath,
+            symbolSize: function (item) {
+              var rawValue = Array.isArray(item) ? item[2] : (item && item.value && item.value[2]);
+              var v = Number(rawValue), min = Number(mapDisplay.heatmap_min || 0), max = Number(mapDisplay.heatmap_max || 1);
+              var ratio = Number.isFinite(v) && max > min ? Math.max(0, Math.min(1, (v - min) / (max - min))) : 0.4;
+              return Math.max(10, Math.min(28, 10 + Math.sqrt(ratio) * 18));
+            },
+            itemStyle: {opacity: Number(mapDisplay.map_marker_opacity || 0.85),
+              borderColor: "rgba(255,255,255,.35)", borderWidth: 0.7},
+            encode: {value: 2}, progressive: 4000, animation: false, z: 2,
+          }];
+        } else if (isDensityMap) {
           var densityValues = (mapSeries.values || []).map(function (item) {
             return {name: item.name || "Density", value: item.value,
               details: item.details || {}, displayName: item.displayName || item.name};
@@ -819,6 +924,11 @@
             type: "scatter", coordinateSystem: "geo", data: densityValues,
             symbol: "circle",
             symbolSize: function (item) {
+              var rawSize = Array.isArray(item) ? item[3] :
+                (item && item.value && item.value[3]);
+              if (mapDisplay.map_size_by_value === true && Number.isFinite(Number(rawSize))) {
+                return Math.max(4, Math.min(32, Number(rawSize)));
+              }
               var rawValue = Array.isArray(item) ? item[2] :
                 (item && item.value && item.value[2]);
               var value = Number(rawValue);
@@ -1744,9 +1854,11 @@
         chart.__lytrizeAttrShown = true;
       }
     }
-    if (display.map_notice) {
+    var mapNoticeText = [display.map_notice, display.map_diagnostics_notice]
+      .filter(function (s) { return s && String(s).trim(); }).join(" · ");
+    if (mapNoticeText) {
       ops.push({id: "lytrize-map-notice", type: "text", left: 8, bottom: 6,
-        z: 20, silent: true, style: {text: String(display.map_notice),
+        z: 20, silent: true, style: {text: mapNoticeText,
           fill: "#f8fafc", backgroundColor: "rgba(15,23,42,.82)",
           width: Math.max(120, (function () {
             try {
@@ -1760,7 +1872,7 @@
       ops.push({id: "lytrize-map-notice", $action: "remove"});
       chart.__lytrizeNoticeShown = false;
     }
-    if (display.map_notice && chart) chart.__lytrizeNoticeShown = true;
+    if (mapNoticeText && chart) chart.__lytrizeNoticeShown = true;
     if (chart && typeof chart.setOption === "function" && ops.length) {
       try {
         // Single batched graphic update: avoids 3 separate canvas repaints per pan/zoom.

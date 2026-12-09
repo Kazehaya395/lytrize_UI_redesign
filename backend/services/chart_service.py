@@ -440,6 +440,7 @@ _OPTION_CONFIG_KEYS = frozenset({
     "render_mode", "map_mode", "map_style",
     "choropleth_colorscale", "choropleth_projection", "choropleth_scope",
     "choropleth_show_borders", "invert_colorscale", "show_borders",
+    "normalization", "classification", "custom_geojson_path", "geo_aliases",
 })
 
 

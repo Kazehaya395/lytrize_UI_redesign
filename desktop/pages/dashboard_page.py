@@ -3842,6 +3842,20 @@ class DashboardPage(QWidget):
             return
         charts = self._active_page_charts()
         slicers = list(self.bridge.get("slicers", []) or [])
+        cross_filters = dict(getattr(self, "_map_cross_filters", {}) or {})
+        for src_uid, cf in cross_filters.items():
+            if cf and cf.get("col") and cf.get("values"):
+                slicers.append({
+                    "uid": f"__cf_{src_uid}",
+                    "column": cf["col"],
+                    "kind": "in",
+                    "widget": "list",
+                    "scope": "report",
+                    "values": list(cf["values"]),
+                    "spec": {"kind": "in", "column": cf["col"], "values": list(cf["values"])},
+                    "affect_kpis": True,
+                    "exclude_target": str(src_uid),
+                })
         kpis = list(self.bridge.get("kpis", []) or [])
         recipes = {
             c[0]: r
@@ -3974,6 +3988,20 @@ class DashboardPage(QWidget):
             self._on_add_chart_slicer(uid)
         elif action == "open-analysis":
             self._open_chart_in_analysis(uid)
+        elif str(action).startswith("map-cross-filter:"):
+            try:
+                cf_payload = json.loads(str(action)[len("map-cross-filter:"):])
+            except Exception:
+                cf_payload = {}
+            cf_map = dict(getattr(self, "_map_cross_filters", {}) or {})
+            vals = cf_payload.get("values") or []
+            if vals and cf_payload.get("col"):
+                cf_map[str(uid)] = {"col": str(cf_payload["col"]), "values": [str(v) for v in vals]}
+            else:
+                cf_map.pop(str(uid), None)
+            self._map_cross_filters = cf_map
+            self._run_pushdown_slicers()
+            return
         elif action == "note-style":
             # Per-card note styling. Handled HERE and returning, not routed to
             # the Analysis page: the note belongs to the board card, and this

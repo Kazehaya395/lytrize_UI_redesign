@@ -16,12 +16,13 @@ log = logging.getLogger(__name__)
 
 _HOST_HTML = r"""<!doctype html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'self' file: qrc:; script-src 'self' file: qrc: 'unsafe-inline'; style-src 'unsafe-inline'; img-src file: data: blob: https://services.arcgisonline.com; font-src file: data:;">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self' file: qrc:; script-src 'self' file: qrc: 'unsafe-inline'; worker-src 'self' blob:; connect-src 'self' file: blob: data: https://services.arcgisonline.com; style-src 'self' 'unsafe-inline' file:; img-src file: data: blob: https://services.arcgisonline.com; font-src file: data:;">
 <style><!--LYTRIZE_FONT_FACES-->
 html,body,#lytrize-chart{width:100%;height:100%;margin:0;overflow:hidden;background:transparent}
 body{font-family:Inter,'Noto Sans','Noto Emoji',sans-serif}
 </style>
-<script src="echarts.min.js"></script><script src="lytrize_adapter.js"></script><script src="lytrize_map_3d.js"></script>
+<link rel="stylesheet" href="../maplibre/maplibre-gl.css">
+<script src="echarts.min.js"></script><script src="lytrize_adapter.js"></script><script src="lytrize_map_3d.js"></script><script src="../maplibre/maplibre-gl.js"></script><script src="lytrize_map_gl.js"></script>
 </head><body><div id="lytrize-chart" role="img" aria-label="Interactive chart"></div>
 <script>
 (function(){
@@ -68,6 +69,19 @@ body{font-family:Inter,'Noto Sans','Noto Emoji',sans-serif}
     const prevW = lastW, prevH = lastH;
     lastW = w; lastH = h;
     const mapView=String((model.display&&model.display.map_visualization)||'').toLowerCase();
+    if(model.chart_type==='map_plot' && window.LytrizeGLMap && window.LytrizeGLMap.shouldUseGL(model)){
+      const map=model.data&&model.data.map&&model.data.map.id ? echarts.getMap(model.data.map.id) : null;
+      const geo=(map&&(map.geoJSON||map.geoJson||map))||(model.data&&model.data.map&&model.data.map.custom_geojson)||{type:'FeatureCollection',features:[]};
+      if(chart){chart.dispose();chart=null;hasPainted=false;lastStructSig='';}
+      const prev3d=root.querySelector('canvas.lytrize-map-3d');
+      if(prev3d){prev3d.remove();const t=root.querySelector('.lytrize-map-3d-tip');if(t)t.remove();}
+      if(window.LytrizeGLMap.render(root,model,geo)){
+        renderer='mapgl';
+        activeThemeMode=String((model.display&&model.display.theme_mode)||'light');
+        return;
+      }
+    }
+    if(window.LytrizeGLMap) window.LytrizeGLMap.dispose(root);
     if(mapView==='globe'||mapView==='extruded'){
       if(chart){chart.dispose();chart=null;hasPainted=false;lastStructSig='';}
       renderer='map3d';activeThemeMode=String((model.display&&model.display.theme_mode)||'light');
@@ -131,7 +145,13 @@ body{font-family:Inter,'Noto Sans','Noto Emoji',sans-serif}
   function draw(){
     if(!window.echarts || !window.LytrizeEChartsAdapter || !model) return;
     const revision=++drawRevision;
-    const asset=model.data&&model.data.map&&model.data.map.asset;
+    const mapMeta=model.data&&model.data.map;
+    const asset=mapMeta&&mapMeta.asset;
+    if(model.chart_type==='map_plot' && asset==='custom-geojson' && mapMeta.custom_geojson && mapMeta.id){
+      if(!echarts.getMap(mapMeta.id)) echarts.registerMap(mapMeta.id,{geoJSON:mapMeta.custom_geojson});
+      drawOption(revision);
+      return;
+    }
     if((model.chart_type==='map_plot') && asset){
       ensureMap(asset).then(function(){drawOption(revision);}).catch(function(error){
         if(revision!==drawRevision) return;
@@ -152,7 +172,7 @@ body{font-family:Inter,'Noto Sans','Noto Emoji',sans-serif}
     root.style.whiteSpace='pre-wrap';
   });
   window.lytrizeSetChartModel=function(next){model=next;draw();};
-  window.lytrizeDispose=function(){if(chart){chart.dispose();chart=null;}renderer=null;model=null;hasPainted=false;lastStructSig='';};
+  window.lytrizeDispose=function(){if(window.LytrizeGLMap)window.LytrizeGLMap.dispose(root);if(chart){chart.dispose();chart=null;}renderer=null;model=null;hasPainted=false;lastStructSig='';};
   new ResizeObserver(function(){
     const cw = root.clientWidth, ch = root.clientHeight;
     if (cw === lastW && ch === lastH) return;
