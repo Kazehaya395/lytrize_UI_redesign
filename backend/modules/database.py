@@ -430,6 +430,7 @@ def init_db() -> None:
             tile_geometry_json    TEXT DEFAULT '{}',
             pages_json            TEXT DEFAULT '{}',
             export_colours_json   TEXT DEFAULT '{}',
+            pipeline_json         TEXT DEFAULT '[]',
             updated_at            TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             FOREIGN KEY (user_id) REFERENCES users(id)
         )""")
@@ -476,6 +477,7 @@ def init_db() -> None:
                 # {"version":1,"active":pid,"pages":[{id,name}],"chart_pages":{uid:pid},
                 #  "page_geometry":{pid:blob},"page_kpis":{pid:[k...]},"page_slicers":{pid:[s...]}}
                 ("pages_json",          "TEXT DEFAULT '{}'"),
+                ("pipeline_json",       "TEXT DEFAULT '[]'"),
             ],
             "draft_sessions": [
                 # Free-canvas placement. Absent on installs created before the
@@ -484,6 +486,7 @@ def init_db() -> None:
                 ("tile_geometry_json",  "TEXT DEFAULT '{}'"),
                 ("pages_json",          "TEXT DEFAULT '{}'"),
                 ("export_colours_json", "TEXT DEFAULT '{}'"),
+                ("pipeline_json",       "TEXT DEFAULT '[]'"),
             ],
         }
 
@@ -815,6 +818,7 @@ def save_draft(
     tile_geometry_json: str = "{}",
     pages_json: str = "{}",
     export_colours_json: str = "{}",
+    pipeline_json: str = "[]",
 ) -> None:
     """Upsert the user's current in-progress state to draft_sessions."""
     try:
@@ -824,12 +828,12 @@ def save_draft(
                         (user_id, page, charts_json, file_name, editing_session_id,
                          editing_session_name, editing_file_name, dashboard_title,
                          kpis_json, chart_meta_json, layout_mode,
-                         tile_geometry_json, pages_json, export_colours_json, updated_at)
-                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)""",
+                         tile_geometry_json, pages_json, export_colours_json, pipeline_json, updated_at)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)""",
                     (user_id, page, charts_json, file_name,
                      editing_session_id, editing_session_name, editing_file_name,
                      dashboard_title, kpis_json, chart_meta_json, layout_mode,
-                     tile_geometry_json, pages_json, export_colours_json),
+                     tile_geometry_json, pages_json, export_colours_json, pipeline_json),
                 )
     except Exception as exc:
         logging.getLogger(__name__).debug("Suppressed error: %s", exc, exc_info=True)
@@ -890,6 +894,7 @@ def save_session_db(
     pages_json: str = "{}",
     session_uuid: Optional[str] = None,
     source: str = "local",
+    pipeline_json: str = "[]",
 ) -> int:
     """Insert a new saved session and return its DB row ID."""
     session_uuid = session_uuid or uuid.uuid4().hex
@@ -900,13 +905,13 @@ def save_session_db(
                (user_id, session_uuid, session_name, file_name, rows_count, cols_count,
                 analysis_types, charts_json, dashboard_title, kpis_json, layout_mode,
                 grid_cols_n, grid_order_json, grid_fullwidth_json, export_text_json, export_colours_json,
-                dataset_uri, dataset_hash, slicers_json, pages_json, source, updated_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)"""),
+                dataset_uri, dataset_hash, slicers_json, pages_json, source, pipeline_json, updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)"""),
             (user_id, session_uuid, session_name, file_name, rows, cols,
              json.dumps(analysis_types), charts_json,
              dashboard_title, kpis_json, layout_mode,
              grid_cols_n, grid_order_json, grid_fullwidth_json, export_text_json, export_colours_json,
-             dataset_uri, dataset_hash, slicers_json, pages_json, source),
+             dataset_uri, dataset_hash, slicers_json, pages_json, source, pipeline_json),
         )
         sid = _last_id(c)
     log_activity(user_id, "dashboard_saved",
@@ -1058,6 +1063,7 @@ def update_session_db(
     slicers_json: str = "[]",
     pages_json: str = "{}",
     session_uuid: Optional[str] = None,
+    pipeline_json: Optional[str] = None,
 ) -> None:
     """Overwrite a saved session in-place. user_id guard enforces ownership."""
     with _db() as conn:
@@ -1073,12 +1079,14 @@ def update_session_db(
             "    dashboard_title=?, kpis_json=?, layout_mode=?, grid_cols_n=?, "
             "    grid_order_json=?, grid_fullwidth_json=?, export_text_json=?, export_colours_json=?, "
             "    dataset_uri=?, dataset_hash=?, slicers_json=?, pages_json=?, "
+            "    pipeline_json=COALESCE(?, pipeline_json), "
             "    updated_at=CURRENT_TIMESTAMP "
             "WHERE id=? AND user_id=?"),
             (session_name, charts_json, json.dumps(analysis_types),
              dashboard_title, kpis_json, layout_mode, grid_cols_n,
              grid_order_json, grid_fullwidth_json, export_text_json, export_colours_json,
              dataset_uri, dataset_hash, slicers_json, pages_json,
+             pipeline_json,
              session_id, user_id),
         )
     log_activity(user_id, "session_updated",
@@ -1300,12 +1308,12 @@ def get_session_meta(session_id: int, user_id=None) -> Optional[dict]:
             c = conn.cursor()
             if user_id is None:
                 c.execute(
-                    _ph("SELECT dashboard_title, kpis_json, layout_mode, grid_cols_n, grid_order_json, grid_fullwidth_json, export_text_json, export_colours_json, dataset_uri, dataset_hash, slicers_json, pages_json FROM sessions WHERE id=?"),
+                    _ph("SELECT dashboard_title, kpis_json, layout_mode, grid_cols_n, grid_order_json, grid_fullwidth_json, export_text_json, export_colours_json, dataset_uri, dataset_hash, slicers_json, pages_json, pipeline_json FROM sessions WHERE id=?"),
                     (session_id,),
                 )
             else:
                 c.execute(
-                    _ph("SELECT dashboard_title, kpis_json, layout_mode, grid_cols_n, grid_order_json, grid_fullwidth_json, export_text_json, export_colours_json, dataset_uri, dataset_hash, slicers_json, pages_json "
+                    _ph("SELECT dashboard_title, kpis_json, layout_mode, grid_cols_n, grid_order_json, grid_fullwidth_json, export_text_json, export_colours_json, dataset_uri, dataset_hash, slicers_json, pages_json, pipeline_json "
                         "FROM sessions WHERE id=? AND user_id=?"),
                     (session_id, user_id),
                 )
@@ -1324,6 +1332,7 @@ def get_session_meta(session_id: int, user_id=None) -> Optional[dict]:
                     "dataset_hash":       row[9] or "",
                     "slicers_json":       row[10] or "[]",
                     "pages_json":         row[11] or "{}",
+                    "pipeline_json":      row[12] or "[]",
                 }
     except Exception as exc:
         logging.getLogger(__name__).debug("Suppressed error: %s", exc, exc_info=True)

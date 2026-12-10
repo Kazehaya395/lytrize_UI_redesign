@@ -5613,6 +5613,7 @@ class DashboardPage(QWidget):
                     dataset_hash=dataset_hash,
                     slicers_json=slicers_json,
                     pages_json=pages_json,
+                    pipeline_json=self.bridge.pipeline.to_json(),
                 )
                 clear_draft(user_id)
                 invalidate_sessions_cache()
@@ -5640,6 +5641,7 @@ class DashboardPage(QWidget):
                     dataset_hash=dataset_hash,
                     slicers_json=slicers_json,
                     pages_json=pages_json,
+                    pipeline_json=self.bridge.pipeline.to_json(),
                 )
                 clear_draft(user_id)
                 invalidate_sessions_cache()
@@ -5903,6 +5905,11 @@ class DashboardPage(QWidget):
 
                 sm = get_session_meta(view_sid, user_id)
                 if sm:
+                    try:
+                        self.bridge.pipeline.load_json(sm.get("pipeline_json") or "[]", replace=True)
+                        self.bridge.pipeline_changed.emit()
+                    except Exception as exc:
+                        log.debug("Failed to load pipeline_json from session %s: %s", view_sid, exc)
                     self._syncing_widgets = True
                     try:
                         self.dash_title.setText(sm.get("dashboard_title", ""))

@@ -366,8 +366,8 @@ def test_validate_all_rules(ts):
 
     p = DataCleanerPanel(silent_bridge())
     combo = [p.cmb_val_pattern.itemText(i) for i in range(p.cmb_val_pattern.count())]
-    check("validate combo == service patterns + custom",
-          combo == list(ts.VALIDATION_PATTERNS.keys()) + ["Custom regex…"],
+    check("validate combo == service patterns + semantic + custom",
+          combo == list(ts.VALIDATION_PATTERNS.keys()) + list(ts.SEMANTIC_VALIDATION_RULES) + ["Custom regex…"],
           repr(combo))
 
     p.set_dataframe(pd.DataFrame({"v": ["42", "-7", "3.14", None]}))
@@ -502,11 +502,12 @@ def test_string_ops_full():
               p.table_str_preview.item(0, 0).textAlignment() == Qt.AlignCenter)
         check("static input bars width-capped",
               p.cmb_str_op.maximumWidth() <= 300)
-        check("preview table LEFT + controls panel RIGHT",
-              p.cmb_str_op.parentWidget().maximumWidth() <= 440
+        str_sp = p._tab_splitters[3]
+        check("preview table LEFT + controls panel RIGHT (resizable splitter)",
+              p.cmb_str_op.parentWidget().maximumWidth() <= 900
               and p.table_str_preview.minimumHeight() >= 205
-              and p.tabs.widget(3).layout().stretch(
-                  p.tabs.widget(3).layout().indexOf(p.table_str_preview)) == 3,
+              and str_sp.indexOf(p.table_str_preview) == 0
+              and str_sp.handleWidth() >= 6,
               f"side={p.cmb_str_op.parentWidget().maximumWidth()} "
               f"minH={p.table_str_preview.minimumHeight()}")
         p._on_str_apply()
@@ -801,13 +802,13 @@ def test_dtype_extra():
     # UI issues (user report): dtypes table must cover the whole area (no
     # 200px cap, stretch=1 in the panel layout) and the Clear Preview
     # control must be highlighted so it can be spotted quickly.
-    idx = p._body_layout.indexOf(p.table_dtypes)
-    check("dtypes table stretches to cover area",
-          p.table_dtypes.maximumHeight() >= 1000 and idx >= 0
-          and p._body_layout.stretch(idx) == 3,
+    idx = p._body_splitter.indexOf(p.table_dtypes)
+    check("dtypes table stretches in resizable splitter",
+          p.table_dtypes.maximumHeight() >= 1000 and idx == 0
+          and p._body_splitter.handleWidth() >= 6,
           f"maxH={p.table_dtypes.maximumHeight()} idx={idx}")
-    check("transform controls in right side panel",
-          p.cmb_col.parentWidget().maximumWidth() <= 460,
+    check("transform controls in resizable right side panel",
+          p.cmb_col.parentWidget().maximumWidth() <= 900,
           f"sideW={p.cmb_col.parentWidget().maximumWidth()}")
     check("clear preview button highlighted",
           p.btn_clear_preview.property("kind") == "primary",

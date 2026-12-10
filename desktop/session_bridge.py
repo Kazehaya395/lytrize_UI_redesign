@@ -18,6 +18,7 @@ import polars as pl
 from PySide6.QtCore import QObject, Signal
 
 from services.session_service import SessionManager
+from services.pipeline_service import TransformationPipeline
 
 log = logging.getLogger(__name__)
 
@@ -37,6 +38,7 @@ class SessionBridge(QObject):
     state_changed = Signal(str, object)  # emits key, value
     user_changed = Signal(object)      # emits user_id int
     theme_changed = Signal(str)        # emits theme_mode ("dark" | "light")
+    pipeline_changed = Signal()        # emits whenever pipeline steps or undo/redo state changes
 
     def __init__(self, manager: Optional[SessionManager] = None, parent=None) -> None:
         super().__init__(parent)
@@ -49,6 +51,7 @@ class SessionBridge(QObject):
         # Internal mirror to avoid emitting the same df twice
         self._last_df: Optional[pl.DataFrame] = None
         self._polars_dataset = None
+        self.pipeline = TransformationPipeline()
 
         # save_draft() is synchronous: the SQLite write is small enough
         # that handing it to a background thread was not worth the race
@@ -92,7 +95,7 @@ class SessionBridge(QObject):
     def df(self, value: Optional[pl.DataFrame]) -> None:
         self._manager.df = value
 
-    def set_df(self, df: Optional[pl.DataFrame]) -> None:
+    def set_df(self, df: Optional[pl.DataFrame], *, reset_pipeline: bool = True) -> None:
         """Store a Polars DataFrame and emit df_changed.
 
         The frame is coerced to Polars at this boundary. Every consumer of
@@ -107,7 +110,88 @@ class SessionBridge(QObject):
         point in the UI, where it is much harder to attribute.
         """
         df = self._coerce_polars(df)
+        if reset_pipeline:
+            self.pipeline.reset(df)
+            self.pipeline_changed.emit()
         self._manager.set_df(df)
+
+    def record_pipeline_step(
+        self,
+        step_type: str,
+        label: str,
+        params: dict,
+        new_df: Optional[pl.DataFrame],
+    ) -> None:
+        """Record a transformation step, checkpoint the prior DataFrame, and apply ``new_df``."""
+        new_df = self._coerce_polars(new_df)
+        if self.pipeline.base_df is None and self._manager.df is not None and not self.pipeline.steps:
+            self.pipeline.base_df = self._manager.df
+        self.pipeline.record_step(step_type, label, params, self._manager.df)
+        self._manager.set_df(new_df)
+        self.pipeline_changed.emit()
+
+    def undo_pipeline(self) -> bool:
+        """Restore the previous DataFrame checkpoint from the bounded undo stack."""
+        prev_df = self.pipeline.undo(self._manager.df)
+        if prev_df is None:
+            return False
+        self._manager.set_df(prev_df)
+        self.pipeline_changed.emit()
+        return True
+
+    def redo_pipeline(self) -> bool:
+        """Re-apply an undone transformation checkpoint."""
+        next_df = self.pipeline.redo(self._manager.df)
+        if next_df is None:
+            return False
+        self._manager.set_df(next_df)
+        self.pipeline_changed.emit()
+        return True
+
+    def toggle_pipeline_step(self, step_id: str) -> tuple[bool, str]:
+        """Toggle a step's enabled state and deterministically replay if base_df is available."""
+        toggled = self.pipeline.toggle_step(step_id)
+        if toggled is None:
+            return False, "Step not found."
+        if self.pipeline.base_df is None:
+            self.pipeline_changed.emit()
+            return False, "Base dataset not cached in this restored session; step state updated for export."
+        out_df, errors = self.pipeline.replay(self.pipeline.base_df)
+        if errors:
+            self.pipeline_changed.emit()
+            return False, errors[0]["error"]
+        self._manager.set_df(out_df)
+        self.pipeline_changed.emit()
+        return True, ""
+
+    def delete_pipeline_step(self, step_id: str) -> tuple[bool, str]:
+        """Remove a step and replay from base_df if available (keeps Undo checkpoint)."""
+        ok = self.pipeline.delete_step(step_id, prev_df=self._manager.df)
+        if not ok:
+            return False, "Step not found."
+        if self.pipeline.base_df is not None:
+            out_df, errors = self.pipeline.replay(self.pipeline.base_df)
+            if errors:
+                self.pipeline_changed.emit()
+                return False, errors[0]["error"]
+            self._manager.set_df(out_df)
+        self.pipeline_changed.emit()
+        return True, ""
+
+    def replay_pipeline(self) -> tuple[bool, str]:
+        """Replay all enabled steps on ``pipeline.base_df`` (or current df if no steps yet)."""
+        start = self.pipeline.base_df if self.pipeline.base_df is not None else self._manager.df
+        if start is None:
+            return False, "No dataset loaded."
+        if self.pipeline.base_df is None:
+            self.pipeline.base_df = start
+        out_df, errors = self.pipeline.replay(start)
+        if errors:
+            self.pipeline_changed.emit()
+            return False, errors[0]["error"]
+        self._manager.set_df(out_df)
+        self.pipeline_changed.emit()
+        return True, ""
 
     @staticmethod
     def _coerce_polars(df):
@@ -314,6 +398,8 @@ class SessionBridge(QObject):
         self._manager._state.update(preserved)
         self._last_df = None
         self._polars_dataset = None
+        self.pipeline.reset(None)
+        self.pipeline_changed.emit()
         # 1e: two bugs here.
         #  (a) SessionManager stores the frame in self._state["df"] behind a
         #      property -- there is no _manager._df attribute. Assigning one
@@ -426,6 +512,7 @@ class SessionBridge(QObject):
                 tile_geometry_json=json.dumps(tile_geometry),
                 pages_json=pages_json,
                 export_colours_json=export_colours_json,
+                pipeline_json=self.pipeline.to_json(),
             )
         except Exception as exc:
             log.error("save_draft: %s", exc)
@@ -507,6 +594,14 @@ class SessionBridge(QObject):
 
         if kpis:
             self._manager.set("kpis", kpis)
+
+        try:
+            self.pipeline.load_json(draft.get("pipeline_json") or "[]", replace=True)
+            if not self.pipeline.steps and self._manager.df is not None:
+                self.pipeline.base_df = self._manager.df
+            self.pipeline_changed.emit()
+        except Exception as exc:
+            log.warning("restore_draft: pipeline_json failed: %s", exc)
 
         # -- Free-canvas placement BEFORE charts_changed fires --
         try:

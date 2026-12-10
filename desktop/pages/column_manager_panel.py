@@ -24,9 +24,25 @@ from PySide6.QtWidgets import (
     QListWidget, QListWidgetItem, QComboBox, QLineEdit, QMessageBox,
     QTabWidget, QFormLayout, QSpinBox, QCheckBox, QGroupBox,
     QFileDialog, QInputDialog, QProgressBar, QFrame, QTableWidget,
-    QTableWidgetItem, QHeaderView, QAbstractItemView,
+    QTableWidgetItem, QHeaderView, QAbstractItemView, QScrollArea,
+    QSplitter, QSizePolicy,
 )
 
+from services.expression_engine import (
+    ALLOWED_FORMULA_FUNCTIONS,
+    expression_summary,
+    formula_to_node,
+)
+from services.transformation_models import (
+    OutputSpec,
+    TransformationSpec,
+    frame_revision_token,
+    validate_output_column_name,
+)
+from services.transformation_runner import (
+    apply_transformation,
+    preview_transformation,
+)
 from services.transform_service import (
     safe_formula_eval, add_derived_column, remove_column, rename_column,
     date_diff_column, extract_date_part, add_column_op, moving_average_column,
@@ -73,6 +89,13 @@ def _normalize_formula(formula: str) -> str:
 
 
 
+def _flex_field(widget: QWidget, min_w: int = 160, max_w: int = 520) -> None:
+    """Allow input controls to grow with the resizable settings pane cleanly."""
+    widget.setMinimumWidth(min_w)
+    widget.setMaximumWidth(max_w)
+    widget.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+
+
 class ColumnManagerPanel(QWidget):
     """Column management panel with Add / Remove / Rename tabs.
 
@@ -81,12 +104,14 @@ class ColumnManagerPanel(QWidget):
     """
 
     operation_applied = Signal(str)  # emits success message
+    settings_width_changed = Signal(int)
 
     def __init__(self, bridge, parent=None) -> None:
         super().__init__(parent)
         self.bridge = bridge
         self._df: Optional[pl.DataFrame] = None
         self._worker = None
+        self._syncing_splitter = False
 
         self._build_ui()
         self._connect_signals()
@@ -98,16 +123,17 @@ class ColumnManagerPanel(QWidget):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(8)
 
-        # -- 2-column workspace: settings (left) + preview (right) ------------
-        body = QHBoxLayout()
-        body.setSpacing(12)
+        # -- 2-column resizable workspace: settings (left) + preview (right) --
+        self.body_splitter = QSplitter(Qt.Horizontal)
+        self.body_splitter.setHandleWidth(7)
+        self.body_splitter.setChildrenCollapsible(False)
 
-        # Left: settings panel ------------------------------------------------
+        # Left: settings panel (applies across Add / Remove / Rename tabs) ----
         left = QFrame()
         left.setObjectName("cm_settings")
-        left.setMaximumWidth(540)
+        left.setMinimumWidth(360)
         left_lay = QVBoxLayout(left)
-        left_lay.setContentsMargins(0, 0, 0, 0)
+        left_lay.setContentsMargins(4, 4, 4, 4)
         left_lay.setSpacing(8)
 
         header = QLabel("Column Manager")
@@ -130,18 +156,39 @@ class ColumnManagerPanel(QWidget):
         self.tabs.addTab(self.tab_rename, _icon("document-edit"), "Rename Column")
 
         left_lay.addWidget(self.tabs, stretch=1)
-        body.addWidget(left)
+        self.body_splitter.addWidget(left)
 
-        # Right: preview panel ------------------------------------------------
+        # Right: scrollable preview & impact panel ----------------------------
         right = QFrame()
         right.setObjectName("cm_preview")
+        right.setMinimumWidth(240)
         right_lay = QVBoxLayout(right)
-        right_lay.setContentsMargins(12, 12, 12, 12)
+        right_lay.setContentsMargins(10, 10, 10, 10)
         right_lay.setSpacing(8)
 
-        prev_header = QLabel("Preview")
+        prev_header = QLabel("Preview & Impact")
         prev_header.setProperty("class", "cardSub")
         right_lay.addWidget(prev_header)
+
+        self.preview_scroll = QScrollArea()
+        self.preview_scroll.setWidgetResizable(True)
+        self.preview_scroll.setFrameShape(QFrame.NoFrame)
+        self.preview_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.preview_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        prev_inner = QWidget()
+        prev_inner.setMinimumSize(300, 220)
+        prev_inner_lay = QVBoxLayout(prev_inner)
+        prev_inner_lay.setContentsMargins(0, 0, 0, 0)
+        prev_inner_lay.setSpacing(8)
+
+        self.lbl_expr_summary = QLabel("")
+        self.lbl_expr_summary.setWordWrap(True)
+        self.lbl_expr_summary.setStyleSheet(
+            "font-size: 11px; padding: 4px 8px; border-radius: 6px; "
+            "background: rgba(99, 102, 241, 0.08);"
+        )
+        self.lbl_expr_summary.setVisible(False)
+        prev_inner_lay.addWidget(self.lbl_expr_summary)
 
         self.table_preview = QTableWidget()
         self.table_preview.setColumnCount(0)
@@ -150,35 +197,74 @@ class ColumnManagerPanel(QWidget):
         self.table_preview.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table_preview.verticalHeader().setSectionResizeMode(QHeaderView.Fixed)
         self.table_preview.verticalHeader().setDefaultSectionSize(28)
-        # Readable, scrollable columns instead of Stretch. Stretch divided the
-        # viewport by the column count and force-fit every column, squeezing a
-        # 23-column dataset to ~30px cells with no horizontal scrollbar -- the
-        # "can't read the preview" report. See desktop/widgets/resizable_table.py.
         apply_table_defaults(self.table_preview)
-        # Table styling handled by global _tables_qss
-        # Centered row-index gutter sized to the rows actually shown (the
-        # old fixed 36px was arbitrary). See table_index_header.py.
+        self.table_preview.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.table_preview.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         auto_fit_index_header(self.table_preview)
         self.table_preview.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        self.table_preview.setMinimumHeight(220)
-        right_lay.addWidget(self.table_preview, stretch=1)
+        self.table_preview.setMinimumHeight(200)
+        prev_inner_lay.addWidget(self.table_preview, stretch=1)
 
         self.lbl_preview_status = QLabel("Click Preview Result to see the computed column here.")
         self.lbl_preview_status.setWordWrap(True)
         self.lbl_preview_status.setProperty("class", "muted")
-        right_lay.addWidget(self.lbl_preview_status)
+        prev_inner_lay.addWidget(self.lbl_preview_status)
 
-        body.addWidget(right, stretch=1)
-        root.addLayout(body, stretch=1)
+        self.preview_scroll.setWidget(prev_inner)
+        right_lay.addWidget(self.preview_scroll, stretch=1)
+
+        self.body_splitter.addWidget(right)
+        self.body_splitter.setStretchFactor(0, 3)
+        self.body_splitter.setStretchFactor(1, 2)
+        self.body_splitter.setSizes([640, 420])
+        self.body_splitter.splitterMoved.connect(self._on_body_splitter_moved)
+        root.addWidget(self.body_splitter, stretch=1)
 
         # Progress bar --------------------------------------------------------
         self.progress = QProgressBar()
         self.progress.setVisible(False)
         root.addWidget(self.progress)
 
+    def _on_body_splitter_moved(self, _pos: int, _index: int) -> None:
+        if self._syncing_splitter:
+            return
+        sizes = self.body_splitter.sizes()
+        if sizes and sizes[0] > 0:
+            self.settings_width_changed.emit(int(sizes[0]))
+
+    def set_settings_width(self, width: int) -> None:
+        """Apply synchronized settings-pane width without re-emitting."""
+        if width <= 0:
+            return
+        self._pending_settings_width = int(width)
+        total = sum(self.body_splitter.sizes()) or max(self.width(), width + 320)
+        left_w = max(320, min(width, max(360, total - 240)))
+        right_w = max(240, total - left_w)
+        self._syncing_splitter = True
+        try:
+            self.body_splitter.setSizes([left_w, right_w])
+        finally:
+            self._syncing_splitter = False
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        pending = getattr(self, "_pending_settings_width", None)
+        if pending:
+            self.set_settings_width(pending)
+
     def _build_add_tab(self) -> None:
-        layout = QVBoxLayout(self.tab_add)
-        layout.setContentsMargins(14, 14, 14, 14)
+        outer = QVBoxLayout(self.tab_add)
+        outer.setContentsMargins(8, 8, 8, 8)
+        outer.setSpacing(8)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        inner = QWidget()
+        layout = QVBoxLayout(inner)
+        layout.setContentsMargins(6, 6, 6, 6)
         layout.setSpacing(10)
 
         form = QFormLayout()
@@ -186,21 +272,41 @@ class ColumnManagerPanel(QWidget):
         form.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
         form.setFormAlignment(Qt.AlignTop)
 
+        self.cmb_output_mode = QComboBox()
+        self.cmb_output_mode.addItems(["Create new column", "Replace existing column"])
+        _flex_field(self.cmb_output_mode, 180, 480)
+        form.addRow("Output mode", self.cmb_output_mode)
+
         self.txt_new_col = QLineEdit()
         self.txt_new_col.setPlaceholderText("e.g. Total_Sales")
-        self.txt_new_col.setFixedWidth(300)
-        self.txt_new_col
-        form.addRow("New column name", self.txt_new_col)
+        _flex_field(self.txt_new_col, 180, 480)
+        form.addRow("Output column name", self.txt_new_col)
+
+        self.cmb_replace_col = QComboBox()
+        _flex_field(self.cmb_replace_col, 180, 480)
+        self.cmb_replace_col.setVisible(False)
+        form.addRow("Target to replace", self.cmb_replace_col)
+
+        self.cmb_output_dtype = QComboBox()
+        self.cmb_output_dtype.addItems(["Auto", "String", "Int64", "Float64", "Boolean", "Category"])
+        _flex_field(self.cmb_output_dtype, 140, 320)
+        form.addRow("Output type", self.cmb_output_dtype)
 
         self.cmb_calc_type = QComboBox()
         self.cmb_calc_type.addItems([
+            "Combine Columns (Concatenate)",
+            "Conditional Rules (IF / ELSE IF / ELSE)",
+            "Map Values (SWITCH / Exact Lookup)",
+            "Format Column as Text",
+            "Numeric Binning (Equal-Width / Quantile / Custom)",
+            "Group / Recode Categories",
+            "Window / Grouped Calc (Rank, Running Total, Lag)",
             "Custom formula (use col names)",
             "Column × Column", "Column ÷ Column",
             "Column + Column", "Column − Column",
             "Date Difference", "Extract Date/Time Part", "Moving Average",
         ])
-        self.cmb_calc_type.setFixedWidth(300)
-        self.cmb_calc_type
+        _flex_field(self.cmb_calc_type, 200, 480)
         form.addRow("Calculation type", self.cmb_calc_type)
 
         layout.addLayout(form)
@@ -211,23 +317,37 @@ class ColumnManagerPanel(QWidget):
         self.options_layout.setContentsMargins(0, 0, 0, 0)
         self.options_layout.setSpacing(8)
         layout.addWidget(self.options_area)
+        layout.addStretch(1)
 
-        # Action buttons -----------------------------------------------------
+        scroll.setWidget(inner)
+        outer.addWidget(scroll, stretch=1)
+
+        # Action buttons pinned cleanly below scroll area --------------------
         btn_row = QHBoxLayout()
         btn_row.setSpacing(8)
         self.btn_preview = QPushButton(_icon("system-search"), "Preview Result")
         self.btn_preview.setProperty("kind", "primary")
-        self.btn_apply_add = QPushButton(_icon("list-add"), "Add Column")
+        self.btn_apply_add = QPushButton(_icon("list-add"), "Apply Column")
         self.btn_apply_add.setProperty("kind", "success")
         btn_row.addWidget(self.btn_preview)
         btn_row.addWidget(self.btn_apply_add)
         btn_row.addStretch(1)
-        layout.addLayout(btn_row)
+        outer.addLayout(btn_row)
 
-        layout.addStretch(1)
-
+        self.cmb_output_mode.currentTextChanged.connect(self._on_output_mode_changed)
+        self.cmb_replace_col.currentTextChanged.connect(
+            lambda t: self.txt_new_col.setText(t) if (t and self.cmb_output_mode.currentIndex() == 1) else None
+        )
         self.cmb_calc_type.currentTextChanged.connect(self._on_calc_type_changed)
         self._on_calc_type_changed(self.cmb_calc_type.currentText())
+
+    def _on_output_mode_changed(self, text: str) -> None:
+        is_replace = "Replace" in str(text)
+        self.cmb_replace_col.setVisible(is_replace)
+        self.txt_new_col.setVisible(not is_replace)
+        if is_replace and self.cmb_replace_col.currentText():
+            self.txt_new_col.setText(self.cmb_replace_col.currentText())
+        self.btn_apply_add.setText("Replace Column" if is_replace else "Add Column")
 
     def _build_remove_tab(self) -> None:
         layout = QVBoxLayout(self.tab_remove)
@@ -270,14 +390,12 @@ class ColumnManagerPanel(QWidget):
         form.setFormAlignment(Qt.AlignTop)
 
         self.cmb_rename_col = QComboBox()
-        self.cmb_rename_col.setFixedWidth(300)
-        self.cmb_rename_col
+        _flex_field(self.cmb_rename_col, 180, 480)
         form.addRow("Select column", self.cmb_rename_col)
 
         self.txt_rename = QLineEdit()
         self.txt_rename.setPlaceholderText("Enter new column name")
-        self.txt_rename.setFixedWidth(300)
-        self.txt_rename
+        _flex_field(self.txt_rename, 180, 480)
         form.addRow("New name", self.txt_rename)
 
         layout.addLayout(form)
@@ -314,6 +432,8 @@ class ColumnManagerPanel(QWidget):
         if df is not None and not isinstance(df, pl.DataFrame):
             df = pl.from_pandas(df)
         self._df = df
+        if hasattr(self, "cmb_replace_col"):
+            self.cmb_replace_col.clear()
         if df is None or df.height == 0:
             self.list_remove.clear()
             self.cmb_rename_col.clear()
@@ -326,6 +446,8 @@ class ColumnManagerPanel(QWidget):
 
         self.cmb_rename_col.clear()
         self.cmb_rename_col.addItems(df.columns)
+        if hasattr(self, "cmb_replace_col"):
+            self.cmb_replace_col.addItems(df.columns)
 
         self._on_calc_type_changed(self.cmb_calc_type.currentText())
 
@@ -339,6 +461,20 @@ class ColumnManagerPanel(QWidget):
             return
         self.txt_formula.insert(f"`{col}`")
         self.txt_formula.setFocus()
+
+    def _on_insert_formula_func(self) -> None:
+        """Insert the chosen whitelisted function skeleton into the formula bar."""
+        fn = self.cmb_formula_fn.currentText().split(" ")[0]
+        if not fn:
+            return
+        self.txt_formula.insert(f"{fn}()")
+        self.txt_formula.setFocus()
+
+    def _invalidate_add_preview(self) -> None:
+        """Clear stale preview marker whenever inputs change."""
+        self._add_preview_rev = None
+        if hasattr(self, "lbl_expr_summary"):
+            self.lbl_expr_summary.setVisible(False)
 
     def _clear_layout(self, layout) -> None:
         """Recursively delete every widget and sub-layout in ``layout``."""
@@ -355,6 +491,7 @@ class ColumnManagerPanel(QWidget):
     def _on_calc_type_changed(self, text: str) -> None:
         """Rebuild the options area based on calculation type."""
         self._clear_layout(self.options_layout)
+        self._invalidate_add_preview()
 
         if self._df is None or self._df.height == 0:
             return
@@ -362,22 +499,40 @@ class ColumnManagerPanel(QWidget):
         num_cols = [name for name, dtype in self._df.schema.items() if dtype.is_numeric()]
         all_cols = self._df.columns
 
-        pass  # combo styling handled by global QSS
+        if text == "Combine Columns (Concatenate)":
+            self._build_concat_builder(all_cols)
 
-        if text == "Custom formula (use col names)":
+        elif text == "Conditional Rules (IF / ELSE IF / ELSE)":
+            self._build_conditional_builder(all_cols)
+
+        elif text == "Map Values (SWITCH / Exact Lookup)":
+            self._build_switch_builder(all_cols)
+
+        elif text == "Format Column as Text":
+            self._build_format_text_builder(all_cols)
+
+        elif text == "Numeric Binning (Equal-Width / Quantile / Custom)":
+            self._build_binning_builder(num_cols or all_cols)
+
+        elif text == "Group / Recode Categories":
+            self._build_group_recode_builder(all_cols)
+
+        elif text == "Window / Grouped Calc (Rank, Running Total, Lag)":
+            self._build_window_builder(all_cols)
+
+        elif text == "Custom formula (use col names)":
             form = QFormLayout()
             form.setSpacing(8)
             form.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
 
             self.txt_formula = QLineEdit()
-            self.txt_formula.setPlaceholderText("`Sales` / `Units`")
-            self.txt_formula.setFixedWidth(300)
-            self.txt_formula
-            form.addRow("Formula (`col` / `col`)", self.txt_formula)
+            self.txt_formula.setPlaceholderText("e.g. IF(`Sales` > 100, UPPER(LEFT(`City`, 3)), \"Other\")")
+            _flex_field(self.txt_formula, 180, 480)
+            form.addRow("Formula", self.txt_formula)
 
             self.cmb_formula_col = QComboBox()
             self.cmb_formula_col.addItems(all_cols)
-            self.cmb_formula_col.setFixedWidth(200)
+            self.cmb_formula_col.setFixedWidth(190)
             btn_insert = QPushButton(_icon("insert-link"), "Insert")
             btn_insert.setProperty("kind", "primary")
             btn_insert.clicked.connect(self._on_insert_formula_column)
@@ -387,6 +542,27 @@ class ColumnManagerPanel(QWidget):
             picker_row.addWidget(btn_insert)
             picker_row.addStretch(1)
             form.addRow("Insert column", picker_row)
+
+            self.cmb_formula_fn = QComboBox()
+            self.cmb_formula_fn.addItems(list(ALLOWED_FORMULA_FUNCTIONS.keys()))
+            self.cmb_formula_fn.setFixedWidth(190)
+            btn_fn = QPushButton("Insert Fn")
+            btn_fn.setProperty("kind", "ghost")
+            btn_fn.clicked.connect(self._on_insert_formula_func)
+            fn_row = QHBoxLayout()
+            fn_row.setSpacing(6)
+            fn_row.addWidget(self.cmb_formula_fn)
+            fn_row.addWidget(btn_fn)
+            fn_row.addStretch(1)
+            form.addRow("Functions", fn_row)
+
+            self.lbl_fn_sig = QLabel(ALLOWED_FORMULA_FUNCTIONS.get("ABS", ""))
+            self.lbl_fn_sig.setWordWrap(True)
+            self.lbl_fn_sig.setProperty("class", "muted")
+            self.cmb_formula_fn.currentTextChanged.connect(
+                lambda fn: self.lbl_fn_sig.setText(ALLOWED_FORMULA_FUNCTIONS.get(fn, ""))
+            )
+            form.addRow("", self.lbl_fn_sig)
 
             self.options_layout.addLayout(form)
 
@@ -499,16 +675,521 @@ class ColumnManagerPanel(QWidget):
             self.cmb_ma_col = QComboBox()
             self.cmb_ma_col.addItems(num_cols)
             self.cmb_ma_col.setFixedWidth(200)
-            self.cmb_ma_col
             self.spin_ma_window = QSpinBox()
             self.spin_ma_window.setRange(2, 999)
             self.spin_ma_window.setValue(7)
             self.spin_ma_window.setFixedWidth(80)
-            
+
+            self.cmb_ma_part = QComboBox()
+            self.cmb_ma_part.addItems(["None (whole table)"] + all_cols)
+            self.cmb_ma_part.setFixedWidth(200)
+            self.cmb_ma_order = QComboBox()
+            self.cmb_ma_order.addItems(["None (current row order)"] + all_cols)
+            self.cmb_ma_order.setFixedWidth(200)
+            self.chk_ma_desc = QCheckBox("Descending order")
+
             form.addRow("Column", self.cmb_ma_col)
             form.addRow("Window (rows)", self.spin_ma_window)
+            form.addRow("Partition by", self.cmb_ma_part)
+            form.addRow("Order by", self.cmb_ma_order)
+            form.addRow("", self.chk_ma_desc)
 
             self.options_layout.addLayout(form)
+
+    # -- Guided Builders (Phases 2 & 3) -------------------------------------
+
+    def _build_concat_builder(self, all_cols: list[str]) -> None:
+        info = QLabel("Join two or more columns and literal text in any order (auto-formats numbers & dates).")
+        info.setWordWrap(True)
+        info.setProperty("class", "muted")
+        self.options_layout.addWidget(info)
+
+        self._concat_rows_box = QVBoxLayout()
+        self._concat_rows_box.setSpacing(4)
+        self._concat_rows: list[dict[str, Any]] = []
+        self.options_layout.addLayout(self._concat_rows_box)
+
+        add_btns = QHBoxLayout()
+        btn_add_col = QPushButton("+ Add Column Part")
+        btn_add_col.setProperty("kind", "primary")
+        btn_add_lit = QPushButton("+ Add Literal Text")
+        btn_add_lit.setProperty("kind", "ghost")
+        btn_add_col.clicked.connect(lambda: self._add_concat_part("column", all_cols))
+        btn_add_lit.clicked.connect(lambda: self._add_concat_part("literal", all_cols))
+        add_btns.addWidget(btn_add_col)
+        add_btns.addWidget(btn_add_lit)
+        add_btns.addStretch(1)
+        self.options_layout.addLayout(add_btns)
+
+        # Seed two initial column pickers for instant 2-click concatenation
+        self._add_concat_part("column", all_cols, initial_col=all_cols[0] if all_cols else "")
+        self._add_concat_part("column", all_cols, initial_col=all_cols[1] if len(all_cols) > 1 else (all_cols[0] if all_cols else ""))
+
+        form = QFormLayout()
+        form.setSpacing(6)
+        self.cmb_concat_sep = QComboBox()
+        self.cmb_concat_sep.addItems(["Space ( )", "None", "Comma (, )", "Hyphen (-)", "Underscore (_)", "Slash (/)", "Pipe ( | )", "Custom…"])
+        self.txt_concat_custom_sep = QLineEdit()
+        self.txt_concat_custom_sep.setPlaceholderText("Custom separator")
+        self.txt_concat_custom_sep.setVisible(False)
+        self.cmb_concat_sep.currentTextChanged.connect(
+            lambda t: self.txt_concat_custom_sep.setVisible(t == "Custom…")
+        )
+        form.addRow("Separator", self.cmb_concat_sep)
+        form.addRow("", self.txt_concat_custom_sep)
+
+        self.cmb_concat_null = QComboBox()
+        self.cmb_concat_null.addItems([
+            "Ignore null inputs",
+            "Propagate null (any null -> null)",
+            "Treat null as empty text",
+            "Replace null with custom text",
+        ])
+        self.txt_concat_null_repl = QLineEdit("N/A")
+        self.txt_concat_null_repl.setVisible(False)
+        self.cmb_concat_null.currentTextChanged.connect(
+            lambda t: self.txt_concat_null_repl.setVisible("custom" in t.lower())
+        )
+        form.addRow("Null policy", self.cmb_concat_null)
+        form.addRow("", self.txt_concat_null_repl)
+
+        self.chk_concat_trim = QCheckBox("Trim outer whitespace of each part")
+        self.chk_concat_collapse = QCheckBox("Collapse duplicate separators")
+        form.addRow("", self.chk_concat_trim)
+        form.addRow("", self.chk_concat_collapse)
+        self.options_layout.addLayout(form)
+
+    def _add_concat_part(self, kind: str, all_cols: list[str], initial_col: str = "") -> None:
+        row_widget = QFrame()
+        row_widget.setStyleSheet("border: 1px solid rgba(148,163,184,0.28); border-radius: 6px; padding: 2px;")
+        hl = QHBoxLayout(row_widget)
+        hl.setContentsMargins(6, 4, 6, 4)
+        hl.setSpacing(4)
+
+        entry: dict[str, Any] = {"widget": row_widget, "kind": kind}
+        if kind == "column":
+            cmb = QComboBox()
+            cmb.addItems(all_cols)
+            if initial_col and initial_col in all_cols:
+                cmb.setCurrentText(initial_col)
+            cmb.setFixedWidth(135)
+            fmt = QComboBox()
+            fmt.addItems(["Plain", "Zero-pad", "Fixed 2dp", "Date YYYY-MM-DD"])
+            fmt.setFixedWidth(110)
+            pad_w = QSpinBox()
+            pad_w.setRange(1, 16)
+            pad_w.setValue(2)
+            pad_w.setFixedWidth(52)
+            pad_w.setVisible(False)
+            fmt.currentTextChanged.connect(lambda t, pw=pad_w: pw.setVisible(t == "Zero-pad"))
+            hl.addWidget(cmb)
+            hl.addWidget(fmt)
+            hl.addWidget(pad_w)
+            entry.update({"cmb": cmb, "fmt": fmt, "pad_w": pad_w})
+        else:
+            lit = QLineEdit()
+            lit.setPlaceholderText("Literal text (e.g. STORE-)")
+            hl.addWidget(lit, stretch=1)
+            entry["lit"] = lit
+
+        btn_up = QPushButton("↑")
+        btn_dn = QPushButton("↓")
+        btn_rm = QPushButton("✕")
+        for b in (btn_up, btn_dn, btn_rm):
+            b.setFixedWidth(26)
+            b.setProperty("kind", "ghost")
+        btn_up.clicked.connect(lambda: self._move_concat_part(entry, -1))
+        btn_dn.clicked.connect(lambda: self._move_concat_part(entry, 1))
+        btn_rm.clicked.connect(lambda: self._remove_concat_part(entry))
+        hl.addWidget(btn_up)
+        hl.addWidget(btn_dn)
+        hl.addWidget(btn_rm)
+
+        self._concat_rows.append(entry)
+        self._concat_rows_box.addWidget(row_widget)
+
+    def _move_concat_part(self, entry: dict[str, Any], delta: int) -> None:
+        idx = self._concat_rows.index(entry)
+        nxt = idx + delta
+        if not (0 <= nxt < len(self._concat_rows)):
+            return
+        self._concat_rows[idx], self._concat_rows[nxt] = self._concat_rows[nxt], self._concat_rows[idx]
+        for r in self._concat_rows:
+            self._concat_rows_box.removeWidget(r["widget"])
+            self._concat_rows_box.addWidget(r["widget"])
+
+    def _remove_concat_part(self, entry: dict[str, Any]) -> None:
+        if len(self._concat_rows) <= 1:
+            return
+        self._concat_rows.remove(entry)
+        self._concat_rows_box.removeWidget(entry["widget"])
+        entry["widget"].deleteLater()
+
+    def _build_conditional_builder(self, all_cols: list[str]) -> None:
+        info = QLabel("Evaluate ordered IF / ELSE IF rules top-to-bottom, with a fallback ELSE output.")
+        info.setWordWrap(True)
+        info.setProperty("class", "muted")
+        self.options_layout.addWidget(info)
+
+        self._cond_rows_box = QVBoxLayout()
+        self._cond_rows_box.setSpacing(6)
+        self._cond_rows: list[dict[str, Any]] = []
+        self.options_layout.addLayout(self._cond_rows_box)
+
+        btn_add = QPushButton("+ Add IF / ELSE IF Rule")
+        btn_add.setProperty("kind", "primary")
+        btn_add.clicked.connect(lambda: self._add_cond_rule(all_cols))
+        self.options_layout.addWidget(btn_add)
+
+        self._add_cond_rule(all_cols)
+
+        else_form = QFormLayout()
+        else_form.setSpacing(6)
+        self.cmb_else_kind = QComboBox()
+        self.cmb_else_kind.addItems(["Literal text/number", "Column value", "Null"])
+        self.txt_else_val = QLineEdit("Other")
+        self.cmb_else_col = QComboBox()
+        self.cmb_else_col.addItems(all_cols)
+        self.cmb_else_col.setVisible(False)
+        self.cmb_else_kind.currentTextChanged.connect(self._sync_else_widgets)
+        else_row = QHBoxLayout()
+        else_row.addWidget(self.cmb_else_kind)
+        else_row.addWidget(self.txt_else_val)
+        else_row.addWidget(self.cmb_else_col)
+        else_form.addRow("ELSE (default)", else_row)
+        self.options_layout.addLayout(else_form)
+
+    def _sync_else_widgets(self, text: str) -> None:
+        self.txt_else_val.setVisible(text == "Literal text/number")
+        self.cmb_else_col.setVisible(text == "Column value")
+
+    def _add_cond_rule(self, all_cols: list[str]) -> None:
+        card = QFrame()
+        card.setStyleSheet("border: 1px solid rgba(148,163,184,0.28); border-radius: 6px; padding: 4px;")
+        vl = QVBoxLayout(card)
+        vl.setContentsMargins(6, 4, 6, 4)
+        vl.setSpacing(4)
+
+        lbl_idx = QLabel("IF" if not self._cond_rows else "ELSE IF")
+        lbl_idx.setStyleSheet("font-weight: 600; font-size: 11px;")
+        top = QHBoxLayout()
+        top.addWidget(lbl_idx)
+        top.addStretch(1)
+        btn_up = QPushButton("↑")
+        btn_dn = QPushButton("↓")
+        btn_rm = QPushButton("✕")
+        for b in (btn_up, btn_dn, btn_rm):
+            b.setFixedWidth(26)
+            b.setProperty("kind", "ghost")
+        top.addWidget(btn_up)
+        top.addWidget(btn_dn)
+        top.addWidget(btn_rm)
+        vl.addLayout(top)
+
+        c_col = QComboBox()
+        c_col.addItems(all_cols)
+        c_op = QComboBox()
+        c_op.addItems(["=", "!=", ">", ">=", "<", "<=", "between", "contains", "starts_with", "ends_with", "in_list", "is_null", "not_null", "regex"])
+        c_val = QLineEdit()
+        c_val.setPlaceholderText("Value (or col`Name`)")
+        c_val2 = QLineEdit()
+        c_val2.setPlaceholderText("Upper bound")
+        c_val2.setVisible(False)
+        c_op.currentTextChanged.connect(lambda op, v1=c_val, v2=c_val2: (
+            v1.setVisible(op not in ("is_null", "not_null")),
+            v2.setVisible(op == "between"),
+        ))
+
+        r1 = QHBoxLayout()
+        r1.setSpacing(6)
+        c_col.setMinimumWidth(110)
+        c_op.setMinimumWidth(85)
+        r1.addWidget(c_col, 2)
+        r1.addWidget(c_op, 1)
+        vl.addLayout(r1)
+
+        r1b = QHBoxLayout()
+        r1b.setSpacing(6)
+        r1b.addWidget(c_val, 1)
+        r1b.addWidget(c_val2, 1)
+        vl.addLayout(r1b)
+
+        # Optional AND / OR second clause
+        comb = QComboBox()
+        comb.addItems(["Single condition", "AND condition 2", "OR condition 2"])
+        c2_col = QComboBox()
+        c2_col.addItems(all_cols)
+        c2_op = QComboBox()
+        c2_op.addItems(["=", "!=", ">", ">=", "<", "<=", "contains", "in_list", "is_null", "not_null"])
+        c2_val = QLineEdit()
+        c2_val.setPlaceholderText("Second value")
+        r2_w = QWidget()
+        r2_l = QHBoxLayout(r2_w)
+        r2_l.setContentsMargins(0, 0, 0, 0)
+        r2_l.addWidget(c2_col)
+        r2_l.addWidget(c2_op)
+        r2_l.addWidget(c2_val)
+        r2_w.setVisible(False)
+        comb.currentTextChanged.connect(lambda t, w=r2_w: w.setVisible(t != "Single condition"))
+
+        r_comb = QHBoxLayout()
+        r_comb.addWidget(QLabel("Group:"))
+        r_comb.addWidget(comb)
+        r_comb.addStretch(1)
+        vl.addLayout(r_comb)
+        vl.addWidget(r2_w)
+
+        then_kind = QComboBox()
+        then_kind.addItems(["Literal", "Column"])
+        then_val = QLineEdit()
+        then_val.setPlaceholderText("THEN output value")
+        then_col = QComboBox()
+        then_col.addItems(all_cols)
+        then_col.setVisible(False)
+        then_kind.currentTextChanged.connect(lambda t, tv=then_val, tc=then_col: (
+            tv.setVisible(t == "Literal"),
+            tc.setVisible(t == "Column"),
+        ))
+        r_then = QHBoxLayout()
+        r_then.addWidget(QLabel("THEN"))
+        r_then.addWidget(then_kind)
+        r_then.addWidget(then_val)
+        r_then.addWidget(then_col)
+        vl.addLayout(r_then)
+
+        entry = {
+            "widget": card, "lbl": lbl_idx,
+            "col": c_col, "op": c_op, "val": c_val, "val2": c_val2,
+            "comb": comb, "col2": c2_col, "op2": c2_op, "val_c2": c2_val,
+            "then_kind": then_kind, "then_val": then_val, "then_col": then_col,
+        }
+        btn_up.clicked.connect(lambda: self._move_cond_rule(entry, -1))
+        btn_dn.clicked.connect(lambda: self._move_cond_rule(entry, 1))
+        btn_rm.clicked.connect(lambda: self._remove_cond_rule(entry))
+
+        self._cond_rows.append(entry)
+        self._cond_rows_box.addWidget(card)
+
+    def _move_cond_rule(self, entry: dict[str, Any], delta: int) -> None:
+        idx = self._cond_rows.index(entry)
+        nxt = idx + delta
+        if not (0 <= nxt < len(self._cond_rows)):
+            return
+        self._cond_rows[idx], self._cond_rows[nxt] = self._cond_rows[nxt], self._cond_rows[idx]
+        for i, r in enumerate(self._cond_rows):
+            r["lbl"].setText("IF" if i == 0 else "ELSE IF")
+            self._cond_rows_box.removeWidget(r["widget"])
+            self._cond_rows_box.addWidget(r["widget"])
+
+    def _remove_cond_rule(self, entry: dict[str, Any]) -> None:
+        if len(self._cond_rows) <= 1:
+            return
+        self._cond_rows.remove(entry)
+        self._cond_rows_box.removeWidget(entry["widget"])
+        entry["widget"].deleteLater()
+        if self._cond_rows:
+            self._cond_rows[0]["lbl"].setText("IF")
+
+    def _build_switch_builder(self, all_cols: list[str]) -> None:
+        form = QFormLayout()
+        form.setSpacing(6)
+        self.cmb_sw_col = QComboBox()
+        self.cmb_sw_col.addItems(all_cols)
+        form.addRow("Source column", self.cmb_sw_col)
+        self.options_layout.addLayout(form)
+
+        row_btns = QHBoxLayout()
+        btn_load = QPushButton("Load Distinct Values")
+        btn_load.setProperty("kind", "primary")
+        btn_add = QPushButton("+ Row")
+        btn_add.setProperty("kind", "ghost")
+        btn_rm = QPushButton("- Row")
+        btn_rm.setProperty("kind", "ghost")
+        row_btns.addWidget(btn_load)
+        row_btns.addWidget(btn_add)
+        row_btns.addWidget(btn_rm)
+        self.options_layout.addLayout(row_btns)
+
+        self.tbl_switch = QTableWidget(3, 2)
+        self.tbl_switch.setHorizontalHeaderLabels(["Source Value", "Output Label"])
+        self.tbl_switch.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.tbl_switch.setMinimumHeight(130)
+        self.tbl_switch.setMaximumHeight(200)
+        self.options_layout.addWidget(self.tbl_switch)
+
+        btn_load.clicked.connect(lambda: self._populate_distinct_rows(self.cmb_sw_col.currentText(), self.tbl_switch, group_mode=False))
+        btn_add.clicked.connect(lambda: self.tbl_switch.insertRow(self.tbl_switch.rowCount()))
+        btn_rm.clicked.connect(lambda: self.tbl_switch.removeRow(self.tbl_switch.currentRow()) if self.tbl_switch.rowCount() > 1 and self.tbl_switch.currentRow() >= 0 else None)
+
+        f2 = QFormLayout()
+        self.cmb_sw_unmapped = QComboBox()
+        self.cmb_sw_unmapped.addItems(["Map unmatched to label", "Set unmatched to null", "Keep original value"])
+        self.txt_sw_other = QLineEdit("Other")
+        self.chk_sw_ci = QCheckBox("Case-insensitive text matching")
+        f2.addRow("Unmatched", self.cmb_sw_unmapped)
+        f2.addRow("Default label", self.txt_sw_other)
+        f2.addRow("", self.chk_sw_ci)
+        self.options_layout.addLayout(f2)
+
+    def _populate_distinct_rows(self, col: str, table: QTableWidget, *, group_mode: bool) -> None:
+        if self._df is None or col not in self._df.columns:
+            return
+        vals = (
+            self._df.select(pl.col(col).drop_nulls().unique().sort())
+            .head(25)
+            .to_series()
+            .to_list()
+        )
+        table.setRowCount(max(1, len(vals)))
+        for i, v in enumerate(vals):
+            sv = str(v)
+            if group_mode:
+                table.setItem(i, 0, QTableWidgetItem(sv))
+                table.setItem(i, 1, QTableWidgetItem(sv))
+            else:
+                table.setItem(i, 0, QTableWidgetItem(sv))
+                table.setItem(i, 1, QTableWidgetItem(sv))
+
+    def _build_format_text_builder(self, all_cols: list[str]) -> None:
+        form = QFormLayout()
+        form.setSpacing(6)
+        self.cmb_fmt_col = QComboBox()
+        self.cmb_fmt_col.addItems(all_cols)
+        form.addRow("Source column", self.cmb_fmt_col)
+
+        self.cmb_fmt_mode = QComboBox()
+        self.cmb_fmt_mode.addItems([
+            "Plain text cast",
+            "Zero-padded integer width",
+            "Fixed decimal places",
+            "Thousands separator",
+            "Currency display",
+            "Percentage (x100)",
+            "Date / Time pattern",
+        ])
+        form.addRow("Format rule", self.cmb_fmt_mode)
+
+        self.spin_fmt_dec = QSpinBox()
+        self.spin_fmt_dec.setRange(0, 10)
+        self.spin_fmt_dec.setValue(2)
+        self.spin_fmt_width = QSpinBox()
+        self.spin_fmt_width.setRange(1, 32)
+        self.spin_fmt_width.setValue(2)
+        self.txt_fmt_prefix = QLineEdit()
+        self.txt_fmt_prefix.setPlaceholderText("Optional prefix (e.g. $ or WC-)")
+        self.txt_fmt_suffix = QLineEdit()
+        self.txt_fmt_suffix.setPlaceholderText("Optional suffix (e.g. % or km)")
+        self.txt_fmt_date = QLineEdit("%Y-%m-%d")
+        self.txt_fmt_null = QLineEdit("")
+        self.txt_fmt_null.setPlaceholderText("Blank keeps null; or enter N/A")
+
+        form.addRow("Decimal places", self.spin_fmt_dec)
+        form.addRow("Zero-pad width", self.spin_fmt_width)
+        form.addRow("Prefix", self.txt_fmt_prefix)
+        form.addRow("Suffix", self.txt_fmt_suffix)
+        form.addRow("Date format", self.txt_fmt_date)
+        form.addRow("Null replacement", self.txt_fmt_null)
+        self.options_layout.addLayout(form)
+
+    def _build_binning_builder(self, cols: list[str]) -> None:
+        self.lbl_bin_hint = QLabel(
+            "Group continuous numeric measures into equal-width, quantile, or custom intervals."
+        )
+        self.lbl_bin_hint.setWordWrap(True)
+        self.lbl_bin_hint.setProperty("class", "muted")
+        self.options_layout.addWidget(self.lbl_bin_hint)
+
+        form = QFormLayout()
+        form.setSpacing(6)
+        self.cmb_bin_col = QComboBox()
+        self.cmb_bin_col.addItems(cols)
+        self.cmb_bin_col.currentTextChanged.connect(self._warn_if_code_bin)
+        form.addRow("Numeric column", self.cmb_bin_col)
+
+        self.cmb_bin_method = QComboBox()
+        self.cmb_bin_method.addItems(["Equal Width", "Quantile (Equal Frequency)", "Custom Thresholds"])
+        form.addRow("Method", self.cmb_bin_method)
+
+        self.spin_bin_count = QSpinBox()
+        self.spin_bin_count.setRange(2, 50)
+        self.spin_bin_count.setValue(4)
+        self.txt_bin_thresh = QLineEdit("0, 10, 20, 30, 45")
+        self.txt_bin_thresh.setVisible(False)
+        self.cmb_bin_method.currentTextChanged.connect(lambda t: (
+            self.spin_bin_count.setVisible(t != "Custom Thresholds"),
+            self.txt_bin_thresh.setVisible(t == "Custom Thresholds"),
+        ))
+        form.addRow("Number of bins", self.spin_bin_count)
+        form.addRow("Thresholds (csv)", self.txt_bin_thresh)
+
+        self.txt_bin_labels = QLineEdit()
+        self.txt_bin_labels.setPlaceholderText("Optional comma labels (e.g. Cold, Cool, Warm, Hot)")
+        form.addRow("Custom labels", self.txt_bin_labels)
+
+        self.cmb_bin_inc = QComboBox()
+        self.cmb_bin_inc.addItems(["[low, high) left-closed", "(low, high] right-closed"])
+        form.addRow("Inclusivity", self.cmb_bin_inc)
+
+        self.chk_bin_enum = QCheckBox("Preserve ordered bin category order (Enum)")
+        self.chk_bin_enum.setChecked(True)
+        form.addRow("", self.chk_bin_enum)
+        self.options_layout.addLayout(form)
+        self._warn_if_code_bin(self.cmb_bin_col.currentText())
+
+    def _warn_if_code_bin(self, col: str) -> None:
+        if not hasattr(self, "lbl_bin_hint"):
+            return
+        low = str(col or "").lower()
+        if any(tok in low for tok in ("code", "_id", "zipcode", "postal", "pin", "fips")):
+            self.lbl_bin_hint.setText(
+                f"⚠ '{col}' looks like an identifier/code column. For discrete codes, "
+                "prefer 'Map Values (SWITCH / Exact Lookup)' or 'Group / Recode Categories' instead of numeric bins."
+            )
+        else:
+            self.lbl_bin_hint.setText(
+                "Group continuous numeric measures into equal-width, quantile, or custom intervals."
+            )
+
+    def _build_group_recode_builder(self, all_cols: list[str]) -> None:
+        form = QFormLayout()
+        form.setSpacing(6)
+        self.cmb_grp_col = QComboBox()
+        self.cmb_grp_col.addItems(all_cols)
+        form.addRow("Source column", self.cmb_grp_col)
+        self.options_layout.addLayout(form)
+
+        row_btns = QHBoxLayout()
+        btn_load = QPushButton("Load Distinct Values")
+        btn_load.setProperty("kind", "primary")
+        btn_add = QPushButton("+ Group")
+        btn_add.setProperty("kind", "ghost")
+        btn_rm = QPushButton("- Group")
+        btn_rm.setProperty("kind", "ghost")
+        row_btns.addWidget(btn_load)
+        row_btns.addWidget(btn_add)
+        row_btns.addWidget(btn_rm)
+        self.options_layout.addLayout(row_btns)
+
+        self.tbl_groups = QTableWidget(2, 2)
+        self.tbl_groups.setHorizontalHeaderLabels(["Group Label", "Source Values (comma-separated)"])
+        self.tbl_groups.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.tbl_groups.setMinimumHeight(130)
+        self.tbl_groups.setMaximumHeight(200)
+        self.options_layout.addWidget(self.tbl_groups)
+
+        btn_load.clicked.connect(lambda: self._populate_distinct_rows(self.cmb_grp_col.currentText(), self.tbl_groups, group_mode=True))
+        btn_add.clicked.connect(lambda: self.tbl_groups.insertRow(self.tbl_groups.rowCount()))
+        btn_rm.clicked.connect(lambda: self.tbl_groups.removeRow(self.tbl_groups.currentRow()) if self.tbl_groups.rowCount() > 1 and self.tbl_groups.currentRow() >= 0 else None)
+
+        f2 = QFormLayout()
+        self.cmb_grp_unmapped = QComboBox()
+        self.cmb_grp_unmapped.addItems(["Map remaining to label", "Set remaining to null", "Keep original value"])
+        self.txt_grp_other = QLineEdit("Other")
+        self.chk_grp_enum = QCheckBox("Preserve ordered group order (Enum)")
+        f2.addRow("Remaining", self.cmb_grp_unmapped)
+        f2.addRow("Other label", self.txt_grp_other)
+        f2.addRow("", self.chk_grp_enum)
+        self.options_layout.addLayout(f2)
 
     def _set_date_mode(self, mode: str) -> None:
         """Toggle between today and another column for date diff."""
@@ -555,183 +1236,510 @@ class ColumnManagerPanel(QWidget):
         fit_columns_to_content(self.table_preview, max_rows=n)
 
     def _validate_formula(self, formula: str) -> Optional[str]:
-        """Return a user-friendly error message if *formula* is invalid, or
-        ``None`` if it parses cleanly. Catches empty input, unknown columns,
-        non-numeric columns, syntax errors and unsafe expressions -- so the
-        caller can show a clean message instead of a raw parser traceback."""
-        import ast as _ast
-        import operator as _operator
-
-        _SAFE_BIN = {
-            _ast.Add: _operator.add, _ast.Sub: _operator.sub,
-            _ast.Mult: _operator.mul, _ast.Div: _operator.truediv,
-            _ast.FloorDiv: _operator.floordiv, _ast.Mod: _operator.mod,
-            _ast.Pow: _operator.pow,
-        }
-
+        """Validate *formula* against the expanded whitelisted grammar."""
         if not formula:
             return "Formula is empty."
-
-        # Resolve backtick-quoted columns to aliases the parser can handle.
-        numeric_cols = set(name for name, dtype in self._df.schema.items() if dtype.is_numeric())
-        column_aliases: dict[str, str] = {}
-
-        def _replace(match: re.Match) -> str:
-            col = match.group(1)
-            if col not in self._df.columns:
-                raise ValueError(f"Unknown column: '{col}'")
-            alias = f"__col_{len(column_aliases)}"
-            column_aliases[alias] = col
-            return alias
-
         try:
-            expr = re.sub(r"`([^`]+)`", _replace, formula)
+            formula_to_node(formula, list(self._df.columns) if self._df is not None else [])
+            return None
         except ValueError as exc:
             return str(exc)
 
-        try:
-            tree = _ast.parse(expr, mode="eval")
-        except SyntaxError as exc:
-            return f"Invalid formula syntax: {exc.msg}"
+    def _build_window_builder(self, all_cols: list[str]) -> None:
+        """Guided builder for grouped aggregations, running totals, rank, and lag/lead."""
+        form = QFormLayout()
+        form.setSpacing(8)
+        form.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
 
-        def _check(node):
-            if isinstance(node, _ast.Expression):
-                return _check(node.body)
-            if isinstance(node, _ast.Constant) and isinstance(node.value, (int, float)):
-                return None
-            if isinstance(node, _ast.Name):
-                col = column_aliases.get(node.id, node.id)
-                if col not in numeric_cols:
-                    return f"Unknown or non-numeric column: '{col}'"
-                return None
-            if isinstance(node, _ast.BinOp) and type(node.op) in _SAFE_BIN:
-                return _check(node.left) or _check(node.right)
-            if isinstance(node, _ast.UnaryOp) and type(node.op) in (_ast.UAdd, _ast.USub):
-                return _check(node.operand)
-            return "Formula contains an unsupported operator or expression."
+        self.cmb_win_func = QComboBox()
+        self.cmb_win_func.addItems([
+            "cumsum", "sum", "mean", "min", "max", "count",
+            "pct_of_total", "grouped_zscore", "rank", "dense_rank",
+            "row_number", "lag", "lead", "diff_prev", "pct_change",
+        ])
+        self.cmb_win_func.setFixedWidth(220)
+        form.addRow("Window function", self.cmb_win_func)
 
-        return _check(tree)
+        self.cmb_win_source = QComboBox()
+        self.cmb_win_source.addItems(all_cols)
+        self.cmb_win_source.setFixedWidth(220)
+        form.addRow("Value column", self.cmb_win_source)
+
+        self.cmb_win_part = QComboBox()
+        self.cmb_win_part.addItems(["(None — whole dataset)"] + all_cols)
+        self.cmb_win_part.setFixedWidth(220)
+        form.addRow("Partition by (group)", self.cmb_win_part)
+
+        self.cmb_win_order = QComboBox()
+        self.cmb_win_order.addItems(["(Current row order)"] + all_cols)
+        self.cmb_win_order.setFixedWidth(220)
+        form.addRow("Order by", self.cmb_win_order)
+
+        self.chk_win_desc = QCheckBox("Descending order")
+        form.addRow("Sort direction", self.chk_win_desc)
+
+        self.spin_win_offset = QSpinBox()
+        self.spin_win_offset.setRange(1, 365)
+        self.spin_win_offset.setValue(1)
+        self.spin_win_offset.setFixedWidth(120)
+        form.addRow("Lag / Lead offset", self.spin_win_offset)
+
+        self.options_layout.addLayout(form)
+
+    def _collect_transformation_spec(self, *, allow_replace: bool = False) -> TransformationSpec:
+        """Build a typed ``TransformationSpec`` from current UI widgets."""
+        if self._df is None:
+            raise ValueError("No dataset loaded.")
+        is_replace = (
+            hasattr(self, "cmb_output_mode")
+            and "Replace" in self.cmb_output_mode.currentText()
+        )
+        out_name = (
+            self.cmb_replace_col.currentText().strip()
+            if (is_replace and hasattr(self, "cmb_replace_col"))
+            else self.txt_new_col.text().strip()
+        )
+        out_dtype_raw = (
+            self.cmb_output_dtype.currentText().lower()
+            if hasattr(self, "cmb_output_dtype")
+            else "auto"
+        )
+        out_dtype = None if out_dtype_raw == "auto" else out_dtype_raw
+        out_spec = OutputSpec(
+            mode="replace_column" if is_replace else "new_column",
+            name=out_name,
+            dtype=out_dtype,
+            replace_confirmed=bool(allow_replace),
+        )
+        calc_type = self.cmb_calc_type.currentText()
+
+        if calc_type == "Custom formula (use col names)":
+            raw = self.txt_formula.text().strip()
+            if not raw:
+                raise ValueError("Please enter a formula.")
+            formula = _normalize_formula(raw)
+            err = self._validate_formula(formula)
+            if err:
+                raise ValueError(err)
+            node = formula_to_node(formula, list(self._df.columns))
+            if out_dtype:
+                node = {"op": "cast", "expr": node, "dtype": out_dtype}
+            return TransformationSpec(
+                operation="formula",
+                output=out_spec,
+                params={"formula": formula},
+                expr=node,
+            )
+
+        if calc_type in ("Column × Column", "Column ÷ Column", "Column + Column", "Column − Column"):
+            return TransformationSpec(
+                operation="column_arithmetic",
+                output=out_spec,
+                params={
+                    "col_a": self.cmb_col_a.currentText(),
+                    "col_b": self.cmb_col_b.currentText(),
+                    "op": self._add_op,
+                },
+            )
+
+        if calc_type == "Date Difference":
+            use_today = not self.rb_another_col.isChecked()
+            return TransformationSpec(
+                operation="date_diff",
+                output=out_spec,
+                params={
+                    "col_a": self.cmb_date_a.currentText(),
+                    "col_b": None if use_today else self.cmb_date_b.currentText(),
+                    "unit": self.cmb_diff_unit.currentText(),
+                },
+            )
+
+        if calc_type == "Extract Date/Time Part":
+            return TransformationSpec(
+                operation="date_part",
+                output=out_spec,
+                params={
+                    "col": self.cmb_date_src.currentText(),
+                    "part": self.cmb_date_part.currentText(),
+                },
+            )
+
+        if calc_type == "Moving Average":
+            part_txt = self.cmb_ma_part.currentText() if hasattr(self, "cmb_ma_part") else ""
+            ord_txt = self.cmb_ma_order.currentText() if hasattr(self, "cmb_ma_order") else ""
+            return TransformationSpec(
+                operation="moving_average",
+                output=out_spec,
+                params={
+                    "col": self.cmb_ma_col.currentText(),
+                    "window": self.spin_ma_window.value(),
+                    "partition_by": [part_txt] if part_txt and not part_txt.startswith("None") else None,
+                    "order_by": ord_txt if ord_txt and not ord_txt.startswith("None") else None,
+                    "descending": bool(self.chk_ma_desc.isChecked()) if hasattr(self, "chk_ma_desc") else False,
+                },
+            )
+
+        if calc_type == "Combine Columns (Concatenate)":
+            sep_map = {
+                "Space ( )": " ", "None": "", "Comma (, )": ", ",
+                "Hyphen (-)": "-", "Underscore (_)": "_", "Slash (/)": "/", "Pipe ( | )": " | ",
+            }
+            sel_sep = self.cmb_concat_sep.currentText()
+            sep = self.txt_concat_custom_sep.text() if sel_sep == "Custom…" else sep_map.get(sel_sep, " ")
+            null_sel = self.cmb_concat_null.currentText().lower()
+            null_pol = (
+                "propagate" if "propagate" in null_sel
+                else "empty" if "empty" in null_sel
+                else "custom" if "custom" in null_sel
+                else "ignore"
+            )
+            parts: list[dict[str, Any]] = []
+            for entry in self._concat_rows:
+                if entry["kind"] == "column":
+                    fmt_lbl = entry["fmt"].currentText()
+                    fmt_cfg = None
+                    if fmt_lbl == "Zero-pad":
+                        fmt_cfg = {"mode": "zero_pad", "width": entry["pad_w"].value()}
+                    elif fmt_lbl == "Fixed 2dp":
+                        fmt_cfg = {"mode": "fixed_decimals", "decimals": 2}
+                    elif fmt_lbl.startswith("Date"):
+                        fmt_cfg = {"mode": "date", "date_format": "%Y-%m-%d"}
+                    parts.append({"kind": "column", "name": entry["cmb"].currentText(), "format": fmt_cfg})
+                else:
+                    parts.append({"kind": "literal", "value": entry["lit"].text()})
+            return TransformationSpec(
+                operation="concat",
+                output=out_spec,
+                params={
+                    "parts": parts,
+                    "separator": sep,
+                    "null_policy": null_pol,
+                    "null_replacement": self.txt_concat_null_repl.text(),
+                    "trim_parts": self.chk_concat_trim.isChecked(),
+                    "collapse_sep": self.chk_concat_collapse.isChecked(),
+                },
+            )
+
+        if calc_type == "Conditional Rules (IF / ELSE IF / ELSE)":
+            op_map = {
+                "=": "eq", "!=": "ne", ">": "gt", ">=": "gte", "<": "lt", "<=": "lte",
+                "between": "between", "contains": "contains", "starts_with": "starts_with",
+                "ends_with": "ends_with", "in_list": "in", "is_null": "is_null",
+                "not_null": "not_null", "regex": "regex",
+            }
+
+            def _lit_or_col(raw_val: str) -> dict[str, Any]:
+                txt = str(raw_val or "").strip()
+                if txt.startswith("`") and txt.endswith("`") and len(txt) > 2:
+                    return {"op": "column", "name": txt[1:-1]}
+                return {"op": "literal", "value": txt}
+
+            branches: list[dict[str, Any]] = []
+            for r in self._cond_rows:
+                fn1 = op_map[r["op"].currentText()]
+                w1: dict[str, Any] = {
+                    "op": "comparison",
+                    "func": fn1,
+                    "left": {"op": "column", "name": r["col"].currentText()},
+                    "right": {"op": "literal", "value": [x.strip() for x in r["val"].text().split(",")]} if fn1 == "in" else _lit_or_col(r["val"].text()),
+                }
+                if fn1 == "between":
+                    w1["right2"] = _lit_or_col(r["val2"].text())
+                comb_txt = r["comb"].currentText()
+                if comb_txt != "Single condition":
+                    fn2 = op_map[r["op2"].currentText()]
+                    w2: dict[str, Any] = {
+                        "op": "comparison",
+                        "func": fn2,
+                        "left": {"op": "column", "name": r["col2"].currentText()},
+                        "right": {"op": "literal", "value": [x.strip() for x in r["val_c2"].text().split(",")]} if fn2 == "in" else _lit_or_col(r["val_c2"].text()),
+                    }
+                    when_node: dict[str, Any] = {
+                        "op": "logical",
+                        "func": "and" if "AND" in comb_txt else "or",
+                        "args": [w1, w2],
+                    }
+                else:
+                    when_node = w1
+
+                if r["then_kind"].currentText() == "Column":
+                    then_node: dict[str, Any] = {"op": "column", "name": r["then_col"].currentText()}
+                else:
+                    raw_t = r["then_val"].text()
+                    then_node = {"op": "literal", "value": raw_t}
+                branches.append({"when": when_node, "then": then_node})
+
+            ek = self.cmb_else_kind.currentText()
+            if ek == "Null":
+                else_node: dict[str, Any] = {"op": "literal", "value": None}
+            elif ek == "Column value":
+                else_node = {"op": "column", "name": self.cmb_else_col.currentText()}
+            else:
+                else_node = {"op": "literal", "value": self.txt_else_val.text()}
+
+            return TransformationSpec(
+                operation="conditional",
+                output=out_spec,
+                params={
+                    "branches": branches,
+                    "otherwise": else_node,
+                    "output_dtype": out_dtype,
+                },
+            )
+
+        if calc_type == "Map Values (SWITCH / Exact Lookup)":
+            cases = []
+            for row in range(self.tbl_switch.rowCount()):
+                k_item = self.tbl_switch.item(row, 0)
+                v_item = self.tbl_switch.item(row, 1)
+                k = str(k_item.text() if k_item else "").strip()
+                v = str(v_item.text() if v_item else "").strip()
+                if k:
+                    cases.append({"match": k, "then": {"op": "literal", "value": v or k}})
+            unm = self.cmb_sw_unmapped.currentText().lower()
+            oth = None if "null" in unm else (self.txt_sw_other.text() if "label" in unm else None)
+            if "keep" in unm:
+                # Forward via map_values with keep mode
+                groups = [{"label": c["then"]["value"], "values": [c["match"]]} for c in cases]
+                return TransformationSpec(
+                    operation="map_values",
+                    output=out_spec,
+                    params={
+                        "source": self.cmb_sw_col.currentText(),
+                        "groups": groups,
+                        "unmapped_mode": "keep",
+                        "case_insensitive": self.chk_sw_ci.isChecked(),
+                    },
+                )
+            return TransformationSpec(
+                operation="switch",
+                output=out_spec,
+                params={
+                    "source": self.cmb_sw_col.currentText(),
+                    "cases": cases,
+                    "otherwise": {"op": "literal", "value": oth},
+                    "case_insensitive": self.chk_sw_ci.isChecked(),
+                    "output_dtype": out_dtype,
+                },
+            )
+
+        if calc_type == "Format Column as Text":
+            mode_map = {
+                "Plain text cast": "cast",
+                "Zero-padded integer width": "zero_pad",
+                "Fixed decimal places": "fixed_decimals",
+                "Thousands separator": "thousands",
+                "Currency display": "currency",
+                "Percentage (x100)": "percent",
+                "Date / Time pattern": "date",
+            }
+            null_txt = self.txt_fmt_null.text()
+            return TransformationSpec(
+                operation="format_text",
+                output=out_spec,
+                params={
+                    "source": self.cmb_fmt_col.currentText(),
+                    "mode": mode_map.get(self.cmb_fmt_mode.currentText(), "cast"),
+                    "decimals": self.spin_fmt_dec.value(),
+                    "width": self.spin_fmt_width.value(),
+                    "prefix": self.txt_fmt_prefix.text(),
+                    "suffix": self.txt_fmt_suffix.text(),
+                    "date_format": self.txt_fmt_date.text().strip() or "%Y-%m-%d",
+                    "null_text": null_txt if null_txt != "" else None,
+                },
+            )
+
+        if calc_type == "Numeric Binning (Equal-Width / Quantile / Custom)":
+            meth_lbl = self.cmb_bin_method.currentText()
+            method = (
+                "custom" if "Custom" in meth_lbl
+                else "quantile" if "Quantile" in meth_lbl
+                else "equal_width"
+            )
+            thresh: list[float] = []
+            if method == "custom":
+                try:
+                    thresh = [float(x.strip()) for x in self.txt_bin_thresh.text().split(",") if x.strip()]
+                except ValueError as exc:
+                    raise ValueError(f"Thresholds must be comma-separated numbers: {exc}") from exc
+            labels = [x.strip() for x in self.txt_bin_labels.text().split(",") if x.strip()]
+            return TransformationSpec(
+                operation="bucketize",
+                output=out_spec,
+                params={
+                    "source": self.cmb_bin_col.currentText(),
+                    "method": method,
+                    "bins": self.spin_bin_count.value(),
+                    "thresholds": thresh,
+                    "labels": labels,
+                    "inclusivity": "right" if self.cmb_bin_inc.currentIndex() == 1 else "left",
+                    "ordered_categorical": self.chk_bin_enum.isChecked(),
+                },
+            )
+
+        if calc_type == "Group / Recode Categories":
+            groups = []
+            for row in range(self.tbl_groups.rowCount()):
+                lbl_item = self.tbl_groups.item(row, 0)
+                vals_item = self.tbl_groups.item(row, 1)
+                lbl = str(lbl_item.text() if lbl_item else "").strip()
+                vals_raw = str(vals_item.text() if vals_item else "").strip()
+                vals = [x.strip() for x in vals_raw.split(",") if x.strip()]
+                if lbl and vals:
+                    groups.append({"label": lbl, "values": vals})
+            unm = self.cmb_grp_unmapped.currentText().lower()
+            unmapped_mode = "null" if "null" in unm else ("keep" if "keep" in unm else "other")
+            return TransformationSpec(
+                operation="map_values",
+                output=out_spec,
+                params={
+                    "source": self.cmb_grp_col.currentText(),
+                    "groups": groups,
+                    "unmapped_mode": unmapped_mode,
+                    "other_label": self.txt_grp_other.text().strip() or "Other",
+                    "ordered_categorical": self.chk_grp_enum.isChecked(),
+                },
+            )
+
+        if calc_type == "Window / Grouped Calc (Rank, Running Total, Lag)":
+            part_txt = self.cmb_win_part.currentText()
+            order_txt = self.cmb_win_order.currentText()
+            node = {
+                "op": "window",
+                "func": self.cmb_win_func.currentText(),
+                "source": self.cmb_win_source.currentText(),
+                "partition_by": [] if part_txt.startswith("(None") else [part_txt],
+                "order_by": None if order_txt.startswith("(Current") else order_txt,
+                "descending": bool(self.chk_win_desc.isChecked()),
+                "offset": int(self.spin_win_offset.value()),
+            }
+            return TransformationSpec(
+                operation="expression",
+                output=out_spec,
+                params={"node": node},
+            )
+
+        raise ValueError(f"Unsupported calculation type: {calc_type}")
 
     def _on_preview_add(self) -> None:
-        """Preview the result of the add column operation."""
+        """Preview the calculated column on a deterministic sample (off full-frame blocking)."""
         if self._df is None or self._df.height == 0:
             QMessageBox.warning(self, "No Data", "Please upload a dataset first.")
             return
 
-        new_col_name = self.txt_new_col.text().strip()
-        if not new_col_name:
-            QMessageBox.warning(self, "Missing Name", "Please enter a new column name.")
+        try:
+            spec = self._collect_transformation_spec(allow_replace=True)
+        except ValueError as exc:
+            self._populate_preview_table(pl.DataFrame())
+            self.lbl_preview_status.setText(f"❌ {exc}")
+            QMessageBox.warning(self, "Invalid Input", str(exc))
             return
 
-        calc_type = self.cmb_calc_type.currentText()
-        try:
-            if calc_type == "Custom formula (use col names)":
-                raw = self.txt_formula.text().strip()
-                if not raw:
-                    QMessageBox.warning(self, "Missing Formula", "Please enter a formula.")
-                    return
-                formula = _normalize_formula(raw)
-                error = self._validate_formula(formula)
-                if error:
-                    self._populate_preview_table(pl.DataFrame())
-                    self.lbl_preview_status.setText(f"❌ {error}")
-                    QMessageBox.warning(self, "Invalid Formula", error)
-                    return
-                result = safe_formula_eval(self._df, formula)
+        if not spec.output.name:
+            QMessageBox.warning(self, "Missing Name", "Please enter an output column name.")
+            return
 
-            elif calc_type in ("Column × Column", "Column ÷ Column",
-                              "Column + Column", "Column − Column"):
-                col_a = self.cmb_col_a.currentText()
-                col_b = self.cmb_col_b.currentText()
-                result = add_column_op(self._df, col_a, col_b, self._add_op)
-
-            elif calc_type == "Date Difference":
-                col_a = self.cmb_date_a.currentText()
-                use_today = not self.rb_another_col.isChecked()
-                col_b = None if use_today else self.cmb_date_b.currentText()
-                unit = self.cmb_diff_unit.currentText()
-                result = date_diff_column(self._df, col_a, col_b, unit)
-
-            elif calc_type == "Extract Date/Time Part":
-                col = self.cmb_date_src.currentText()
-                part = self.cmb_date_part.currentText()
-                result = extract_date_part(self._df, col, part)
-
-            elif calc_type == "Moving Average":
-                col = self.cmb_ma_col.currentText()
-                window = self.spin_ma_window.value()
-                result = moving_average_column(self._df, col, window)
-
+        res = preview_transformation(self._df, spec, max_preview_rows=20_000, skip_name_collision=False)
+        if not res.ok:
+            # Allow previewing duplicate output names only if user intentionally plans to replace or check output,
+            # while surfacing collision warning in status.
+            if "already exists" in str(res.error or "") and spec.output.mode == "new_column":
+                QMessageBox.warning(self, "Duplicate Column", res.error)
             else:
-                QMessageBox.warning(self, "Not Implemented",
-                                    f"Calculation type '{calc_type}' not yet implemented.")
-                return
-
-            preview_df = add_derived_column(self._df, new_col_name, result)
-            self._populate_preview_table(preview_df, max_rows=8)
-            self.lbl_preview_status.setText(
-                f"Showing first {min(8, len(preview_df))} rows of '{new_col_name}' "
-                f"(highlighted in green on the right)."
-            )
-
-        except Exception as exc:
-            msg = str(exc)
+                QMessageBox.warning(self, "Preview Error", str(res.error))
             self._populate_preview_table(pl.DataFrame())
-            self.lbl_preview_status.setText(f"❌ Preview failed: {msg}")
-            QMessageBox.critical(self, "Preview Error", msg)
-            log.error("Preview failed: %s", exc)
+            self.lbl_preview_status.setText(f"❌ {res.error}")
+            return
+
+        self._populate_preview_table(res.df, max_rows=8)
+        summary = str(res.metadata.get("summary") or "")
+        if summary:
+            self.lbl_expr_summary.setText(f"Expression: {summary}")
+            self.lbl_expr_summary.setVisible(True)
+
+        scope_txt = (
+            f"Sample preview ({res.sample_size:,} of {res.total_rows:,} rows)"
+            if res.is_sampled
+            else f"Full-data preview ({res.total_rows:,} rows)"
+        )
+        parts = [
+            f"{scope_txt}",
+            f"Output '{res.output_name}' ({res.output_dtype})",
+            f"Distinct: {res.distinct_count if res.distinct_count is not None else '?'}",
+            f"Nulls after: {res.null_count_after:,}",
+        ]
+        if res.unmapped_count:
+            parts.append(f"Unmapped: {res.unmapped_count:,}")
+        if res.metadata.get("bin_stats"):
+            bins_str = " | ".join(
+                f"{b['label']}: {b['count']:,} ({b['pct']}%)"
+                for b in res.metadata["bin_stats"][:6]
+            )
+            parts.append(f"\nBins: {bins_str}")
+        if res.warnings:
+            parts.append(f"\n⚠ {'; '.join(res.warnings)}")
+
+        self.lbl_preview_status.setText(" · ".join(parts[:4]) + "".join(parts[4:]))
+        self._add_preview_rev = res.input_revision
 
     def _on_apply_add(self) -> None:
-        """Apply the add column operation in a background thread."""
+        """Validate and apply the calculated column operation in a background thread."""
         if self._df is None or self._df.height == 0:
             return
 
-        new_col_name = self.txt_new_col.text().strip()
-        if not new_col_name:
+        try:
+            spec = self._collect_transformation_spec(allow_replace=False)
+        except ValueError as exc:
+            QMessageBox.warning(self, "Invalid Input", str(exc))
             return
 
-        if new_col_name in self._df.columns:
-            QMessageBox.warning(self, "Duplicate Column",
-                                f"A column named '{new_col_name}' already exists.")
+        if not spec.output.name:
             return
 
-        calc_type = self.cmb_calc_type.currentText()
+        if spec.output.name in self._df.columns:
+            if spec.output.mode == "new_column":
+                QMessageBox.warning(
+                    self,
+                    "Duplicate Column",
+                    f"A column named '{spec.output.name}' already exists. "
+                    "Switch Output mode to 'Replace existing column' if you intend to overwrite it.",
+                )
+                return
+            reply = QMessageBox.question(
+                self,
+                "Confirm Column Replacement",
+                f"Replace existing column '{spec.output.name}' with computed values?",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            if reply != QMessageBox.Yes:
+                return
+            spec.output.replace_confirmed = True
+
+        try:
+            validate_output_column_name(
+                spec.output.name,
+                self._df.columns,
+                mode=spec.output.mode,
+                allow_strip=False,
+            )
+        except ValueError as exc:
+            QMessageBox.warning(self, "Invalid Output Name", str(exc))
+            return
+
         df_snap = self._df
-        spec: dict = {"calc_type": calc_type}
-        if calc_type == "Custom formula (use col names)":
-            raw = self.txt_formula.text().strip()
-            if not raw:
-                QMessageBox.warning(self, "Missing Formula", "Please enter a formula.")
-                return
-            formula = _normalize_formula(raw)
-            error = self._validate_formula(formula)
-            if error:
-                QMessageBox.warning(self, "Invalid Formula", error)
-                return
-            spec["formula"] = formula
-        elif calc_type in ("Column × Column", "Column ÷ Column",
-                          "Column + Column", "Column − Column"):
-            spec["col_a"] = self.cmb_col_a.currentText()
-            spec["col_b"] = self.cmb_col_b.currentText()
-            spec["op"] = self._add_op
-        elif calc_type == "Date Difference":
-            spec["col_a"] = self.cmb_date_a.currentText()
-            use_today = not self.rb_another_col.isChecked()
-            spec["col_b"] = None if use_today else self.cmb_date_b.currentText()
-            spec["unit"] = self.cmb_diff_unit.currentText()
-        elif calc_type == "Extract Date/Time Part":
-            spec["col"] = self.cmb_date_src.currentText()
-            spec["part"] = self.cmb_date_part.currentText()
-        elif calc_type == "Moving Average":
-            spec["col"] = self.cmb_ma_col.currentText()
-            spec["window"] = self.spin_ma_window.value()
-        else:
-            QMessageBox.warning(self, "Not Implemented", f"Unsupported calculation type: {calc_type}")
-            return
-
-        self._last_added_col_name = new_col_name
+        calc_type = self.cmb_calc_type.currentText()
+        self._last_added_col_name = spec.output.name
+        self._last_added_spec_dict = spec.to_dict()
+        self._last_added_calc_type = calc_type
         self._set_processing(True)
-        self._worker = TransformWorker(self._compute_add_column, calc_type, new_col_name, spec, df_snap)
+        self._worker = TransformWorker(
+            self._compute_add_column,
+            calc_type,
+            spec.output.name,
+            spec.to_dict(),
+            df_snap,
+        )
         self._worker.finished_ok.connect(self._on_add_finished)
         self._worker.failed.connect(self._on_worker_failed)
         self._worker.progress.connect(self.progress.setValue)
@@ -740,10 +1748,14 @@ class ColumnManagerPanel(QWidget):
     def _compute_add_column(self, calc_type: str, new_col_name: str,
                             spec: Optional[dict] = None,
                             df: Optional[pl.DataFrame] = None):
-        """Compute the new column using pure values captured on the GUI thread
-        (with fallback for direct synchronous unit-test callers)."""
+        """Compute the calculated column from pure captured spec (supports test callers)."""
         if df is None:
             df = self._df
+        if isinstance(spec, dict) and "operation" in spec and "output" in spec:
+            res = apply_transformation(df, TransformationSpec.from_dict(spec))
+            if not res.ok:
+                raise ValueError(res.error or "Transformation failed.")
+            return res.df
         if spec is None:
             spec = {"calc_type": calc_type}
             if calc_type == "Custom formula (use col names)":
@@ -768,8 +1780,27 @@ class ColumnManagerPanel(QWidget):
             elif calc_type == "Moving Average":
                 spec["col"] = self.cmb_ma_col.currentText()
                 spec["window"] = self.spin_ma_window.value()
+            else:
+                tspec = self._collect_transformation_spec(allow_replace=True)
+                tspec.output.name = new_col_name
+                res = apply_transformation(df, tspec)
+                if not res.ok:
+                    raise ValueError(res.error or "Transformation failed.")
+                return res.df
         if calc_type == "Custom formula (use col names)":
-            result = safe_formula_eval(df, spec["formula"])
+            node = formula_to_node(spec["formula"], list(df.columns))
+            res = apply_transformation(
+                df,
+                TransformationSpec(
+                    operation="formula",
+                    output=OutputSpec(mode="new_column", name=new_col_name),
+                    params={"formula": spec["formula"]},
+                    expr=node,
+                ),
+            )
+            if not res.ok:
+                raise ValueError(res.error or "Formula evaluation failed.")
+            return res.df
         elif calc_type in ("Column × Column", "Column ÷ Column",
                           "Column + Column", "Column − Column"):
             result = add_column_op(df, spec["col_a"], spec["col_b"], spec["op"])
@@ -784,10 +1815,21 @@ class ColumnManagerPanel(QWidget):
 
         return add_derived_column(df, new_col_name, result)
 
+    def _commit_df(self, new_df: pl.DataFrame, step_type: str, label: str, params: dict) -> None:
+        if hasattr(self.bridge, "record_pipeline_step"):
+            self.bridge.record_pipeline_step(step_type, label, params, new_df)
+        else:
+            self.bridge.set_df(new_df)
+
     def _on_add_finished(self, new_df: pl.DataFrame) -> None:
         """Handle successful add column operation."""
         col_name = getattr(self, "_last_added_col_name", "") or self.txt_new_col.text().strip()
-        self.bridge.set_df(new_df)
+        spec_dict = getattr(self, "_last_added_spec_dict", None)
+        calc_label = getattr(self, "_last_added_calc_type", "Add column")
+        if spec_dict:
+            self._commit_df(new_df, "transformation_spec", f"{calc_label}: {col_name}", spec_dict)
+        else:
+            self.bridge.set_df(new_df)
         self.operation_applied.emit(f"Added column '{col_name}'")
         self._populate_preview_table(pl.DataFrame())
         self.lbl_preview_status.setText(
@@ -814,6 +1856,7 @@ class ColumnManagerPanel(QWidget):
         if reply != QMessageBox.Yes:
             return
 
+        self._last_removed_cols = list(selected)
         self._set_processing(True)
         self._worker = TransformWorker(self._compute_remove_column, selected)
         self._worker.finished_ok.connect(self._on_remove_finished)
@@ -830,7 +1873,8 @@ class ColumnManagerPanel(QWidget):
 
     def _on_remove_finished(self, new_df: pl.DataFrame) -> None:
         """Handle successful remove column operation."""
-        self.bridge.set_df(new_df)
+        cols = getattr(self, "_last_removed_cols", [])
+        self._commit_df(new_df, "remove_columns", f"Remove column(s): {', '.join(cols)}", {"cols": cols})
         self.operation_applied.emit("Removed columns")
         self.chk_confirm_remove.setChecked(False)
         self._set_processing(False)
@@ -853,6 +1897,7 @@ class ColumnManagerPanel(QWidget):
                                 f"A column named '{new_name}' already exists.")
             return
 
+        self._last_rename_pair = (old_name, new_name)
         self._set_processing(True)
         self._worker = TransformWorker(rename_column, self._df, old_name, new_name)
         self._worker.finished_ok.connect(self._on_rename_finished)
@@ -862,7 +1907,8 @@ class ColumnManagerPanel(QWidget):
 
     def _on_rename_finished(self, new_df: pl.DataFrame) -> None:
         """Handle successful rename column operation."""
-        self.bridge.set_df(new_df)
+        old_name, new_name = getattr(self, "_last_rename_pair", ("", ""))
+        self._commit_df(new_df, "rename_column", f"Rename: {old_name} → {new_name}", {"old_name": old_name, "new_name": new_name})
         self.operation_applied.emit("Renamed column")
         self.txt_rename.clear()
         self.cmb_rename_col.clear()

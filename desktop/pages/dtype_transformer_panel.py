@@ -17,10 +17,16 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QComboBox, QTableWidget, QTableWidgetItem, QHeaderView,
-    QMessageBox, QFrame, QSizePolicy,
+    QMessageBox, QFrame, QSizePolicy, QLineEdit, QRadioButton,
+    QSplitter, QScrollArea,
 )
 
 from services.transform_service import preview_dtype_conversion, apply_dtype_conversion
+from services.transformation_models import (
+    frame_revision_token,
+    sample_frame_deterministic,
+    validate_output_column_name,
+)
 from desktop.workers import TransformWorker
 from desktop.widgets.table_index_header import auto_fit_index_header
 from desktop.widgets.resizable_table import apply_table_defaults, fit_columns_to_content
@@ -35,12 +41,14 @@ class DtypeTransformerPanel(QWidget):
     """
 
     operation_applied = Signal(str)  # emits success message
+    settings_width_changed = Signal(int)
 
     def __init__(self, bridge, parent=None) -> None:
         super().__init__(parent)
         self.bridge = bridge
         self._df: Optional[pl.DataFrame] = None
         self._worker = None
+        self._syncing_splitter = False
 
         self._build_ui()
         self._connect_signals()
@@ -77,15 +85,13 @@ class DtypeTransformerPanel(QWidget):
         # -- for a 4+ digit index). See desktop/widgets/table_index_header.py.
         auto_fit_index_header(self.table_dtypes)
 
-        # -- Body: wide dtypes table (left) + transform controls (right) --
-        # UI issue: the full-width stacked layout wasted horizontal space
-        # ("organise this section with left table & right side drop-down
-        # selections"). The table keeps most of the width; the column/
-        # target drop-downs live in a compact side panel on the right.
-        body = QHBoxLayout()
-        body.setSpacing(12)
-        self._body_layout = body
-        body.addWidget(self.table_dtypes, 3)
+        # -- Body: wide dtypes table (left) + resizable transform controls (right) --
+        body_splitter = QSplitter(Qt.Horizontal)
+        body_splitter.setHandleWidth(7)
+        body_splitter.setChildrenCollapsible(False)
+        self._body_splitter = body_splitter
+        self.table_dtypes.setMinimumWidth(260)
+        body_splitter.addWidget(self.table_dtypes)
 
         # -- Transform controls (right-hand side panel) --
         side_frame = QFrame()
@@ -93,7 +99,8 @@ class DtypeTransformerPanel(QWidget):
         side_layout = QVBoxLayout(side_frame)
         side_layout.setContentsMargins(12, 12, 12, 12)
         side_layout.setSpacing(8)
-        side_frame.setMaximumWidth(460)
+        side_frame.setMinimumWidth(280)
+        side_frame.setMaximumWidth(900)
 
         side_layout.addWidget(QLabel("Select column to transform:"))
         self.cmb_col = QComboBox()
@@ -107,9 +114,27 @@ class DtypeTransformerPanel(QWidget):
         ])
         # Combo styling handled by global QSS
         side_layout.addWidget(self.cmb_target_dtype)
+
+        side_layout.addWidget(QLabel("Output destination:"))
+        self.rb_replace_col = QRadioButton("Replace selected column")
+        self.rb_new_col = QRadioButton("Create new column")
+        self.rb_replace_col.setChecked(True)
+        side_layout.addWidget(self.rb_replace_col)
+        side_layout.addWidget(self.rb_new_col)
+        self.txt_new_col = QLineEdit()
+        self.txt_new_col.setPlaceholderText("New column name (e.g. col_text)")
+        self.txt_new_col.setVisible(False)
+        side_layout.addWidget(self.txt_new_col)
+        self.rb_new_col.toggled.connect(self._on_output_mode_toggled)
+        self.txt_new_col.textChanged.connect(lambda _t: self._clear_preview())
+
         side_layout.addStretch(1)
-        body.addWidget(side_frame)
-        root.addLayout(body, 1)
+        body_splitter.addWidget(side_frame)
+        body_splitter.setStretchFactor(0, 3)
+        body_splitter.setStretchFactor(1, 2)
+        body_splitter.setSizes([560, 440])
+        body_splitter.splitterMoved.connect(self._on_splitter_moved)
+        root.addWidget(body_splitter, 1)
 
         # -- Preview result area (spans the full width below the body) --
         controls = QFrame()
@@ -184,6 +209,33 @@ class DtypeTransformerPanel(QWidget):
         self.btn_clear_preview.clicked.connect(self._clear_preview)
         self.cmb_col.currentTextChanged.connect(self._on_col_changed)
 
+    def _on_splitter_moved(self, _pos: int, _index: int) -> None:
+        if self._syncing_splitter:
+            return
+        sizes = self._body_splitter.sizes()
+        if len(sizes) >= 2 and sizes[1] > 0:
+            self.settings_width_changed.emit(int(sizes[1]))
+
+    def set_settings_width(self, width: int) -> None:
+        """Apply synchronized settings-pane width cleanly without re-emitting."""
+        if width <= 0:
+            return
+        self._pending_settings_width = int(width)
+        total = sum(self._body_splitter.sizes()) or max(self.width(), width + 320)
+        right_w = max(280, min(width, max(320, total - 240)))
+        left_w = max(240, total - right_w)
+        self._syncing_splitter = True
+        try:
+            self._body_splitter.setSizes([left_w, right_w])
+        finally:
+            self._syncing_splitter = False
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        pending = getattr(self, "_pending_settings_width", None)
+        if pending:
+            self.set_settings_width(pending)
+
     # -- Signal connections -------------------------------------------------
 
     def _connect_signals(self) -> None:
@@ -193,6 +245,14 @@ class DtypeTransformerPanel(QWidget):
 
     def _on_target_changed(self, _text: str) -> None:
         """Stale-preview guard for the 'Convert to' combo."""
+        self._clear_preview()
+
+    def _on_output_mode_toggled(self, create_new: bool) -> None:
+        self.txt_new_col.setVisible(bool(create_new))
+        if create_new and not self.txt_new_col.text().strip():
+            col = self.cmb_col.currentText()
+            if col:
+                self.txt_new_col.setText(f"{col}_converted")
         self._clear_preview()
 
     # -- Public API ---------------------------------------------------------
@@ -294,10 +354,8 @@ class DtypeTransformerPanel(QWidget):
                 self._clear_preview()
                 return
 
-            sample_series = (
-                self._df[col].gather_every(max(1, self._df.height // 20_000)).head(20_000)
-                if self._df.height > 20_000 else self._df[col]
-            )
+            sample_df, is_sampled, total_rows = sample_frame_deterministic(self._df, 20_000)
+            sample_series = sample_df[col]
             result = preview_dtype_conversion(sample_series, target)
             if "error" in result:
                 QMessageBox.warning(self, "Preview Error", result["error"])
@@ -320,20 +378,30 @@ class DtypeTransformerPanel(QWidget):
                 color = "#ef4444"
                 icon = "❌"
 
+            scope_label = (
+                f"Sample preview ({total:,} of {total_rows:,} rows)"
+                if is_sampled
+                else f"Full data ({total:,} rows)"
+            )
             self.lbl_preview_title.setText(
-                f"{icon} {pct}% success rate — {success:,} of {total:,} values will convert cleanly"
+                f"{icon} {pct}% success rate — {success:,} of {total:,} values will convert cleanly [{scope_label}]"
             )
             self.lbl_preview_title.setStyleSheet(
                 f"font-size: 13px; font-weight: 600; color: {color};"
             )
 
             null_msg = (
-                f"⚠️ {new_nulls:,} value(s) will become null (unconvertible → NaN)"
+                f"⚠️ {new_nulls:,} value(s) in {scope_label.lower()} will become null (unconvertible → null)"
                 if new_nulls
-                else f"No new null values will be introduced."
+                else "No new null values will be introduced."
+            )
+            dest_name = (
+                self.txt_new_col.text().strip()
+                if self.rb_new_col.isChecked()
+                else col
             )
             self.lbl_preview_stats.setText(
-                f"{null_msg}\nResult dtype: {result['dtype_after']}"
+                f"{null_msg}\nOutput: '{dest_name}' ({result['dtype_after']})"
             )
             self.lbl_preview_stats.setVisible(True)
 
@@ -349,21 +417,18 @@ class DtypeTransformerPanel(QWidget):
                     self.table_preview.setItem(i, j, item)
             self.table_preview.setVisible(True)
             self.btn_clear_preview.setVisible(True)
-            # Preview content changed -> fit the columns to their (capped)
-            # content instead of squeezing them. See resizable_table.py.
             fit_columns_to_content(self.table_preview)
 
-            # Allow applying after ANY successful preview -- even a lossy one
-            # (pct < 100). Previously Apply was gated on pct > 0, which left
-            # it permanently disabled for wholly-lossy-but-valid conversions
-            # like time → float64. We warn about data loss instead of
-            # blocking the user.
+            self._preview_rev = frame_revision_token(self._df)
             self.btn_apply.setEnabled(True)
             if new_nulls > 0:
+                action_note = (
+                    f"Apply will write '{dest_name}' with the flagged values set to null."
+                    if self.rb_new_col.isChecked()
+                    else "Apply will permanently replace the flagged values with null."
+                )
                 self.lbl_preview_stats.setText(
-                    self.lbl_preview_stats.text()
-                    + "\n\nApply will permanently replace the flagged values "
-                      "with null."
+                    self.lbl_preview_stats.text() + f"\n\n{action_note}"
                 )
 
         except Exception as exc:
@@ -374,28 +439,58 @@ class DtypeTransformerPanel(QWidget):
         """Apply the dtype conversion in a background thread."""
         if self._df is None:
             return
+        if getattr(self, "_preview_rev", None) not in (None, frame_revision_token(self._df)):
+            QMessageBox.warning(self, "Stale Preview", "Data changed since preview. Please run Preview again.")
+            self._clear_preview()
+            return
         col = self.cmb_col.currentText()
         target = self.cmb_target_dtype.currentText()
         if not col or not target:
             return
+        create_new = bool(self.rb_new_col.isChecked())
+        out_col = self.txt_new_col.text().strip() if create_new else col
+        if create_new:
+            try:
+                out_col = validate_output_column_name(
+                    out_col, self._df.columns, mode="new_column", allow_strip=False
+                )
+            except ValueError as exc:
+                QMessageBox.warning(self, "Invalid Output Column", str(exc))
+                return
 
         self.btn_apply.setEnabled(False)
         self.btn_preview.setEnabled(False)
-        # Capture the selection NOW: when the worker finishes, set_df() makes
-        # the page re-sync this panel (repopulating the combos), so reading
-        # them in _on_apply_finished would report the wrong column/target.
-        self._pending_col, self._pending_target = col, target
-        self._worker = TransformWorker(apply_dtype_conversion, self._df, col, target)
+        self._pending_col, self._pending_target, self._pending_out = col, target, out_col
+        self._worker = TransformWorker(
+            lambda df, c, t, oc, rep: apply_dtype_conversion(
+                df, c, t, output_col=oc, allow_replace=rep
+            ),
+            self._df,
+            col,
+            target,
+            out_col,
+            not create_new,
+        )
         self._worker.finished_ok.connect(self._on_apply_finished)
         self._worker.failed.connect(self._on_worker_failed)
         self._worker.start()
 
     def _on_apply_finished(self, new_df: pl.DataFrame) -> None:
         """Handle successful dtype conversion."""
-        self.bridge.set_df(new_df)
+        src_col = getattr(self, "_pending_col", "?")
+        target = getattr(self, "_pending_target", "?")
+        out_col = getattr(self, "_pending_out", src_col)
+        if hasattr(self.bridge, "record_pipeline_step"):
+            self.bridge.record_pipeline_step(
+                "dtype_convert",
+                f"Type: {src_col} → {target}" + (f" ({out_col})" if out_col != src_col else ""),
+                {"col": src_col, "target": target, "output_col": out_col, "allow_replace": out_col == src_col},
+                new_df,
+            )
+        else:
+            self.bridge.set_df(new_df)
         self.operation_applied.emit(
-            f"✅ Converted '{getattr(self, '_pending_col', '?')}'"
-            f" to {getattr(self, '_pending_target', '?')}")
+            f"✅ Converted '{src_col}' → '{out_col}' ({target})")
         # The applied result is now the live data (dtype table re-syncs via
         # df_changed); the old preview described pre-conversion values, so
         # dismiss it rather than leaving a stale before/after on screen.

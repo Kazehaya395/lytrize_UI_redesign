@@ -31,7 +31,19 @@ from typing import Any, Optional
 
 import polars as pl
 
+from services.transformation_models import (
+    series_quality_counts,
+    sample_frame_deterministic,
+    validate_output_column_name,
+)
+
 log = logging.getLogger(__name__)
+
+MAX_FORMULA_LEN = 4096
+MAX_AST_NODES = 256
+MAX_AST_DEPTH = 32
+# Exact integer precision ceiling for IEEE-754 Float64
+_FLOAT64_EXACT_INT_MAX = (1 << 53)
 
 # =========================================================================
 # Column Manager -- add / remove / rename
@@ -45,18 +57,29 @@ _SAFE_BIN_OPS = {
 _SAFE_UNARY_OPS = {ast.UAdd: operator.pos, ast.USub: operator.neg}
 
 
-def safe_formula_eval(df: pl.DataFrame, formula: str) -> pl.Series:
-    """Evaluate a derived-column arithmetic formula, e.g. ``` `Sales` / `Units` ```.
+def evaluate_formula_with_diagnostics(
+    df: pl.DataFrame,
+    formula: str,
+    *,
+    div_by_zero: str = "null",
+) -> tuple[pl.Series, list[str]]:
+    """Safely evaluate a derived-column arithmetic formula with diagnostics.
 
-    The grammar is the app's safe subset: numeric columns, numeric constants
-    and the four arithmetic operators. Function calls, attributes, indexing
-    and every other Python syntax are rejected -- a formula is typed by the
-    user into a text box, and it must never be able to call anything.
+    Preserves Int64 precision whenever all inputs and operations stay integer;
+    explicitly handles division-by-zero and rejects overly complex formulas or
+    disallowed Python syntax.
     """
     if df is None:
         raise ValueError("No data to evaluate the formula against.")
-    numeric_cols = {c for c in df.columns
-                    if df[c].dtype.is_numeric()}
+    raw_formula = str(formula or "").strip()
+    if not raw_formula:
+        raise ValueError("Formula is empty.")
+    if len(raw_formula) > MAX_FORMULA_LEN:
+        raise ValueError(
+            f"Formula exceeds maximum length ({MAX_FORMULA_LEN} chars)."
+        )
+
+    numeric_cols = {c for c in df.columns if df[c].dtype.is_numeric()}
     column_aliases: dict[str, str] = {}
 
     def replace_backtick(match: re.Match) -> str:
@@ -67,34 +90,138 @@ def safe_formula_eval(df: pl.DataFrame, formula: str) -> pl.Series:
         column_aliases[alias] = col
         return alias
 
-    expr = re.sub(r"`([^`]+)`", replace_backtick, formula.strip())
-    if not expr:
+    expr_str = re.sub(r"`([^`]+)`", replace_backtick, raw_formula)
+    if not expr_str:
         raise ValueError("Formula is empty.")
 
-    tree = ast.parse(expr, mode="eval")
+    try:
+        tree = ast.parse(expr_str, mode="eval")
+    except SyntaxError as exc:
+        raise ValueError(f"Invalid formula syntax: {exc.msg}") from exc
 
-    def eval_node(node):
+    node_count = 0
+    warnings: list[str] = []
+
+    def _infer_numeric_kind(node, depth: int) -> tuple[bool, bool]:
+        """Return ``(all_int_exact, requires_float)`` and enforce AST bounds."""
+        nonlocal node_count
+        node_count += 1
+        if node_count > MAX_AST_NODES:
+            raise ValueError(f"Formula is too complex (>{MAX_AST_NODES} nodes).")
+        if depth > MAX_AST_DEPTH:
+            raise ValueError(f"Formula nesting exceeds max depth ({MAX_AST_DEPTH}).")
         if isinstance(node, ast.Expression):
-            return eval_node(node.body)
-        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) \
-                and not isinstance(node.value, bool):
-            return pl.lit(node.value)
+            return _infer_numeric_kind(node.body, depth + 1)
+        if isinstance(node, ast.Constant):
+            if isinstance(node.value, bool) or not isinstance(node.value, (int, float)):
+                raise ValueError("Only numeric constants are allowed.")
+            return isinstance(node.value, int), isinstance(node.value, float)
         if isinstance(node, ast.Name):
             col = column_aliases.get(node.id, node.id)
             if col not in df.columns:
                 raise ValueError(f"Unknown column: {col}")
             if col not in numeric_cols:
                 raise ValueError(f"Column '{col}' is not numeric.")
-            return pl.col(col).cast(pl.Float64, strict=False)
-        if isinstance(node, ast.BinOp) and type(node.op) in _SAFE_BIN_OPS:
-            return _SAFE_BIN_OPS[type(node.op)](eval_node(node.left),
-                                                eval_node(node.right))
+            is_int = bool(df[col].dtype.is_integer())
+            return is_int, not is_int
         if isinstance(node, ast.UnaryOp) and type(node.op) in _SAFE_UNARY_OPS:
-            return _SAFE_UNARY_OPS[type(node.op)](eval_node(node.operand))
+            return _infer_numeric_kind(node.operand, depth + 1)
+        if isinstance(node, ast.BinOp) and type(node.op) in _SAFE_BIN_OPS:
+            li, lf = _infer_numeric_kind(node.left, depth + 1)
+            ri, rf = _infer_numeric_kind(node.right, depth + 1)
+            if isinstance(node.op, ast.Div):
+                return False, True
+            if isinstance(node.op, ast.Pow):
+                if isinstance(node.right, ast.Constant) and isinstance(node.right.value, int) and node.right.value >= 0 and li and ri:
+                    return True, False
+                return False, True
+            return (li and ri), (lf or rf)
         raise ValueError("Only arithmetic with numeric columns and constants is allowed.")
 
-    result = df.select(eval_node(tree).alias("__formula_result"))
-    return result.get_column("__formula_result").rename("")
+    all_int_exact, requires_float = _infer_numeric_kind(tree, 0)
+    # Warn if large 64-bit integers are coerced to Float64
+    if requires_float:
+        for col in set(column_aliases.values()) | {
+            n.id for n in ast.walk(tree) if isinstance(n, ast.Name) and n.id not in column_aliases
+        }:
+            if col in numeric_cols and df[col].dtype.is_integer() and df.height > 0:
+                try:
+                    mx = df[col].abs().max()
+                    if mx is not None and int(mx) >= _FLOAT64_EXACT_INT_MAX:
+                        warnings.append(
+                            f"Integer column '{col}' contains values >= 2^53; Float64 arithmetic may lose exact least-significant digits."
+                        )
+                except Exception:
+                    pass
+
+    div_zero_checks: list[pl.Expr] = []
+
+    def eval_node(node) -> pl.Expr:
+        if isinstance(node, ast.Expression):
+            return eval_node(node.body)
+        if isinstance(node, ast.Constant):
+            dtype = pl.Int64 if (all_int_exact and isinstance(node.value, int)) else pl.Float64
+            return pl.lit(node.value, dtype=dtype)
+        if isinstance(node, ast.Name):
+            col = column_aliases.get(node.id, node.id)
+            target_dtype = pl.Int64 if all_int_exact else pl.Float64
+            return pl.col(col).cast(target_dtype, strict=False)
+        if isinstance(node, ast.UnaryOp):
+            return _SAFE_UNARY_OPS[type(node.op)](eval_node(node.operand))
+        if isinstance(node, ast.BinOp):
+            lhs = eval_node(node.left)
+            rhs = eval_node(node.right)
+            if type(node.op) in (ast.Div, ast.FloorDiv, ast.Mod):
+                div_zero_checks.append(rhs == 0)
+                if div_by_zero == "zero":
+                    return (
+                        pl.when(rhs == 0)
+                        .then(pl.lit(0, dtype=pl.Int64 if all_int_exact else pl.Float64))
+                        .otherwise(_SAFE_BIN_OPS[type(node.op)](lhs, rhs))
+                    )
+                return (
+                    pl.when(rhs == 0)
+                    .then(pl.lit(None))
+                    .otherwise(_SAFE_BIN_OPS[type(node.op)](lhs, rhs))
+                )
+            return _SAFE_BIN_OPS[type(node.op)](lhs, rhs)
+        raise ValueError("Only arithmetic with numeric columns and constants is allowed.")
+
+    compiled = eval_node(tree)
+    if div_zero_checks and df.height > 0:
+        zero_expr = div_zero_checks[0]
+        for chk in div_zero_checks[1:]:
+            zero_expr = zero_expr | chk
+        try:
+            z_cnt = int(df.select(zero_expr.fill_null(False).sum()).item() or 0)
+            if z_cnt > 0:
+                if div_by_zero == "error":
+                    raise ValueError(
+                        f"Division or modulo by zero occurred in {z_cnt:,} row(s)."
+                    )
+                repl_lbl = "0" if div_by_zero == "zero" else "null"
+                warnings.append(
+                    f"Division by zero in {z_cnt:,} row(s) was converted to {repl_lbl}."
+                )
+        except ValueError:
+            raise
+        except Exception:
+            pass
+
+    result = df.select(compiled.alias("__formula_result"))
+    return result.get_column("__formula_result").rename(""), warnings
+
+
+def safe_formula_eval(df: pl.DataFrame, formula: str) -> pl.Series:
+    """Evaluate a derived-column arithmetic formula, e.g. ``` `Sales` / `Units` ```.
+
+    The grammar is the app's safe subset: numeric columns, numeric constants
+    and arithmetic operators. Function calls, attributes, indexing
+    and every other Python syntax are rejected -- a formula is typed by the
+    user into a text box, and it must never be able to call anything.
+    """
+    series, _warnings = evaluate_formula_with_diagnostics(df, formula)
+    return series
 
 
 _SLASH_DATE_RE = r"^\s*(\d{1,2})[/\-](\d{1,2})[/\-]\d{2,4}(?:\s.*)?$"
@@ -278,21 +405,67 @@ def add_column_op(df: pl.DataFrame, col_a: str, col_b: str, op: str) -> pl.Serie
     return safe_formula_eval(df, f"`{col_a}` {op} `{col_b}`")
 
 
-def moving_average_column(df: pl.DataFrame, col: str, window: int) -> pl.Series:
-    """Rolling moving average over *window* rows ending at the current row.
+def moving_average_column(
+    df: pl.DataFrame,
+    col: str,
+    window: int,
+    *,
+    partition_by: Optional[list[str]] = None,
+    order_by: Optional[str] = None,
+    descending: bool = False,
+) -> pl.Series:
+    """Rolling moving average over *window* observations.
 
-    ``min_periods=1`` so the first rows get a partial-window average instead
-    of null; non-numeric values are coerced to null.
+    Supports optional *partition_by* and *order_by* (restoring original row
+    alignment afterwards) while keeping the row-window behavior for callers
+    that omit ordering.
     """
     window = max(int(window), 1)
+    if col not in df.columns:
+        raise ValueError(f"Unknown column: '{col}'.")
+    parts = [p for p in (partition_by or []) if p in df.columns]
+    if order_by and order_by in df.columns:
+        work = df.with_row_index("__ly_ma_idx")
+        sort_cols = parts + [order_by]
+        sort_desc = [False] * len(parts) + [bool(descending)]
+        work = work.sort(sort_cols, descending=sort_desc, maintain_order=True)
+        expr = pl.col(col).cast(pl.Float64, strict=False).rolling_mean(
+            window_size=window, min_samples=1
+        )
+        if parts:
+            expr = expr.over(parts)
+        res = (
+            work.with_columns(expr.alias("__ly_ma_val"))
+            .sort("__ly_ma_idx")
+            .get_column("__ly_ma_val")
+        )
+        return res.rename("")
+    if parts:
+        expr = (
+            pl.col(col)
+            .cast(pl.Float64, strict=False)
+            .rolling_mean(window_size=window, min_samples=1)
+            .over(parts)
+            .alias("__ly_ma_val")
+        )
+        return df.select(expr).get_column("__ly_ma_val").rename("")
     numeric = df[col].cast(pl.Float64, strict=False)
-    return numeric.rolling_mean(window_size=window, min_periods=1)
+    return numeric.rolling_mean(window_size=window, min_samples=1)
 
 
-def add_derived_column(df: pl.DataFrame, new_col_name: str,
-                       series: pl.Series) -> pl.DataFrame:
-    """Return a copy of *df* with a new column added."""
-    return df.with_columns(series.rename(new_col_name).alias(new_col_name))
+def add_derived_column(
+    df: pl.DataFrame,
+    new_col_name: str,
+    series: pl.Series,
+    *,
+    allow_replace: bool = False,
+) -> pl.DataFrame:
+    """Return a copy of *df* with a derived column added (or explicitly replaced)."""
+    mode = "replace_column" if (allow_replace and new_col_name in df.columns) else "new_column"
+    clean_name = validate_output_column_name(
+        new_col_name, df.columns, mode=mode, allow_strip=True
+    )
+    return df.with_columns(series.rename(clean_name).alias(clean_name))
 
 
 def remove_column(df: pl.DataFrame, col: str) -> pl.DataFrame:
@@ -302,9 +475,8 @@ def remove_column(df: pl.DataFrame, col: str) -> pl.DataFrame:
 
 def rename_column(df: pl.DataFrame, col: str, new_name: str) -> pl.DataFrame:
     """Return a copy of *df* with *col* renamed to *new_name*."""
-    if new_name in df.columns:
-        raise ValueError(f"A column named '{new_name}' already exists.")
-    return df.rename({col: new_name})
+    clean = validate_output_column_name(new_name, df.columns, mode="new_column", allow_strip=False)
+    return df.rename({col: clean})
 
 
 # =========================================================================
@@ -457,12 +629,24 @@ def _parse_bool(series: pl.Series) -> pl.Series:
     ).to_series()
 
 
-def apply_dtype_conversion(df: pl.DataFrame, col: str, new_dtype: str) -> pl.DataFrame:
-    """Apply a dtype conversion to *col* and return a new DataFrame."""
+def apply_dtype_conversion(
+    df: pl.DataFrame,
+    col: str,
+    new_dtype: str,
+    *,
+    output_col: Optional[str] = None,
+    allow_replace: bool = True,
+) -> pl.DataFrame:
+    """Apply a dtype conversion to *col* (in-place or into *output_col*)."""
+    target_name = output_col if output_col is not None else col
+    mode = "replace_column" if (target_name in df.columns and allow_replace) else "new_column"
+    clean_name = validate_output_column_name(
+        target_name, df.columns, mode=mode, allow_strip=True
+    )
     result = preview_dtype_conversion(df[col], new_dtype)
     if "error" in result:
         raise ValueError(result["error"])
-    return df.with_columns(result["converted"].alias(col))
+    return df.with_columns(result["converted"].alias(clean_name))
 
 
 def classify_columns(df: pl.DataFrame) -> dict:
@@ -657,74 +841,537 @@ def validate_replace_failures_with_nan(df: Any, col: str,
     return res.to_pandas() if is_pandas else res
 
 
-def validate_flag_column(df: Any, col: str, pattern: str) -> Any:
-    """Add a boolean ``_valid_<col>`` column marking the passing rows."""
+def validate_flag_column(
+    df: Any,
+    col: str,
+    pattern: str,
+    *,
+    output_col: Optional[str] = None,
+    allow_replace: bool = False,
+) -> Any:
+    """Add a boolean validation flag column marking passing rows (collision-checked)."""
     is_pandas = not isinstance(df, pl.DataFrame)
     pldf = pl.from_pandas(df) if is_pandas else df
+    target = output_col or f"_valid_{col}"
+    mode = "replace_column" if (allow_replace and target in pldf.columns) else "new_column"
+    clean_name = validate_output_column_name(target, pldf.columns, mode=mode, allow_strip=True)
     text = pldf[col].cast(pl.Utf8)
     flag = (text.str.contains(pattern, literal=False)
             & text.is_not_null())
-    res = pldf.with_columns(flag.alias(f"_valid_{col}"))
+    res = pldf.with_columns(flag.alias(clean_name))
     return res.to_pandas() if is_pandas else res
 
 
-def numeric_clean(series: Any, op: str, **kwargs) -> Any:
-    """Apply a numeric-cleaning operation. See *op* options below."""
+def numeric_clean_with_report(
+    series: Any,
+    op: str,
+    **kwargs,
+) -> tuple[Any, list[str], dict[str, int], dict[str, int]]:
+    """Apply a numeric-cleaning operation with separate Null/NaN/Inf handling & diagnostics.
+
+    Always isolates finite values before computing summary stats (mean, median,
+    std, quantiles) so IEEE NaN or +/-inf never poisons statistical thresholds.
+    """
     is_pandas = not isinstance(series, pl.Series)
     s = (pl.Series(series) if is_pandas else series).cast(pl.Float64, strict=False)
+    q_before = series_quality_counts(s)
+    warnings: list[str] = []
+
+    if len(s) == 0:
+        out_empty = s.clone()
+        return (out_empty.to_pandas() if is_pandas else out_empty), warnings, q_before, q_before
+
+    # Isolate strictly finite values so NaN and +/-inf never corrupt quantiles/mean/std.
+    finite_df = pl.DataFrame({"__v": s}).select(
+        pl.when(pl.col("__v").is_finite()).then(pl.col("__v")).otherwise(None).alias("__fin")
+    )
+    s_finite = finite_df.get_column("__fin")
+
+    def _finish(out_series: pl.Series):
+        q_after = series_quality_counts(out_series)
+        res_val = out_series.to_pandas() if is_pandas else out_series
+        return res_val, warnings, q_before, q_after
+
+    def _finite_stat(kind: str) -> Optional[float]:
+        if s_finite.null_count() == len(s_finite):
+            return None
+        val = (
+            s_finite.median() if kind == "median"
+            else s_finite.mean() if kind == "mean"
+            else s_finite.min() if kind == "min"
+            else s_finite.max() if kind == "max"
+            else s_finite.std()
+        )
+        if val is None:
+            return None
+        return float(val)
+
+    def _replace_by_mask(mask_expr: pl.Expr, fill_val: Optional[float]) -> pl.Series:
+        return pl.DataFrame({"__v": s}).select(
+            pl.when(mask_expr)
+            .then(pl.lit(fill_val, dtype=pl.Float64))
+            .otherwise(pl.col("__v"))
+            .alias("__v")
+        ).get_column("__v")
+
     if op == "clamp":
         low = kwargs.get("min")
         high = kwargs.get("max")
+        if low is not None and high is not None and float(low) > float(high):
+            raise ValueError(f"Clamp minimum ({low}) cannot exceed maximum ({high}).")
         out = s
         if low is not None:
             out = out.clip(lower_bound=float(low))
         if high is not None:
             out = out.clip(upper_bound=float(high))
-        return out.to_pandas() if is_pandas else out
+        return _finish(out)
+
     if op in ("iqr_median", "iqr_mean"):
-        mult = kwargs.get("iqr_multiplier", 1.5)
-        q1 = s.quantile(0.25)
-        q3 = s.quantile(0.75)
+        if s_finite.null_count() == len(s_finite):
+            warnings.append("Column contains no finite values; values left unchanged.")
+            return _finish(s)
+        mult = float(kwargs.get("iqr_multiplier", 1.5))
+        q1 = s_finite.quantile(0.25)
+        q3 = s_finite.quantile(0.75)
         if q1 is None or q3 is None:
-            return series
-        iqr = q3 - q1
-        lo, hi = q1 - mult * iqr, q3 + mult * iqr
-        fill = s.median() if op == "iqr_median" else s.mean()
-        outliers = (s < lo) | (s > hi)
-        res = pl.DataFrame({"__value": s, "__outlier": outliers}).select(
-            pl.when(pl.col("__outlier"))
+            warnings.append("Could not compute quartiles; values left unchanged.")
+            return _finish(s)
+        iqr = float(q3) - float(q1)
+        lo, hi = float(q1) - mult * iqr, float(q3) + mult * iqr
+        fill = _finite_stat("median" if op == "iqr_median" else "mean")
+        out = pl.DataFrame({"__v": s}).select(
+            pl.when(pl.col("__v").is_finite() & ((pl.col("__v") < lo) | (pl.col("__v") > hi)))
             .then(pl.lit(fill, dtype=pl.Float64))
-            .otherwise(pl.col("__value"))
+            .otherwise(pl.col("__v"))
             .alias("value")
         ).to_series()
-        return res.to_pandas() if is_pandas else res
+        return _finish(out)
+
     if op == "round":
-        res = s.round(int(kwargs.get("decimals", 2)))
-        return res.to_pandas() if is_pandas else res
+        decimals = max(0, min(12, int(kwargs.get("decimals", 2))))
+        return _finish(s.round(decimals))
+
     if op == "minmax":
-        mn, mx = s.min(), s.max()
-        if mx is None or mn is None or mx <= mn:
-            res = s * 0
-        else:
-            res = (s - mn) / (mx - mn)
-        return res.to_pandas() if is_pandas else res
+        constant_policy = str(kwargs.get("constant_policy", "zero")).lower()
+        mn, mx = _finite_stat("min"), _finite_stat("max")
+        if mx is None or mn is None:
+            warnings.append("Column has no finite values for min-max scaling.")
+            return _finish(s)
+        if mx <= mn:
+            warnings.append(f"Constant column (value={mn}); applied constant_policy='{constant_policy}'.")
+            if constant_policy == "preserve":
+                return _finish(s)
+            if constant_policy == "null":
+                return _finish(_replace_by_mask(pl.col("__v").is_finite(), None))
+            return _finish(_replace_by_mask(pl.col("__v").is_finite(), 0.0))
+        res = pl.DataFrame({"__v": s}).select(
+            pl.when(pl.col("__v").is_finite())
+            .then((pl.col("__v") - mn) / (mx - mn))
+            .otherwise(pl.col("__v"))
+            .alias("value")
+        ).to_series()
+        return _finish(res)
+
     if op == "zscore":
-        std = s.std()
-        if not std:
-            res = s * 0
+        constant_policy = str(kwargs.get("constant_policy", "zero")).lower()
+        mean_v = _finite_stat("mean")
+        std_v = _finite_stat("std")
+        if mean_v is None or std_v is None:
+            warnings.append("Column has insufficient finite values for z-score.")
+            return _finish(s)
+        if std_v == 0:
+            warnings.append(f"Zero-variance constant column (mean={mean_v}); applied constant_policy='{constant_policy}'.")
+            if constant_policy == "preserve":
+                return _finish(s)
+            if constant_policy == "null":
+                return _finish(_replace_by_mask(pl.col("__v").is_finite(), None))
+            return _finish(_replace_by_mask(pl.col("__v").is_finite(), 0.0))
+        res = pl.DataFrame({"__v": s}).select(
+            pl.when(pl.col("__v").is_finite())
+            .then((pl.col("__v") - mean_v) / std_v)
+            .otherwise(pl.col("__v"))
+            .alias("value")
+        ).to_series()
+        return _finish(res)
+
+    # Combined Null + IEEE NaN fill (fills BOTH null and NaN, fixing prior fill_null-only bug)
+    if op in ("fillna_median", "fillna_mean", "fillna_value"):
+        if op == "fillna_median":
+            fill = _finite_stat("median")
+        elif op == "fillna_mean":
+            fill = _finite_stat("mean")
         else:
-            res = (s - s.mean()) / std
-        return res.to_pandas() if is_pandas else res
-    if op == "fillna_median":
-        res = s.fill_null(s.median())
-        return res.to_pandas() if is_pandas else res
-    if op == "fillna_mean":
-        res = s.fill_null(s.mean())
-        return res.to_pandas() if is_pandas else res
-    if op == "fillna_value":
-        res = s.fill_null(kwargs.get("value", 0.0))
-        return res.to_pandas() if is_pandas else res
+            fill = float(kwargs.get("value", 0.0))
+        if fill is None:
+            warnings.append("No finite values available to compute fill statistic.")
+            return _finish(s)
+        res = s.fill_nan(None).fill_null(fill)
+        return _finish(res)
+
+    if op == "fillna_ffill":
+        return _finish(s.fill_nan(None).forward_fill())
+    if op == "fillna_bfill":
+        return _finish(s.fill_nan(None).backward_fill())
+
+    # IEEE NaN ONLY (preserves Polars nulls)
+    if op in ("fill_nan_median", "fill_nan_mean", "fill_nan_value"):
+        fill = (
+            _finite_stat("median") if op == "fill_nan_median"
+            else _finite_stat("mean") if op == "fill_nan_mean"
+            else float(kwargs.get("value", 0.0))
+        )
+        if fill is None:
+            warnings.append("No finite values available to fill NaN.")
+            return _finish(s)
+        return _finish(_replace_by_mask(pl.col("__v").is_nan().fill_null(False), fill))
+
+    if op == "nan_to_null":
+        return _finish(s.fill_nan(None))
+
+    # Polars Null ONLY (preserves IEEE NaN)
+    if op in ("fill_null_median", "fill_null_mean", "fill_null_value"):
+        fill = (
+            _finite_stat("median") if op == "fill_null_median"
+            else _finite_stat("mean") if op == "fill_null_mean"
+            else float(kwargs.get("value", 0.0))
+        )
+        if fill is None:
+            warnings.append("No finite values available to fill null.")
+            return _finish(s)
+        return _finish(_replace_by_mask(pl.col("__v").is_null(), fill))
+
+    if op == "fill_null_ffill":
+        return _finish(s.forward_fill())
+    if op == "fill_null_bfill":
+        return _finish(s.backward_fill())
+
+    # Infinity handling
+    if op == "inf_to_null":
+        return _finish(_replace_by_mask(pl.col("__v").is_infinite().fill_null(False), None))
+    if op == "inf_to_cap":
+        pos_cap = kwargs.get("pos_cap")
+        neg_cap = kwargs.get("neg_cap")
+        if pos_cap is None:
+            pos_cap = _finite_stat("max")
+        if neg_cap is None:
+            neg_cap = _finite_stat("min")
+        if pos_cap is None or neg_cap is None:
+            warnings.append("No finite bounds available to cap +/- infinity; converted to null.")
+            return _finish(_replace_by_mask(pl.col("__v").is_infinite().fill_null(False), None))
+        res = pl.DataFrame({"__v": s}).select(
+            pl.when(pl.col("__v").is_infinite() & (pl.col("__v") > 0))
+            .then(pl.lit(float(pos_cap), dtype=pl.Float64))
+            .when(pl.col("__v").is_infinite() & (pl.col("__v") < 0))
+            .then(pl.lit(float(neg_cap), dtype=pl.Float64))
+            .otherwise(pl.col("__v"))
+            .alias("__v")
+        ).get_column("__v")
+        return _finish(res)
+
+    # Expanded Outlier Methods (IQR cap/null, Z-score cap/null, Modified Z-score MAD, Percentiles)
+    if op in ("iqr_cap", "iqr_null"):
+        if s_finite.null_count() == len(s_finite):
+            warnings.append("Column contains no finite values; values left unchanged.")
+            return _finish(s)
+        mult = float(kwargs.get("iqr_multiplier", 1.5))
+        q1, q3 = s_finite.quantile(0.25), s_finite.quantile(0.75)
+        if q1 is None or q3 is None:
+            return _finish(s)
+        iqr = float(q3) - float(q1)
+        lo, hi = float(q1) - mult * iqr, float(q3) + mult * iqr
+        if op == "iqr_null":
+            return _finish(_replace_by_mask(pl.col("__v").is_finite() & ((pl.col("__v") < lo) | (pl.col("__v") > hi)), None))
+        out = pl.DataFrame({"__v": s}).select(
+            pl.when(pl.col("__v").is_finite())
+            .then(pl.col("__v").clip(lower_bound=lo, upper_bound=hi))
+            .otherwise(pl.col("__v"))
+            .alias("__v")
+        ).get_column("__v")
+        return _finish(out)
+
+    if op in ("zscore_cap", "zscore_null"):
+        mean_v, std_v = _finite_stat("mean"), _finite_stat("std")
+        if mean_v is None or not std_v:
+            warnings.append("Insufficient variance for Z-score outlier detection.")
+            return _finish(s)
+        thresh = float(kwargs.get("z_threshold", 3.0))
+        lo, hi = mean_v - thresh * std_v, mean_v + thresh * std_v
+        if op == "zscore_null":
+            return _finish(_replace_by_mask(pl.col("__v").is_finite() & ((pl.col("__v") < lo) | (pl.col("__v") > hi)), None))
+        out = pl.DataFrame({"__v": s}).select(
+            pl.when(pl.col("__v").is_finite())
+            .then(pl.col("__v").clip(lower_bound=lo, upper_bound=hi))
+            .otherwise(pl.col("__v"))
+            .alias("__v")
+        ).get_column("__v")
+        return _finish(out)
+
+    if op in ("mad_cap", "mad_null"):
+        med_v = _finite_stat("median")
+        if med_v is None:
+            return _finish(s)
+        mad_v = (s_finite.drop_nulls() - med_v).abs().median()
+        if mad_v is None or float(mad_v) == 0.0:
+            warnings.append("Zero MAD scale; no outliers adjusted.")
+            return _finish(s)
+        thresh = float(kwargs.get("mad_threshold", 3.5))
+        band = (thresh * float(mad_v)) / 0.6745
+        lo, hi = med_v - band, med_v + band
+        if op == "mad_null":
+            return _finish(_replace_by_mask(pl.col("__v").is_finite() & ((pl.col("__v") < lo) | (pl.col("__v") > hi)), None))
+        out = pl.DataFrame({"__v": s}).select(
+            pl.when(pl.col("__v").is_finite())
+            .then(pl.col("__v").clip(lower_bound=lo, upper_bound=hi))
+            .otherwise(pl.col("__v"))
+            .alias("__v")
+        ).get_column("__v")
+        return _finish(out)
+
+    if op == "pct_cap":
+        raw_lo = kwargs.get("low_pct", kwargs.get("lower_pct", 0.01))
+        raw_hi = kwargs.get("high_pct", kwargs.get("upper_pct", 0.99))
+        lo_p = float(raw_lo) / 100.0 if float(raw_lo) > 1.0 or "lower_pct" in kwargs else float(raw_lo)
+        hi_p = float(raw_hi) / 100.0 if float(raw_hi) > 1.0 or "upper_pct" in kwargs else float(raw_hi)
+        lo_p = max(0.0, min(0.49, lo_p))
+        hi_p = max(0.51, min(1.0, hi_p))
+        if s_finite.null_count() == len(s_finite):
+            return _finish(s)
+        lo = float(s_finite.quantile(lo_p, interpolation="linear"))
+        hi = float(s_finite.quantile(hi_p, interpolation="linear"))
+        out = pl.DataFrame({"__v": s}).select(
+            pl.when(pl.col("__v").is_finite())
+            .then(pl.col("__v").clip(lower_bound=lo, upper_bound=hi))
+            .otherwise(pl.col("__v"))
+            .alias("__v")
+        ).get_column("__v")
+        return _finish(out)
+
     raise ValueError(f"Unknown numeric_clean op: {op}")
+
+
+def numeric_clean(series: Any, op: str, **kwargs) -> Any:
+    """Apply a numeric-cleaning operation. See ``numeric_clean_with_report``."""
+    res, _warnings, _qb, _qa = numeric_clean_with_report(series, op, **kwargs)
+    return res
+
+
+def standardize_missing_tokens(
+    df: pl.DataFrame,
+    col: str,
+    *,
+    tokens: tuple[str, ...] = ("", "na", "n/a", "null", "none", "nan", "-"),
+) -> pl.DataFrame:
+    """Convert common textual missing tokens and whitespace-only values in *col* to null."""
+    if col not in df.columns:
+        raise ValueError(f"Unknown column '{col}'.")
+    norm_tokens = [t.strip().lower() for t in tokens]
+    dt = df[col].dtype
+    if dt in (pl.String, pl.Utf8):
+        cleaned = pl.col(col).str.strip_chars().str.to_lowercase()
+        expr = pl.when(cleaned.is_in(norm_tokens)).then(None).otherwise(pl.col(col))
+        return df.with_columns(expr.alias(col))
+    if dt in (pl.Float32, pl.Float64):
+        return df.with_columns(pl.col(col).fill_nan(None).alias(col))
+    return df
+
+
+def detect_duplicates(
+    df: pl.DataFrame,
+    subset: Optional[list[str]] = None,
+) -> dict[str, Any]:
+    """Count duplicate groups and extra duplicate rows over whole rows or *subset* keys."""
+    if df is None or df.is_empty():
+        return {"rows_total": 0, "duplicate_groups": 0, "extra_rows": 0, "flagged_rows": 0}
+    keys = [c for c in (subset or df.columns) if c in df.columns] or list(df.columns)
+    grp = df.group_by(keys).agg(pl.len().alias("__n")).filter(pl.col("__n") > 1)
+    groups = int(grp.height)
+    flagged = int(grp.select(pl.col("__n").sum()).item() or 0) if groups > 0 else 0
+    extra = max(0, flagged - groups)
+    return {
+        "rows_total": df.height,
+        "duplicate_groups": groups,
+        "extra_rows": extra,
+        "flagged_rows": flagged,
+        "keys": keys,
+    }
+
+
+def deduplicate_frame(
+    df: pl.DataFrame,
+    subset: Optional[list[str]] = None,
+    *,
+    keep: str = "first",
+    action: str = "remove",
+    flag_col: str = "_is_duplicate",
+    allow_replace: bool = False,
+) -> tuple[pl.DataFrame, dict[str, Any]]:
+    """Flag or remove duplicate rows by *subset* (preserving original row order)."""
+    if df is None:
+        raise ValueError("No dataset loaded.")
+    keys = [c for c in (subset or df.columns) if c in df.columns] or list(df.columns)
+    stats = detect_duplicates(df, keys)
+    if action == "flag":
+        mode = "replace_column" if (allow_replace and flag_col in df.columns) else "new_column"
+        clean_flag = validate_output_column_name(flag_col, df.columns, mode=mode, allow_strip=True)
+        dup_mask = df.select(pl.struct(keys).is_duplicated().alias(clean_flag)).get_column(clean_flag)
+        return df.with_columns(dup_mask), stats
+    keep_raw = str(keep).lower()
+    if keep_raw == "none":
+        out = df.filter(~pl.struct(keys).is_duplicated())
+        return out, stats
+    keep_mode = "last" if keep_raw == "last" else "first"
+    out = df.unique(subset=keys, keep=keep_mode, maintain_order=True)
+    return out, stats
+
+
+def drop_rows_with_missing(
+    df: pl.DataFrame,
+    cols: Optional[list[str]] = None,
+    *,
+    how: str = "any",
+) -> tuple[pl.DataFrame, int]:
+    """Drop rows with null / NaN values across *cols* (``any`` or ``all``)."""
+    target_cols = [c for c in (cols or df.columns) if c in df.columns]
+    if not target_cols:
+        return df, 0
+    checks = []
+    for c in target_cols:
+        dt = df[c].dtype
+        if dt in (pl.Float32, pl.Float64):
+            checks.append(pl.col(c).is_null() | pl.col(c).is_nan().fill_null(False))
+        else:
+            checks.append(pl.col(c).is_null())
+    bad = checks[0]
+    for chk in checks[1:]:
+        bad = (bad & chk) if how == "all" else (bad | chk)
+    out = df.filter(~bad)
+    return out, max(0, df.height - out.height)
+
+
+def split_column_all_parts(
+    df: pl.DataFrame,
+    col: str,
+    delim: str,
+    *,
+    prefix: Optional[str] = None,
+    max_parts: int = 8,
+    allow_replace: bool = False,
+) -> tuple[pl.DataFrame, list[str]]:
+    """Split string column *col* by *delim* into numbered columns ``prefix_1..prefix_k``."""
+    if not delim:
+        raise ValueError("Split delimiter cannot be empty.")
+    if col not in df.columns:
+        raise ValueError(f"Unknown column '{col}'.")
+    base = (prefix or f"{col}_part").strip()
+    split_s = df[col].cast(pl.String).str.split(delim)
+    n_found = int(split_s.list.len().max() or 1)
+    n_parts = max(1, min(max_parts, n_found))
+    new_cols: list[str] = []
+    exprs: list[pl.Expr] = []
+    for i in range(n_parts):
+        cname = f"{base}_{i + 1}"
+        mode = "replace_column" if (allow_replace and cname in df.columns) else "new_column"
+        validate_output_column_name(cname, df.columns + new_cols, mode=mode, allow_strip=True)
+        new_cols.append(cname)
+        exprs.append(split_s.list.get(i, null_on_oob=True).alias(cname))
+    return df.with_columns(exprs), new_cols
+
+
+SEMANTIC_VALIDATION_RULES: tuple[str, ...] = (
+    "Not Null / Required",
+    "Unique / Key Candidate",
+    "Valid Calendar Date",
+    "Numeric Range",
+    "String Length",
+    "Allowed Values (Domain)",
+)
+
+
+def validate_semantic_column(
+    df: Any,
+    col: str,
+    rule: str,
+    *,
+    min_val: Optional[float] = None,
+    max_val: Optional[float] = None,
+    allowed: Optional[list[str]] = None,
+    pattern: Optional[str] = None,
+) -> dict[str, Any]:
+    """Validate *col* against semantic BI rules or regex, returning pass/fail/reasons."""
+    is_pandas = not isinstance(df, pl.DataFrame)
+    pldf = pl.from_pandas(df) if is_pandas else df
+    if col not in pldf.columns:
+        raise ValueError(f"Unknown column '{col}'.")
+
+    s = pldf[col]
+    n = pldf.height
+    n_null = int(s.null_count())
+
+    if rule == "Not Null / Required":
+        if s.dtype in (pl.String, pl.Utf8):
+            pass_mask = s.is_not_null() & (s.str.strip_chars() != "")
+        elif s.dtype in (pl.Float32, pl.Float64):
+            pass_mask = s.is_not_null() & (~s.is_nan().fill_null(False))
+        else:
+            pass_mask = s.is_not_null()
+        fail_reason = "Null or blank"
+    elif rule == "Unique / Key Candidate":
+        is_dup = pldf.select(pl.col(col).is_duplicated()).to_series()
+        pass_mask = s.is_not_null() & (~is_dup)
+        fail_reason = "Duplicate or null key"
+    elif rule == "Valid Calendar Date":
+        if s.dtype in (pl.Date, pl.Datetime):
+            pass_mask = s.is_not_null()
+        else:
+            parsed = _parse_datetime_robust(s)
+            pass_mask = parsed.is_not_null()
+        fail_reason = "Invalid calendar date"
+    elif rule == "Numeric Range":
+        num = s.cast(pl.Float64, strict=False)
+        ok = num.is_finite().fill_null(False)
+        if min_val is not None:
+            ok = ok & (num >= float(min_val))
+        if max_val is not None:
+            ok = ok & (num <= float(max_val))
+        pass_mask = ok
+        fail_reason = f"Outside [{min_val if min_val is not None else '-inf'}, {max_val if max_val is not None else '+inf'}]"
+    elif rule == "String Length":
+        lens = s.cast(pl.String).str.len_chars()
+        ok = s.is_not_null()
+        if min_val is not None:
+            ok = ok & (lens >= int(min_val))
+        if max_val is not None:
+            ok = ok & (lens <= int(max_val))
+        pass_mask = ok
+        fail_reason = "String length out of bounds"
+    elif rule == "Allowed Values (Domain)":
+        vals = [str(v).strip() for v in (allowed or []) if str(v).strip()]
+        pass_mask = s.is_not_null() & s.cast(pl.String).str.strip_chars().is_in(vals)
+        fail_reason = "Value not in allowed domain"
+    elif pattern is not None:
+        return validate_column(df, col, pattern)
+    else:
+        raise ValueError(f"Unsupported semantic validation rule '{rule}'.")
+
+    if rule == "Not Null / Required":
+        fail_mask = ~pass_mask
+    else:
+        fail_mask = (~pass_mask) & s.is_not_null()
+    n_pass = int(pass_mask.fill_null(False).sum())
+    n_fail = int(fail_mask.fill_null(False).sum())
+    fail_indices = (
+        pldf.with_row_index("__idx")
+        .filter(fail_mask.fill_null(False))
+        .get_column("__idx")
+        .to_list()
+    )
+    return {
+        "n_pass": n_pass,
+        "n_fail": n_fail,
+        "n_null": n_null,
+        "fail_index": fail_indices,
+        "reason": fail_reason,
+    }
 
 
 def apply_column_update(df: pl.DataFrame, col: str,

@@ -16,6 +16,7 @@ from typing import Optional
 
 import polars as pl
 from PySide6.QtCore import Qt, Signal, QTimer
+from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QFileDialog, QTableView, QLineEdit, QComboBox, QGroupBox,
@@ -34,6 +35,7 @@ from desktop.pages.column_manager_panel import ColumnManagerPanel
 from desktop.pages.data_cleaner_panel import DataCleanerPanel
 from desktop.pages.dtype_transformer_panel import DtypeTransformerPanel
 from desktop.pages.excel_loader_panel import ExcelLoaderPanel
+from desktop.widgets.applied_steps_panel import AppliedStepsPanel
 from modules.utils.perf import read_csv_fast, mem_mb
 from services.transform_service import classify_columns
 from services.column_roles import resolve_roles, value_sig_map
@@ -170,6 +172,18 @@ class UploadPage(QWidget):
         self.btn_save_csv.clicked.connect(self._on_save_csv)
         controls.addWidget(self.btn_save_csv)
 
+        self.btn_undo_pipe = QPushButton("↩ Undo")
+        self.btn_undo_pipe.setToolTip("Undo last transformation step (Ctrl+Z)")
+        self.btn_undo_pipe.setEnabled(False)
+        self.btn_undo_pipe.clicked.connect(self._on_undo_pipeline)
+        controls.addWidget(self.btn_undo_pipe)
+
+        self.btn_redo_pipe = QPushButton("↪ Redo")
+        self.btn_redo_pipe.setToolTip("Redo undone transformation step (Ctrl+Y)")
+        self.btn_redo_pipe.setEnabled(False)
+        self.btn_redo_pipe.clicked.connect(self._on_redo_pipeline)
+        controls.addWidget(self.btn_redo_pipe)
+
         root.addLayout(controls)
 
         # -- Stats label --
@@ -230,16 +244,25 @@ class UploadPage(QWidget):
         # Column Manager tab
         self._column_manager_panel = ColumnManagerPanel(self.bridge)
         self._column_manager_panel.operation_applied.connect(self._on_operation_applied)
+        self._column_manager_panel.settings_width_changed.connect(
+            lambda w: self._sync_transform_settings_width(self._column_manager_panel, w)
+        )
         self._transform_tabs.addTab(self._column_manager_panel, "🛠️ Column Manager")
 
         # Data Cleaner tab
         self._data_cleaner_panel = DataCleanerPanel(self.bridge)
         self._data_cleaner_panel.operation_applied.connect(self._on_operation_applied)
+        self._data_cleaner_panel.settings_width_changed.connect(
+            lambda w: self._sync_transform_settings_width(self._data_cleaner_panel, w)
+        )
         self._transform_tabs.addTab(self._data_cleaner_panel, "🧹 Data Cleaner")
 
         # Dtype Transformer tab
         self._dtype_transformer_panel = DtypeTransformerPanel(self.bridge)
         self._dtype_transformer_panel.operation_applied.connect(self._on_operation_applied)
+        self._dtype_transformer_panel.settings_width_changed.connect(
+            lambda w: self._sync_transform_settings_width(self._dtype_transformer_panel, w)
+        )
         self._transform_tabs.addTab(self._dtype_transformer_panel, "🔍 Dtype Transformer")
 
         # Excel Loader tab (hidden for CSV files)
@@ -247,6 +270,11 @@ class UploadPage(QWidget):
         self._excel_loader_panel.sheet_selected.connect(self._on_excel_sheet_selected)
         self._excel_loader_panel.merged_table_ready.connect(self._on_excel_merged_ready)
         self._transform_tabs.addTab(self._excel_loader_panel, "📑 Excel Sheets")
+
+        # Applied Steps timeline & Undo/Redo / JSON Recipe tab
+        self._applied_steps_panel = AppliedStepsPanel(self.bridge)
+        self._applied_steps_panel.status_message.connect(self._on_operation_applied)
+        self._transform_tabs.addTab(self._applied_steps_panel, "📜 Applied Steps")
 
         # -- Splitter for resizable table / transform area --
         # Both panes live in the SAME splitter so a real drag handle appears
@@ -301,6 +329,37 @@ class UploadPage(QWidget):
         self.bridge.df_changed.connect(self._on_df_changed)
         self.classification_ready.connect(self._on_classification_ready)
         self.bridge.theme_changed.connect(self._on_theme_changed)
+        if hasattr(self.bridge, "pipeline_changed"):
+            self.bridge.pipeline_changed.connect(self._sync_pipeline_buttons)
+        QShortcut(QKeySequence("Ctrl+Z"), self, activated=self._on_undo_pipeline)
+        QShortcut(QKeySequence("Ctrl+Y"), self, activated=self._on_redo_pipeline)
+
+    def _sync_pipeline_buttons(self) -> None:
+        pipe = getattr(self.bridge, "pipeline", None)
+        if pipe is None:
+            return
+        if hasattr(self, "btn_undo_pipe"):
+            self.btn_undo_pipe.setEnabled(pipe.can_undo())
+        if hasattr(self, "btn_redo_pipe"):
+            self.btn_redo_pipe.setEnabled(pipe.can_redo())
+
+    def _on_undo_pipeline(self) -> None:
+        if hasattr(self.bridge, "undo_pipeline") and self.bridge.undo_pipeline():
+            self._on_operation_applied("↩️ Undid last transformation step")
+
+    def _on_redo_pipeline(self) -> None:
+        if hasattr(self.bridge, "redo_pipeline") and self.bridge.redo_pipeline():
+            self._on_operation_applied("↪️ Redid transformation step")
+
+    def _sync_transform_settings_width(self, source_panel, width: int) -> None:
+        """Keep the settings vs preview split width synchronized across all transform tabs."""
+        for panel in (
+            self._column_manager_panel,
+            self._data_cleaner_panel,
+            self._dtype_transformer_panel,
+        ):
+            if panel is not None and panel is not source_panel and hasattr(panel, "set_settings_width"):
+                panel.set_settings_width(width)
 
     def _on_theme_changed(self, _mode: str) -> None:
         """Re-resolve model header colors + repolish the view after a
