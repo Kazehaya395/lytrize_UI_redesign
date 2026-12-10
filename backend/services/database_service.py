@@ -18,9 +18,7 @@ Usage (from Qt / scripts / tests)::
 from __future__ import annotations
 
 import functools
-import json
 import logging
-from typing import Optional
 
 # The underlying module imports streamlit at module level (which is fine —
 # streamlit remains installed during migration). We only re-expose the pure

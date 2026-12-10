@@ -14,7 +14,6 @@ import logging
 import re
 from typing import Optional
 
-import numpy as np
 import polars as pl
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (

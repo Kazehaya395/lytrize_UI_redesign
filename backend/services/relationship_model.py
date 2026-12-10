@@ -27,13 +27,11 @@ Relationships ("Noodles") on top of Polars LazyFrame:
 
 from __future__ import annotations
 
-import copy
 import json
 import logging
 import uuid
 from collections import deque
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 log = logging.getLogger(__name__)
@@ -657,6 +655,30 @@ class RelationshipModel:
 
         ordered_targets = sorted(paths.keys(), key=lambda t: len(paths[t]))
 
+        # Pre-count how many tables in this query expose each non-key column name.
+        # If a column name (e.g. "ActivityDate" or "Calories") appears in 2+ tables
+        # being joined, qualify it on EVERY linked table ("daily_data.ActivityDate",
+        # "hourly_data.ActivityDate") instead of leaving the first linked table
+        # unqualified and only qualifying the second — which looked like a duplicate.
+        col_table_counts: Dict[str, int] = {}
+        for c in base_df.columns:
+            col_table_counts[c] = col_table_counts.get(c, 0) + 1
+        seen_count_tables = {base_table}
+        for target in ordered_targets:
+            for hop_idx, (rel, direction) in enumerate(paths[target]):
+                dst_tbl = rel.to_table if direction == "forward" else rel.from_table
+                dst_key = rel.to_col if direction == "forward" else rel.from_col
+                if dst_tbl in seen_count_tables:
+                    continue
+                seen_count_tables.add(dst_tbl)
+                dst_df_preview = self.get_frame(dst_tbl)
+                if dst_df_preview is None:
+                    continue
+                wanted_preview = list(req_map.get(dst_tbl) or [])
+                for c in wanted_preview:
+                    if c != dst_key and c in dst_df_preview.columns:
+                        col_table_counts[c] = col_table_counts.get(c, 0) + 1
+
         for target in ordered_targets:
             path = paths[target]
             # Walk each hop in the path, ensuring intermediate tables are joined if needed
@@ -739,12 +761,13 @@ class RelationshipModel:
                     else:
                         right_lf = right_lf.unique(subset=[dst_key], keep="first")
 
-                # Rename non-key columns that collide with cur_cols
+                # Rename non-key columns that collide with cur_cols or appear in 2+ joined tables
                 rename_map: Dict[str, str] = {}
                 for c in proj:
                     if c == dst_key:
                         continue
-                    target_name = c if c not in cur_cols else f"{dst_tbl}.{c}"
+                    needs_qual = (c in cur_cols) or (col_table_counts.get(c, 0) > 1)
+                    target_name = f"{dst_tbl}.{c}" if needs_qual else c
                     if target_name != c:
                         rename_map[c] = target_name
                     col_alias[(dst_tbl, c)] = target_name
@@ -790,7 +813,7 @@ class RelationshipModel:
         return cur_lf.collect()
 
     # ------------------------------------------------------------------
-    # Phase 2: Analysis-frame, cross-table slicer & multi-fact KPI helpers
+    # Analysis-frame, cross-table slicer & multi-fact KPI helpers
     # ------------------------------------------------------------------
 
     def lookup_tables_for(self, base_table: str) -> List[str]:

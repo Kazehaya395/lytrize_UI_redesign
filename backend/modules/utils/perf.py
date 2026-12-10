@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
 import polars as pl
 
@@ -125,19 +125,28 @@ def read_csv_chunked(
     from services.polars_engine import open_csv
 
     path = file
+    tmp_path = None
     if hasattr(file, "read"):
         import tempfile
         import shutil
         suffix = Path(file.name).suffix if hasattr(file, "name") else ".csv"
         with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
             shutil.copyfileobj(file, tmp)
-            path = tmp.name
+            tmp_path = tmp.name
+            path = tmp_path
 
-    ds: PolarsDataset = open_csv(path)
-    df = ds.frame.collect()
-    if max_rows is not None and df.height > max_rows:
-        df = df.head(max_rows)
-    return df
+    try:
+        ds = open_csv(path)
+        df = ds.frame.collect()
+        if max_rows is not None and df.height > max_rows:
+            df = df.head(max_rows)
+        return df
+    finally:
+        if tmp_path:
+            try:
+                Path(tmp_path).unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def get_sheet_names(file) -> list[str]:

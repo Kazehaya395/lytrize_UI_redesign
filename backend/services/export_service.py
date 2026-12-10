@@ -3,12 +3,9 @@
 from __future__ import annotations
 
 import copy
-import json
 import logging
-import re
 from typing import Any, Optional
 
-import pandas as pd
 
 from services.chart_service import safe_filename
 
@@ -90,7 +87,7 @@ EXPORT_DEFAULTS = {
     "ex_width": "Auto",
     # `ex_meta` shows/hides the live "Interactive: N / N rows" chip.
     #
-    # DEFAULT OFF (batch 19). The user, pointing at it on the canvas: "didn't
+    # Default off: timestamp card is opt-in.
     # told you purge timestamp & this dimension of data rows???". It is a debug
     # readout -- it says how many rows are embedded and how many the selection
     # kept -- not part of their dashboard. The slicers still filter; the numbers

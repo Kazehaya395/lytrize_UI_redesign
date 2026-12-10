@@ -51,12 +51,27 @@ _DATE_FORMATS = (
     "%Y-%m-%d %H:%M:%S",
     "%Y-%m-%dT%H:%M:%S",
     "%Y-%m-%d",
+    "%m/%d/%Y %I:%M:%S %p",
+    "%-m/%-d/%Y %-I:%M:%S %p",
+    "%m/%d/%Y %H:%M:%S",
+    "%-m/%-d/%Y %H:%M:%S",
     "%d/%m/%Y %H:%M:%S",
-    "%d/%m/%Y",
+    "%-d/%-m/%Y %H:%M:%S",
     "%m/%d/%Y",
+    "%-m/%-d/%Y",
+    "%d/%m/%Y",
+    "%-d/%-m/%Y",
     "%Y/%m/%d",
     "%d-%m-%Y",
+    "%m-%d-%Y",
     "%d.%m.%Y",
+)
+
+_DATE_TEXT_REGEX = (
+    r"\d{4}[-/]\d{1,2}[-/]\d{1,2}"
+    r"|\d{1,2}[-/]\d{1,2}[-/]\d{2,4}"
+    r"|\d{1,2}\.\d{1,2}\.\d{4}"
+    r"|T\d{2}:"
 )
 
 
@@ -165,56 +180,63 @@ def _to_datetime_safe(value):
     return value
 
 
+def _is_text_like_dtype(dtype) -> bool:
+    return dtype in (pl.Utf8, pl.String, pl.Categorical) or str(dtype).startswith("Enum")
+
+
+def _detect_date_format(s: pl.Series) -> Optional[str]:
+    """Return the best matching strftime format for a text/categorical date Series, or None."""
+    if s is None or len(s) == 0:
+        return None
+    dtype = s.dtype
+    if not _is_text_like_dtype(dtype):
+        return None
+    try:
+        sample = s.drop_nulls().head(_BOUNDS_PROBE_ROWS)
+        if sample.is_empty():
+            return None
+        if dtype != pl.Utf8:
+            sample = sample.cast(pl.Utf8)
+        sample = sample.str.strip_chars()
+        sep = sample.str.contains(_DATE_TEXT_REGEX, literal=False)
+        if float(sep.mean() or 0.0) < 0.8:
+            return None
+        n = len(sample)
+        best_fmt: Optional[str] = None
+        best_valid = 0
+        for fmt in _DATE_FORMATS:
+            try:
+                parsed = sample.str.to_datetime(fmt, strict=False)
+            except Exception:
+                continue
+            valid = n - int(parsed.null_count())
+            if valid >= n * 0.8 and valid > best_valid:
+                best_valid = valid
+                best_fmt = fmt
+                if valid == n:
+                    break
+        return best_fmt
+    except Exception as exc:
+        log.debug("_detect_date_format failed: %s", exc)
+        return None
+
+
 def _series_is_datetime_text(s: pl.Series) -> bool:
-    """True when *s* is a TEXT column that still parses as datetimes.
-
-    A ``trans_date_trans_time`` column imported from CSV is often plain text
-    (``"2019-04-22 16:02:01"``) rather than a real datetime -- the Dtype
-    Transformer has not run yet. ``numeric_bounds`` only recognises true
-    datetime dtypes, so such a column reports no range and the Add-Slicer
-    dialog never offers the slider the user asked for. This samples the
-    column and tries a strict parse so a genuinely date-shaped text column is
-    treated as ranged.
-
-    Deliberately conservative: a numeric-looking or arbitrary-text column must
-    NOT be classified as temporal, so a bare-integer parse (which would happily
-    read "1234" as an epoch) is rejected -- the sample must contain a date
-    separator to qualify.
-    """
+    """True when *s* is a text/categorical column that parses cleanly as datetimes."""
     if s is None or len(s) == 0:
         return False
     dtype = s.dtype
     if dtype in (pl.Date, pl.Datetime):
         return True
-    if dtype != pl.Utf8:
-        return False
-    try:
-        sample = s.drop_nulls().head(200)
-        if sample.is_empty():
-            return False
-        # Require a date separator in most samples, so "1234" or "abc" is out.
-        sep = sample.str.contains(
-            r"\d{4}-\d{2}-\d{2}|\d{2}/\d{2}/\d{4}|T\d{2}:", literal=False)
-        if float(sep.mean() or 0.0) < 0.8:
-            return False
-        for fmt in _DATE_FORMATS:
-            parsed = sample.str.to_datetime(fmt, strict=False)
-            if parsed.null_count() <= len(parsed) * 0.2:
-                return True
-        return False
-    except Exception as exc:
-        log.debug("_series_is_datetime_text failed: %s", exc)
-        return False
+    return _detect_date_format(s) is not None
 
 
-def _datetime_expr(column: str):
-    """An expression casting a text *column* to datetime (best effort)."""
-    for fmt in _DATE_FORMATS:
-        try:
-            return pl.col(column).str.to_datetime(fmt, strict=False)
-        except Exception:
-            continue
-    return pl.col(column).cast(pl.Utf8).str.to_datetime(strict=False)
+def _datetime_expr(column: str, fmt: Optional[str] = None):
+    """An expression casting a text/categorical *column* to datetime using *fmt*."""
+    base = pl.col(column).cast(pl.Utf8).str.strip_chars()
+    if fmt:
+        return base.str.to_datetime(fmt, strict=False)
+    return base.str.to_datetime(strict=False)
 
 
 def _specs_signature(specs: Sequence[dict]) -> Optional[str]:
@@ -301,12 +323,11 @@ def _mask_range(df: pl.DataFrame, spec: dict) -> pl.DataFrame:
             mask = mask & c
         return df.filter(mask.fill_null(False))
 
-    if dtype in (pl.Utf8, pl.String) and _series_is_datetime_text(s):
-        # Date-as-TEXT column: coerce the column AND the bounds to timestamps
-        # so a range slicer over it actually filters. Falling through to a
-        # numeric cast would coerce every date string to null and keep
-        # (or drop) every row.
-        col_expr = _datetime_expr(column)
+    detected_fmt = _detect_date_format(s) if _is_text_like_dtype(dtype) else None
+    if detected_fmt is not None:
+        # Date-as-TEXT/Categorical column: coerce using the detected format
+        # so a range slider or date_range slicer filters accurately.
+        col_expr = _datetime_expr(column, detected_fmt)
         conds = []
         if low not in (None, ""):
             lo = _to_datetime_safe(low)
@@ -648,35 +669,22 @@ def numeric_bounds(df: pl.DataFrame, column: str) -> dict:
                 return {}
             return {"min": float(clean.min()), "max": float(clean.max()),
                     "kind": "numeric"}
-        # Text column that might contain dates.
-        if dtype == pl.Utf8:
-            # 2b: probe a bounded HEAD SAMPLE first, exactly like
-            # _series_is_datetime_text. The old loop parsed the ENTIRE column
-            # once per format -- up to 9 full scans of a large text column --
-            # to answer a question one 200-row sample settles. Only a candidate
-            # that survives the sample is parsed in full.
-            sample = s.drop_nulls().head(_BOUNDS_PROBE_ROWS)
-            if sample.is_empty():
+        # Text or Categorical column that might contain dates.
+        if _is_text_like_dtype(dtype):
+            fmt = _detect_date_format(s)
+            if not fmt:
                 return {}
-            for fmt in _DATE_FORMATS:
-                try:
-                    probe = sample.str.to_datetime(fmt, strict=False)
-                except Exception:
-                    continue
-                if probe.null_count() > len(probe) * 0.2:
-                    continue
-                try:
-                    parsed = pl.col(column).str.to_datetime(fmt, strict=False)
-                    clean = (df.select(parsed.alias("parsed"))
-                             .drop_nulls()["parsed"])
-                    if not clean.is_empty():
-                        return {"min": str(clean.min()), "max": str(clean.max()),
-                                "kind": "datetime"}
-                except Exception:
-                    continue
-            # No format fitted the sample: not a date column. The full-column
-            # scan the old code performed for all nine formats is skipped
-            # entirely, which is the case that was slow.
+            try:
+                parsed = _datetime_expr(column, fmt)
+                clean = df.select(parsed.alias("parsed")).drop_nulls()["parsed"]
+                if not clean.is_empty():
+                    return {
+                        "min": str(clean.min()),
+                        "max": str(clean.max()),
+                        "kind": "datetime",
+                    }
+            except Exception:
+                return {}
             return {}
         return {}
     except Exception as exc:

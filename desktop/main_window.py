@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import logging
 import math
-import sys
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QSize, QTimer

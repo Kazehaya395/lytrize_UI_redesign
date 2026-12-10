@@ -7,7 +7,7 @@ import logging
 from pathlib import Path
 from typing import Optional
 
-from PySide6.QtCore import Qt, QUrl, Signal, QTimer
+from PySide6.QtCore import Qt, QUrl, Signal
 from PySide6.QtWidgets import QWidget, QVBoxLayout, QLabel
 
 from modules.chart_model import validate_chart_model

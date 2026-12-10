@@ -31,7 +31,7 @@ from services.analysis_service import (
     num_cols, cat_cols, dt_cols, dim_cols,
 )
 from services.column_roles import resolve_roles
-from services.chart_service import PALETTES, apply_hover_format
+from services.chart_service import PALETTES
 
 log = logging.getLogger(__name__)
 
@@ -493,8 +493,57 @@ class AnalysisPage(QWidget):
         Returns ``None`` when the user never confirmed one, which tells
         ``column_roles.resolve_roles`` to auto-detect every column. Any
         column named here keeps the user's family regardless of its dtype.
+        In Relationship Model mode, merges per-table saved classifications
+        for the active base table (and any linked tables when included).
         """
         b = self.bridge
+        model = getattr(b, "data_model", None)
+        table_cls = b.get("table_classifications") or {}
+
+        if model is not None and getattr(model, "tables", None) and isinstance(table_cls, dict) and table_cls:
+            base_tbl = str(
+                b.get("active_model_table") or getattr(model, "default_table", "") or ""
+            )
+            merged_num: list[str] = []
+            merged_cat: list[str] = []
+            merged_dt: list[str] = []
+            seen: set[str] = set()
+
+            def _absorb(entry: Optional[dict], prefix: Optional[str] = None) -> None:
+                if not isinstance(entry, dict):
+                    return
+                for bucket, target in (
+                    ("numeric", merged_num),
+                    ("categorical", merged_cat),
+                    ("datetime", merged_dt),
+                ):
+                    for col in entry.get(bucket) or []:
+                        names = [col] if prefix is None else [f"{prefix}.{col}", col]
+                        for name in names:
+                            if name not in seen:
+                                seen.add(name)
+                                target.append(name)
+
+            # Base table takes priority for unqualified column names
+            _absorb(table_cls.get(base_tbl), prefix=None)
+
+            # Linked tables contribute both qualified ("tbl.col") and unique unqualified names
+            include_linked = (
+                bool(self.chk_include_dims.isChecked())
+                if hasattr(self, "chk_include_dims")
+                else False
+            )
+            if include_linked and base_tbl:
+                for linked_tbl in model.lookup_tables_for(base_tbl):
+                    _absorb(table_cls.get(linked_tbl), prefix=linked_tbl)
+
+            if merged_num or merged_cat or merged_dt:
+                return {
+                    "numeric": merged_num,
+                    "categorical": merged_cat,
+                    "datetime": merged_dt,
+                }
+
         num = b.get("num_cols")
         cat = b.get("cat_cols")
         dt = b.get("dt_cols")

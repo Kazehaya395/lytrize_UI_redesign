@@ -6,7 +6,6 @@ import uuid
 from pathlib import Path
 from typing import Any, Optional
 
-from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -66,6 +65,7 @@ class CombineDatasetsDialog(QDialog):
         self._selected_rel_id: str = ""
         self._model_diagnostics: dict[str, dict] = {}
         self._existing_model: Optional[RelationshipModel] = None
+        self._auto_detected_once: bool = False
         self._syncing_rel_editor = False
         self._build_ui()
 
@@ -102,24 +102,69 @@ class CombineDatasetsDialog(QDialog):
 
         # Tab 0: Union / Append
         union_tab = QWidget()
-        u_form = QFormLayout(union_tab)
+        u_lay = QVBoxLayout(union_tab)
+        u_lay.setContentsMargins(14, 14, 14, 14)
+        u_lay.setSpacing(12)
+
+        union_title = QLabel("Stack files vertically into one combined table")
+        union_title.setProperty("class", "cardSub")
+        u_lay.addWidget(union_title)
+
+        union_desc = QLabel(
+            "Use Append (Union) when your files share the same structure — for example, "
+            "monthly exports (Jan.csv + Feb.csv + Mar.csv) or regional splits. "
+            "Rows from every file listed above are stacked top-to-bottom. "
+            "Columns are matched by name even if their order differs, and any column "
+            "missing from a file is kept and filled with nulls."
+        )
+        union_desc.setWordWrap(True)
+        union_desc.setProperty("class", "muted")
+        u_lay.addWidget(union_desc)
+
+        # Option 1: Source filename tag (flush-left aligned with Option 2)
+        src_row = QHBoxLayout()
+        src_row.setContentsMargins(0, 4, 0, 0)
+        src_row.setSpacing(10)
         self.chk_source_col = QCheckBox("Tag each row with its source filename")
         self.chk_source_col.setChecked(True)
+        lbl_col_name = QLabel("Column name:")
+        lbl_col_name.setProperty("class", "muted")
         self.txt_source_col = QLineEdit("_source_file")
+        self.txt_source_col.setMaximumWidth(220)
+        self.txt_source_col.setPlaceholderText("_source_file")
         self.chk_source_col.toggled.connect(self.txt_source_col.setEnabled)
+        self.chk_source_col.toggled.connect(lbl_col_name.setEnabled)
+        src_row.addWidget(self.chk_source_col)
+        src_row.addWidget(lbl_col_name)
+        src_row.addWidget(self.txt_source_col)
+        src_row.addStretch()
+        u_lay.addLayout(src_row)
+
+        # Option 2: DuckDB streaming (flush-left aligned directly under Option 1)
         self.chk_duckdb_union = QCheckBox(
             "Stream large CSVs via embedded DuckDB (out-of-core disk spill)"
         )
         self.chk_duckdb_union.setChecked(True)
-        u_form.addRow(self.chk_source_col, self.txt_source_col)
-        u_form.addRow("", self.chk_duckdb_union)
-        union_hint = QLabel(
-            "Rows are stacked cleanly even when column order differs; any columns "
-            "unique to one file are preserved and null-filled elsewhere."
+        u_lay.addWidget(self.chk_duckdb_union)
+
+        duck_hint = QLabel(
+            "Recommended for large multi-hundred-MB CSVs to keep RAM usage low."
         )
-        union_hint.setWordWrap(True)
-        union_hint.setProperty("class", "faint")
-        u_form.addRow(union_hint)
+        duck_hint.setWordWrap(True)
+        duck_hint.setProperty("class", "faint")
+        duck_hint.setContentsMargins(24, 0, 0, 0)
+        u_lay.addWidget(duck_hint)
+
+        union_steps = QLabel(
+            "How to use: 1) Add 2+ files above  ·  2) Adjust options if needed  ·  "
+            "3) Click Test & Preview Schema or Combine & Load Dataset."
+        )
+        union_steps.setWordWrap(True)
+        union_steps.setProperty("class", "faint")
+        union_steps.setContentsMargins(0, 6, 0, 0)
+        u_lay.addWidget(union_steps)
+        u_lay.addStretch()
+
         self.tabs.addTab(union_tab, "📚 Append Rows (Union)")
 
         # Tab 1: Join / Flat Denormalized Merge
@@ -293,7 +338,16 @@ class CombineDatasetsDialog(QDialog):
                 ok_btn.setText("Combine && Load Dataset →")
                 self.btn_preview.setText("🔍 Test && Preview Schema (50 rows)")
         if index == 2:
-            self._redraw_relationship_canvas()
+            if (
+                len(self._sources) >= 2
+                and not self._model_rels
+                and self._existing_model is None
+                and not self._auto_detected_once
+            ):
+                self._auto_detected_once = True
+                self._on_auto_detect_relationships()
+            else:
+                self._redraw_relationship_canvas()
 
     # -- Public helpers -----------------------------------------------------
 
@@ -331,7 +385,8 @@ class CombineDatasetsDialog(QDialog):
             "dtypes": dict(info["dtypes"]),
         }
         self._sources.append(entry)
-        self._model_roles.setdefault(disp_name, "fact" if len(self._sources) == 1 else "dim")
+        self._model_roles.setdefault(disp_name, "fact")
+        self._auto_detected_once = False
         self._refresh_source_widgets()
         return entry
 
@@ -393,7 +448,7 @@ class CombineDatasetsDialog(QDialog):
 
     def apply_to_model(self, model: RelationshipModel) -> RelationshipModel:
         """Return an updated RelationshipModel reflecting edits made in this dialog."""
-        positions = saved_positions if saved_positions is not None else self.rel_canvas.node_positions()
+        positions = self.rel_canvas.node_positions()
         new_tables: dict[str, ModelTable] = {}
         new_frames: dict[str, Any] = {}
 
@@ -611,6 +666,8 @@ class CombineDatasetsDialog(QDialog):
             }
             for s in self._sources
         ]
+        if saved_positions and hasattr(self.rel_canvas, "_positions"):
+            self.rel_canvas._positions.update(saved_positions)
         self.rel_canvas.set_graph(
             tables,
             self._model_rels,

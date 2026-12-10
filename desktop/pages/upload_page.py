@@ -9,7 +9,6 @@ Replaces the Streamlit ``page_upload()`` with a native Qt page that:
 
 from __future__ import annotations
 
-import io
 import logging
 from pathlib import Path
 from typing import Optional
@@ -36,8 +35,6 @@ from desktop.pages.data_cleaner_panel import DataCleanerPanel
 from desktop.pages.dtype_transformer_panel import DtypeTransformerPanel
 from desktop.pages.excel_loader_panel import ExcelLoaderPanel
 from desktop.widgets.applied_steps_panel import AppliedStepsPanel
-from modules.utils.perf import read_csv_fast, mem_mb
-from services.transform_service import classify_columns
 from services.column_roles import resolve_roles, value_sig_map
 
 log = logging.getLogger(__name__)
@@ -547,11 +544,16 @@ class UploadPage(QWidget):
         """Shared ingest path for file and database imports."""
         self.progress.setValue(60)
 
+        # Clear stale per-table classifications when loading a different dataset
+        prev_sig = self.bridge.get("file_signature")
+        if prev_sig and prev_sig != signature:
+            self.bridge.set("table_classifications", {})
+
         # Store in session
-        self.bridge.set_df(df)
         self.bridge.set("file_name", source_name)
         self.bridge.set("file_signature", signature)
         self.bridge.set("source_spec", dict(source_spec or {}))
+        self.bridge.set_df(df)
 
         # Update model -- through the preview path so the grid always shows
         # what the combo says (and the gutter is sized to those rows), not
@@ -567,17 +569,7 @@ class UploadPage(QWidget):
         # is_excel=False; only a real .xlsx/.xls gets the sheet browser.
         excel_tab_index = self._transform_tabs.indexOf(self._excel_loader_panel)
         if is_excel:
-            # BUG FOUND HERE: the Excel Loader panel's own load_file()
-            # method already correctly populates the sheet list, the
-            # single-sheet dropdown, and the fact/dimension table combos
-            # for the multi-sheet join workflow -- but nothing anywhere
-            # in the real import flow ever called it. The panel's
-            # internal state (_sheet_names, _sheets) just stayed at its
-            # empty initial values forever, which is why the sheet
-            # browser rendered as a big empty box and the Step 1/2 join
-            # controls looked completely dead -- they were dead, not
-            # broken selection logic, just never given any data to
-            # select from in the first place.
+            # Populate sheet browser and multi-sheet join controls from the workbook.
             self._excel_loader_panel.load_file(str(Path(self._current_file or "")))
             if excel_tab_index == -1:
                 self._transform_tabs.insertTab(0, self._excel_loader_panel, "📑 Excel Sheets")
@@ -743,6 +735,10 @@ class UploadPage(QWidget):
             return
         if frame is None:
             return
+        # Persist the outgoing table's current classification before switching tables
+        prev_table = str(self.bridge.get("active_model_table") or "")
+        if prev_table and prev_table != str(table_name):
+            self._save_current_classification_for_table(prev_table)
         self.bridge.set("active_model_table", str(table_name))
         self._switching_model_table = True
         try:
@@ -789,7 +785,12 @@ class UploadPage(QWidget):
             # its first tab, alongside Column Manager/Data Cleaner/etc.)
             self._transform_scroll.setVisible(True)
             if self._classifier_panel is not None:
-                self._classifier_panel.set_dataframe(df)
+                saved_cls = self._saved_classification_for_current_table()
+                self._classifier_panel.set_dataframe(df, saved_classification=saved_cls)
+                if saved_cls:
+                    self.bridge.set("num_cols", list(saved_cls.get("numeric", [])))
+                    self.bridge.set("cat_cols", list(saved_cls.get("categorical", [])))
+                    self.bridge.set("dt_cols", list(saved_cls.get("datetime", [])))
             # Load data into all transform panels
             if self._column_manager_panel is not None:
                 self._column_manager_panel.set_dataframe(df)
@@ -1203,23 +1204,73 @@ class UploadPage(QWidget):
 
     # -- Column classification -----------------------------------------------
 
+    def _current_table_key(self) -> str:
+        """Return the storage key for the currently inspected table's classification."""
+        model = getattr(self.bridge, "data_model", None)
+        if model is not None and getattr(model, "tables", None):
+            active = str(self.bridge.get("active_model_table") or model.default_table or "")
+            if active:
+                return active
+        return str(self.bridge.get("file_name") or "__default__")
+
+    def _saved_classification_for_current_table(self) -> Optional[dict]:
+        """Look up any saved column classification for the active table."""
+        all_cls = self.bridge.get("table_classifications") or {}
+        if not isinstance(all_cls, dict):
+            return None
+        key = self._current_table_key()
+        entry = all_cls.get(key)
+        return dict(entry) if isinstance(entry, dict) else None
+
+    def _save_current_classification_for_table(self, table_key: str) -> None:
+        """Persist the classifier panel's current state under *table_key*."""
+        if not table_key or self._classifier_panel is None:
+            return
+        if self._classifier_panel._df is None or self._classifier_panel._df.is_empty():
+            return
+        current = self._classifier_panel.get_classification()
+        if not any(current.values()):
+            return
+        all_cls = dict(self.bridge.get("table_classifications") or {})
+        all_cls[table_key] = {
+            "numeric": list(current.get("numeric", [])),
+            "categorical": list(current.get("categorical", [])),
+            "datetime": list(current.get("datetime", [])),
+        }
+        self.bridge.set("table_classifications", all_cls)
+
     def _on_classification_confirmed(self, classification: dict) -> None:
-        """Handle classification confirmation from the panel."""
-        # Store classification in session bridge
-        self.bridge.set("num_cols", classification.get("numeric", []))
-        self.bridge.set("cat_cols", classification.get("categorical", []))
-        self.bridge.set("dt_cols", classification.get("datetime", []))
+        """Apply and persist column classification without leaving the Upload page."""
+        cleaned = {
+            "numeric": list(classification.get("numeric", [])),
+            "categorical": list(classification.get("categorical", [])),
+            "datetime": list(classification.get("datetime", [])),
+        }
+        # Store active table's classification in both global and per-table maps
+        self.bridge.set("num_cols", cleaned["numeric"])
+        self.bridge.set("cat_cols", cleaned["categorical"])
+        self.bridge.set("dt_cols", cleaned["datetime"])
+        table_key = self._current_table_key()
+        all_cls = dict(self.bridge.get("table_classifications") or {})
+        all_cls[table_key] = cleaned
+        self.bridge.set("table_classifications", all_cls)
         # Baseline the value-profile fingerprint NOW so later Dtype
         # Transformer conversions (string -> date/time objects) are detected
         # as changes and the stats label re-derives those columns.
         self._update_preview_label()
-        # Emit signal to navigate to analysis
-        self.classification_ready.emit(classification)
+        if self._classifier_panel is not None:
+            model = getattr(self.bridge, "data_model", None)
+            if model is not None and table_key in getattr(model, "tables", {}):
+                self._classifier_panel.set_status(
+                    f"✓ Classification applied for {table_key}"
+                )
+            else:
+                self._classifier_panel.set_status("✓ Classification applied")
+        self.classification_ready.emit(cleaned)
 
     def _on_classification_ready(self, classification: dict) -> None:
-        """Navigate to analysis page when classification is confirmed."""
-        self._mark_dataset_analysed()
-        self.navigate_requested.emit("analysis")
+        """Stay on Upload page after applying classification (user navigates via Go to Analysis)."""
+        return
 
     def _on_go_analysis(self) -> None:
         """Proceed to the Analysis page via the 'Go to Analysis' button."""

@@ -16,7 +16,7 @@ import tempfile
 from typing import Any, Optional
 import zipfile
 
-from PySide6.QtCore import Qt, Signal, Slot, QRunnable, QThreadPool, QObject
+from PySide6.QtCore import Signal, Slot, QRunnable, QThreadPool, QObject
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QFileDialog, QMessageBox, QFrame, QGroupBox, QComboBox,
@@ -187,8 +187,11 @@ def _read_backup(path: Path) -> tuple[list[dict], list[str]]:
             raise ValueError("Backup manifest has invalid session or asset data.")
 
         from services.session_bundle import _bundle_dir
+        bundle_dir = _bundle_dir()
+        bundle_dir.mkdir(parents=True, exist_ok=True)
         installs: list[tuple[Path, str, str]] = []
-        staged_dir = tempfile.TemporaryDirectory(prefix="lytrize-restore-")
+        # Stage inside bundle_dir so os.replace() stays on the same filesystem (avoids EXDEV on tmpfs /tmp)
+        staged_dir = tempfile.TemporaryDirectory(prefix=".lytrize-restore-", dir=str(bundle_dir))
         try:
             staging = Path(staged_dir.name)
             archived = set(names)
@@ -219,7 +222,6 @@ def _read_backup(path: Path) -> tuple[list[dict], list[str]]:
                     raise ValueError(f"Dataset asset checksum mismatch: {uri}")
                 installs.append((staged_file, uri, digest_expected))
 
-            bundle_dir = _bundle_dir()
             for staged_file, uri, expected_hash in installs:
                 destination = bundle_dir / uri
                 current_hash = ""

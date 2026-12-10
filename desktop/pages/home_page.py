@@ -14,7 +14,6 @@ from __future__ import annotations
 import getpass
 import logging
 from pathlib import Path
-from typing import Optional
 
 from PySide6.QtCore import Qt, QSize, Signal
 from PySide6.QtGui import QFont

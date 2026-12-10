@@ -12,7 +12,6 @@ import re
 import threading
 from collections import OrderedDict
 from html import escape
-from pathlib import Path
 
 from modules.board_model import BOARD_VERSION, validate_board
 from modules.chart_model import validate_chart_model
@@ -2941,7 +2940,7 @@ def board_to_html(document: dict = None, *, editor: bool = False,
         # appeared where a date was expected. It keeps its own switch
         # (`ex_meta`, the "Show row counter" box) and is labelled for what it
         # is; the real timestamp is a card (see the `timestamp` tile).
-        # Batch 17: the column count is NOT shown in the banner text. The user
+        # Omit column count from banner text to keep the header concise.
         # asked "why this dimension showing stil?" -- a constant column count
         # is metadata about the build, not a dimension of their selection, and
         # it competed with the row count they actually read. The fact that the

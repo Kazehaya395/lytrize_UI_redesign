@@ -18,7 +18,6 @@ import uuid
 from pathlib import Path
 from typing import Any, Optional
 
-import pandas as pd
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QCursor, QFont
 from PySide6.QtWidgets import (
@@ -53,7 +52,6 @@ from services.export_service import (
     build_export_report, build_export_charts, apply_preset, EXPORT_PRESETS,
     EXPORT_DEFAULTS, export_defaults_for,
 )
-from services.chart_service import safe_filename
 from services.database_service import (
     save_session_db, update_session_db, get_session_charts,
     get_session_meta, clear_draft, invalidate_sessions_cache,
@@ -861,7 +859,7 @@ class DashboardPage(QWidget):
         self.layout_mode.addItems(["Portrait", "Landscape"])
         info.add(FieldRow("Orientation", self.layout_mode,
                           "Page shape of the exported report."))
-        # NO TIMESTAMP CONTROL (batch 19).
+        # Timestamp card is toggled from the report properties, not this toolbar.
         #
         # The user asked twice for the timestamp to be gone, and it stayed on
         # screen as a ticked box under Dashboard Info. It was already default-off
@@ -4761,22 +4759,59 @@ class DashboardPage(QWidget):
         from desktop.widgets.slicer_dialog import SlicerDialog
 
         charts = self.bridge.get("charts", [])
+        recipes = {c[0]: self.bridge.get_chart_meta(c[0]) for c in charts}
+        existing = slicers[index]
+        data_model = getattr(self.bridge, "data_model", None)
+        slicer_df = df
+        if data_model is not None and getattr(data_model, "tables", None):
+            try:
+                hub_tbl = str(
+                    data_model.default_table
+                    or self.bridge.get("active_model_table")
+                    or existing.get("table")
+                    or ""
+                )
+                if hub_tbl not in data_model.tables:
+                    hub_tbl = next(iter(data_model.tables.keys()), "")
+                slicer_df = data_model.build_analysis_frame(
+                    hub_tbl, include_lookup_dims=True
+                )
+                existing_col = str(existing.get("column") or "")
+                existing_tbl = str(existing.get("table") or "")
+                if (
+                    existing_col
+                    and existing_col not in slicer_df.columns
+                    and existing_tbl in data_model.tables
+                    and existing_tbl != hub_tbl
+                ):
+                    slicer_df = data_model.build_analysis_frame(
+                        existing_tbl, include_lookup_dims=True
+                    )
+            except Exception:
+                slicer_df = df
         dialog = SlicerDialog(
-            df, parent=self, charts=charts,
-            recipes={c[0]: self.bridge.get_chart_meta(c[0])
-                     for c in charts},
-            existing=slicers[index])
+            slicer_df, parent=self, charts=charts,
+            recipes=recipes,
+            existing=existing)
         if dialog.exec() != QDialog.Accepted:
             return
         try:
             updated = dialog.result_slicer()
+            if data_model is not None and isinstance(updated, dict):
+                tbl, _raw = data_model.find_column_table(
+                    str(updated.get("column") or "")
+                )
+                if tbl:
+                    updated["table"] = tbl
+                else:
+                    updated.pop("table", None)
         except ValueError as exc:
             QMessageBox.warning(self, "Slicer", str(exc))
             return
         # The uid is preserved so anything already holding a reference to this
         # slicer -- and the card's identity across a re-render -- survives the
         # edit. A fresh uid would read as delete-then-add to every observer.
-        updated["uid"] = slicers[index].get("uid") or updated["uid"]
+        updated["uid"] = existing.get("uid") or updated["uid"]
         slicers[index] = updated
         self._set_slicers(slicers)
 
@@ -5666,24 +5701,8 @@ class DashboardPage(QWidget):
             source_spec_json = "{}"
         try:
             if editing_sid:
-                # Update existing session.
-                #
-                # BUG FIXED HERE: this call previously passed its arguments
-                # positionally, copied from save_session_db's parameter
-                # order -- but update_session_db has a genuinely different
-                # signature (session_id, session_name, charts_json,
-                # analysis_types, user_id, ...), no file_name/rows/cols
-                # params at all, and dashboard_title in a different slot.
-                # The positional call landed user_id where session_name
-                # was expected, session_name where charts_json was
-                # expected, and so on, then crashed outright with
-                # "got multiple values for argument 'dashboard_title'"
-                # since position 6 and the keyword both targeted the same
-                # parameter. Confirmed by reproducing the exact call
-                # shape in isolation. Every "update existing session" save
-                # was broken. Switched to all-keyword arguments so this
-                # entire class of bug can't happen again if either
-                # function's parameter order ever changes.
+                # Update existing session (pass keyword args; update_session_db
+                # has a different parameter order than save_session_db).
                 from services.database_service import update_session_db
                 update_session_db(
                     session_id=editing_sid,

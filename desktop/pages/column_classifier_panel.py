@@ -15,7 +15,6 @@ from typing import Optional
 
 import polars as pl
 from PySide6.QtCore import Qt, Signal, QMimeData
-from PySide6.QtGui import QDrag
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QListWidget, QListWidgetItem, QMessageBox, QFrame,
@@ -206,11 +205,16 @@ class ColumnClassifierPanel(QWidget):
         self.lbl_warning.setVisible(False)
         root.addWidget(self.lbl_warning)
 
-        # -- Confirm button --
+        # -- Apply button + inline status feedback --
         btn_row = QHBoxLayout()
+        btn_row.setSpacing(10)
+        self.lbl_status = QLabel("")
+        self.lbl_status.setProperty("class", "muted")
+        self.lbl_status.setVisible(False)
+        btn_row.addWidget(self.lbl_status)
         btn_row.addStretch()
-        self.btn_confirm = QPushButton("✅ Confirm & Proceed to Analysis →")
-        self.btn_confirm.setProperty("kind", "success")
+        self.btn_confirm = QPushButton("✓ Apply Classification")
+        self.btn_confirm.setProperty("kind", "primary")
         self.btn_confirm.setEnabled(False)
         btn_row.addWidget(self.btn_confirm)
         root.addLayout(btn_row)
@@ -228,22 +232,62 @@ class ColumnClassifierPanel(QWidget):
 
     # -- Public API ---------------------------------------------------------
 
-    def set_dataframe(self, df: Any) -> None:
-        """Load a DataFrame and auto-detect column types."""
+    def set_dataframe(
+        self,
+        df: Any,
+        saved_classification: Optional[dict] = None,
+    ) -> None:
+        """Load a DataFrame and auto-detect column types, preserving any saved classification."""
         if df is not None and not isinstance(df, pl.DataFrame):
             df = pl.from_pandas(df)
         self._df = df
+        self.set_status("")
         if df is None or df.is_empty():
             self._clear_lists()
             return
 
         result = classify_columns(df)
-        self._auto_num = result.get("numeric", [])
-        self._auto_cat = result.get("categorical", [])
-        self._auto_dt = result.get("datetime", [])
+        auto_num = list(result.get("numeric", []))
+        auto_cat = list(result.get("categorical", []))
+        auto_dt = list(result.get("datetime", []))
+
+        if isinstance(saved_classification, dict) and any(
+            saved_classification.get(k) for k in ("numeric", "categorical", "datetime")
+        ):
+            all_cols_set = set(df.columns)
+            s_num = [c for c in (saved_classification.get("numeric") or []) if c in all_cols_set]
+            s_cat = [c for c in (saved_classification.get("categorical") or []) if c in all_cols_set]
+            s_dt = [c for c in (saved_classification.get("datetime") or []) if c in all_cols_set]
+            assigned = set(s_num) | set(s_cat) | set(s_dt)
+            # Place any newly added columns into their auto-detected bucket
+            for c in auto_num:
+                if c not in assigned:
+                    s_num.append(c)
+                    assigned.add(c)
+            for c in auto_cat:
+                if c not in assigned:
+                    s_cat.append(c)
+                    assigned.add(c)
+            for c in auto_dt:
+                if c not in assigned:
+                    s_dt.append(c)
+                    assigned.add(c)
+            self._auto_num = s_num
+            self._auto_cat = s_cat
+            self._auto_dt = s_dt
+        else:
+            self._auto_num = auto_num
+            self._auto_cat = auto_cat
+            self._auto_dt = auto_dt
 
         self._populate_lists()
         self._check_overlap()
+
+    def set_status(self, message: str) -> None:
+        """Display or clear a subtle inline confirmation next to Apply Classification."""
+        msg = str(message or "").strip()
+        self.lbl_status.setText(msg)
+        self.lbl_status.setVisible(bool(msg))
 
     def get_classification(self) -> dict[str, list[str]]:
         """Return the current column classification from the UI."""
@@ -260,6 +304,7 @@ class ColumnClassifierPanel(QWidget):
 
     def _on_move_done(self) -> None:
         """After a drag-drop move, refresh overlap + confirm state."""
+        self.set_status("")
         self._check_overlap()
         self._update_confirm_state()
 
@@ -332,6 +377,7 @@ class ColumnClassifierPanel(QWidget):
                     target_list.addItem(item)
                     moved_any = True
         if moved_any:
+            self.set_status("")
             self._check_overlap()
             self._update_confirm_state()
 

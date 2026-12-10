@@ -29,9 +29,8 @@ which is byte-for-byte the pre-pages behaviour.
 from __future__ import annotations
 
 import json
-import re
 import uuid
-from typing import Any, Optional
+from typing import Optional
 
 PAGES_VERSION = 1
 DEFAULT_PAGE_ID = "overview"

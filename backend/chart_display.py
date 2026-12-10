@@ -10,7 +10,6 @@ existing callers (analysis settings widgets, theme, tests) continue to work.
 """
 from __future__ import annotations
 
-import copy
 import logging
 from typing import Iterable, Optional
 
