@@ -2232,51 +2232,54 @@ class DashboardPage(QWidget):
 
         out: list = []
         dataset = self.bridge.polars_dataset(create_if_missing=False)
+        df_fallback = self.bridge.df
+
+        def _set_dt_bounds(target_spec: dict, lo_val, hi_val) -> None:
+            lo_ms = _to_epoch_ms(lo_val)
+            hi_ms = _to_epoch_ms(hi_val)
+            target_spec.update({
+                "min": str(lo_val)[:10], "max": str(hi_val)[:10],
+                "bounds_kind": "datetime",
+                "min_ms": lo_ms, "max_ms": hi_ms,
+                "step": 86400000,
+            })
+
         for source in slicers or []:
             item = dict(source or {})
             spec = dict(item.get("spec") or {})
             widget = str(item.get("widget") or "").lower()
-            if dataset is not None and widget in ("slider", "date_range"):
+            if widget in ("slider", "date_range") and (dataset is not None or not _df_is_empty(df_fallback)):
                 try:
-                    col, dtype = item.get("column"), dataset.schema.get(item.get("column"))
-                    if col and dtype in (pl.Date, pl.Datetime):
-                        # Explicit aliases are MANDATORY: min() and max() of the same
-                        # column both default to that column's name, and Polars
-                        # raises DuplicateError on the duplicate projection. That
-                        # error was swallowed by the except below, so slicer
-                        # bounds were NEVER enriched -- on either the export or
-                        # the live-preview path.
-                        low, high = dataset.frame.select(
-                            pl.col(col).min().alias("__ly_lo"),
-                            pl.col(col).max().alias("__ly_hi"),
-                        ).collect().row(0)
-                        # Temporal bounds carry BOTH representations, because
-                        # the two temporal controls need different ones:
-                        #   * date_range picks exact days  -> ISO date strings
-                        #   * slider is a draggable range -> epoch milliseconds
-                        #     (an <input type="range"> can only travel over
-                        #     numbers; binding it to a date value is exactly
-                        #     what produced two date pickers instead of a
-                        #     slider).
-                        lo_ms = _to_epoch_ms(low)
-                        hi_ms = _to_epoch_ms(high)
-                        spec.update({"min": str(low)[:10], "max": str(high)[:10],
-                                     "bounds_kind": "datetime",
-                                     "min_ms": lo_ms, "max_ms": hi_ms,
-                                     "step": 86400000})
-                    elif col and dtype is not None and dtype.is_numeric():
-                        # Explicit aliases are MANDATORY: min() and max() of the same
-                        # column both default to that column's name, and Polars
-                        # raises DuplicateError on the duplicate projection. That
-                        # error was swallowed by the except below, so slicer
-                        # bounds were NEVER enriched -- on either the export or
-                        # the live-preview path.
-                        low, high = dataset.frame.select(
-                            pl.col(col).min().alias("__ly_lo"),
-                            pl.col(col).max().alias("__ly_hi"),
-                        ).collect().row(0)
-                        spec.update({"min": low, "max": high, "step": 1 if dtype.is_integer() else 0.01,
-                                     "bounds_kind": "numeric"})
+                    col = item.get("column")
+                    if dataset is not None and col in dataset.schema:
+                        dtype = dataset.schema.get(col)
+                        if dtype in (pl.Date, pl.Datetime):
+                            low, high = dataset.frame.select(
+                                pl.col(col).min().alias("__ly_lo"),
+                                pl.col(col).max().alias("__ly_hi"),
+                            ).collect().row(0)
+                            _set_dt_bounds(spec, low, high)
+                        elif dtype is not None and dtype.is_numeric():
+                            low, high = dataset.frame.select(
+                                pl.col(col).min().alias("__ly_lo"),
+                                pl.col(col).max().alias("__ly_hi"),
+                            ).collect().row(0)
+                            spec.update({"min": low, "max": high,
+                                         "step": 1 if dtype.is_integer() else 0.01,
+                                         "bounds_kind": "numeric"})
+                        elif dtype in (pl.Utf8, pl.String):
+                            from services.filter_service import numeric_bounds
+                            b = numeric_bounds(dataset.frame.select(pl.col(col)).collect(), col)
+                            if b.get("kind") == "datetime":
+                                _set_dt_bounds(spec, b.get("min"), b.get("max"))
+                    elif not _df_is_empty(df_fallback) and col in list(df_fallback.columns):
+                        from services.filter_service import numeric_bounds
+                        b = numeric_bounds(df_fallback, col)
+                        if b.get("kind") == "datetime":
+                            _set_dt_bounds(spec, b.get("min"), b.get("max"))
+                        elif b.get("kind") == "numeric":
+                            spec.update({"min": b.get("min"), "max": b.get("max"),
+                                         "step": 1, "bounds_kind": "numeric"})
                 except Exception:
                     # NOT debug: a silent failure here leaves the slider with no
                     # bounds at all, which is exactly the bug that made a
@@ -3177,6 +3180,10 @@ class DashboardPage(QWidget):
         canvas = getattr(self, "report_canvas", None)
         if canvas is None or not canvas.is_ready():
             return False
+        if not getattr(self, "_rendered_has_live", False) and self._dataset_row_count() > 0:
+            # Board was previously rendered with 0 charts/slicers (live=False, no Web Worker).
+            # Force one clean rebuild so charts and slicers mount with live filtering active.
+            return False
         rendered_uids = getattr(self, "_rendered_uids", None)
         if rendered_uids is None:
             return False
@@ -3266,6 +3273,8 @@ class DashboardPage(QWidget):
         """Splice cards for added charts into the loaded canvas, no reload."""
         canvas = getattr(self, "report_canvas", None)
         if canvas is None or not canvas.is_ready():
+            return False
+        if not getattr(self, "_rendered_has_live", False) and self._dataset_row_count() > 0:
             return False
         shell_ctx = (
             snap.get("orientation"),
@@ -4386,6 +4395,8 @@ class DashboardPage(QWidget):
         """Implementation of :meth:`_sync_slicers_live` (see its docstring)."""
         import polars as pl
         if not self.report_canvas.is_ready():
+            return False
+        if not getattr(self, "_rendered_has_live", False) and self._dataset_row_count() > 0:
             return False
         slicers = list(self.bridge.get("slicers", []) or [])
         charts = self._active_page_charts()

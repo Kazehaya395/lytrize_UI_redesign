@@ -309,30 +309,51 @@ class MapAndHomeFixesTests(unittest.TestCase):
             counts_b = {s["name"]: len(s["values"]) for s in m1b["data"]["series"]}
             self.assertEqual(counts_b.get("1", 0), 7506)
 
-            # Image 2: Size = amt shows AVG(amt) and Rows in tooltip details
+            # Image 2: Size = amt shows AVG(amt) without unsolicited constant Rows clutter or MAX(is_fraud)
             m2 = build_map_plot_chart(ds, {
                 "lat_col": "lat", "lon_col": "long", "location_col": "city",
-                "color_col": "is_fraud", "size_col": "amt", "agg_func": "Avg",
+                "color_col": "is_fraud", "size_col": "amt", "agg_func": "Max",
                 "render_mode": "Density (all points)",
             })
-            manville = [p for s in m2["data"]["series"] for p in s["values"] if p.get("displayName") == "Manville"]
-            self.assertTrue(manville)
-            self.assertIn("AVG(amt)", manville[0]["details"])
-            self.assertIn("Rows", manville[0]["details"])
+            self.assertEqual(m2["title"], "MAX(amt) by city")
+            bf = [p for s in m2["data"]["series"] for p in s["values"] if p.get("displayName") == "Belle Fourche"]
+            self.assertTrue(bf)
+            self.assertIn("MAX(amt)", bf[0]["details"])
+            self.assertNotIn("Rows", bf[0]["details"])
+            self.assertNotIn("MAX(is_fraud)", bf[0]["details"])
 
-            # Image 3: Value = amt + Size = amt + Colour = is_fraud has NO duplicate keys
+            # Image 3: Value = amt + Colour = is_fraud + Agg = Max keeps is_fraud categorical (no MAX(is_fraud)!)
             m3 = build_map_plot_chart(ds, {
                 "lat_col": "lat", "lon_col": "long", "location_col": "city",
-                "value_col": "amt", "size_col": "amt", "color_col": "is_fraud",
-                "agg_func": "Avg", "render_mode": "Density (all points)",
+                "value_col": "amt", "color_col": "is_fraud",
+                "agg_func": "Max", "render_mode": "Density (all points)",
             })
-            self.assertEqual(m3["display"]["map_value_title"], "AVG(is_fraud)")
-            cd = [p for s in m3["data"]["series"] for p in s["values"] if p.get("displayName") == "Coulee Dam"]
-            self.assertTrue(cd)
-            self.assertEqual(cd[0]["value"][2], 1.0)
-            self.assertIn("AVG(amt)", cd[0]["details"])
-            self.assertAlmostEqual(cd[0]["details"]["AVG(amt)"], 431.187333, places=3)
-            self.assertEqual(cd[0]["details"]["Rows"], 15)
+            self.assertEqual(m3["title"], "MAX(amt) by city")
+            self.assertEqual(m3["display"]["map_value_title"], "MAX(amt)")
+            mv = [p for s in m3["data"]["series"] for p in s["values"] if p.get("displayName") == "Manville" and p["details"].get("is_fraud") == "0"]
+            self.assertTrue(mv, f"Expected Manville is_fraud='0' marker, got {[p['details'] for s in m3['data']['series'] for p in s['values'] if p.get('displayName')=='Manville']}")
+            self.assertAlmostEqual(
+                mv[0]["value"][2],
+                float(df.filter((pl.col("city") == "Manville") & (pl.col("is_fraud") == 0))["amt"].max()),
+                places=2,
+            )
+            self.assertNotIn("Rows", mv[0]["details"])
+            self.assertNotIn("MAX(is_fraud)", mv[0]["details"])
+
+            # Image 4: Satellite map CSP on Dashboard canvas must include https://services.arcgisonline.com in BOTH connect-src and img-src
+            from modules.echarts_export import board_to_html, chart_model_to_html
+            from modules.board_model import validate_board
+            m_sat = build_map_plot_chart(ds, {
+                "lat_col": "lat", "lon_col": "long", "location_col": "city",
+                "value_col": "amt", "color_col": "is_fraud",
+                "map_style": "Satellite imagery (online)", "render_mode": "Density (all points)",
+            })
+            single_html = chart_model_to_html(m_sat)
+            self.assertIn("connect-src blob: data: https://services.arcgisonline.com", single_html)
+            b_doc = validate_board({"version": 1, "objects": [{"id": m_sat["uid"], "kind": "chart", "geometry": {"x": 2.0, "y": 2.0, "w": 60.0, "h": 40.0}, "properties": {"chart_model": m_sat}}]})
+            dash_html = board_to_html(b_doc, editor=True, defer_payload=True)
+            self.assertIn("connect-src 'self' file: blob: data: https://services.arcgisonline.com", dash_html)
+            self.assertIn("img-src data: blob: https://services.arcgisonline.com", dash_html)
 
         # 3) Real Coffee Shop Sales.csv accuracy + string-date fallback in CalendarHeatmapSettings
         coffee_path = ROOT / "extra(Do Not Delete)" / "Coffee Shop Sales.csv"

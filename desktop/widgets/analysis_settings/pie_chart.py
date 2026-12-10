@@ -206,7 +206,15 @@ class PieChartSettings(StatisticalSettings):
         p = self._pending
         for key, dflt in (('x', ''), ('y', ''), ('agg', AGGS[0]),
                           ('sort', PIE_SORTS[0]), ('palette', '')):
-            p[key] = v.get(key, p.get(key, dflt))
+            raw_v = v.get(key, p.get(key, dflt))
+            if key == 'palette' and isinstance(raw_v, (list, tuple)):
+                try:
+                    from modules.charts import PALETTES
+                    rl = list(raw_v)
+                    raw_v = next((k for k, pv in PALETTES.items() if list(pv) == rl), dflt)
+                except Exception:
+                    raw_v = dflt
+            p[key] = raw_v
         p['top_n'] = int(v.get('top_n', p.get('top_n') or 0) or 0)
         for attr, key, dflt in (('_combo_dim', 'x', ''), ('_combo_metric', 'y', ''),
                                 ('_combo_agg', 'agg', AGGS[0]),

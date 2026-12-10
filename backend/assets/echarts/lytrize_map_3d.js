@@ -44,12 +44,27 @@
     var land = model.display.map_land_color || (dark ? "#263449" : "#e8edf4");
     var stroke = model.display.map_border_color || (dark ? "#74849a" : "#9aa8ba");
     var series = (model.data.series || [])[0] || {}, values = series.values || [];
-    var byKey = Object.create(null), byName = Object.create(null), nums = [];
+    var byKey = Object.create(null), byName = Object.create(null), nums = [], pointItems = [];
     values.forEach(function (r) {
-      if (!Array.isArray(r)) return;
-      var key = norm(r[0]), name = norm(r[2] || r[0]), v = Number(r[1]);
-      byKey[key] = r; byName[name] = r; if (Number.isFinite(v)) nums.push(v);
+      if (Array.isArray(r)) {
+        var key = norm(r[0]), name = norm(r[2] || r[0]), v = Number(r[1]);
+        byKey[key] = r; byName[name] = r; if (Number.isFinite(v)) nums.push(v);
+      } else if (r && Array.isArray(r.value) && r.value.length >= 2) {
+        var lonP = Number(r.value[0]), latP = Number(r.value[1]);
+        var pv = r.value[2] != null && Number.isFinite(Number(r.value[2])) ? Number(r.value[2]) : null;
+        if (Number.isFinite(lonP) && Number.isFinite(latP)) {
+          pointItems.push({ pt: r, lon: lonP, lat: latP, val: pv });
+          if (pv !== null) nums.push(pv);
+        }
+      }
     });
+    function pointColorFor(item) {
+      if (item.pt && item.pt.itemColor) return item.pt.itemColor;
+      if (item.val === null) return palette[palette.length - 1] || "#4f46e5";
+      var t = Math.max(0, Math.min(1, (item.val - lo) / (hi - lo)));
+      var idx = t * (palette.length - 1), a = Math.floor(idx), b = Math.min(palette.length - 1, a + 1);
+      return mix(rgb(palette[a]), rgb(palette[b]), idx - a);
+    }
     var lo = nums.length ? Math.min.apply(null,nums) : 0, hi = nums.length ? Math.max.apply(null,nums) : 1;
     if (hi === lo) hi = lo + 1;
     var palette = model.display.heatmap_colors || ["#eff6ff","#1d4ed8"];
@@ -99,6 +114,15 @@
           if(visible>2){path.closePath();ctx.fillStyle=fillFor(f);ctx.fill(path);ctx.strokeStyle=stroke;ctx.lineWidth=.55;ctx.stroke(path);state.paths.push({path:path,row:featureRow(f),feature:f});}
         });
       });
+      pointItems.forEach(function(item){
+        var p=project([item.lon,item.lat]);
+        if(p.z<=0) return;
+        var rad=Math.max(4,Math.min(11,5+(item.val!==null?(Math.max(0,Math.min(1,(item.val-lo)/(hi-lo)))*5):1)));
+        var path=new Path2D();path.arc(p.x,p.y,rad,0,Math.PI*2);
+        ctx.fillStyle=pointColorFor(item);ctx.fill(path);
+        ctx.strokeStyle=dark?"#0f172a":"#ffffff";ctx.lineWidth=1;ctx.stroke(path);
+        state.paths.push({path:path,row:[item.pt.name,item.val],feature:{properties:{display_name:item.pt.displayName||item.pt.name||"Location"}}});
+      });
       ctx.restore();ctx.beginPath();ctx.arc(cx,cy,r,0,Math.PI*2);ctx.strokeStyle=stroke;ctx.lineWidth=1;ctx.stroke();
     } else {
       var pad=18, depth=Math.max(8,Math.min(28,h*.055)), scale=Math.min((w-pad*2)/360,(h-top-depth-24)/180)*state.zoom, ox=(w-360*scale)/2, oy=top+Math.max(8,(h-top-180*scale-depth)/2);
@@ -112,6 +136,15 @@
           ctx.fillStyle=dark?"#111d2d":"#b9c7d9";ctx.fill(side);ctx.strokeStyle=stroke;ctx.lineWidth=.55;ctx.stroke(side);
           ctx.fillStyle=fillFor(f);ctx.fill(path);ctx.strokeStyle=stroke;ctx.stroke(path);state.paths.push({path:path,row:featureRow(f),feature:f});
         });
+      });
+      pointItems.forEach(function(item){
+        var pt2=xy([item.lon,item.lat]);
+        var colH=Math.round(8+(item.val!==null?(Math.max(0,Math.min(1,(item.val-lo)/(hi-lo)))*28):8));
+        var colW=6;
+        var path=new Path2D();path.rect(pt2[0]-colW/2,pt2[1]-colH,colW,colH);
+        ctx.fillStyle=pointColorFor(item);ctx.fill(path);
+        ctx.strokeStyle=dark?"#0f172a":"#ffffff";ctx.lineWidth=.8;ctx.stroke(path);
+        state.paths.push({path:path,row:[item.pt.name,item.val],feature:{properties:{display_name:item.pt.displayName||item.pt.name||"Location"}}});
       });
     }
     if (model.display.show_colorbar !== false && nums.length) {

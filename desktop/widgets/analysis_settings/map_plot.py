@@ -94,8 +94,8 @@ class _GeoAliasDialog(QDialog):
         self.resize(520, 380)
         lay = QVBoxLayout(self)
         hint = QLabel(
-            "Map unrecognized source values to canonical country ISO codes (e.g. USA, GBR) "
-            "or Natural Earth Admin-1 names."
+            "Map unrecognized source values to canonical country ISO codes (e.g. USA, GBR), "
+            "known city/Admin-1 names (e.g. Munich, Berlin), or coordinates (lat, lon e.g. 47.27, 11.40)."
         )
         hint.setWordWrap(True)
         lay.addWidget(hint)
@@ -506,14 +506,26 @@ class MapPlotSettings(CorrelationSettings):
         flow.relayout()
 
         if self._btn_aliases is not None:
-            self._btn_aliases.setVisible(is_choro or is_3d)
+            self._btn_aliases.setVisible(not is_flow and not is_route and not is_geom)
 
     def _set_pending(self, **kw):
         self._pending.update(kw)
         self._mark_dirty(emit=True)
 
     def _on_mode(self, text):
-        self._set_pending(map_mode=str(text))
+        mode = str(text)
+        self._set_pending(map_mode=mode)
+        # When switching into a region-name mode without a Location yet, seed
+        # the detected boundary column (country/state) if one is known.
+        if mode in (MAP_MODES[1], MAP_MODES[2], MAP_MODES[3]) and not self._pending.get('location_col'):
+            prof = getattr(self, '_geo_profile', None) or {}
+            best_loc = prof.get('best_location')
+            role = ((prof.get('roles') or {}).get(best_loc) or {}).get('role') if best_loc else None
+            if best_loc and role in ('country', 'state_province', 'city'):
+                updates = {'location_col': best_loc}
+                if not self._pending.get('value_col') and prof.get('best_value'):
+                    updates['value_col'] = prof['best_value']
+                self.prefill({**self._pending, **updates})
         self._sync_mode_sections()
 
     def _on_lat(self, text):
@@ -593,6 +605,11 @@ class MapPlotSettings(CorrelationSettings):
         for key in self.collect_values().keys():
             if key in v:
                 p[key] = v[key]
+        _agg_ui = {
+            "mean": "Avg", "avg": "Avg", "average": "Avg",
+            "sum": "Sum", "median": "Median", "count": "Count",
+            "min": "Min", "max": "Max",
+        }
         for attr, key, dflt in (
             ('_combo_mode', 'map_mode', MAP_MODES[0]),
             ('_combo_lat', 'lat_col', ''),
@@ -631,6 +648,8 @@ class MapPlotSettings(CorrelationSettings):
             try:
                 w.blockSignals(True)
                 want = str(p.get(key) or dflt)
+                if key in ('agg_func', 'hover_val1_agg', 'hover_val2_agg'):
+                    want = _agg_ui.get(want.strip().lower(), want)
                 if want and want in [w.itemText(i) for i in range(w.count())]:
                     w.setCurrentText(want)
                 w.blockSignals(False)

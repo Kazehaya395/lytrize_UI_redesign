@@ -12,6 +12,7 @@ caller's responsibility; this module never samples.
 from __future__ import annotations
 
 import logging
+import re
 import threading
 from collections import OrderedDict
 from typing import Any, Optional
@@ -211,6 +212,8 @@ def build_report_payload(df, recipes: dict, slicers: Optional[list],
                         dtypes[col] = "datetime"
                     elif dt == pl.Boolean:
                         dtypes[col] = "boolean"
+                    elif dt in (pl.Utf8, pl.String) and _is_date_text_series(df[col]):
+                        dtypes[col] = "datetime"
                     else:
                         dtypes[col] = "string"
                 else:
@@ -221,6 +224,8 @@ def build_report_payload(df, recipes: dict, slicers: Optional[list],
                         dtypes[col] = "datetime"
                     elif pd.api.types.is_bool_dtype(dt):
                         dtypes[col] = "boolean"
+                    elif _is_date_text_series(df[col]):
+                        dtypes[col] = "datetime"
                     else:
                         dtypes[col] = "string"
             except Exception:
@@ -283,6 +288,30 @@ _PAYLOAD_CACHE_MAX = 3
 _PAYLOAD_CACHE_LOCK = threading.RLock()
 
 
+_ISO_DATE_RE = re.compile(
+    r"^\d{4}[-/]\d{1,2}[-/]\d{1,2}(?:[T\s]\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?$"
+)
+
+
+def _is_date_text_series(series) -> bool:
+    """Fast head-sample check for ISO/date strings so live slicers treat them as temporal."""
+    try:
+        if hasattr(series, "drop_nulls"):
+            sample = series.drop_nulls().head(32).to_list()
+        else:
+            sample = [v for v in series.dropna().head(32).tolist()]
+        vals = [str(v).strip() for v in sample if v is not None and str(v).strip()]
+        if not vals:
+            return False
+        hits = sum(1 for v in vals if _ISO_DATE_RE.match(v))
+        if hits >= max(1, int(len(vals) * 0.8)):
+            return True
+        from services.filter_service import _series_is_datetime_text
+        return bool(_series_is_datetime_text(series))
+    except Exception:
+        return False
+
+
 def _polars_col_to_json_list(series, dtype) -> list:
     """Fast vectorized Polars column -> JSON-safe Python list (avoids per-cell Python loops)."""
     import polars as pl
@@ -325,6 +354,8 @@ def build_columns_payload(df, dataset, columns: list) -> dict:
                     dtypes[col] = "datetime"
                 elif dt == pl.Boolean:
                     dtypes[col] = "boolean"
+                elif dt in (pl.Utf8, pl.String) and _is_date_text_series(frame[col]):
+                    dtypes[col] = "datetime"
                 else:
                     dtypes[col] = "string"
             return {"columns": cols, "rows": rows, "dtypes": dtypes, "total_rows": total}
@@ -362,6 +393,8 @@ def build_report_payload_for_columns(df, cols: list) -> dict:
                     dtypes[col] = "datetime"
                 elif dt == pl.Boolean:
                     dtypes[col] = "boolean"
+                elif dt in (pl.Utf8, pl.String) and _is_date_text_series(s):
+                    dtypes[col] = "datetime"
                 else:
                     dtypes[col] = "string"
             else:
@@ -377,7 +410,7 @@ def build_report_payload_for_columns(df, cols: list) -> dict:
                     dtypes[col] = "boolean"
                     rows.append([bool(v) if pd.notna(v) else None for v in s.tolist()])
                 else:
-                    dtypes[col] = "string"
+                    dtypes[col] = "datetime" if _is_date_text_series(s) else "string"
                     if str(dt).lower() in ("category", "categorical"):
                         s = s.astype(object)
                     rows.append([str(v) if pd.notna(v) else None for v in s.tolist()])
@@ -465,6 +498,8 @@ def build_report_payload_polars(dataset, recipes: dict,
                     dtypes[col] = "datetime"
                 elif dt == pl.Boolean:
                     dtypes[col] = "boolean"
+                elif dt in (pl.Utf8, pl.String) and _is_date_text_series(frame[col]):
+                    dtypes[col] = "datetime"
                 else:
                     dtypes[col] = "string"
             except Exception:

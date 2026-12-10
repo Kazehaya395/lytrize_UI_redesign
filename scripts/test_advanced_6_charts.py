@@ -459,6 +459,40 @@ class Advanced6ChartsTests(unittest.TestCase):
         self.assertEqual(fn_opt["series"][0]["data"][0]["itemStyle"]["color"], "#111111")
         self.assertEqual(fn_opt["series"][0]["itemStyle"]["borderColor"], "#abcdef")
 
+        # Verify Generate-tab palette selection WITHOUT touching Layout tab survives across ALL 6 charts!
+        from modules.charts import PALETTES
+        from services.analysis_service import run_analysis_with_config
+        target_pal_name = "🏙️ Urban Slate"
+        pink_pal_name = "🩷 Pink & Coral"
+        for cls_p, aid, pal_name in (
+            (RoseSettings, "nightingale_rose", pink_pal_name),
+            (SankeySettings, "sankey", target_pal_name),
+            (SunburstSettings, "sunburst", pink_pal_name),
+            (WaterfallSettings, "waterfall", target_pal_name),
+            (FunnelSettings, "funnel", pink_pal_name),
+        ):
+            pnl = cls_p()
+            pnl.set_context(num_cols=["v"], cat_cols=["a", "b"], dt_cols=["dt"], all_cols=["a", "b", "dt", "v"],
+                            palette_names=list(PALETTES.keys()))
+            gw_root = pnl.build_generate()
+            lw_root = pnl.build_layout()  # Built BEFORE Generate palette is changed!
+            if cls_p is RoseSettings:
+                pnl._combo_palette.setCurrentText(pal_name)
+            else:
+                pnl._extra_fields["palette"].setCurrentText(pal_name)
+            wvals = pnl.collect_values()
+            lvals = pnl.collect_layout()
+            res = run_analysis_with_config(aid, df_clr.to_pandas(), {**wvals, "layout": lvals})
+            self.assertTrue(res, f"No output for {aid}")
+            mdl = res[0][2]
+            if aid == "waterfall":
+                self.assertEqual(mdl["display"]["increase_color"], PALETTES[pal_name][0])
+            else:
+                self.assertEqual(mdl["display"]["palette"], PALETTES[pal_name], f"{aid} did not keep {pal_name}")
+            gw_root.deleteLater()
+            lw_root.deleteLater()
+            pnl.deleteLater()
+
     def test_8_js_live_filter_chromium_cross_filter_and_50k_benchmark(self) -> None:
         from services.polars_engine import PolarsDataset
         from services.polars_chart_service import build_nightingale_rose_chart, build_advanced_chart

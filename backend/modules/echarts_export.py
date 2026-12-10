@@ -944,7 +944,8 @@ def chart_model_to_html(model: dict) -> str:
     online_imagery = (
         normalized.get("chart_type") in {"map_plot"} and
         (normalized.get("display") or {}).get("map_basemap") == "satellite")
-    image_sources = "data: blob: https://services.arcgisonline.com" if online_imagery else "data: blob:"
+    has_map_src = normalized.get("chart_type") == "map_plot"
+    image_sources = "data: blob: https://services.arcgisonline.com" if (online_imagery or has_map_src) else "data: blob:"
     if normalized.get("chart_type") == "data_table":
         title = escape(str(normalized.get("title") or "Lytrize table"))
         return ("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
@@ -999,10 +1000,11 @@ def chart_model_to_html(model: dict) -> str:
         for path in (license_path, notice_path, d3_license_path)
     ) + gl_license_notice + "\n\n--- Map boundary data ---\n" + _map_dataset_notice()
     notices_html = escape(notices)
+    connect_sources = "blob: data: https://services.arcgisonline.com" if (online_imagery or has_map) else "blob: data:"
     return f'''<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' blob: qrc:; worker-src blob:; connect-src blob: data:; style-src 'unsafe-inline'; img-src {image_sources}; font-src data: file:;">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' blob: qrc:; worker-src blob:; connect-src {connect_sources}; style-src 'unsafe-inline'; img-src {image_sources}; font-src data: file:;">
 <meta name="lytrize-online-imagery" content="{str(online_imagery).lower()}">
 <meta name="generator" content="Lytrize static chart export">
 <meta name="lytrize-map-data" content="{map_notice}">
@@ -1241,7 +1243,7 @@ function fmtTableCell(v,fmt){if(v===null||v===undefined)return '—';if(typeof v
 function paintTable(troot,model){var tbl=troot.querySelector('table');if(!tbl)return;var headers=(model.data&&model.data.dimensions)||[],s0=(model.data&&model.data.series&&model.data.series[0])||{},rows=s0.values||[];var fmt=troot.getAttribute('data-numfmt')||',.2f',even=troot.getAttribute('data-even')||'transparent',odd=troot.getAttribute('data-odd')||'transparent',ia=troot.getAttribute('data-ialign')||'left',da=troot.getAttribute('data-dalign')||'right';var thead=tbl.tHead||tbl.querySelector('thead'),tbody=tbl.tBodies[0]||tbl.querySelector('tbody');if(thead){var tr=thead.rows[0]||thead.appendChild(document.createElement('tr'));while(tr.firstChild)tr.removeChild(tr.firstChild);headers.forEach(function(h,i){var th=document.createElement('th');th.scope='col';th.tabIndex=0;th.setAttribute('data-sort-column',String(i));th.setAttribute('aria-sort','none');th.textContent=String(h);var sp=document.createElement('span');sp.className='sort-indicator';sp.setAttribute('aria-hidden','true');th.appendChild(sp);tr.appendChild(th);});}if(tbody){while(tbody.firstChild)tbody.removeChild(tbody.firstChild);rows.forEach(function(r,ri){var tr=document.createElement('tr');tr.setAttribute('data-row',String(ri));tr.setAttribute('data-depth','0');var bg=(ri%2===0)?even:odd;(r||[]).forEach(function(cell,ci){var td=document.createElement('td');td.style.textAlign=(ci===0)?ia:da;td.style.background=bg;td.textContent=fmtTableCell(cell,fmt);tr.appendChild(td);});tbody.appendChild(tr);});}}
 function paint(result){if(result.slicerOptions)applySlicerOptions(result.slicerOptions);var keys=Object.keys(result.charts||{});requestAnimationFrame(function(){keys.forEach(function(key){var model=result.charts[key];if(model&&model.chart_type==='data_table'){var troot=document.getElementById('table-'+key);if(troot)paintTable(troot,model);return;}if(window.__lytrizeApplyModel){window.__lytrizeApplyModel(key,model);return;}var root=document.getElementById('chart-'+key);if(!root||!window.LytrizeEChartsAdapter)return;var view=String((model.display&&model.display.map_visualization)||'').toLowerCase();if(view==='globe'||view==='extruded'){root.__lytrize3dModel=model;var old=echarts.getInstanceByDom(root);if(old)old.dispose();var registered=echarts.getMap(model.data.map.id);if(registered&&window.Lytrize3DMap)Lytrize3DMap.render(root,model,registered.geoJSON||registered.geoJson||registered);return;}var oldCanvas=root.querySelector('canvas.lytrize-map-3d');if(oldCanvas){oldCanvas.remove();var oldTip=root.querySelector('.lytrize-map-3d-tip');if(oldTip)oldTip.remove();}var chart=echarts.getInstanceByDom(root);if(!chart){var renderer=model.display&&model.display.renderer==='svg'?'svg':'canvas';try{chart=echarts.init(root,null,{renderer:renderer});}catch(error){return;}}chart.__lytrizeModel=model;try{chart.setOption(window.LytrizeEChartsAdapter.buildOption(model,root.clientWidth||600,root.clientHeight||320,root),{notMerge:false,replaceMerge:['series'],lazyUpdate:true});window.LytrizeEChartsAdapter.applySatelliteBasemap(chart,model,root);}catch(error){}});(result.kpis||[]).forEach(function(kpi){var card=document.querySelector('[data-ly-kpi="'+kpi.index+'"]');if(!card)return;var value=card.querySelector('.kpi-value');var fullVal=kpi.prefix+kpi.value+kpi.suffix;if(value)value.textContent=fullVal;var sCfg=kpi.sparkline||null;var delta=card.querySelector('[data-ly-kpi-delta]');if(delta){var hideD=sCfg&&sCfg.show_delta===false;delta.textContent=hideD?'':(kpi.delta||'');var isDown=(kpi.trend_direction==='down'||String(kpi.value||'').trim().indexOf('-')===0||(kpi.delta&&(String(kpi.delta).indexOf('\u25bc')===0||kpi.delta[0]==='-')));delta.style.color=isDown?'#f87171':'#34d399';delta.title=isDown?'Negative trend':'Positive trend';}paintKpiTrend(card,kpi.trend,kpi.trend_change_pct,kpi.trend_direction,sCfg,fullVal);});var banner=document.getElementById('ly-live-banner');if(banner)banner.textContent='Interactive: '+result.selected+' / '+result.total+' rows';});}
 if(worker){
-worker.onmessage=function(event){var message=event.data||{};if(message.type==='ready'){ready=true;var hadPending=false;if(pendingCols.length){pendingCols.forEach(function(c){worker.postMessage({type:'append-columns',columns:c.columns,rows:c.rows,dtypes:c.dtypes,total_rows:c.total_rows,selection:selection()});});pendingCols=[];hadPending=true;}if(pendingModels){worker.postMessage({type:'models',models:pendingModels});pendingModels=null;}if(pendingSlicers){worker.postMessage({type:'slicers',revision:pendingSlicers.revision,slicers:pendingSlicers.slicers,selection:selection()});pendingSlicers=null;hadPending=true;}if(pendingKpis){worker.postMessage({type:'kpis',kpis:pendingKpis});pendingKpis=null;hadPending=true;}if(!hadPending)update();}else if(message.type==='columns-ready'){if(message.total)metaData.total_rows=message.total;if(message.options)applySlicerOptions(message.options);hadActiveSelection=true;update(10);}else if(message.type==='slicers-ready'){if(message.revision===slicerSyncRevision){applySlicerOptions(message.options);hadActiveSelection=true;update(10);}}else if(message.type==='kpis-ready'){hadActiveSelection=true;update(10);}else if(message.type==='result'&&message.request===request)paint(message);else if(message.type==='error'){var banner=document.getElementById('ly-live-banner');if(banner)banner.textContent=message.message;}};
+worker.onmessage=function(event){var message=event.data||{};if(message.type==='ready'){ready=true;var hadPending=false;if(pendingCols.length){pendingCols.forEach(function(c){worker.postMessage({type:'append-columns',columns:c.columns,rows:c.rows,dtypes:c.dtypes,total_rows:c.total_rows,selection:selection()});});pendingCols=[];hadPending=true;}if(pendingModels){worker.postMessage({type:'models',models:pendingModels});pendingModels=null;}if(pendingSlicers){worker.postMessage({type:'slicers',revision:pendingSlicers.revision,slicers:pendingSlicers.slicers,selection:selection()});pendingSlicers=null;hadPending=true;}if(pendingKpis){worker.postMessage({type:'kpis',kpis:pendingKpis});pendingKpis=null;hadPending=true;}if(!hadPending)update();}else if(message.type==='columns-ready'){if(message.total)metaData.total_rows=message.total;if(message.options)applySlicerOptions(message.options);hadActiveSelection=true;update(10);}else if(message.type==='slicers-ready'){if(message.revision===slicerSyncRevision){applySlicerOptions(message.options);hadActiveSelection=true;update(10);}}else if(message.type==='models-ready'){if(window.__lytrizeHasActiveSlicers&&window.__lytrizeHasActiveSlicers()){hadActiveSelection=true;update(10);}}else if(message.type==='kpis-ready'){hadActiveSelection=true;update(10);}else if(message.type==='result'&&message.request===request)paint(message);else if(message.type==='error'){var banner=document.getElementById('ly-live-banner');if(banner)banner.textContent=message.message;}};
 worker.onerror=function(){var banner=document.getElementById('ly-live-banner');if(banner)banner.textContent='Interactive filtering is unavailable in this browser.';};
 }
 window.__lytrizeApplyPushdown=function(result){
@@ -2678,7 +2680,8 @@ def board_to_html(document: dict = None, *, editor: bool = False,
         source[name] = _cached_file_text(path)
     live = bool(report_payload and (report_payload.get("columns")
                                      or report_payload.get("pushdown")
-                                     or report_slicers))
+                                     or report_slicers
+                                     or (editor and report_payload.get("total_rows"))))
     width = float(board["metadata"].get("width", 1600) or 1600)
     height = float(board["metadata"].get("height", 900) or 900)
     if width <= 0 or height <= 0:
@@ -2859,12 +2862,17 @@ def board_to_html(document: dict = None, *, editor: bool = False,
         model.get("chart_type") in {"map_plot"} and
         (model.get("display") or {}).get("map_basemap") == "satellite"
         for model in charts.values())
-    image_sources = "data: blob: https://services.arcgisonline.com" if online_imagery else "data: blob:"
+    allow_satellite = bool(online_imagery or editor or any(
+        isinstance(m, dict) and m.get("chart_type") == "map_plot" for m in charts.values()
+    ))
+    image_sources = "data: blob: https://services.arcgisonline.com" if allow_satellite else "data: blob:"
     # The live canvas has its page FETCH the dataset from a sibling file after
     # the board is painted (see report_canvas._attach_payload). `default-src
     # 'none'` refuses that request before it is even attempted, and the symptom
     # is a board that renders perfectly and never reacts to a slicer.
-    connect_sources = ("'self' file: blob: data:" if defer_payload else "blob: data:")
+    # MapLibre GL raster tiles also fetch via Worker XHR/fetch governed by connect-src!
+    connect_base = ("'self' file: blob: data:" if defer_payload else "blob: data:")
+    connect_sources = f"{connect_base} https://services.arcgisonline.com" if allow_satellite else connect_base
     map_notice = escape(_map_dataset_notice())
 
     notices = _notices_cached(source, _map_dataset_notice())
@@ -2892,7 +2900,8 @@ def board_to_html(document: dict = None, *, editor: bool = False,
             notices += "\n\n--- MapLibre GL JS License ---\n" + _cached_file_text(ml_dir / "LICENSE.txt")
     live = bool(report_payload and (report_payload.get("columns")
                                      or report_payload.get("pushdown")
-                                     or report_slicers))
+                                     or report_slicers
+                                     or (editor and report_payload.get("total_rows"))))
     data_json = ""
     live_meta = ""
     live_script = ""

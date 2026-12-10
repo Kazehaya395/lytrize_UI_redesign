@@ -170,6 +170,37 @@ class AdvancedChartSettings(CategoricalSettings):
 
     def _on_extra(self, key, value):
         self._pending[key] = list(value) if key == "path_cols" else value
+        if key in {"palette", "heatmap_colorscale"}:
+            self._layout_opts[key] = self._pending[key]
+            lw = self._extra_layout_fields.get(key)
+            if lw is not None:
+                try:
+                    lw.blockSignals(True)
+                    lw.setCurrentText(str(self._pending[key]))
+                    lw.blockSignals(False)
+                except Exception:
+                    try:
+                        lw.blockSignals(False)
+                    except Exception:
+                        pass
+            if key == "palette" and self.family == "waterfall":
+                try:
+                    from modules.charts import COLORS, PALETTES
+                    pal_cols = list(PALETTES.get(str(self._pending[key]), COLORS))
+                    dflts = {"increase_color": "#10b981", "decrease_color": "#ef4444", "total_color": "#6366f1"}
+                    is_default = (pal_cols == list(COLORS))
+                    mapped = (dflts if is_default or len(pal_cols) < 3 else {
+                        "increase_color": pal_cols[0],
+                        "decrease_color": pal_cols[1],
+                        "total_color": pal_cols[2],
+                    })
+                    for sk, sv in mapped.items():
+                        self._layout_opts[sk] = sv
+                        sw = self._extra_layout_fields.get(sk)
+                        if sw is not None and hasattr(sw, "_retint"):
+                            sw._retint(sv)
+                except Exception:
+                    pass
         self._mark_dirty(emit=True)
 
     def collect_values(self):
@@ -214,6 +245,16 @@ class AdvancedChartSettings(CategoricalSettings):
                         if match is not None:
                             widget.setCurrentText(match)
                     self._pending[key] = widget.currentText()
+                    if key in {"palette", "heatmap_colorscale"} and key not in self._layout_opts:
+                        self._layout_opts[key] = self._pending[key]
+                        lw = self._extra_layout_fields.get(key)
+                        if lw is not None:
+                            try:
+                                lw.blockSignals(True)
+                                lw.setCurrentText(str(self._pending[key]))
+                                lw.blockSignals(False)
+                            except Exception:
+                                pass
             except RuntimeError:
                 # The Generate page was rebuilt and the widget's C++ object is
                 # gone (Qt deletes the old tree). The fresh build already seeded
@@ -394,8 +435,21 @@ class AdvancedChartSettings(CategoricalSettings):
 
     def _set_extra_layout(self, key, value):
         self._layout_opts[key] = value
+        if key in {"palette", "heatmap_colorscale"}:
+            self._pending[key] = value
+            gw = self._extra_fields.get(key)
+            if gw is not None:
+                try:
+                    gw.blockSignals(True)
+                    gw.setCurrentText(str(value))
+                    gw.blockSignals(False)
+                except Exception:
+                    try:
+                        gw.blockSignals(False)
+                    except Exception:
+                        pass
         self._dirty = True
-        self.values_changed.emit({"layout": dict(self._layout_opts)})
+        self.values_changed.emit({"layout": dict(self._layout_opts), "discrete": True})
 
     def collect_layout(self):
         opts = super().collect_layout()
@@ -441,9 +495,47 @@ class RoseSettings(PieChartSettings):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.addWidget(widget)
         flow.add_section(section_box("Rose mode", body, "Area = slice area (recommended); Radius = linear radius"))
+
+        pals = [str(p) for p in (getattr(self, "_palette_names", None) or []) if str(p).strip()] or list(_DFLT_PALS)
+        pal_combo = QComboBox()
+        pal_combo.addItems(pals)
+        pal_cur = self._layout_opts.get("palette") or self._pending.get("palette") or pals[0]
+        if str(pal_cur) in pals:
+            pal_combo.setCurrentText(str(pal_cur))
+        def _on_rose_layout_palette(val):
+            self._pending["palette"] = val
+            gc = getattr(self, "_combo_palette", None)
+            if gc is not None:
+                try:
+                    gc.blockSignals(True)
+                    gc.setCurrentText(str(val))
+                    gc.blockSignals(False)
+                except Exception:
+                    pass
+            self._set_layout(discrete=True, palette=val)
+        pal_combo.currentTextChanged.connect(_on_rose_layout_palette)
+        cap_widget(pal_combo, GEN_W)
+        pbody = QWidget()
+        play = QVBoxLayout(pbody)
+        play.setContentsMargins(0, 0, 0, 0)
+        play.addWidget(pal_combo)
+        flow.add_section(section_box("Colour palette", pbody, "Palette used across rose petals"))
         root.layout().insertWidget(max(0, root.layout().count() - 1), flow)
         self._rose_mode = widget
+        self._rose_palette = pal_combo
         return root
+
+    def _on_palette(self, text):
+        super()._on_palette(text)
+        self._layout_opts["palette"] = str(text)
+        rp = getattr(self, "_rose_palette", None)
+        if rp is not None:
+            try:
+                rp.blockSignals(True)
+                rp.setCurrentText(str(text))
+                rp.blockSignals(False)
+            except Exception:
+                pass
 
     def build_typography(self):
         root = super().build_typography()
@@ -462,6 +554,16 @@ class RoseSettings(PieChartSettings):
                 w.blockSignals(False)
             except Exception:
                 pass
+        pal = sanitized.get("palette") or self._pending.get("palette")
+        rp = getattr(self, "_rose_palette", None)
+        if rp is not None and pal:
+            try:
+                rp.blockSignals(True)
+                rp.setCurrentText(str(pal))
+                rp.blockSignals(False)
+            except Exception:
+                pass
+            self._layout_opts["palette"] = str(pal)
         self._layout_opts["rose_type"] = mode
         self._layout_opts["donut_hole"] = 0.0
         self._layout_opts["donut_center_total"] = False
@@ -473,6 +575,11 @@ class RoseSettings(PieChartSettings):
         if getattr(self, "_rose_mode", None) is not None:
             try:
                 opts["rose_type"] = str(self._rose_mode.currentText() or "").strip()
+            except Exception:
+                pass
+        if getattr(self, "_rose_palette", None) is not None:
+            try:
+                opts["palette"] = str(self._rose_palette.currentText() or "").strip()
             except Exception:
                 pass
         self._layout_opts.update(opts)

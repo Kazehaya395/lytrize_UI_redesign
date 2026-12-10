@@ -29,6 +29,17 @@ function normStr(v) { return strVal(v).trim().toLowerCase(); }
  * use of a date-range slice; reset() is available to callers that swap the
  * payload out from under the engine. */
 var _dateCache = { reset: function () { _dateCache.store = {}; }, store: {} };
+function _parseDateUtcMs(raw) {
+  if (raw === null || raw === undefined || raw === "") return NaN;
+  if (typeof raw === "number") return isFinite(raw) ? raw : NaN;
+  var s = typeof raw === "string" ? raw.trim() : String(raw).trim();
+  if (!s) return NaN;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return Date.parse(s + "T00:00:00Z");
+  if (/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(:\d{2})?(\.\d+)?$/.test(s)) {
+    return Date.parse(s.replace(" ", "T") + "Z");
+  }
+  return Date.parse(s);
+}
 function parseDateColumn(cache, key, arr, n) {
   var store = cache.store || (cache.store = {});
   var hit = store[key];
@@ -47,7 +58,7 @@ function parseDateColumn(cache, key, arr, n) {
      * runs of a repeated value (a date, or a handful of timestamps). */
     if (sraw === lastKey) { out[i] = lastMs; continue; }
     lastKey = sraw;
-    lastMs = Date.parse(sraw);
+    lastMs = _parseDateUtcMs(sraw);
     out[i] = lastMs;
   }
   store[key] = {arr: arr, out: out};
@@ -161,7 +172,7 @@ function sameBound(value, bound, spec) {
     return Math.abs(na - nb) <= 86400000;
   }
   if (isDate) {
-    var pa = Date.parse(a.replace(" ", "T")), pb = Date.parse(b.replace(" ", "T"));
+    var pa = _parseDateUtcMs(a), pb = _parseDateUtcMs(b);
     if (isFinite(pa) && isFinite(pb)) return Math.abs(pa - pb) <= 86400000;
   }
   return false;
@@ -271,13 +282,14 @@ function filterIdx(payload, slicers, sel, uid, cache, page) {
       var hi0 = v && v.high !== undefined ? v.high : spec.high;
       var lo = numVal(lo0), hi = numVal(hi0);
       var isD = (payload.dtypes || {})[s.column] === "datetime" ||
-                String(spec.bounds_kind || spec.kind_of_bounds || "").toLowerCase() === "datetime";
+                String(spec.bounds_kind || spec.kind_of_bounds || "").toLowerCase() === "datetime" ||
+                (/^\d{4}-\d{2}-\d{2}/.test(String(lo0 || "")) || /^\d{4}-\d{2}-\d{2}/.test(String(hi0 || "")));
       if (isD) {
         /* 2e: the bounds were Date.parsed once per ROW inside the loop, and
          * every row's cell value was parsed with no reuse. Hoist the bounds
          * and walk the column once with a single-pass cache. */
-        var tL = (lo0 !== null && lo0 !== undefined && lo0 !== "") ? Date.parse(lo0) : NaN;
-        var tH = (hi0 !== null && hi0 !== undefined && hi0 !== "") ? Date.parse(hi0) : NaN;
+        var tL = (lo0 !== null && lo0 !== undefined && lo0 !== "") ? _parseDateUtcMs(lo0) : NaN;
+        var tH = (hi0 !== null && hi0 !== undefined && hi0 !== "") ? _parseDateUtcMs(hi0) : NaN;
         if (isFinite(tH) && String(hi0).trim().length === 10) tH += 86399999;
         var dates = parseDateColumn(_dateCache, s.column, col, n);
         for (j = 0; j < n; j++) {
@@ -890,7 +902,11 @@ function rebuild(model, payload, idx) {
         var gCol = cfg.geo_col || cfg.location_col || ((model.data.dimensions || [])[0]);
         var gci = gCol ? payload.columns.indexOf(gCol) : -1;
         if (gci < 0) return null;
-        var mvCol = cfg.value_col && cfg.value_col !== "None" && payload.columns.indexOf(cfg.value_col) >= 0 ? cfg.value_col : null;
+        var fillDim = (model.data.dimensions || [])[1];
+        var mvCand = (fillDim && fillDim !== "Rows" && payload.columns.indexOf(fillDim) >= 0)
+          ? fillDim
+          : ((cfg.color_col && cfg.color_col !== "None" && payload.columns.indexOf(cfg.color_col) >= 0) ? cfg.color_col : cfg.value_col);
+        var mvCol = mvCand && mvCand !== "None" && payload.columns.indexOf(mvCand) >= 0 ? mvCand : null;
         var mvi = mvCol ? payload.columns.indexOf(mvCol) : -1;
         var mop = OPMAP[String(cfg.agg_func || cfg.agg || "sum").toLowerCase()] || "sum";
         if (!mvCol) mop = "count";
@@ -1049,7 +1065,6 @@ function rebuild(model, payload, idx) {
               var sLbl = aggTitlePfx + "(" + sizC + ")";
               if (sLbl !== vTitle && det[sLbl] === undefined) det[sLbl] = b.szVal;
             }
-            det.Rows = b.vals.length;
             hDims.forEach(function (dn, idxD) { if (b.dims[idxD] !== undefined) det[dn] = b.dims[idxD]; });
             hVals.forEach(function (hv, idxV) { det[hv.label] = calcList(b.ext[idxV], hv.op); });
             if (!grpMap[cLab]) { grpMap[cLab] = []; catList.push(cLab); }

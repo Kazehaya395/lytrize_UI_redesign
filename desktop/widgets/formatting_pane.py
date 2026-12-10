@@ -24,8 +24,10 @@ from __future__ import annotations
 
 import logging
 
-from PySide6.QtCore import QRect, Qt, Signal
-from PySide6.QtGui import QFontMetrics, QPen
+from pathlib import Path
+
+from PySide6.QtCore import QRect, QRectF, Qt, Signal
+from PySide6.QtGui import QFontMetrics, QImage, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
     QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton, QSizePolicy,
     QVBoxLayout, QWidget,
@@ -199,18 +201,84 @@ class FieldRow(QWidget):
         self.caption = cap
 
 
+# Bundled Quick-Theme artwork previews (stretched-fit inside PresetButton).
+_THEME_ASSETS_DIR = (
+    Path(__file__).resolve().parents[2] / "backend" / "assets" / "lytrize_theme_imgs"
+)
+_THEME_IMAGE_FILES: dict[str, str] = {
+    "Midnight Pulse": "Midnight Purple.png",
+    "Electric Lagoon": "Electric Lavender.png",
+    "Prism Pop": "Prisim Pop.png",
+    "Solar Flare": "Solar Flare.png",
+    "Arctic Neon": "Arctic Neon.png",
+    "Forest Electric": "Forest Electric.png",
+    "Aurora Bright": "Aurora Bright.png",
+    "Sunset Bloom": "Sunset Blossom.png",
+    "Ocean Breeze": "Ocean Breeze.png",
+    "Citrus Glow": "Citrus Glow.png",
+    "Blossom Pop": "Blossom Pop.png",
+    "Mint Fresh": "Mint Fresh.png",
+}
+_THEME_PIXMAP_CACHE: dict[str, QPixmap] = {}
+
+
+def _load_theme_artwork(label: str) -> QPixmap | None:
+    """Load, crop out outer white margins/baked caption, and cache theme artwork."""
+    cached = _THEME_PIXMAP_CACHE.get(label)
+    if cached is not None:
+        return None if cached.isNull() else cached
+    fname = _THEME_IMAGE_FILES.get(label) or f"{label}.png"
+    path = _THEME_ASSETS_DIR / fname
+    if not path.is_file():
+        _THEME_PIXMAP_CACHE[label] = QPixmap()
+        return None
+    img = QImage(str(path))
+    if img.isNull():
+        _THEME_PIXMAP_CACHE[label] = QPixmap()
+        return None
+    rgba = img.convertToFormat(QImage.Format.Format_RGBA8888)
+    w, h = rgba.width(), rgba.height()
+
+    def _row_has_ink(y: int) -> bool:
+        for x in range(w // 4, (3 * w) // 4, 4):
+            c = rgba.pixelColor(x, y)
+            if c.red() < 245 or c.green() < 245 or c.blue() < 245:
+                return True
+        return False
+
+    top_y = next((y for y in range(h) if _row_has_ink(y)), 0)
+    bot_y = next(
+        (y - 1 for y in range(max(top_y + 1, h // 2), h) if not _row_has_ink(y)),
+        h - 1,
+    )
+    mid_y = max(0, min(h - 1, (top_y + bot_y) // 2))
+
+    def _px_ink(x: int, y: int) -> bool:
+        c = rgba.pixelColor(x, y)
+        return c.red() < 245 or c.green() < 245 or c.blue() < 245
+
+    left_x = next((x for x in range(w) if _px_ink(x, mid_y)), 0)
+    right_x = next((x for x in range(w - 1, -1, -1) if _px_ink(x, mid_y)), w - 1)
+    # Inset by 2px so pre-rounded PNG corners never bring white corner triangles.
+    cw = max(8, (right_x - left_x + 1) - 4)
+    ch = max(8, (bot_y - top_y + 1) - 4)
+    cropped = rgba.copy(min(w - cw, left_x + 2), min(h - ch, top_y + 2), cw, ch)
+    pix = QPixmap.fromImage(cropped)
+    _THEME_PIXMAP_CACHE[label] = pix
+    return None if pix.isNull() else pix
+
+
 class PresetButton(QPushButton):
-    """One quick-theme cell: the theme's own colour bands plus its NAME.
+    """One quick-theme cell: stretched theme artwork preview plus its NAME.
 
-    The bands are painted in ``paintEvent`` rather than declared in a Qt
-    style sheet, because Qt Style Sheets implement a subset of CSS and
+    The card image/bands are painted in ``paintEvent`` rather than declared in a
+    Qt style sheet, because Qt Style Sheets implement a subset of CSS and
     ``qlinear-gradient`` is not in it -- the declaration parses, is silently
-    dropped, and every button renders as an unstyled grey box. That is what
-    made the gallery read as a grid of blank rectangles.
+    dropped, and every button renders as an unstyled grey box.
 
-    The name is drawn on the card rather than left to a tooltip, so a
-    screenshot is enough to tell the themes apart, and so there is a visible
-    label for anyone who does not hover.
+    The name is drawn over a contrasting bottom strip rather than left to a
+    tooltip, so a screenshot is enough to tell the themes apart, and so there
+    is a visible label for anyone who does not hover.
     """
 
     def __init__(self, name: str, colors: dict, parent=None) -> None:
@@ -218,17 +286,17 @@ class PresetButton(QPushButton):
         self._name = name
         self._bands = [str(colors.get(key, "#121a2e"))
                        for key in PRESET_SWATCH_KEYS]
-        # The readable half of the card is filled with the theme's PAGE colour,
-        # so the ink has to contrast with THAT: a dark theme needs light text
-        # and a light theme needs dark text. Getting this backwards paints
-        # "Midnight Pulse" in near-black on near-black and the label vanishes.
+        # The readable half of the card uses the theme's PAGE colour, so the ink
+        # has to contrast with THAT: a dark theme needs light text and a light
+        # theme needs dark text.
         self._label = _strip_emoji(name)
         page_lum = luminance(colors.get("ex_bg", "#121a2e"))
         self._fg = "#f8fbff" if page_lum < 0.5 else "#0f172a"
         self._accent = str(colors.get("ex_accent", "#6163df"))
+        self._artwork = _load_theme_artwork(self._label)
         self.setCheckable(True)
         self.setAutoExclusive(True)
-        self.setFixedHeight(46)
+        self.setFixedHeight(54)
         self.setCursor(Qt.PointingHandCursor)
         self.setProperty("kind", "preset")
         self.setToolTip(f"Apply the {name} theme")
@@ -242,39 +310,54 @@ class PresetButton(QPushButton):
 
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
         rect = self.rect().adjusted(1, 1, -1, -1)
         page = QColor(self._bands[0])
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(page)
-        p.drawRoundedRect(rect, 6, 6)
 
-        # Four equal bands across the TOP of the card: page, card, accent, KPI.
-        band_h = max(10, rect.height() // 2)
-        band_w = rect.width() / max(1, len(self._bands))
-        p.setClipRect(rect)
-        for i, colour in enumerate(self._bands):
-            p.fillRect(QRect(int(i * band_w), rect.top(),
-                             int(band_w) + 1, band_h), QColor(colour))
-        p.setClipping(False)
+        clip = QPainterPath()
+        clip.addRoundedRect(QRectF(rect), 6.0, 6.0)
+        p.setClipPath(clip)
 
-        # Label on the page-coloured half, in a contrasting ink.
+        p.fillRect(rect, page)
+        foot_h = max(18, int(rect.height() * 0.36))
+        if self._artwork is not None and not self._artwork.isNull():
+            # Stretch-fit the dedicated artwork edge-to-edge inside the card.
+            p.drawPixmap(rect, self._artwork)
+            strip_color = QColor(page.red(), page.green(), page.blue(), 218)
+            p.fillRect(
+                QRect(rect.left(), rect.bottom() - foot_h + 1, rect.width(), foot_h),
+                strip_color,
+            )
+        else:
+            # Fallback: four equal colour bands across the top half of the card.
+            band_h = max(10, rect.height() - foot_h)
+            band_w = rect.width() / max(1, len(self._bands))
+            for i, colour in enumerate(self._bands):
+                p.fillRect(QRect(int(i * band_w), rect.top(),
+                                 int(band_w) + 1, band_h), QColor(colour))
+
+        # Label across the contrasting bottom footer.
         p.setPen(QColor(self._fg))
         font = p.font()
-        font.setPointSizeF(max(7.0, font.pointSizeF() - 1.0))
+        font.setPointSizeF(max(7.0, font.pointSizeF() - 1.3))
         font.setBold(True)
         p.setFont(font)
-        text_rect = QRect(rect.left() + 4, rect.top() + band_h,
-                          rect.width() - 8, rect.height() - band_h)
+        text_rect = QRect(rect.left() + 4, rect.bottom() - foot_h + 1,
+                          rect.width() - 8, foot_h)
         p.drawText(text_rect, Qt.AlignmentFlag.AlignCenter,
                    QFontMetrics(font).elidedText(
                        self._label, Qt.TextElideMode.ElideRight,
                        text_rect.width()))
+        p.setClipping(False)
 
-        # Selection / hover ring, in the theme's own accent.
+        # Selection / hover border, in the theme's own accent or subtle outline.
+        p.setBrush(Qt.BrushStyle.NoBrush)
         if self.isChecked():
-            p.setBrush(Qt.BrushStyle.NoBrush)
             p.setPen(QPen(QColor(self._accent), 2))
             p.drawRoundedRect(rect.adjusted(1, 1, -1, -1), 6, 6)
+        else:
+            p.setPen(QPen(QColor(148, 163, 184, 70), 1))
+            p.drawRoundedRect(rect, 6, 6)
         p.end()
 
 

@@ -1407,13 +1407,22 @@ EDITOR_JS = r"""
         var dateRange = String(spec.bounds_kind || spec.kind_of_bounds || '').toLowerCase() === 'datetime';
         var loMin = spec.min, loMax = spec.max, loStep = spec.step, loVal = spec.low;
         var hiVal = spec.high, hiStep = spec.step;
+        function _parseUtcMs(v) {
+          if (v == null || v === '') return NaN;
+          var s = String(v).trim();
+          if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return Date.parse(s + 'T00:00:00Z');
+          if (/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(:\d{2})?(\.\d+)?$/.test(s)) {
+            return Date.parse(s.replace(' ', 'T') + 'Z');
+          }
+          return Date.parse(s.replace(' ', 'T'));
+        }
         if (dateRange) {
-          loMin = (spec.min_ms != null) ? spec.min_ms : Date.parse(String(spec.min || '').replace(' ', 'T'));
-          loMax = (spec.max_ms != null) ? spec.max_ms : Date.parse(String(spec.max || '').replace(' ', 'T'));
+          loMin = (spec.min_ms != null) ? spec.min_ms : _parseUtcMs(spec.min);
+          loMax = (spec.max_ms != null) ? spec.max_ms : _parseUtcMs(spec.max);
           loStep = (spec.step_ms != null) ? spec.step_ms : 86400000;
           hiStep = loStep;
-          var loMs = spec.low_ms != null ? spec.low_ms : Date.parse(String(spec.low || '').replace(' ', 'T'));
-          var hiMs = spec.high_ms != null ? spec.high_ms : Date.parse(String(spec.high || '').replace(' ', 'T'));
+          var loMs = spec.low_ms != null ? spec.low_ms : _parseUtcMs(spec.low);
+          var hiMs = spec.high_ms != null ? spec.high_ms : _parseUtcMs(spec.high);
           loVal = (loMs === loMs) ? loMs : loMin;   /* NaN check */
           hiVal = (hiMs === hiMs) ? hiMs : loMax;
         }

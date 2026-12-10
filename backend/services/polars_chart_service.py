@@ -442,8 +442,10 @@ def apply_pie_display_options(model: dict, layout: dict,
     """Apply live Layout/Typography settings directly to a Pie ChartModel."""
     model = validate_chart_model(model)
     result = dict(model)
-    result["display"] = _display(layout, typography,
-                                 list((model.get("display") or {}).get("palette") or []))
+    pal_override = (layout or {}).get("palette")
+    palette = (_palette(pal_override) if pal_override
+               else list((model.get("display") or {}).get("palette") or []))
+    result["display"] = _display(layout, typography, palette)
     title = str((layout or {}).get("title") or "").strip()
     if title:
         result["title"] = title
@@ -1556,9 +1558,97 @@ def _natural_earth_lookup() -> dict:
     asset = (_ASSETS_ROOT / "echarts" / "maps" / "natural-earth" /
              "lookup.json")
     try:
-        return json.loads(asset.read_text(encoding="utf-8"))
+        data = json.loads(asset.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         raise RuntimeError(f"Natural Earth map lookup is unavailable: {exc}") from exc
+    if not data.get("admin1_centers") or not data.get("us_state_centers"):
+        try:
+            from services.geo_engine import load_city_gazetteer
+            gaz = load_city_gazetteer()
+            if not data.get("admin1_centers") and gaz.get("admin1_centers"):
+                data["admin1_centers"] = gaz["admin1_centers"]
+            if not data.get("us_state_centers") and gaz.get("us_state_centers"):
+                data["us_state_centers"] = gaz["us_state_centers"]
+        except Exception:
+            pass
+    return data
+
+
+def _resolve_place_lookup(
+    dataset: PolarsDataset,
+    schema: dict[str, Any],
+    location_col: str,
+    lookup: dict[str, Any],
+    config: dict,
+) -> tuple[list[dict[str, Any]], list[str], Optional[str], Optional[str], list[str]]:
+    """Geocode distinct place strings (+ optional sibling country/state columns) offline.
+
+    Returns ``(resolved_rows, join_cols, country_hint_col, state_hint_col, unresolved_names)``.
+    """
+    from services.geo_engine import (
+        _col_name_tokens,
+        normalize_place_text,
+        resolve_place_coordinates,
+    )
+
+    country_hint_col = next(
+        (
+            c for c in schema
+            if c not in (dataset.row_id, location_col)
+            and any(t in ("country", "nation", "iso", "iso2", "iso3") for t in _col_name_tokens(c))
+        ),
+        None,
+    )
+    state_hint_col = next(
+        (
+            c for c in schema
+            if c not in (dataset.row_id, location_col, country_hint_col)
+            and any(t in ("state", "province") for t in _col_name_tokens(c))
+        ),
+        None,
+    )
+    custom_aliases = {
+        normalize_place_text(k): str(v)
+        for k, v in (config.get("geo_aliases") or {}).items()
+        if str(v or "").strip()
+    }
+    key_cols = [location_col]
+    if country_hint_col:
+        key_cols.append(country_hint_col)
+    if state_hint_col:
+        key_cols.append(state_hint_col)
+
+    unique_rows = (
+        dataset.frame.select([pl.col(c).cast(pl.String) for c in key_cols])
+        .filter(pl.col(location_col).is_not_null())
+        .unique()
+        .collect()
+        .to_dicts()
+    )
+    resolved_rows: list[dict[str, Any]] = []
+    unresolved_set: set[str] = set()
+    resolved_loc_names: set[str] = set()
+    for row in unique_rows:
+        loc_val = row.get(location_col)
+        if loc_val is None or not str(loc_val).strip():
+            continue
+        pt = resolve_place_coordinates(
+            loc_val,
+            lookup,
+            country_hint=row.get(country_hint_col) if country_hint_col else None,
+            state_hint=row.get(state_hint_col) if state_hint_col else None,
+            custom_aliases=custom_aliases,
+        )
+        if pt is not None:
+            rec = {c: row.get(c) for c in key_cols}
+            rec["__ly_lon"] = float(pt[0])
+            rec["__ly_lat"] = float(pt[1])
+            resolved_rows.append(rec)
+            resolved_loc_names.add(str(loc_val))
+        else:
+            unresolved_set.add(str(loc_val))
+    unresolved = sorted(loc for loc in unresolved_set if loc not in resolved_loc_names)
+    return resolved_rows, key_cols, country_hint_col, state_hint_col, unresolved
 
 
 def _geo_norm(value: Any) -> str:
@@ -1666,52 +1756,89 @@ def build_choropleth_chart(dataset: PolarsDataset, config: dict, *,
             lon_col = next((name for name, dtype in schema.items()
                             if any(part in name.lower() for part in ("lon", "lng", "long"))
                             and dtype.is_numeric()), None)
+        resolved_via_gazetteer = False
         if not lat_col or not lon_col:
-            return None
+            resolved_rows, _, _, _, _unres = _resolve_place_lookup(
+                dataset, schema, geo_col, _natural_earth_lookup(), config
+            )
+            if not resolved_rows:
+                return None
+            resolved_via_gazetteer = True
+
         point_config = dict(config)
-        point_config.update({"map_mode": "Scatter (Lat/Lon)", "lat_col": lat_col,
-                             "lon_col": lon_col, "location_col": geo_col})
-        model = build_map_plot_chart(dataset, point_config, layout=layout,
+        point_layout = dict(layout)
+        # Preserve Choropleth fill semantics: if Value is blank and Colour is numeric,
+        # promote Colour into Value so places aggregate cleanly instead of stacking rows.
+        value_col = config.get("value_col")
+        color_col = config.get("color_col")
+        value_dtype = schema.get(value_col) if value_col in schema else None
+        color_dtype = schema.get(color_col) if color_col in schema else None
+        value_is_numeric = bool(value_dtype is not None and
+                                getattr(value_dtype, "is_numeric", lambda: False)())
+        color_is_numeric = bool(color_dtype is not None and
+                                getattr(color_dtype, "is_numeric", lambda: False)())
+        if (not value_col or not value_is_numeric) and color_col and color_is_numeric:
+            point_config["value_col"] = color_col
+            value_col = color_col
+            value_is_numeric = True
+
+        map_mode_low = str(config.get("map_mode") or "").strip().lower()
+        if map_mode_low.startswith("3d globe"):
+            point_config["_map_visualization"] = "globe"
+        elif map_mode_low.startswith("extruded map"):
+            point_config["_map_visualization"] = "extruded"
+
+        if not point_layout.get("heatmap_colorscale") and config.get("choropleth_colorscale"):
+            point_layout["heatmap_colorscale"] = config["choropleth_colorscale"]
+
+        point_config.update({
+            "map_mode": "Scatter (Lat/Lon)",
+            "lat_col": lat_col,
+            "lon_col": lon_col,
+            "location_col": geo_col,
+            "_force_group_location": True,
+        })
+        model = build_map_plot_chart(dataset, point_config, layout=point_layout,
                                      typography=typography)
         if model:
             display = model["display"]
-            # A choropleth whose value column drives the colour must keep doing
-            # so. The fallback used to re-run as a plain scatter map, which
-            # silently reinterpreted the requested choropleth *value* as a
-            # continuous colour ramp -- so a Sum(is_fraud) choropleth came back
-            # as a scatter coloured by is_fraud with a colour bar, an outcome
-            # the user never asked for and could not distinguish from a bug.
-            value_col = config.get("value_col")
-            value_dtype = schema.get(value_col) if value_col else None
-            value_is_numeric = bool(value_dtype is not None and
-                                    getattr(value_dtype, "is_numeric", lambda: False)())
             if value_col and value_is_numeric:
+                _fb_op = _AGGREGATIONS.get(
+                    str(config.get("agg_func") or "sum").strip().lower(),
+                    str(config.get("agg_func") or "sum").strip().lower(),
+                )
+                _fb_label = "AVG" if _fb_op == "mean" else _fb_op.upper()
                 display["map_numeric_color"] = True
-                display["show_colorbar"] = bool(config.get("show_colorbar", True))
+                display["show_colorbar"] = bool(layout.get("show_colorbar", config.get("show_colorbar", True)))
                 display["colorbar_title"] = str(
                     layout.get("colorbar_title") or value_col)
-                display["map_value_title"] = str(
-                    f"{str(config.get('agg_func') or 'Sum').upper()}({value_col})")
+                display["map_value_title"] = f"{_fb_label}({value_col})"
             elif value_col:
-                # A non-numeric value cannot be summed into a ramp; make the
-                # scatter count rows per place and say so, rather than
-                # colouring by an unrelated column.
                 display["map_numeric_color"] = False
                 display["show_colorbar"] = False
                 display["map_value_title"] = "Rows"
 
-            # Name what was actually matched. The old notice said nothing
-            # about how much data survived, which is the one thing a user
-            # looking at a mostly-empty map needs to know.
             placed = sum(len(series.get("values") or [])
                          for series in model.get("data", {}).get("series") or [])
-            model["title"] = (f"{display.get('map_value_title', 'Value')} by {geo_col}"
-                              f" · no {geo_col} boundaries; coordinates used")
-            display["map_notice"] = (
-                f"“{geo_col}” has no bundled boundary layer — "
-                f"mapped the {placed:,} matching {geo_col} values from their "
-                f"latitude/longitude instead. Values are per {geo_col}; "
-                f"no rows are dropped.")
+            if resolved_via_gazetteer:
+                model["title"] = (
+                    str(layout.get("title") or "").strip()
+                    or f"{display.get('map_value_title', 'Value')} by {geo_col}"
+                )
+                unres_cnt = len(display.get("map_unresolved") or [])
+                if unres_cnt:
+                    model["title"] += f" · {unres_cnt:,} unmatched"
+                display["map_notice"] = (
+                    f"Mapped {placed:,} “{geo_col}” locations via offline city/place geocoding."
+                )
+            else:
+                model["title"] = (f"{display.get('map_value_title', 'Value')} by {geo_col}"
+                                  f" · no {geo_col} boundaries; coordinates used")
+                display["map_notice"] = (
+                    f"“{geo_col}” has no bundled boundary layer — "
+                    f"mapped the {placed:,} matching {geo_col} values from their "
+                    f"latitude/longitude instead. Values are per {geo_col}; "
+                    f"no rows are dropped.")
             return validate_chart_model(model)
         return None
     lookup = _natural_earth_lookup()
@@ -1723,16 +1850,23 @@ def build_choropleth_chart(dataset: PolarsDataset, config: dict, *,
     ).collect().to_series().to_list())
     normalized_values = [_geo_norm(value) for value in unique_values]
     column_name = _geo_norm(geo_col)
-    prefer_state = any(word in column_name.split()
+    col_words = column_name.split()
+    prefer_state = any(word in col_words
                        for word in ("state", "province", "region"))
-    prefer_country = any(word in column_name.split()
+    prefer_country = any(word in col_words
                          for word in ("country", "nation", "territory", "geo"))
+    prefer_city = any(word in col_words
+                      for word in ("city", "town", "locality", "municipality"))
 
     def country_key(text: str) -> Optional[str]:
         found = country_aliases.get(text)
         if found:
             return found
         words = text.split()
+        if len(words) > 1 and words[0] == "the":
+            found = country_aliases.get(" ".join(words[1:]))
+            if found:
+                return found
         for size in (3, 2):
             if len(words) >= size and (found := country_aliases.get(" ".join(words[:size]))):
                 return found
@@ -1762,9 +1896,14 @@ def build_choropleth_chart(dataset: PolarsDataset, config: dict, *,
                 return found
         return None
 
+    custom_aliases = {
+        _geo_norm(k): str(v)
+        for k, v in (config.get("geo_aliases") or {}).items()
+        if str(v or "").strip()
+    }
     state_hits = sum(value in state_aliases for value in normalized_values)
-    admin1_hits = sum(admin1_key(value) is not None for value in normalized_values)
-    country_hits = sum(country_key(value) is not None for value in normalized_values)
+    admin1_hits = sum((admin1_key(value) is not None or value in custom_aliases) for value in normalized_values)
+    country_hits = sum((country_key(value) is not None or value in custom_aliases) for value in normalized_values)
     denominator = max(len(normalized_values), 1)
     if (prefer_state and max(state_hits, admin1_hits) / denominator >= 0.4):
         map_id, map_asset, aliases, names, resolver = (
@@ -1779,22 +1918,40 @@ def build_choropleth_chart(dataset: PolarsDataset, config: dict, *,
         map_id, map_asset, aliases, names, resolver = (
             "lytrize_ne_countries_50m", "countries-50m", country_aliases,
             lookup["country_names"], country_key)
-    elif admin1_hits / denominator >= 0.4:
+    elif admin1_hits / denominator >= 0.4 and (
+        not prefer_city or prefer_state or (admin1_hits / denominator >= 0.85)
+    ):
         map_id, map_asset, aliases, names, resolver = (
             "lytrize_ne_admin1_10m", "admin1-10m", admin1_aliases,
             lookup.get("admin1_names", lookup["us_state_names"]),
             admin1_key)
     else:
+        fb = coordinate_fallback()
+        if fb is not None:
+            return fb
         log.warning("No Natural Earth match for map column %s", geo_col)
-        return coordinate_fallback() or empty_model(
+        if prefer_city:
+            boundary_hint = next(
+                (
+                    col for col in schema
+                    if col not in (dataset.row_id, geo_col)
+                    and any(
+                        tok in _geo_norm(col).split()
+                        for tok in ("country", "nation", "state", "province", "region")
+                    )
+                ),
+                None,
+            )
+            if boundary_hint:
+                return empty_model(
+                    f"“{geo_col}” contains city names without polygon boundaries. "
+                    f"Switch Location to “{boundary_hint}” for a full Choropleth map, "
+                    f"or supply Latitude/Longitude for city points."
+                )
+        return empty_model(
             f"No bundled boundary matches {geo_col}. Choose a country or state/province column, or switch to coordinate scatter.")
 
     source_to_key = {}
-    custom_aliases = {
-        _geo_norm(k): str(v)
-        for k, v in (config.get("geo_aliases") or {}).items()
-        if str(v or "").strip()
-    }
     for value in unique_values:
         norm_val = _geo_norm(value)
         mapped_val = custom_aliases.get(norm_val) or resolver(norm_val)
@@ -1804,30 +1961,53 @@ def build_choropleth_chart(dataset: PolarsDataset, config: dict, *,
     if not resolved_keys:
         return coordinate_fallback() or empty_model(
             f"No bundled boundary matches values in {geo_col}. Choose a country or state/province column, or switch to coordinate scatter.")
+
+    def _is_col_numeric(col_name: Optional[str]) -> bool:
+        if not col_name or col_name not in schema or col_name == dataset.row_id:
+            return False
+        try:
+            if schema[col_name].is_numeric():
+                return True
+        except Exception:
+            pass
+        try:
+            return bool(dataset.frame.select(
+                _numeric_values_expr(col_name, schema).is_not_null().sum()
+            ).collect().item())
+        except Exception:
+            return False
+
     value_col = config.get("value_col")
     if value_col not in schema or value_col == dataset.row_id:
         value_col = None
-    # Value columns may hold currency / grouped numbers as text; treat a
-    # column as numeric when it PARSES as one, not just by declared dtype,
-    # so "sum" on an amount column does not silently degrade to "count".
-    numeric_value = False
-    if value_col:
-        try:
-            numeric_value = bool(schema[value_col].is_numeric())
-        except Exception:
-            numeric_value = False
-    if value_col and not numeric_value:
-        try:
-            numeric_value = bool(dataset.frame.select(
-                _numeric_values_expr(value_col, schema).is_not_null().sum()
-            ).collect().item())
-        except Exception:
-            numeric_value = False
-    operation = str(config.get("agg_func") or "sum").strip().lower()
+    color_col = config.get("color_col")
+    if color_col not in schema or color_col in (dataset.row_id, geo_col):
+        color_col = None
+
+    numeric_value = _is_col_numeric(value_col)
+    numeric_color = _is_col_numeric(color_col)
+
+    # Semantics match UI hints: Colour colors regions when numeric; Value is the
+    # measure per region (if both differ and Colour is numeric, Colour drives
+    # the polygon fill/ramp while Value appears in tooltip details).
+    if numeric_color and (not numeric_value or color_col != value_col):
+        fill_col = color_col
+        fill_is_numeric = True
+        secondary_value_col = value_col if (value_col and numeric_value and value_col != fill_col) else None
+        secondary_cat_color = None
+    else:
+        fill_col = value_col
+        fill_is_numeric = numeric_value
+        secondary_value_col = None
+        secondary_cat_color = color_col if (color_col and not numeric_color and color_col != fill_col) else None
+
+    raw_op = str(config.get("agg_func") or "sum").strip().lower()
+    operation = _AGGREGATIONS.get(raw_op, raw_op)
     if operation not in {"sum", "mean", "median", "count", "min", "max"}:
         operation = "sum"
-    if not value_col or not numeric_value:
+    if not fill_col or not fill_is_numeric:
         operation = "count"
+    agg_label = "AVG" if operation == "mean" else operation.upper()
 
     mapped = dataset.frame.with_columns(
         pl.col(geo_col).cast(pl.String).replace_strict(
@@ -1835,19 +2015,29 @@ def build_choropleth_chart(dataset: PolarsDataset, config: dict, *,
         ).alias("__ly_map_key")
     ).filter(pl.col("__ly_map_key").is_not_null())
     aggregations = []
-    if operation == "count" and (not value_col or not numeric_value):
+    if operation == "count" and (not fill_col or not fill_is_numeric):
         aggregations.append(pl.len().alias("__ly_value"))
     else:
         mapped = mapped.with_columns(
-            _numeric_values_expr(value_col, schema).alias("__ly_value_num"))
+            _numeric_values_expr(fill_col, schema).alias("__ly_value_num"))
         aggregations.append(_map_agg_expr("__ly_value_num", operation)
                             .alias("__ly_value"))
 
     extra_columns = []
+    if secondary_value_col:
+        aggregations.append(
+            _map_agg_expr(secondary_value_col, operation, schema).alias("__ly_sec_val")
+        )
+        extra_columns.append(("__ly_sec_val", f"{agg_label}({secondary_value_col})"))
+    if secondary_cat_color:
+        aggregations.append(
+            pl.col(secondary_cat_color).drop_nulls().first().alias("__ly_color_dim")
+        )
+        extra_columns.append(("__ly_color_dim", str(secondary_cat_color)))
     hover_dims = config.get("hover_dims") or [config.get("hover_dim1"),
                                                 config.get("hover_dim2")]
     for index, column in enumerate(hover_dims):
-        if column in schema and column not in (dataset.row_id, geo_col, value_col):
+        if column in schema and column not in (dataset.row_id, geo_col, fill_col, secondary_value_col, secondary_cat_color):
             alias = f"__ly_dim_{index}"
             aggregations.append(pl.col(column).drop_nulls().first().alias(alias))
             extra_columns.append((alias, str(column)))
@@ -1856,18 +2046,18 @@ def build_choropleth_chart(dataset: PolarsDataset, config: dict, *,
         if column not in schema or column in (dataset.row_id, geo_col):
             continue
         agg_name = str(config.get(f"{key}_agg") or "sum").lower()
-        if agg_name in {"avg", "average"}:
-            agg_name = "mean"
+        agg_name = _AGGREGATIONS.get(agg_name, agg_name)
         if agg_name not in {"sum", "mean", "median", "count", "min", "max"}:
             agg_name = "sum"
         if not schema[column].is_numeric():
             agg_name = "count"
+        hv_label = "AVG" if agg_name == "mean" else agg_name.upper()
         alias = f"__ly_val_{index}"
         aggregations.append(_map_agg_expr(column, agg_name, schema).alias(alias))
-        extra_columns.append((alias, f"{agg_name.upper()}({column})"))
+        extra_columns.append((alias, f"{hv_label}({column})"))
 
-    if value_col and not numeric_value:
-        mapped = mapped.filter(pl.col(value_col).is_not_null())
+    if fill_col and not fill_is_numeric:
+        mapped = mapped.filter(pl.col(fill_col).is_not_null())
 
     denom_col = config.get("denominator_col")
     if denom_col not in schema or denom_col in (dataset.row_id, geo_col):
@@ -1976,7 +2166,7 @@ def build_choropleth_chart(dataset: PolarsDataset, config: dict, *,
     }
     center, zoom, map_frame_span = scope_view.get(scope, scope_view["world"])
     title = str(layout.get("title") or
-                f"Choropleth: {operation.upper()}({value_col or 'Rows'}) by {geo_col}")
+                f"Choropleth: {agg_label}({fill_col or 'Rows'}) by {geo_col}")
     if unresolved:
         title += f" · {len(unresolved):,} unmatched"
     display = {
@@ -1994,14 +2184,14 @@ def build_choropleth_chart(dataset: PolarsDataset, config: dict, *,
         "map_land_color": "#1e293b" if "dark" in str(config.get("map_style", "")).lower() else "#e8edf4",
         "map_border_color": "#64748b" if "dark" in str(config.get("map_style", "")).lower() else "#9aa8ba",
         "map_unresolved": unresolved,
-        "map_value_title": f"{operation.upper()}({value_col or 'Rows'})",
+        "map_value_title": f"{agg_label}({fill_col or 'Rows'})",
         "heatmap_min": minimum, "heatmap_max": maximum,
         "heatmap_breaks": heatmap_breaks,
         "heatmap_classification": classification,
         "heatmap_colors": colors,
         "show_colorbar": bool(layout.get("show_colorbar", True)),
         "colorbar_title": str(layout.get("colorbar_title") or
-                               f"{operation.upper()}({value_col or 'Rows'})"),
+                               f"{agg_label}({fill_col or 'Rows'})"),
         "colorbar_title_size": int(layout.get("colorbar_title_size", 11)),
         "colorbar_title_color": str(layout.get("colorbar_title_color", "auto")),
         "colorbar_tick_color": str(layout.get("colorbar_tick_color", "auto")),
@@ -2026,7 +2216,7 @@ def build_choropleth_chart(dataset: PolarsDataset, config: dict, *,
     }
     return make_chart_model(
         uid=str(uuid.uuid4()), chart_type="map_plot", title=title,
-        data={"dimensions": [geo_col, value_col or "Rows"],
+        data={"dimensions": [geo_col, fill_col or "Rows"],
               "map": {
                   "id": map_id,
                   "asset": map_asset,
@@ -2158,8 +2348,7 @@ def _build_extended_geo_layer(
                 .limit(250).collect().to_dicts()
             )
         elif ocol in schema and dcol in schema:
-            all_centers = {**lookup.get("country_centers", {}), **lookup.get("admin1_centers", {})}
-            all_aliases = {**lookup.get("country_aliases", {}), **lookup.get("admin1_aliases", {}), **lookup.get("us_state_aliases", {})}
+            from services.geo_engine import resolve_place_coordinates
             sel = [ocol, dcol] + ([value_col] if value_col and value_col not in (ocol, dcol) else [])
             aggs = [pl.len().alias("__ly_count")]
             if value_col:
@@ -2173,10 +2362,8 @@ def _build_extended_geo_layer(
             )
             grouped = []
             for row in raw_pairs:
-                ok = all_aliases.get(_geo_norm(row[ocol]))
-                dk = all_aliases.get(_geo_norm(row[dcol]))
-                oc = all_centers.get(ok) if ok else None
-                dc = all_centers.get(dk) if dk else None
+                oc = resolve_place_coordinates(row[ocol], lookup)
+                dc = resolve_place_coordinates(row[dcol], lookup)
                 if oc and dc:
                     grouped.append({
                         ocol: row[ocol], dcol: row[dcol],
@@ -2523,7 +2710,9 @@ def build_map_plot_chart(dataset: PolarsDataset, config: dict, *,
 
     selected_cols = []
     point_lookup = None
-    unresolved_names = []
+    place_resolved_rows: Optional[list[dict[str, Any]]] = None
+    place_join_cols: list[str] = []
+    unresolved_names: list[str] = []
     if lat in schema and lon in schema:
         selected_cols += [lat, lon]
         # When coordinates and a location are both selected, location-valued
@@ -2532,44 +2721,34 @@ def build_map_plot_chart(dataset: PolarsDataset, config: dict, *,
         if location:
             selected_cols.append(location)
     elif location:
-        aliases = lookup["country_aliases"]
-        state_aliases = lookup["us_state_aliases"]
-        admin1_aliases = lookup.get("admin1_aliases", state_aliases)
-        def resolve_admin1(value):
-            normalized = _geo_norm(value)
-            found = admin1_aliases.get(normalized)
-            if found:
-                return found
-            found = state_aliases.get(normalized)
-            if found:
-                return found
-            words = normalized.split()
-            for qualifier in ("united states of america", "united states", "usa", "us"):
-                q = qualifier.split()
-                if words[:len(q)] == q:
-                    found = admin1_aliases.get(" ".join(words[len(q):]))
-                elif len(words) >= len(q) and words[-len(q):] == q:
-                    found = admin1_aliases.get(" ".join(words[:-len(q)]))
-                if found:
-                    return found
-            return None
-        unique = (dataset.frame.select(pl.col(location).cast(pl.String).drop_nulls().unique())
-                  .collect().to_series().to_list())
-        admin1_hits = sum(resolve_admin1(v) is not None for v in unique)
-        country_hits = sum(_geo_norm(v) in aliases for v in unique)
-        prefer_admin1 = any(token in _geo_norm(location).split()
-                            for token in ("state", "province", "region", "admin1"))
-        if admin1_hits and (admin1_hits > country_hits or
-                            (prefer_admin1 and admin1_hits >= country_hits)):
-            map_id, map_asset = "lytrize_ne_admin1_10m", "admin1-10m"
-            centers, resolver = lookup.get("admin1_centers", lookup["us_state_centers"]), resolve_admin1
-        elif country_hits:
-            centers, resolver = lookup["country_centers"], aliases
-        else:
-            return None
-        point_lookup = {str(v): centers.get(resolver(v) if callable(resolver) else resolver.get(_geo_norm(v))) for v in unique}
-        unresolved_names = sorted(str(v) for v, point in point_lookup.items() if point is None)
-        selected_cols.append(location)
+        place_resolved_rows, place_join_cols, _ch_col, _sh_col, unresolved_names = _resolve_place_lookup(
+            dataset, schema, location, lookup, config
+        )
+        if not place_resolved_rows:
+            return make_chart_model(
+                uid=str(uuid.uuid4()), chart_type="map_plot",
+                title=f"Map: {location}",
+                data={"dimensions": [str(location)], "map": {}, "series": []},
+                recipe={"version": 1, "chart_type": "map_plot", "config": config,
+                        "layout": layout, "typography": typography},
+                display={
+                    "empty_message": (
+                        f"Could not decode city/place names in “{location}” offline. "
+                        "Click “Resolve Unmatched…” to map names to known cities or coordinates (lat, lon)."
+                    ),
+                    "text_color": typography.get("axis_tick_color", "auto"),
+                    "title_size": typography.get("header_size", 20),
+                    "legend": {"show": False},
+                    "map_unresolved": unresolved_names,
+                },
+                source={"engine": "polars", "revision": dataset.revision},
+            )
+        selected_cols.extend(place_join_cols)
+        if len(place_resolved_rows) <= 5000:
+            point_lookup = {
+                str(r[location]): [r["__ly_lon"], r["__ly_lat"]]
+                for r in place_resolved_rows
+            }
     else:
         return None
 
@@ -2637,14 +2816,13 @@ def build_map_plot_chart(dataset: PolarsDataset, config: dict, *,
                 source={"engine": "polars", "revision": dataset.revision},
             )
     else:
-        frame = frame.with_columns(
-            pl.col(location).cast(pl.String).replace_strict(
-                {key: (value[0] if value else None) for key, value in point_lookup.items()},
-                default=None, return_dtype=pl.Float64).alias("__ly_lon"),
-            pl.col(location).cast(pl.String).replace_strict(
-                {key: (value[1] if value else None) for key, value in point_lookup.items()},
-                default=None, return_dtype=pl.Float64).alias("__ly_lat"),
-        ).filter(pl.col("__ly_lat").is_not_null() & pl.col("__ly_lon").is_not_null())
+        lookup_lf = pl.LazyFrame(place_resolved_rows)
+        cast_cols = [pl.col(c).cast(pl.String).alias(c) for c in place_join_cols]
+        frame = (
+            frame.with_columns(cast_cols)
+            .join(lookup_lf, on=place_join_cols, how="left")
+            .filter(pl.col("__ly_lat").is_not_null() & pl.col("__ly_lon").is_not_null())
+        )
 
     # If a place column and any measure are present, aggregate one marker per
     # place. The measure is the Value column, or the Colour column when it is
@@ -2726,8 +2904,18 @@ def build_map_plot_chart(dataset: PolarsDataset, config: dict, *,
     except Exception:
         _colour_continuous = False
         _colour_is_flag = False
+    geocoded_places = place_resolved_rows is not None
     _colour_is_categorical = bool(color_col and (not _colour_continuous or _colour_is_flag))
-    group_location = bool(location and metric_col) and not color_only_mode and not hexbin_mode and not kde_mode and not clustered_mode
+    if geocoded_places and color_only_mode and (metric_col or bool(config.get("_force_group_location"))):
+        color_only_mode = False
+    group_location = bool(
+        location
+        and (metric_col or geocoded_places)
+        and not color_only_mode
+        and not hexbin_mode
+        and not kde_mode
+        and not clustered_mode
+    )
     grid_density = bool(density and not group_location and not color_only_mode and not _colour_is_categorical)
     exact_coord_scatter = bool(density and not group_location and not grid_density)
     if color_only_mode and not density:
@@ -2807,9 +2995,16 @@ def build_map_plot_chart(dataset: PolarsDataset, config: dict, *,
             input_count = int(coord_diag["valid_rows"])
         else:
             input_count = int(frame.select(pl.len()).collect().item())
+    group_by_cols: list[str] = [location] if group_location else []
     if group_location:
+        if color_col and _colour_is_categorical and color_col != location:
+            # Categorical/flag Colour (e.g., is_fraud = 0/1) splits each place
+            # by category instead of flattening rows via MAX(is_fraud) / AVG(is_fraud).
+            group_by_cols.append(color_col)
         agg = agg_normalized
-        if _metric_is_flag and agg == "sum":
+        if not metric_col:
+            _metric_expr = pl.len().cast(pl.Float64)
+        elif _metric_is_flag and agg == "sum":
             # COUNT of positive flag rows, never a signed sum of sentinels.
             if _metric_dtype == pl.Boolean:
                 _metric_expr = pl.col(metric_col).cast(pl.Int8, strict=False).eq(1).sum()
@@ -2823,14 +3018,6 @@ def build_map_plot_chart(dataset: PolarsDataset, config: dict, *,
             pl.len().alias("__ly_count"),
         ]
         if color_col:
-            # The colour column must survive the GROUP BY: with
-            # color_col == value_col the grouped frame no longer carries it,
-            # so every point lost both its colour and the colorbar (a single
-            # static blue series was all the user ever saw). Re-express it as
-            # __ly_color in every case -- the numeric aggregate for numeric
-            # columns (the value itself when it is also the colour signal),
-            # a string label for booleans/dates/mixed, otherwise the raw
-            # first value.
             color_dtype = schema.get(color_col)
             color_is_bool = False
             color_is_numeric = False
@@ -2841,15 +3028,13 @@ def build_map_plot_chart(dataset: PolarsDataset, config: dict, *,
                                         color_dtype != pl.Boolean)
             except Exception:
                 color_is_numeric = False
-            if color_is_bool:
+            if _colour_is_categorical and color_col != location:
+                group_aggs.append(pl.col(color_col).drop_nulls().cast(pl.String)
+                                  .first().alias("__ly_color_label"))
+            elif color_is_bool:
                 group_aggs.append(pl.col(color_col).drop_nulls().cast(pl.String)
                                   .first().alias("__ly_color"))
             elif color_is_numeric:
-                # EVERY numeric colour is aggregated with the same function as
-                # the metric. The old "first row wins" path made the colorbar
-                # and the tooltip read a random 0/1 flag from one row.
-                # A flag colour uses the same positive-row COUNT as the
-                # metric, or the colorbar would show a negative "count".
                 _flag_colour = False
                 try:
                     _flag_colour = bool(
@@ -2879,7 +3064,7 @@ def build_map_plot_chart(dataset: PolarsDataset, config: dict, *,
                 pl.col(column).drop_nulls().first().alias(f"__ly_extra_{i}")
                 if fn == "first" else
                 _map_agg_expr(column, fn, schema).alias(f"__ly_extra_{i}"))
-        frame = frame.group_by(location).agg(group_aggs)
+        frame = frame.group_by(group_by_cols).agg(group_aggs)
         lat, lon = "__ly_lat", "__ly_lon"
     elif hexbin_mode:
         from services.geo_engine import aggregate_hexbin_polars
@@ -2982,7 +3167,7 @@ def build_map_plot_chart(dataset: PolarsDataset, config: dict, *,
     # hues plus a legend says "fraud / not fraud" at a glance.
     # Must happen BEFORE the collect: a column added to `frame` afterwards is
     # not in `rows` and the whole thing becomes a no-op.
-    flag_colour_categorical = False
+    flag_colour_categorical = bool(group_location and color_col and _colour_is_categorical and color_col != location)
     if (color_col is not None and not group_location and not grid_density
             and map_render_kind == "scatter"):
         try:
@@ -3183,8 +3368,10 @@ def build_map_plot_chart(dataset: PolarsDataset, config: dict, *,
                     v_lbl = f"{agg_label}({metric_col})"
                     if v_lbl != metric_title and row.get("__ly_metric") is not None:
                         details[v_lbl] = _json_scalar(row.get("__ly_metric"))
-                if (color_only_mode or exact_coord_scatter) and color_col:
-                    raw_col_val = row.get(color_col if flag_colour_categorical else color_source)
+                if (color_only_mode or exact_coord_scatter or flag_colour_categorical) and color_col:
+                    raw_col_val = row.get(color_source if flag_colour_categorical else (color_col if not (exact_coord_scatter and _colour_continuous) else color_source))
+                    if raw_col_val is None:
+                        raw_col_val = row.get(color_col)
                     c_lbl = str(color_col)
                     if raw_col_val is not None and c_lbl != metric_title and c_lbl not in details:
                         details[c_lbl] = _json_scalar(raw_col_val)
@@ -3196,8 +3383,6 @@ def build_map_plot_chart(dataset: PolarsDataset, config: dict, *,
                                   else str(explicit_size_col))
                         if sz_lbl != metric_title and sz_lbl not in details:
                             details[sz_lbl] = _json_scalar(sz_raw)
-                if "__ly_count" in row and row.get("__ly_count") is not None and "Rows" not in details:
-                    details["Rows"] = int(row.get("__ly_count"))
                 for i, (col, fn, label) in enumerate(extras):
                     ev = _json_scalar(row.get(f"__ly_extra_{i}") if (group_location or exact_coord_scatter) else row.get(col))
                     if ev is not None and label != metric_title:
@@ -3370,7 +3555,9 @@ def build_map_plot_chart(dataset: PolarsDataset, config: dict, *,
             if coord_diag.get("swap_likely") else
             (f"{coord_diag['excluded_rows']:,} of {coord_diag['total_rows']:,} invalid rows excluded "
              f"({coord_diag['excluded_pct']}%)"
-             if coord_diag.get("excluded_rows", 0) > 0 else "")
+             if coord_diag.get("excluded_rows", 0) > 0 else
+             (f"{len(unresolved_names):,} unmatched {location} value(s)"
+              if unresolved_names else ""))
         ),
         "heatmap_min": min_value, "heatmap_max": max_value,
         # The domain the RAMP is fitted to (may be tighter than min..max so a
@@ -3379,7 +3566,7 @@ def build_map_plot_chart(dataset: PolarsDataset, config: dict, *,
         "heatmap_color_min": color_min_value,
         "heatmap_color_max": color_max_value,
         "heatmap_outliers": int(outlier_points),
-        "heatmap_colors": _heatmap_palette(str(layout.get("heatmap_colorscale") or "Viridis"), diverging=False),
+        "heatmap_colors": _heatmap_palette(str(layout.get("heatmap_colorscale") or config.get("choropleth_colorscale") or "Viridis"), diverging=False),
         "show_colorbar": bool(layout.get("show_colorbar",
                                         bool(numeric_values) and not categorical)),
         "colorbar_title": str(layout.get("colorbar_title") or color_col or value_col or "Count"),
@@ -3394,10 +3581,18 @@ def build_map_plot_chart(dataset: PolarsDataset, config: dict, *,
     # The title used to be the placeholder-looking "Map: city" -- it named a
     # COLUMN, not the analysis, and read like a stray graphic on the card.
     # Say what the map shows instead: <measure> by <place>.
+    # Avoid naming a Colour-only flag/category map as "MAX(is_fraud) by city":
+    # when Value is empty and Colour is categorical/flag, name after Size or Place/Colour.
+    title_measure = metric_title
+    if not value_col and _colour_is_categorical:
+        if explicit_size_col:
+            title_measure = f"{agg_label}({explicit_size_col})"
+        elif color_col:
+            title_measure = str(color_col)
     if location:
-        default_title = f"{metric_title} by {location}"
+        default_title = f"{title_measure} by {location}" if (value_col or explicit_size_col or not color_col) else f"{location} by {title_measure}"
     elif lat in schema and lon in schema:
-        default_title = f"{metric_title} by {lat} / {lon}"
+        default_title = f"{title_measure} by {lat} / {lon}"
     else:
         default_title = f"{metric_title} by location"
     if unresolved_names:
@@ -4343,6 +4538,7 @@ def apply_chart_model_display_options(model: dict, layout: dict,
                 new_series.append(s_copy)
             result["data"] = {**old_data, "series": new_series}
 
+        _is_choro_map = (old_data.get("map") or {}).get("mode") in {"choropleth", "geojson"}
         result["display"] = {
             **previous,
             "text_color": str(typography.get("axis_tick_color",
@@ -4352,7 +4548,7 @@ def apply_chart_model_display_options(model: dict, layout: dict,
             "heatmap_colors": palette,
             "legend": {
                 **prev_legend,
-                "show": bool(layout.get("show_legend", prev_legend.get("show", len(old_series) > 1))),
+                "show": False if _is_choro_map else bool(layout.get("show_legend", prev_legend.get("show", len(old_series) > 1))),
                 "position": str(layout.get("legend_position") or prev_legend.get("position") or "bottom left").lower(),
                 "layout": str(layout.get("legend_orientation") or prev_legend.get("layout") or "auto").lower(),
             },

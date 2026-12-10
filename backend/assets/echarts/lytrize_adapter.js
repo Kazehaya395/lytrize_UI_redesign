@@ -1027,14 +1027,43 @@
         option.visualMap.show = false;
       }
       if (isChoropleth) {
+        // Choropleths encode values via visualMap, never a single-series legend dot.
+        option.legend = {show: false};
         // Keep the choropleth shapes transparent over satellite tiles. A
         // visualMap would otherwise paint opaque fills over the imagery.
         if (satellite) option.visualMap = undefined;
+        var choroNameMap = Object.assign({}, mapMeta.name_map || {});
+        if (typeof echarts !== "undefined" && typeof echarts.getMap === "function") {
+          try {
+            var regMap = echarts.getMap(mapMeta.id);
+            if (regMap && regMap.geoJson && !regMap.__lyDisplayNameMap) {
+              var gMap = {};
+              var feats = Array.isArray(regMap.geoJson.features) ? regMap.geoJson.features : [];
+              for (var fi = 0; fi < feats.length; fi++) {
+                var fp = feats[fi] && feats[fi].properties;
+                if (fp && fp.name) gMap[String(fp.name)] = String(fp.display_name || fp.name);
+              }
+              regMap.__lyDisplayNameMap = gMap;
+            }
+            if (regMap && regMap.__lyDisplayNameMap) {
+              choroNameMap = Object.assign({}, regMap.__lyDisplayNameMap, choroNameMap);
+            }
+          } catch (e) { /* ignore map cache lookup */ }
+        }
+        var choroHoverFmt = function (p) {
+          return (p && p.data && p.data.displayName) || (p && choroNameMap[p.name]) || (p && p.name) || "";
+        };
+        var choroLabelFmt = function (p) {
+          if (!p || !p.data || p.data.value == null) return "";
+          return p.data.displayName || choroNameMap[p.name] || p.name || "";
+        };
         option.series = [{id: mapSeries.id || "choropleth", name: mapSeries.name || model.title,
           type: "map", map: mapMeta.id, nameProperty: "name", data: mapValues,
+          showLegendSymbol: false,
           center: projCenter, zoom: mapZoom, roam: true, scaleLimit: {min: 0.5, max: 48},
           projection: mapProjectionFn,
           layoutCenter: ["48%", "54%"], layoutSize: "92%",
+          labelLayout: {hideOverlap: true},
           itemStyle: {areaColor: satellite ? "rgba(0,0,0,0)" : (mapDisplay.map_land_color || "#1e293b"),
             borderColor: mapDisplay.map_borders ? (mapDisplay.map_border_color || (isDarkMap ? "rgba(148,163,184,0.68)" : "rgba(203,213,225,.68)")) : "transparent",
             /* A 0.55-0.65px stroke is drawn but does not SURVIVE: at world zoom
@@ -1045,14 +1074,16 @@
                a wireframe. */
             borderWidth: mapDisplay.map_borders ? 1.2 : 0},
           emphasis: {
-            label: {show: true, fontSize: 10, color: isDarkMap ? "#ffffff" : (mapDisplay.text_color || "#0f172a")},
+            label: {show: true, fontSize: 11, fontWeight: "600", formatter: choroHoverFmt,
+              color: isDarkMap ? "#ffffff" : (mapDisplay.text_color || "#0f172a")},
             itemStyle: {areaColor: satellite ? "rgba(129,140,248,0.32)" : "#818cf8"}
           },
           select: {disabled: true},
-          label: {show: mapDisplay.map_show_labels !== false, fontSize: 9,
-            color: configuredColor(mapDisplay.map_label_color, isDarkMap ? "#e2e8f0" : "rgba(71,85,105,0.75)"),
-            textBorderColor: isDarkMap ? "rgba(15,23,42,0.85)" : undefined,
-            textBorderWidth: isDarkMap ? 2 : 0}}];
+          label: {show: mapDisplay.map_show_labels === true, fontSize: 9,
+            formatter: choroLabelFmt,
+            color: configuredColor(mapDisplay.map_label_color, isDarkMap ? "#e2e8f0" : "rgba(71,85,105,0.85)"),
+            textBorderColor: isDarkMap ? "rgba(15,23,42,0.85)" : "rgba(255,255,255,0.85)",
+            textBorderWidth: 2}}];
       } else {
         option.geo = Object.assign({map: mapMeta.id, roam: true, center: projCenter, zoom: mapZoom,
           scaleLimit: {min: 0.5, max: 48}, projection: mapProjectionFn,
@@ -1316,7 +1347,8 @@
                 mapCbTitleItem.style.x = width / 2;
                 mapCbTitleItem.style.textAlign = "center";
                 if (colorbarPosition === "right") {
-                  mapCbTitleItem.style.x = Math.max(8, width - mapCbBoxWidth - 8);
+                  // With textAlign: "right", style.x is the RIGHT anchor edge.
+                  mapCbTitleItem.style.x = Math.max(8, width - 8);
                   mapCbTitleItem.style.textAlign = "right";
                 } else if (colorbarPosition === "left") {
                   mapCbTitleItem.style.x = 8;
@@ -2109,17 +2141,30 @@
     var mapNoticeText = [display.map_notice, display.map_diagnostics_notice]
       .filter(function (s) { return s && String(s).trim(); }).join(" · ");
     if (mapNoticeText) {
-      ops.push({id: "lytrize-map-notice", type: "text", left: 8, bottom: 6,
-        z: 20, silent: true, style: {text: mapNoticeText,
-          fill: "#f8fafc", backgroundColor: "rgba(15,23,42,.82)",
-          width: Math.max(120, (function () {
-            try {
-              var cw = chart && chart.getWidth ? chart.getWidth() : 0;
-              if (cw) return cw - 16;
-            } catch (e) { /* fall through */ }
-            return 420;
-          })()), overflow: "break",
-          lineHeight: 16, padding: [4, 6], font: "12px sans-serif"}});
+      var isDarkPill = String(display.map_theme || "").toLowerCase() === "dark" ||
+        String(display.map_basemap || "").toLowerCase() === "satellite";
+      var cwAvail = 460;
+      try {
+        var cw = chart && chart.getWidth ? chart.getWidth() : 0;
+        if (cw) cwAvail = Math.max(160, Math.min(460, cw - 32));
+      } catch (e) { /* fall through */ }
+      var noticeStyle = {
+        text: mapNoticeText,
+        fill: isDarkPill ? "#f1f5f9" : "#334155",
+        backgroundColor: isDarkPill ? "rgba(15,23,42,0.84)" : "rgba(255,255,255,0.92)",
+        borderColor: isDarkPill ? "rgba(148,163,184,0.35)" : "rgba(148,163,184,0.55)",
+        borderWidth: 1,
+        borderRadius: 6,
+        lineHeight: 15,
+        padding: [4, 9],
+        font: "11px sans-serif"
+      };
+      if (mapNoticeText.length > 68 || cwAvail < 360) {
+        noticeStyle.width = cwAvail;
+        noticeStyle.overflow = "break";
+      }
+      ops.push({id: "lytrize-map-notice", type: "text", left: 10, bottom: 8,
+        z: 20, silent: true, style: noticeStyle});
     } else if (chart && chart.__lytrizeNoticeShown) {
       ops.push({id: "lytrize-map-notice", $action: "remove"});
       chart.__lytrizeNoticeShown = false;

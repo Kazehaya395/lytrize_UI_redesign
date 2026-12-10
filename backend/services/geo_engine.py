@@ -10,9 +10,14 @@ from __future__ import annotations
 import json
 import math
 import re
+import unicodedata
+from functools import lru_cache
+from pathlib import Path
 from typing import Any, Optional
 
 import polars as pl
+
+_ASSETS_DIR = Path(__file__).resolve().parents[1] / "assets" / "echarts" / "maps" / "natural-earth"
 
 # DMS / hemisphere regex: accepts forms like 40°26'46.3"N, 40 26 46 N, -74.006°W
 _DMS_RE = (
@@ -161,13 +166,211 @@ def compute_coordinate_diagnostics(
 
 
 def _col_name_tokens(name: str) -> set[str]:
-    return {t for t in re.split(r"[^a-z0-9]+", str(name).lower()) if t}
+    # Split snake_case / punctuation AND camelCase boundaries ("merchLat" -> "merch", "lat")
+    spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", str(name))
+    return {t for t in re.split(r"[^a-z0-9]+", spaced.lower()) if t}
 
 
 def _matches_any(tokens: set[str], lower: str, exact: tuple[str, ...], substr: tuple[str, ...]) -> bool:
     if tokens & set(exact):
         return True
     return any(s in lower for s in substr)
+
+
+def _match_country_alias(norm_text: str, country_aliases: dict[str, str]) -> Optional[str]:
+    if not norm_text or not country_aliases:
+        return None
+    found = country_aliases.get(norm_text)
+    if found:
+        return found
+    words = norm_text.split()
+    if len(words) > 1 and words[0] == "the":
+        found = country_aliases.get(" ".join(words[1:]))
+        if found:
+            return found
+    for size in (3, 2):
+        if len(words) >= size:
+            found = country_aliases.get(" ".join(words[:size]))
+            if found:
+                return found
+    return country_aliases.get(words[-1]) if words else None
+
+
+def normalize_place_text(value: Any) -> str:
+    """Fold Unicode accents (München -> munchen) and strip non-alphanumeric noise."""
+    text = unicodedata.normalize("NFKD", str(value or ""))
+    text = text.encode("ascii", "ignore").decode("ascii").lower()
+    return re.sub(r"[^a-z0-9]+", " ", text).strip()
+
+
+@lru_cache(maxsize=1)
+def load_city_gazetteer() -> dict[str, Any]:
+    """Load the bundled offline world cities & Admin-1 centroid gazetteer."""
+    path = _ASSETS_DIR / "cities_gazetteer.json"
+    if not path.is_file():
+        return {
+            "admin1_centers": {},
+            "us_state_centers": {},
+            "city_entries": {},
+            "city_aliases": {},
+        }
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return data
+    except Exception:
+        pass
+    return {
+        "admin1_centers": {},
+        "us_state_centers": {},
+        "city_entries": {},
+        "city_aliases": {},
+    }
+
+
+def _clean_city_candidates(raw_name: Any) -> tuple[list[str], list[str]]:
+    """Extract ordered clean city candidates and any trailing comma qualifiers."""
+    txt = str(raw_name or "").strip()
+    if not txt:
+        return [], []
+    # Strip trailing parenthetical qualifiers like "London (UK)" or "Los Angeles [LAX]"
+    stripped = re.sub(r"\s*[\(\[][^\)\]]*[\)\]]", "", txt).strip()
+    comma_parts = [p.strip() for p in stripped.split(",") if p.strip()]
+    base = comma_parts[0] if comma_parts else stripped
+    qualifiers = [normalize_place_text(p) for p in comma_parts[1:] if normalize_place_text(p)]
+
+    candidates: list[str] = []
+    seen: set[str] = set()
+
+    def push(val: str) -> None:
+        nv = normalize_place_text(val)
+        if nv and nv not in seen:
+            seen.add(nv)
+            candidates.append(nv)
+
+    push(base)
+    push(stripped)
+    for variant in (
+        re.sub(r"^(?:city\s+of|greater|municipality\s+of|metro(?:politan)?)\s+", "", base, flags=re.I),
+        re.sub(r"\s+(?:city|municipality|metro|metropolitan area)$", "", base, flags=re.I),
+        re.sub(r"^st\.?\s+", "Saint ", base, flags=re.I),
+        re.sub(r"^saint\s+", "St ", base, flags=re.I),
+        re.sub(r"^ft\.?\s+", "Fort ", base, flags=re.I),
+        re.sub(r"^mt\.?\s+", "Mount ", base, flags=re.I),
+    ):
+        push(variant)
+    return candidates, qualifiers
+
+
+def _parse_coord_alias(target: Any) -> Optional[list[float]]:
+    """Parse manual coordinate overrides like ``47.27, 11.40`` -> ``[lon, lat]``."""
+    m = re.match(r"^\s*([+-]?\d+(?:\.\d+)?)\s*[,;\s]\s*([+-]?\d+(?:\.\d+)?)\s*$", str(target or ""))
+    if not m:
+        return None
+    a, b = float(m.group(1)), float(m.group(2))
+    if -90.0 <= a <= 90.0 and -180.0 <= b <= 180.0:
+        return [round(b, 4), round(a, 4)]
+    if -180.0 <= a <= 180.0 and -90.0 <= b <= 90.0:
+        return [round(a, 4), round(b, 4)]
+    return None
+
+
+def resolve_place_coordinates(
+    raw_value: Any,
+    lookup: dict[str, Any],
+    *,
+    country_hint: Any = None,
+    state_hint: Any = None,
+    custom_aliases: Optional[dict[str, str]] = None,
+    allow_admin1: bool = True,
+    allow_country: bool = True,
+) -> Optional[list[float]]:
+    """Decode a city, state/province, or country string to offline ``[lon, lat]``.
+
+    Handles Unicode accents, parentheticals, ``"City, Country/State"`` strings,
+    historical/endonym aliases, Admin-1/country centroids, and disambiguation via
+    sibling dataset *country_hint* / *state_hint* columns.
+    """
+    raw_str = str(raw_value or "").strip()
+    if not raw_str:
+        return None
+
+    gaz = load_city_gazetteer()
+    city_entries = gaz.get("city_entries") or {}
+    city_aliases = gaz.get("city_aliases") or {}
+    country_aliases = lookup.get("country_aliases") or {}
+    country_centers = lookup.get("country_centers") or {}
+    admin1_aliases = lookup.get("admin1_aliases") or lookup.get("us_state_aliases") or {}
+    state_aliases = lookup.get("us_state_aliases") or {}
+    admin1_centers = lookup.get("admin1_centers") or gaz.get("admin1_centers") or {}
+    state_centers = lookup.get("us_state_centers") or gaz.get("us_state_centers") or {}
+
+    norm_raw = normalize_place_text(raw_str)
+    if custom_aliases and norm_raw in custom_aliases:
+        alias_val = custom_aliases[norm_raw]
+        coord = _parse_coord_alias(alias_val)
+        if coord:
+            return coord
+        raw_str = str(alias_val)
+
+    candidates, qualifiers = _clean_city_candidates(raw_str)
+
+    # Resolve ISO3 country disambiguation code from sibling column or trailing qualifier
+    hint_iso3: Optional[str] = None
+    for q in ([country_hint] if country_hint is not None else []) + qualifiers:
+        nq = normalize_place_text(q)
+        if nq:
+            hint_iso3 = _match_country_alias(nq, country_aliases)
+            if hint_iso3:
+                break
+    state_norm = normalize_place_text(state_hint) if state_hint is not None else ""
+    if not hint_iso3 and state_norm and state_norm in state_aliases:
+        hint_iso3 = "USA"
+
+    # 1. Exact/alias match in bundled world cities gazetteer
+    for cand in candidates:
+        keys_to_try = [cand]
+        aliased = city_aliases.get(cand)
+        if aliased and aliased not in keys_to_try:
+            keys_to_try.append(aliased)
+        if hint_iso3:
+            for k in keys_to_try:
+                entries = city_entries.get(k)
+                if entries:
+                    for entry in entries:
+                        if len(entry) >= 3 and entry[2] == hint_iso3:
+                            return [float(entry[0]), float(entry[1])]
+        for k in keys_to_try:
+            entries = city_entries.get(k)
+            if entries:
+                entry = entries[0]
+                return [float(entry[0]), float(entry[1])]
+
+    # 2. Admin-1 / city-state / state-province fallback
+    if allow_admin1:
+        admin_keys = []
+        for cand in candidates:
+            if country_hint:
+                nh = normalize_place_text(country_hint)
+                if nh:
+                    admin_keys.append(f"{nh} {cand}")
+                    admin_keys.append(f"{cand} {nh}")
+            admin_keys.append(cand)
+        for ak in admin_keys:
+            key = admin1_aliases.get(ak) or state_aliases.get(ak)
+            if key:
+                center = admin1_centers.get(key) or state_centers.get(key)
+                if center:
+                    return [float(center[0]), float(center[1])]
+
+    # 3. Country center fallback
+    if allow_country:
+        for cand in candidates:
+            ck = _match_country_alias(cand, country_aliases)
+            if ck and ck in country_centers:
+                pt = country_centers[ck]
+                return [float(pt[0]), float(pt[1])]
+    return None
 
 
 def profile_geo_columns(
@@ -178,11 +381,11 @@ def profile_geo_columns(
 ) -> dict[str, Any]:
     """Profile dataset columns into semantic geographic roles without blocking UI.
 
-    Runs only bounded metadata + head(128) sampling + range checks on candidate
+    Runs only bounded metadata + head(512) sampling + range checks on candidate
     numeric coordinate columns so latency stays under ~10ms even on 1M+ rows.
     """
     names = [str(c) for c in schema.keys() if c != row_id]
-    head_df = frame.select(names).head(128).collect() if names else pl.DataFrame()
+    head_df = frame.select(names).head(512).collect() if names else pl.DataFrame()
 
     country_aliases = (lookup or {}).get("country_aliases") or {}
     admin1_aliases = (lookup or {}).get("admin1_aliases") or (lookup or {}).get("us_state_aliases") or {}
@@ -190,7 +393,9 @@ def profile_geo_columns(
     roles: dict[str, dict[str, Any]] = {}
     lat_cands: list[tuple[float, str, str]] = []
     lon_cands: list[tuple[float, str, str]] = []
-    region_cands: list[tuple[float, str, str, str]] = []
+    # (boundary_priority, confidence, col, role_type, reason)
+    # Countries & Admin-1 states carry bundled polygons so they rank above city.
+    region_cands: list[tuple[int, float, str, str, str]] = []
     geom_cands: list[tuple[float, str, str]] = []
     num_measures: list[str] = []
     date_cols: list[str] = []
@@ -213,8 +418,8 @@ def profile_geo_columns(
             num_measures.append(col)
             low = col.lower()
             tok = _col_name_tokens(col)
-            if _matches_any(tok, low, ("lat", "latitude", "y", "northing"), ("lat",)) or _matches_any(
-                tok, low, ("lon", "lng", "long", "longitude", "x", "easting"), ("lon", "lng", "long")
+            if _matches_any(tok, low, ("lat", "latitude", "northing"), ("latitude",)) or _matches_any(
+                tok, low, ("lon", "lng", "long", "longitude", "easting"), ("longitude",)
             ):
                 numeric_check_cols.append(col)
                 range_exprs.append(pl.col(col).cast(pl.Float64, strict=False).min().alias(f"__min_{col}"))
@@ -239,11 +444,15 @@ def profile_geo_columns(
         dtype = schema.get(col)
         low = col.lower()
         tok = _col_name_tokens(col)
-        sample_vals = (
-            head_df[col].drop_nulls().head(40).to_list()
+        raw_head = (
+            head_df[col].drop_nulls().to_list()
             if col in head_df.columns and head_df.height > 0
             else []
         )
+        # Prefer unique sample values across the bounded 512-row window so
+        # sorted datasets (e.g. first 40 rows all one city) still expose variety.
+        unique_head = list(dict.fromkeys(str(v).strip() for v in raw_head if str(v).strip()))
+        sample_vals = unique_head[:40] if unique_head else raw_head[:40]
         try:
             is_temporal = bool(dtype.is_temporal())
         except Exception:
@@ -260,8 +469,8 @@ def profile_geo_columns(
 
         if is_num:
             lo, hi = ranges.get(col, (None, None))
-            is_lat_name = _matches_any(tok, low, ("lat", "latitude"), ("lat",))
-            is_lon_name = _matches_any(tok, low, ("lon", "lng", "long", "longitude"), ("lon", "lng", "long"))
+            is_lat_name = _matches_any(tok, low, ("lat", "latitude"), ("latitude",))
+            is_lon_name = _matches_any(tok, low, ("lon", "lng", "long", "longitude"), ("longitude",))
             if is_lat_name and (lo is None or (-90.0 <= lo <= 90.0 and -90.0 <= hi <= 90.0)):
                 roles[col] = {"role": "latitude", "confidence": 0.96, "reason": "Name & range within [-90, 90]"}
                 lat_cands.append((0.96, col, "Name & range within [-90, 90]"))
@@ -309,28 +518,50 @@ def profile_geo_columns(
                     lon_cands.append((0.9, col, "DMS longitude text"))
                     continue
 
-        # Natural Earth alias lookup against head samples
-        if str_samples and (country_aliases or admin1_aliases):
-            norms = [re.sub(r"[^a-z0-9]+", " ", s.lower()).strip() for s in str_samples]
-            c_hits = sum(1 for n in norms if n in country_aliases)
+        # Natural Earth & city gazetteer lookup against unique sample values
+        gaz = load_city_gazetteer()
+        city_entries = gaz.get("city_entries") or {}
+        city_aliases = gaz.get("city_aliases") or {}
+        if str_samples and (country_aliases or admin1_aliases or city_entries):
+            norms = [normalize_place_text(s) for s in str_samples]
+            c_hits = sum(1 for n in norms if _match_country_alias(n, country_aliases) is not None)
             a_hits = sum(1 for n in norms if n in admin1_aliases)
+            city_hits = sum(
+                1 for raw in str_samples
+                if any(
+                    (k in city_entries or city_aliases.get(k, "") in city_entries)
+                    for k in _clean_city_candidates(raw)[0]
+                )
+            )
             denom = max(1, len(norms))
+            is_city_named = _matches_any(tok, low, ("city", "town", "locality", "municipality"), ("city",))
             if c_hits / denom >= 0.4 or _matches_any(tok, low, ("country", "nation", "iso", "iso3", "iso2"), ("country",)):
                 conf = round(max(0.65, c_hits / denom), 2)
                 roles[col] = {"role": "country", "confidence": conf, "reason": f"{c_hits}/{len(norms)} matched countries"}
-                region_cands.append((conf, col, "country", roles[col]["reason"]))
+                region_cands.append((3, conf, col, "country", roles[col]["reason"]))
                 categories.append(col)
                 continue
-            if a_hits / denom >= 0.4 or _matches_any(tok, low, ("state", "province", "admin1", "region"), ("state", "province")):
+            if (not is_city_named and a_hits / denom >= 0.4) or _matches_any(tok, low, ("state", "province", "admin1", "region"), ("state", "province")):
                 conf = round(max(0.65, a_hits / denom), 2)
                 roles[col] = {"role": "state_province", "confidence": conf, "reason": f"{a_hits}/{len(norms)} matched Admin-1"}
-                region_cands.append((conf, col, "state_province", roles[col]["reason"]))
+                region_cands.append((2, conf, col, "state_province", roles[col]["reason"]))
+                categories.append(col)
+                continue
+            if is_city_named or (city_hits / denom >= 0.4):
+                conf = round(max(0.82 if is_city_named else 0.72, city_hits / denom), 2)
+                reason_txt = (
+                    f"{city_hits}/{len(norms)} matched world cities"
+                    if city_hits > 0
+                    else "City/place naming"
+                )
+                roles[col] = {"role": "city", "confidence": conf, "reason": reason_txt}
+                region_cands.append((1, conf, col, "city", reason_txt))
                 categories.append(col)
                 continue
 
         if _matches_any(tok, low, ("city", "town", "locality", "municipality", "place", "location"), ("city", "locality")):
             roles[col] = {"role": "city", "confidence": 0.82, "reason": "City/place naming"}
-            region_cands.append((0.82, col, "city", "City/place column"))
+            region_cands.append((1, 0.82, col, "city", "City/place column"))
         elif _matches_any(tok, low, ("zip", "zipcode", "postal", "postcode"), ("postal", "zip")):
             roles[col] = {"role": "postal_code", "confidence": 0.8, "reason": "Postal code naming"}
         elif _matches_any(tok, low, ("origin", "src", "from", "source"), ("origin",)):
@@ -350,7 +581,7 @@ def profile_geo_columns(
 
     best_lat = lat_cands[0][1] if lat_cands else None
     best_lon = next((c for _, c, _ in lon_cands if c != best_lat), None)
-    best_loc = region_cands[0][1] if region_cands else None
+    best_loc = region_cands[0][2] if region_cands else None
     best_geom = geom_cands[0][1] if geom_cands else None
     swap_recommended = False
     if best_lat and best_lon and best_lat in ranges and best_lon in ranges:
@@ -363,9 +594,12 @@ def profile_geo_columns(
     if best_lat and best_lon:
         rec_mode = "Scatter (Lat/Lon)"
         reason = f"Detected coordinates ({best_lat}, {best_lon})"
-    elif region_cands and region_cands[0][2] in ("country", "state_province"):
+    elif region_cands and region_cands[0][3] in ("country", "state_province"):
         rec_mode = "Choropleth (Location Names)"
-        reason = f"Detected {region_cands[0][2]} boundaries ({best_loc})"
+        reason = f"Detected {region_cands[0][3]} boundaries ({best_loc})"
+    elif region_cands and region_cands[0][3] == "city":
+        rec_mode = "Choropleth (Location Names)"
+        reason = f"Detected city locations ({best_loc})"
     elif best_geom:
         rec_mode = "GeoJSON / Geometry"
         reason = f"Detected geometry column ({best_geom})"

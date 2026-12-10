@@ -80,6 +80,20 @@ AGG_FUNCS = {
     "Max":        "max",
 }
 
+_AGG_ALIASES = {
+    "avg": "mean", "average": "mean", "mean": "mean",
+    "sum": "sum", "median": "median", "count": "count",
+    "min": "min", "max": "max",
+}
+
+
+def _resolve_agg(raw: Any, default: str = "mean") -> str:
+    """Resolve UI aggregation labels ('Avg') OR canonical backend names ('mean')."""
+    if raw in AGG_FUNCS:
+        return AGG_FUNCS[raw]
+    text = str(raw or "").strip().lower()
+    return _AGG_ALIASES.get(text, default)
+
 DATE_PARTS = {
     "None":           None,
     "Year":           "Y",
@@ -551,7 +565,7 @@ def build_analysis_config(aid: str, df: pd.DataFrame,
                            ("hover_val2", "hover_val2_agg")):
                 vc = _mp_resolve(vk)
                 if vc:
-                    values.append((vc, AGG_FUNCS.get(g(ak, "Sum"), "sum")))
+                    values.append((vc, _resolve_agg(g(ak, "Sum"), "sum")))
             return dims, values
 
         def _apply_hover_extras(kwargs):
@@ -581,7 +595,7 @@ def build_analysis_config(aid: str, df: pd.DataFrame,
                 location_col=_geo,
                 value_col=_mp_resolve("value_col"),
                 color_col=_mp_resolve("color_col"),
-                agg_func=AGG_FUNCS.get(g("agg_func", "Sum"), "sum"),
+                agg_func=_resolve_agg(g("agg_func", "Sum"), "sum"),
                 invert_colorscale=bool(g("invert_colorscale", False)),
                 map_style=g("map_style", "Local boundaries (Light)"),
                 choropleth_colorscale=g("choropleth_colorscale", "Blues"),
@@ -624,7 +638,7 @@ def build_analysis_config(aid: str, df: pd.DataFrame,
                 geometry_col=_mp_resolve("geometry_col"),
                 custom_geojson_path=_mp_resolve("custom_geojson_path"),
                 geo_aliases=g("geo_aliases") or {},
-                agg_func=AGG_FUNCS.get(g("agg_func", "Avg"), "mean"),
+                agg_func=_resolve_agg(g("agg_func", "Avg"), "mean"),
                 invert_colorscale=bool(g("invert_colorscale", False)),
                 map_style=g("map_style", "Local boundaries (Light)"),
                 marker_opacity=float(g("marker_opacity", 0.82)),

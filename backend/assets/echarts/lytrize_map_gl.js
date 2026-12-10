@@ -25,6 +25,7 @@
     if (!global.maplibregl || !supportsWebGL() || !model) return false;
     if (model.chart_type !== "map_plot") return false;
     var disp = model.display || {};
+    if (disp.empty_message) return false;
     var meta = (model.data && model.data.map) || {};
     var viz = String(disp.map_visualization || "").toLowerCase();
     // Spherical orthographic 3D globe stays on Canvas2D (MapLibre v3 uses Mercator).
@@ -231,19 +232,47 @@
             var r = Math.max(0, Math.min(1, (numVal - loD) / (hiD - loD)));
             rad = Math.max(4, Math.min(18, 4 + Math.sqrt(r) * 14));
           }
-          dataFc.features.push({
-            type: "Feature", id: idxCounter++,
-            geometry: { type: "Point", coordinates: [lon, latC] },
-            properties: {
-              __lyLabel: String(pt.displayName || pt.name || "Location"),
-              __lySeries: serName,
-              __lyVal: numVal,
-              __lyWeight: numVal !== null ? Math.max(0.05, Math.min(1, (numVal - loD) / (hiD - loD))) : 0.4,
-              __lyColor: col,
-              __lyRadius: rad,
-              __lyDetails: JSON.stringify(pt.details || {}),
-            },
-          });
+          if (viz === "extruded") {
+            // Build a compact hexagonal prism footprint around each city/point for 3D extrusion
+            var degR = 0.28;
+            var latScale = 1 / Math.max(0.35, Math.cos(latC * Math.PI / 180));
+            var ring = [];
+            for (var hi2 = 0; hi2 < 6; hi2++) {
+              var ang = (hi2 * 60) * Math.PI / 180;
+              ring.push([
+                lon + Math.cos(ang) * degR * Math.min(2.2, latScale),
+                Math.max(-85, Math.min(85, latC + Math.sin(ang) * degR)),
+              ]);
+            }
+            ring.push(ring[0]);
+            var exH = numVal !== null ? Math.round(60000 + Math.max(0, (numVal - loD) / (hiD - loD)) * 750000) : 120000;
+            dataFc.features.push({
+              type: "Feature", id: idxCounter++,
+              geometry: { type: "Polygon", coordinates: [ring] },
+              properties: {
+                __lyLabel: String(pt.displayName || pt.name || "Location"),
+                __lySeries: serName,
+                __lyVal: numVal,
+                __lyHeight: exH,
+                __lyColor: col,
+                __lyDetails: JSON.stringify(pt.details || {}),
+              },
+            });
+          } else {
+            dataFc.features.push({
+              type: "Feature", id: idxCounter++,
+              geometry: { type: "Point", coordinates: [lon, latC] },
+              properties: {
+                __lyLabel: String(pt.displayName || pt.name || "Location"),
+                __lySeries: serName,
+                __lyVal: numVal,
+                __lyWeight: numVal !== null ? Math.max(0.05, Math.min(1, (numVal - loD) / (hiD - loD))) : 0.4,
+                __lyColor: col,
+                __lyRadius: rad,
+                __lyDetails: JSON.stringify(pt.details || {}),
+              },
+            });
+          }
         });
       });
     }
@@ -373,6 +402,16 @@
           "circle-opacity": opacity,
           "circle-stroke-width": 0.9,
           "circle-stroke-color": "rgba(255,255,255,0.6)",
+        },
+      });
+    } else if (!isChoroOrGeom && viz === "extruded") {
+      layers.push({
+        id: "ly-city-extrude", type: "fill-extrusion", source: "ly-data",
+        paint: {
+          "fill-extrusion-color": ["coalesce", ["get", "__lyColor"], "#4f46e5"],
+          "fill-extrusion-height": ["coalesce", ["get", "__lyHeight"], 120000],
+          "fill-extrusion-base": 0,
+          "fill-extrusion-opacity": opacity,
         },
       });
     } else if (!isChoroOrGeom) {
@@ -578,7 +617,7 @@
     root.appendChild(tip);
     state.tip = tip;
 
-    var queryLayers = ["ly-clusters", "ly-points", "ly-hex-fill", "ly-lines", "ly-base-extrude", "ly-base-fill"];
+    var queryLayers = ["ly-clusters", "ly-points", "ly-city-extrude", "ly-hex-fill", "ly-lines", "ly-base-extrude", "ly-base-fill"];
     map.on("mousemove", function (e) {
       var activeLayers = queryLayers.filter(function (id) { return !!map.getLayer(id); });
       if (!activeLayers.length) { tip.style.display = "none"; return; }
@@ -706,6 +745,8 @@
       map.on("load", function () {
         st.loaded = true;
         attachEvents(root, st);
+        drawLabelsOverlay(root, st);
+        map.once("idle", function () { drawLabelsOverlay(root, st); });
         if (st.pending) {
           var p = st.pending; st.pending = null;
           render(root, p.model, p.geojson);
