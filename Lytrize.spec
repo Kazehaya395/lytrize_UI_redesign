@@ -1,5 +1,4 @@
 # -*- mode: python ; coding: utf-8 -*-
-import os
 from pathlib import Path
 from PyInstaller.utils.hooks import collect_all, collect_submodules
 
@@ -11,19 +10,30 @@ if not _ENTRY.exists():
 datas = [(str(_SPEC_ROOT / 'backend' / 'assets'), 'backend/assets')]
 if (_SPEC_ROOT / 'plugins').is_dir():
     datas.append((str(_SPEC_ROOT / 'plugins'), 'plugins'))
-binaries = []
-hiddenimports = collect_submodules('openpyxl') + collect_submodules('fastexcel') + collect_submodules('duckdb')
-tmp_ret = collect_all('PySide6')
-datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
-tmp_ret = collect_all('polars')
-datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
-tmp_ret = collect_all('pyarrow')
-datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
-tmp_ret = collect_all('fastexcel')
-datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
-tmp_ret = collect_all('duckdb')
-datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
+if (_SPEC_ROOT / 'LICENSE').is_file():
+    datas.append((str(_SPEC_ROOT / 'LICENSE'), '.'))
 
+binaries = []
+hiddenimports = (
+    collect_submodules('openpyxl')
+    + collect_submodules('fastexcel')
+    + collect_submodules('duckdb')
+)
+for _pkg in ('PySide6', 'polars', 'pyarrow', 'fastexcel', 'duckdb'):
+    tmp_ret = collect_all(_pkg)
+    datas += tmp_ret[0]
+    binaries += tmp_ret[1]
+    hiddenimports += tmp_ret[2]
+
+try:
+    tmp_ret = collect_all('polars_runtime_compat')
+    datas += tmp_ret[0]
+    binaries += tmp_ret[1]
+    hiddenimports += tmp_ret[2]
+except Exception:
+    pass
+
+_ICON = _SPEC_ROOT / 'backend' / 'assets' / 'lytrize.ico'
 
 a = Analysis(
     [str(_ENTRY)],
@@ -56,6 +66,7 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
+    icon=str(_ICON) if _ICON.is_file() else None,
 )
 coll = COLLECT(
     exe,

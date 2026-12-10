@@ -1,5 +1,5 @@
 [project]
-name = "lytrize"
+name = "lytrize_desktop"
 version = "2.0.0"
 description = "Offline-first desktop BI and analytics application powered by Polars, PySide6, and Apache ECharts"
 readme = "README.md"

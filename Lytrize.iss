@@ -1,13 +1,16 @@
 ; Lytrize Windows installer script for Inno Setup 6 / 7.
 ;
-; Invoked by build_exe.ps1 -MakeInstaller (which passes /DAppVersion=x.y.z).
-; Can also be run directly:  ISCC.exe "/DAppVersion=1.0.0" Lytrize.iss
+; Invoked by build_exe.ps1 -MakeInstaller (which reads version from
+; pyproject.toml and passes /DAppVersion=x.y.z).
+; Can also be run directly:  ISCC.exe "/DAppVersion=2.0.0" Lytrize.iss
 ;
-; Expects the default folder build layout:  dist\Lytrize\Lytrize.exe
-; (i.e. build_exe.ps1 WITHOUT -OneFile, which produces dist\Lytrize.exe
+; Expects the default folder build layout:  dist\Lytrize\{#AppName}.exe
+; (i.e. build_exe.ps1 WITHOUT -OneFile, which produces dist\{#AppName}.exe
 ;  and is therefore not supported by this script).
 
-#define AppName      "Lytrize"
+#ifndef AppName
+  #define AppName "Lytrize"
+#endif
 #define AppPublisher "Lytrize"
 #ifndef AppVersion
   #define AppVersion "2.0.0"
@@ -24,14 +27,19 @@ VersionInfoVersion={#AppVersion}
 DefaultDirName={localappdata}\Programs\{#AppName}
 PrivilegesRequired=lowest
 DefaultGroupName={#AppName}
-UninstallDisplayIcon={app}\Lytrize.exe
+UninstallDisplayIcon={app}\{#AppName}.exe
 OutputDir=dist
-OutputBaseFilename=Lytrize-Setup-{#AppVersion}
+OutputBaseFilename={#AppName}-Setup-{#AppVersion}
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
 DisableProgramGroupPage=yes
 CloseApplications=yes
+
+; Display the root MIT LICENSE file contents during installation
+#if FileExists("LICENSE")
+LicenseFile=LICENSE
+#endif
 
 ; Setup icon: only when the repo actually ships one (mirrors build_exe.ps1,
 ; which falls back to a default exe icon with a warning instead of failing).
@@ -43,12 +51,15 @@ SetupIconFile=backend\assets\lytrize.ico
 Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription: "Additional icons:"; Flags: unchecked
 
 [Files]
-Source: "dist\Lytrize\*"; DestDir: "{app}"; Flags: recursesubdirs createallsubdirs ignoreversion
+Source: "dist\{#AppName}\*"; DestDir: "{app}"; Flags: recursesubdirs createallsubdirs ignoreversion
+#if FileExists("LICENSE")
+Source: "LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+#endif
 
 [Icons]
-Name: "{group}\{#AppName}"; Filename: "{app}\Lytrize.exe"
+Name: "{group}\{#AppName}"; Filename: "{app}\{#AppName}.exe"
 Name: "{group}\Uninstall {#AppName}"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\{#AppName}"; Filename: "{app}\Lytrize.exe"; Tasks: desktopicon
+Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppName}.exe"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\Lytrize.exe"; Description: "Launch {#AppName}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\{#AppName}.exe"; Description: "Launch {#AppName}"; Flags: nowait postinstall skipifsilent

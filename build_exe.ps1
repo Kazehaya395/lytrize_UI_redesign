@@ -72,7 +72,8 @@ param(
     [switch]$KeepConsole,
     [switch]$Clean,
     [switch]$MakeInstaller,
-    [string]$AppVersion = '1.0.0',
+    [string]$AppName = '',
+    [string]$AppVersion = '',
     [string]$IsccPath = ''
 )
 
@@ -85,14 +86,29 @@ if ($MakeInstaller -and $OneFile) {
 
 $RepoRoot  = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $RepoRoot
-$AppName   = 'Lytrize'
+# AppName resolved from pyproject.toml below unless -AppName is passed
 $BuildVenv = Join-Path $RepoRoot '.venv-build'
 $VenvPython = Join-Path $BuildVenv 'Scripts\python.exe'
 $BuildDir  = Join-Path $RepoRoot 'build'
 $DistDir   = Join-Path $RepoRoot 'dist'
 
+# Resolve AppName and AppVersion from pyproject.toml unless explicitly overridden
+$pyproject = Join-Path $RepoRoot 'pyproject.toml'
+if (-not $AppName -and (Test-Path $pyproject)) {
+    $mName = Select-String -Path $pyproject -Pattern '^\s*name\s*=\s*["'']([^"'']+)["'']' | Select-Object -First 1
+    if ($mName) { $AppName = $mName.Matches[0].Groups[1].Value }
+}
+if (-not $AppName) { $AppName = 'Lytrize' }
+if (-not $AppVersion) {
+    if (Test-Path $pyproject) {
+        $match = Select-String -Path $pyproject -Pattern '^\s*version\s*=\s*["'']([^"'']+)["'']' | Select-Object -First 1
+        if ($match) { $AppVersion = $match.Matches[0].Groups[1].Value }
+    }
+    if (-not $AppVersion) { throw "Could not determine version from pyproject.toml; pass -AppVersion explicitly." }
+}
+
 Write-Host "======================================"
-Write-Host "  Lytrize Windows exe builder"
+Write-Host "  Lytrize Windows exe builder  v$AppVersion"
 Write-Host "  Output: $DistDir\$AppName\"
 Write-Host "======================================"
 
@@ -232,7 +248,10 @@ $pyiArgs = @(
     # Heavy native stacks and lazy Excel reader that PyInstaller's hooks do not fully scrape:
     '--collect-all', 'PySide6',
     '--collect-all', 'polars',
+    '--collect-all', 'polars_runtime_compat',
     '--collect-all', 'pyarrow',
+    '--collect-all', 'fastexcel',
+    '--collect-all', 'duckdb',
     '--collect-submodules', 'openpyxl',
     # Trim things the app never uses:
     '--exclude-module', 'tkinter',
@@ -241,6 +260,8 @@ $pyiArgs = @(
 )
 $Plugins = Join-Path $RepoRoot 'plugins'
 if (Test-Path $Plugins) { $pyiArgs += @('--add-data', "$Plugins;plugins") }
+$LicenseFile = Join-Path $RepoRoot 'LICENSE'
+if (Test-Path $LicenseFile) { $pyiArgs += @('--add-data', "$LicenseFile;.") }
 if ($Icon) { $pyiArgs += @('--icon', $Icon) }
 if (-not $KeepConsole) { $pyiArgs += '--windowed' }
 if ($OneFile) { $pyiArgs += '--onefile' } else { $pyiArgs += '--onedir' }
@@ -262,10 +283,10 @@ if (-not (Test-Path $ExePath)) { throw "Build reported success but $ExePath is m
 $InstallerPath = $null
 if ($MakeInstaller) {
     Write-Host ""
-    Write-Host "Running Inno Setup -> dist\Lytrize-Setup-$AppVersion.exe ..."
-    & $IsccExe "/DAppVersion=$AppVersion" (Join-Path $RepoRoot 'Lytrize.iss')
+    Write-Host "Running Inno Setup -> dist\$AppName-Setup-$AppVersion.exe ..."
+    & $IsccExe "/DAppName=$AppName" "/DAppVersion=$AppVersion" (Join-Path $RepoRoot 'Lytrize.iss')
     if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed -- see the output above" }
-    $iPath = Join-Path $DistDir "Lytrize-Setup-$AppVersion.exe"
+    $iPath = Join-Path $DistDir "$AppName-Setup-$AppVersion.exe"
     if (-not (Test-Path $iPath)) { throw "Inno Setup reported success but $iPath is missing" }
     $InstallerPath = $iPath
 }

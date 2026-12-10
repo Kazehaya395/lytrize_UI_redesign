@@ -2,7 +2,7 @@ Package: lytrize
 Version: 2.0.0
 Architecture: amd64
 Maintainer: Lytrize <vnat8638@gmail.com>
-Depends: python3 (>= 3.11), libgl1, libegl1, libglib2.0-0, libxcb-cursor0, libdbus-1-3
+Depends: python3 (>= 3.11), libgl1, libegl1, libglib2.0-0, libxcb-cursor0, libdbus-1-3, libnss3, libnspr4, libxkbcommon0, libxkbcommon-x11-0, libasound2t64 | libasound2, libxcomposite1, libxdamage1, libxrandr2, libxtst6, libfontconfig1
 Recommends: chromium-browser | google-chrome-stable | firefox,
   fonts-noto, fonts-source-sans-pro, fonts-lato, fonts-oswald, fonts-barlow,
   fonts-ebgaramond, fonts-firacode, fonts-jetbrains-mono, fonts-dejavu

@@ -9,19 +9,26 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$SCRIPT_DIR"
 
 APP=lytrize
-VERSION=1.0
+PKG_NAME="$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["name"])')"
+VERSION="$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
+if [ -z "$PKG_NAME" ] || [ -z "$VERSION" ]; then
+    echo "ERROR: Could not read name/version from pyproject.toml" >&2
+    exit 1
+fi
 RELEASE=1
 ARCH=x86_64
 PKG_DIR=packaging/rpm
 SPEC="$SCRIPT_DIR/rpm_packaging/lytrize.spec"
 
-STAGING="$SCRIPT_DIR/build/rpm_staging"
-RPMBUILD_ROOT="$SCRIPT_DIR/build/rpmbuild"
+STAGE_ROOT="$(mktemp -d /tmp/lytrize-rpm-XXXXXX)"
+trap 'rm -rf "$STAGE_ROOT"' EXIT
+STAGING="$STAGE_ROOT/rpm_staging"
+RPMBUILD_ROOT="$STAGE_ROOT/rpmbuild"
 VENV="$STAGING/opt/$APP/venv"
-FINAL_RPM="build/${APP}-${VERSION}-${RELEASE}.${ARCH}.rpm"
+FINAL_RPM="build/${PKG_NAME}-${VERSION}-${RELEASE}.${ARCH}.rpm"
 
 echo "======================================"
-echo "  Lytrize Qt .rpm builder  v${VERSION}"
+echo "  ${PKG_NAME} .rpm builder  v${VERSION}"
 echo "  Arch    : $ARCH"
 echo "  Output  : $SCRIPT_DIR/$FINAL_RPM"
 echo "======================================"
@@ -43,8 +50,8 @@ done
 
 # ── [1/7] Clean ───────────────────────────────────────────────────────────────
 echo "[1/7] Cleaning old build..."
-rm -rf build
-mkdir -p "$STAGING/opt/$APP" \
+mkdir -p "$SCRIPT_DIR/build" "$STAGING/opt/$APP"
+rm -f "$SCRIPT_DIR/$FINAL_RPM" \
          "$STAGING/usr/local/bin" \
          "$STAGING/usr/share/applications" \
          "$RPMBUILD_ROOT/"{BUILD,RPMS,SOURCES,SPECS,SRPMS,BUILDROOT}
@@ -58,6 +65,7 @@ if [ -d plugins ]; then
 else
     mkdir -p "$STAGING/opt/$APP/plugins"
 fi
+[ -f LICENSE ] && cp LICENSE "$STAGING/opt/$APP/LICENSE"
 # Note: No systemd service needed for Qt desktop app
 
 # Copy RPM-specific launcher stub and desktop entry
@@ -94,7 +102,7 @@ python3 -m venv "$VENV"
 # ── [4/7] Install Qt dependencies ────────────────────────────────────────────
 echo "[4/7] Installing Qt dependencies..."
 "$VENV/bin/pip" install --upgrade pip setuptools wheel --quiet
-"$VENV/bin/pip" install --only-binary=pyarrow -r "$SCRIPT_DIR/requirements.txt" --quiet
+"$VENV/bin/pip" install --timeout 60 --only-binary=pyarrow,polars,duckdb,fastexcel -r "$SCRIPT_DIR/requirements.txt" --quiet
 
 # ── [5/7] Patch venv shebangs ─────────────────────────────────────────────────
 echo "[5/7] Patching venv shebangs..."
@@ -122,6 +130,8 @@ chmod 755 "$STAGING/usr/share/applications/lytrize.desktop"
 chmod 755 "$STAGING/opt/$APP/desktop/app.py"
 chmod 755 "$STAGING/opt/$APP/desktop/launcher.py"
 find "$VENV/bin" -type f -exec chmod 755 {} \;
+# Preserve executable bit on QtWebEngineProcess and bundled Qt helper binaries
+find "$VENV" -type f \( -name 'QtWebEngineProcess' -o -path '*/Qt/libexec/*' -o -path '*/Qt/bin/*' \) -exec chmod 755 {} \; 2>/dev/null || true
 
 # ── [7/7] Build RPM ────────────────────────────────────────────────────────────
 echo "[7/7] Building .rpm package..."
@@ -134,6 +144,8 @@ rpmbuild -bb \
     --define "_topdir        $RPMBUILD_ROOT" \
     --define "_rpmdir        $RPMBUILD_ROOT/RPMS" \
     --define "staging_dir    $STAGING" \
+    --define "app_name       $PKG_NAME" \
+    --define "app_version    $VERSION" \
     --define "__brp_check_rpaths %{nil}" \
     --define "_build_name_fmt %%{NAME}-%%{VERSION}-%%{RELEASE}.%%{ARCH}.rpm" \
     "$RPMBUILD_ROOT/SPECS/lytrize.spec"

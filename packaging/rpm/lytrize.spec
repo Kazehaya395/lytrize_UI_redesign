@@ -1,10 +1,10 @@
-Name:           lytrize
-Version:        2.0.0
+Name:           %{?app_name}%{!?app_name:lytrize}
+Version:        %{?app_version}%{!?app_version:2.0.0}
 Release:        1%{?dist}
 Summary:        Offline desktop analytics — CSV and Excel to interactive dashboards
 BuildArch:      x86_64
 
-License:        See /opt/lytrize/LICENSE
+License:        MIT
 URL:            https://github.com/lytrize/lytrize-desktop
 
 # ── QA overrides ─────────────────────────────────────────────────────────────
@@ -19,8 +19,16 @@ Requires:       mesa-libEGL
 Requires:       glib2
 Requires:       xcb-util-cursor
 Requires:       dbus-libs
-Requires:       qt6-qtbase
-Requires:       qt6-qtwebengine
+Requires:       nss
+Requires:       nspr
+Requires:       libxkbcommon
+Requires:       libxkbcommon-x11
+Requires:       alsa-lib
+Requires:       libXcomposite
+Requires:       libXdamage
+Requires:       libXrandr
+Requires:       libXtst
+Requires:       fontconfig
 Recommends:     google-noto-sans-fonts google-noto-serif-fonts dejavu-fonts
 Recommends:     source-sans-pro lato oswald barlow eb-garamond fira-code-fonts
 Recommends:     jetbrains-mono-fonts
@@ -53,6 +61,7 @@ chmod 755 %{buildroot}/usr/local/bin/lytrize
 /opt/lytrize/desktop
 /opt/lytrize/plugins
 /opt/lytrize/venv
+%license /opt/lytrize/LICENSE
 
 
 %post
@@ -97,6 +106,7 @@ find /opt/lytrize -type f -exec chmod 644 {} \;      2>/dev/null || true
 find "$VENV/bin" -type f -exec chmod 755 {} \;       2>/dev/null || true
 chmod 755 /opt/lytrize/desktop/launcher.py           2>/dev/null || true
 chmod 755 /opt/lytrize/desktop/app.py                2>/dev/null || true
+find "$VENV" -type f \( -name 'QtWebEngineProcess' -o -path '*/Qt/libexec/*' -o -path '*/Qt/bin/*' \) -exec chmod 755 {} \; 2>/dev/null || true
 
 # Per-user data directory
 TARGET_USER="${SUDO_USER:-}"
