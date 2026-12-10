@@ -113,6 +113,7 @@ THEMES = {
         "warning_fill": "#2a1f0a",
         "warning_border": "#5c4214",
         "hero_bg": "#111c33",
+        "hero_bg_end": "#172545",
         "hero_border": "#2a3b63",
         "hero_badge_bg": "#1e2a4a",
         "resume_bg": "#1e1b4b",
@@ -167,6 +168,7 @@ THEMES = {
         "warning_fill": "#fef3c7",
         "warning_border": "#fcd34d",
         "hero_bg": "#ffffff",
+        "hero_bg_end": "#f3f6ff",
         "hero_border": "#dbe4ff",
         "hero_badge_bg": "#eef2ff",
         "resume_bg": "#eef2ff",
@@ -411,7 +413,7 @@ def _cards_qss(mode=None):
 QFrame#kpi_card, QFrame#stat_card {{ background: palette(alternate-base); border: 1px solid palette(midlight); border-radius: 12px; }}
 QFrame#stat_card:hover {{ border: 1px solid {ACCENT}; }}
 QLabel#stat_icon_badge {{ font-size: 18px; padding: 6px 8px; border-radius: 8px; background: {t["hero_badge_bg"]}; }}
-QFrame#home_hero {{ background: {t["hero_bg"]}; border: 1px solid {t["hero_border"]}; border-radius: 14px; }}
+QFrame#home_hero {{ background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 {t["hero_bg"]}, stop:1 {t["hero_bg_end"]}); border: 1px solid {t["hero_border"]}; border-radius: 14px; }}
 QFrame#home_resume_bar {{ background: {t["resume_bg"]}; border: 1px solid {t["resume_border"]}; border-radius: 10px; }}
 QFrame#home_resume_bar QLabel {{ color: {t["resume_text"]}; background: transparent; border: none; }}
 QFrame#home_sessions_card {{ background: palette(alternate-base); border: 1px solid palette(midlight); border-radius: 12px; }}
@@ -525,17 +527,181 @@ QProgressBar::chunk {{ background: {ACCENT}; border-radius: 2px; }}
 FULL_QSS = build_qss(_DEFAULT_MODE)
 
 
+_INITIAL_ICON_THEME = None
+_STYLE_INSTANCE = None
+
+
+def _sync_icon_theme_for_mode(mode: str) -> None:
+    """Avoid dark-OS-theme monochrome icons washing out on Light Fusion dialogs."""
+    global _INITIAL_ICON_THEME
+    try:
+        import os
+        from PySide6.QtGui import QIcon
+
+        if _INITIAL_ICON_THEME is None:
+            _INITIAL_ICON_THEME = QIcon.themeName() or ""
+        base_theme = _INITIAL_ICON_THEME
+        if not base_theme:
+            return
+        if mode == "dark":
+            if QIcon.themeName() != base_theme:
+                QIcon.setThemeName(base_theme)
+            return
+
+        # In light mode, if the desktop icon theme is explicitly a dark variant
+        # (e.g. breeze-dark, Papirus-Dark, Adwaita-dark), switch to its matching
+        # light sibling when installed so QFileDialog icons stay crisp.
+        lower = base_theme.lower()
+        if "dark" not in lower:
+            return
+        candidates = []
+        for suffix in ("-dark", "_dark", "dark"):
+            if lower.endswith(suffix):
+                stripped = base_theme[: len(base_theme) - len(suffix)].rstrip("-_ ")
+                if stripped:
+                    candidates.append(stripped)
+        candidates.extend(["breeze", "Papirus", "Papirus-Light", "Adwaita"])
+        search_paths = list(QIcon.themeSearchPaths() or [])
+        for cand in candidates:
+            for sp in search_paths:
+                if os.path.isdir(os.path.join(sp, cand)):
+                    if QIcon.themeName() != cand:
+                        QIcon.setThemeName(cand)
+                    return
+    except Exception:
+        pass
+
+
+def _make_theme_aware_fusion_style():
+    """Fusion QProxyStyle that re-tints washed-out light icons in Light mode."""
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QColor, QIcon, QImage, QPainter, QPixmap
+    from PySide6.QtWidgets import QProxyStyle, QStyle
+
+    _DIALOG_ICONS = frozenset({
+        QStyle.SP_ArrowBack,
+        QStyle.SP_ArrowForward,
+        QStyle.SP_ArrowUp,
+        QStyle.SP_ArrowDown,
+        QStyle.SP_FileDialogBack,
+        QStyle.SP_FileDialogToParent,
+        QStyle.SP_FileDialogNewFolder,
+        QStyle.SP_FileDialogListView,
+        QStyle.SP_FileDialogDetailedView,
+        QStyle.SP_FileDialogStart,
+        QStyle.SP_FileDialogEnd,
+        QStyle.SP_DirIcon,
+        QStyle.SP_DirClosedIcon,
+        QStyle.SP_DirOpenIcon,
+        QStyle.SP_DirHomeIcon,
+        QStyle.SP_FileIcon,
+        QStyle.SP_DriveHDIcon,
+        QStyle.SP_ComputerIcon,
+        QStyle.SP_DialogOpenButton,
+        QStyle.SP_DialogSaveButton,
+        QStyle.SP_DialogCancelButton,
+        QStyle.SP_DialogOkButton,
+    })
+
+    class _ThemeAwareFusionStyle(QProxyStyle):
+        def __init__(self) -> None:
+            super().__init__("Fusion")
+            self._icon_cache: dict[tuple[int, str], QIcon] = {}
+
+        def clear_icon_cache(self) -> None:
+            self._icon_cache.clear()
+
+        @staticmethod
+        def _is_washed_out_light_mono(pm: QPixmap) -> bool:
+            img = pm.toImage().convertToFormat(QImage.Format_ARGB32)
+            w, h = img.width(), img.height()
+            if w <= 0 or h <= 0:
+                return False
+            opaque = 0
+            lum_sum = 0.0
+            sat_sum = 0.0
+            step_x = max(1, w // 16)
+            step_y = max(1, h // 16)
+            for y in range(0, h, step_y):
+                for x in range(0, w, step_x):
+                    c = img.pixelColor(x, y)
+                    if c.alpha() < 40:
+                        continue
+                    opaque += 1
+                    r, g, b = c.red(), c.green(), c.blue()
+                    lum_sum += 0.299 * r + 0.587 * g + 0.114 * b
+                    sat_sum += max(r, g, b) - min(r, g, b)
+            if opaque == 0:
+                return False
+            avg_lum = lum_sum / opaque
+            avg_sat = sat_sum / opaque
+            # High-luminance, low-saturation pixels -> light monochrome icon
+            # designed for a dark OS background, invisible on white Light UI.
+            return avg_lum >= 175.0 and avg_sat <= 45.0
+
+        @staticmethod
+        def _tint_pixmap(pm: QPixmap, hex_color: str) -> QPixmap:
+            out = QPixmap(pm.size())
+            out.setDevicePixelRatio(pm.devicePixelRatio())
+            out.fill(Qt.transparent)
+            p = QPainter(out)
+            p.drawPixmap(0, 0, pm)
+            p.setCompositionMode(QPainter.CompositionMode_SourceIn)
+            p.fillRect(out.rect(), QColor(hex_color))
+            p.end()
+            return out
+
+        def standardIcon(self, standardIcon, option=None, widget=None):
+            icon = super().standardIcon(standardIcon, option, widget)
+            if _current_mode != "light" or standardIcon not in _DIALOG_ICONS:
+                return icon
+            key = (int(standardIcon), _current_mode)
+            cached = self._icon_cache.get(key)
+            if cached is not None:
+                return cached
+            try:
+                probe = icon.pixmap(24, 24)
+                if not probe.isNull() and self._is_washed_out_light_mono(probe):
+                    t = mode_tokens("light")
+                    rebuilt = QIcon()
+                    for sz in (16, 20, 24, 32):
+                        pm = icon.pixmap(sz, sz)
+                        if not pm.isNull():
+                            rebuilt.addPixmap(self._tint_pixmap(pm, t["btn_text"]), QIcon.Normal, QIcon.Off)
+                            rebuilt.addPixmap(self._tint_pixmap(pm, t["btn_disabled_text"]), QIcon.Disabled, QIcon.Off)
+                    self._icon_cache[key] = rebuilt
+                    return rebuilt
+            except Exception:
+                pass
+            self._icon_cache[key] = icon
+            return icon
+
+    return _ThemeAwareFusionStyle()
+
+
 def apply_theme(app, mode=None):
-    global _current_mode, _last_applied_font, _last_applied_qss_mode
+    global _current_mode, _last_applied_font, _last_applied_qss_mode, _STYLE_INSTANCE
     mode = mode if mode in THEMES else _DEFAULT_MODE
     _current_mode = mode
     first = _last_applied_qss_mode is None
     if first:
-        app.setStyle("Fusion")
+        _STYLE_INSTANCE = _make_theme_aware_fusion_style()
+        app.setStyle(_STYLE_INSTANCE)
         # setFont forces a relayout of every widget -- apply only once.
         new_font = app_font()
         app.setFont(new_font)
         _last_applied_font = new_font
+    elif _STYLE_INSTANCE is not None:
+        _STYLE_INSTANCE.clear_icon_cache()
+    # Keep Qt 6.5+ color scheme hint and Linux icon theme aligned with Light/Dark
+    # mode so Fusion QFileDialog toolbar & folder icons never wash out.
+    try:
+        from PySide6.QtCore import Qt
+        scheme = Qt.ColorScheme.Dark if mode == "dark" else Qt.ColorScheme.Light
+        app.styleHints().setColorScheme(scheme)
+    except Exception:
+        pass
+    _sync_icon_theme_for_mode(mode)
     # Palette + stylesheet are applied on EVERY toggle: Qt resolves QSS
     # palette() references at polish time and CACHES them, so a palette-only
     # change leaves colors stale (verified: banner/input backgrounds frozen

@@ -190,7 +190,7 @@ class MainWindow(QMainWindow):
         side_layout.addWidget(self.nav_list, stretch=1)
 
         # Version footer
-        version = QLabel("v1.0 · local-first")
+        version = QLabel("v2.0 · local-first")
         version.setObjectName("version")
         side_layout.addWidget(version)
 

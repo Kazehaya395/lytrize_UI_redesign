@@ -167,7 +167,7 @@ class _SessionRowWidget(QWidget):
         act_open = menu.addAction("📂 Open")
         act_rename = menu.addAction("✏️ Rename")
         act_delete = menu.addAction("🗑 Delete")
-        chosen = menu.exec_(self.btn_more.mapToGlobal(self.btn_more.rect().bottomLeft()))
+        chosen = menu.exec(self.btn_more.mapToGlobal(self.btn_more.rect().bottomLeft()))
         if chosen == act_open:
             self._on_open()
         elif chosen == act_rename:
@@ -368,8 +368,9 @@ class HomePage(QWidget):
         self.empty_state = QFrame()
         self.empty_state.setObjectName("home_empty_state")
         empty_lay = QVBoxLayout(self.empty_state)
-        empty_lay.setContentsMargins(20, 22, 20, 22)
-        empty_lay.setSpacing(8)
+        empty_lay.setContentsMargins(24, 24, 24, 24)
+        empty_lay.setSpacing(10)
+        empty_lay.addStretch(1)
 
         self.lbl_empty = QLabel("No saved sessions yet. Start a new analysis to begin.")
         self.lbl_empty.setProperty("class", "faint")
@@ -386,10 +387,13 @@ class HomePage(QWidget):
         lbl_empty_sub.setWordWrap(True)
         empty_lay.addWidget(lbl_empty_sub)
 
+        empty_lay.addSpacing(4)
         self.btn_empty_start = QPushButton("🚀 Start New Analysis")
-        self.btn_empty_start.setProperty("kind", "primary")
+        self.btn_empty_start.setProperty("kind", "ghost")
+        self.btn_empty_start.setMinimumHeight(34)
         self.btn_empty_start.clicked.connect(self._start_new_analysis)
         empty_lay.addWidget(self.btn_empty_start, 0, Qt.AlignCenter)
+        empty_lay.addStretch(1)
 
         sess_lay.addWidget(self.empty_state)
         self._content_lay.addWidget(self.sessions_card, 1)

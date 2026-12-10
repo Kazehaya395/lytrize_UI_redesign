@@ -582,12 +582,18 @@ class TransformationEngineTests(unittest.TestCase):
             dc = up._data_cleaner_panel
             dt = up._dtype_transformer_panel
 
-            # Column Manager left settings pane is uncapped and wider than Preview & Impact by default
+            # Column Manager left settings pane is uncapped, hugged close to inputs by default,
+            # and hides both the label & widget for 'Target to replace' in Create mode
             cm_left = cm.body_splitter.widget(0)
             self.assertGreater(cm_left.maximumWidth(), 1000)
             self.assertGreaterEqual(cm.body_splitter.handleWidth(), 6)
             sizes = cm.body_splitter.sizes()
-            self.assertGreater(sizes[0], sizes[1])
+            self.assertGreaterEqual(sizes[0], 420)
+            self.assertLessEqual(sizes[0], 660)
+            self.assertGreaterEqual(sizes[1], 300)
+            lbl_replace = cm._add_form.labelForField(cm.cmb_replace_col)
+            self.assertIsNotNone(lbl_replace)
+            self.assertFalse(lbl_replace.isVisible())
 
             # Preview & Impact has both H and V scrollbars enabled
             self.assertEqual(cm.preview_scroll.horizontalScrollBarPolicy(), Qt.ScrollBarAsNeeded)

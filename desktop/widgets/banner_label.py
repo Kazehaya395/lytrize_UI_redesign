@@ -62,7 +62,7 @@ from __future__ import annotations
 import logging
 import math
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QEvent, Qt
 from PySide6.QtGui import QPainter, QPixmap
 from PySide6.QtWidgets import QLabel, QSizePolicy
 
@@ -85,6 +85,7 @@ class BannerLabel(QLabel):
         super().__init__(parent)
         self._source = QPixmap()
         self._loaded_ok = False
+        self._adapting = False
         # How the artwork is mapped onto the widget's box.
         #   "fit"   -- scale down until the WHOLE image fits inside the box,
         #              preserving aspect ratio, and centre it. Whatever is left
@@ -323,62 +324,43 @@ class BannerLabel(QLabel):
         ``resizeEvent`` -> ``_rescale`` -> here, so the geometry is only applied
         when it actually differs; otherwise every pass would schedule another.
         """
+        if self._adapting:
+            return
         aspect = self._aspect
         if aspect <= 0.0:
             return
         slot_w = self.width()
         if slot_w <= 0:
             return
-        # Below a certain slot there is no width worth showing artwork in: the
-        # greeting and the Start button need the room more than a 40px sliver of
-        # a logo does. Collapse to nothing rather than rendering a speck -- an
-        # unreadable fragment reads as a broken image, whereas no banner reads as
-        # "there wasn't room". Widening the window brings it straight back,
-        # because this is re-evaluated on every resize.
-        if slot_w < self._min_width:
-            if self.width() or self.height():
-                self.resize(0, 0)
-            if not self.pixmap().isNull():
-                self.clear()
-            return
-        # Height that this width implies, clamped into the header band. Both
-        # edges are rounded so the result is a whole number of pixels -- Qt has
-        # no use for a fractional widget height and would round it a second time,
-        # breaking the aspect ratio by a pixel.
-        target_h = max(self._min_height,
-                       min(self._max_height, int(round(slot_w / aspect))))
-        # The matching width for that height. On a window wide enough for the
-        # height cap to bind, this is NARROWER than the slot; the widget is then
-        # left narrower than the space it was offered, which is exactly the point
-        # -- it stops instead of cropping.
-        target_w = max(1, int(round(target_h * aspect)))
-        # Never exceed the slot. If the artwork at this height would be wider than
-        # the space available (a narrow window where the height FLOOR binds), fall
-        # back to matching the width and take the shorter height, so the page is
-        # never pushed sideways.
-        if target_w > slot_w:
-            target_w = slot_w
-            target_h = max(1, int(round(target_w / aspect)))
-        if self.width() != target_w or self.height() != target_h:
-            self.resize(target_w, target_h)
-        # The box now matches the artwork, so filling it is a plain scale. The
-        # size is read back from the widget rather than reused from the targets:
-        # Qt may settle the geometry a pixel differently from what was asked for
-        # (the size hint of a pixmap-bearing label feeds back into it), and
-        # scaling to a stale target is what leaves a 1-2px strip of background
-        # showing along one edge.
-        #
-        # IgnoreAspectRatio is safe *only* because the box was derived from the
-        # artwork's aspect a line above: the two can disagree by at most the
-        # rounding of a single pixel, not by any real distortion. Asking Qt to
-        # re-derive the ratio with KeepAspectRatio is what caused the strip,
-        # because it rounds DOWN to whichever axis binds and leaves the other
-        # edge uncovered.
-        box_w, box_h = max(1, self.width()), max(1, self.height())
-        scaled = self._scaled_pixmap(box_w, box_h, Qt.IgnoreAspectRatio)
-        cur_pm = self.pixmap()
-        if cur_pm.isNull() or scaled.size() != cur_pm.size() or scaled.devicePixelRatio() != cur_pm.devicePixelRatio():
-            self.setPixmap(scaled)
+        self._adapting = True
+        try:
+            # Below a certain slot there is no width worth showing artwork in.
+            # Collapse height to 0 (instead of resize(0, 0)) so the parent
+            # layout still hands us the real slot width when widened again.
+            if slot_w < self._min_width:
+                if self.minimumHeight() != 0 or self.maximumHeight() != 0:
+                    self.setFixedHeight(0)
+                    self.updateGeometry()
+                if not self.pixmap().isNull():
+                    self.clear()
+                return
+            target_h = max(self._min_height,
+                           min(self._max_height, int(round(slot_w / aspect))))
+            target_w = max(1, int(round(target_h * aspect)))
+            if target_w > slot_w:
+                target_w = slot_w
+                target_h = max(1, int(round(target_w / aspect)))
+            if self.minimumHeight() != target_h or self.maximumHeight() != target_h:
+                self.setFixedHeight(target_h)
+                self.updateGeometry()
+            # Scale to the aspect-exact (target_w, target_h) box; paintEvent
+            # centers the pixmap cleanly inside the layout-allocated slot width.
+            scaled = self._scaled_pixmap(target_w, target_h, Qt.IgnoreAspectRatio)
+            cur_pm = self.pixmap()
+            if cur_pm.isNull() or scaled.size() != cur_pm.size() or scaled.devicePixelRatio() != cur_pm.devicePixelRatio():
+                self.setPixmap(scaled)
+        finally:
+            self._adapting = False
 
     def paintEvent(self, event) -> None:  # noqa: N802 (Qt naming)
         # In "cover" mode the widget must paint only INSIDE its own bounds --
@@ -409,6 +391,11 @@ class BannerLabel(QLabel):
     def resizeEvent(self, event) -> None:  # noqa: N802 (Qt naming)
         super().resizeEvent(event)
         self._rescale()
+
+    def changeEvent(self, event) -> None:
+        super().changeEvent(event)
+        if event is not None and event.type() == QEvent.DevicePixelRatioChange:
+            self._rescale()
 
     def showEvent(self, event) -> None:  # noqa: N802 (Qt naming)
         # The first real geometry arrives at show time, not at construction, so

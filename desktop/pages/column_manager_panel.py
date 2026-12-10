@@ -214,9 +214,12 @@ class ColumnManagerPanel(QWidget):
         right_lay.addWidget(self.preview_scroll, stretch=1)
 
         self.body_splitter.addWidget(right)
-        self.body_splitter.setStretchFactor(0, 3)
-        self.body_splitter.setStretchFactor(1, 2)
-        self.body_splitter.setSizes([640, 420])
+        # Keep the settings pane hugged cleanly beside its form inputs by
+        # default while giving extra wide-screen room to Preview & Impact;
+        # users can still drag the splitter wider at any time.
+        self.body_splitter.setStretchFactor(0, 0)
+        self.body_splitter.setStretchFactor(1, 1)
+        self.body_splitter.setSizes([580, 680])
         self.body_splitter.splitterMoved.connect(self._on_body_splitter_moved)
         root.addWidget(self.body_splitter, stretch=1)
 
@@ -271,25 +274,27 @@ class ColumnManagerPanel(QWidget):
         form.setSpacing(8)
         form.setLabelAlignment(Qt.AlignRight | Qt.AlignVCenter)
         form.setFormAlignment(Qt.AlignTop)
+        form.setFieldGrowthPolicy(QFormLayout.ExpandingFieldsGrow)
+        self._add_form = form
 
         self.cmb_output_mode = QComboBox()
         self.cmb_output_mode.addItems(["Create new column", "Replace existing column"])
-        _flex_field(self.cmb_output_mode, 180, 480)
+        _flex_field(self.cmb_output_mode, 180, 560)
         form.addRow("Output mode", self.cmb_output_mode)
 
         self.txt_new_col = QLineEdit()
         self.txt_new_col.setPlaceholderText("e.g. Total_Sales")
-        _flex_field(self.txt_new_col, 180, 480)
+        _flex_field(self.txt_new_col, 180, 560)
         form.addRow("Output column name", self.txt_new_col)
 
         self.cmb_replace_col = QComboBox()
-        _flex_field(self.cmb_replace_col, 180, 480)
-        self.cmb_replace_col.setVisible(False)
+        _flex_field(self.cmb_replace_col, 180, 560)
         form.addRow("Target to replace", self.cmb_replace_col)
+        form.setRowVisible(self.cmb_replace_col, False)
 
         self.cmb_output_dtype = QComboBox()
         self.cmb_output_dtype.addItems(["Auto", "String", "Int64", "Float64", "Boolean", "Category"])
-        _flex_field(self.cmb_output_dtype, 140, 320)
+        _flex_field(self.cmb_output_dtype, 160, 560)
         form.addRow("Output type", self.cmb_output_dtype)
 
         self.cmb_calc_type = QComboBox()
@@ -306,7 +311,7 @@ class ColumnManagerPanel(QWidget):
             "Column + Column", "Column − Column",
             "Date Difference", "Extract Date/Time Part", "Moving Average",
         ])
-        _flex_field(self.cmb_calc_type, 200, 480)
+        _flex_field(self.cmb_calc_type, 200, 560)
         form.addRow("Calculation type", self.cmb_calc_type)
 
         layout.addLayout(form)
@@ -343,8 +348,12 @@ class ColumnManagerPanel(QWidget):
 
     def _on_output_mode_changed(self, text: str) -> None:
         is_replace = "Replace" in str(text)
-        self.cmb_replace_col.setVisible(is_replace)
-        self.txt_new_col.setVisible(not is_replace)
+        if hasattr(self, "_add_form"):
+            self._add_form.setRowVisible(self.cmb_replace_col, is_replace)
+            self._add_form.setRowVisible(self.txt_new_col, not is_replace)
+        else:
+            self.cmb_replace_col.setVisible(is_replace)
+            self.txt_new_col.setVisible(not is_replace)
         if is_replace and self.cmb_replace_col.currentText():
             self.txt_new_col.setText(self.cmb_replace_col.currentText())
         self.btn_apply_add.setText("Replace Column" if is_replace else "Add Column")

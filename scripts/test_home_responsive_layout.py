@@ -17,7 +17,7 @@ for p in (str(ROOT), str(BACKEND)):
     if p not in sys.path:
         sys.path.insert(0, p)
 
-from PySide6.QtCore import QSize, Qt
+from PySide6.QtCore import QEvent, QSize, Qt
 from PySide6.QtWidgets import QApplication, QBoxLayout
 
 _APP = QApplication.instance() or QApplication([])
@@ -184,6 +184,44 @@ class HomeResponsiveTests(unittest.TestCase):
                     _APP.processEvents()
             finally:
                 db.DB_PATH = orig_db
+
+
+    def test_05_hero_no_vertical_clipping_and_dpi_change_event(self) -> None:
+        from desktop.pages.home_page import HomePage
+        from desktop.session_bridge import SessionBridge
+
+        page = HomePage(SessionBridge())
+        try:
+            page.show()
+            _APP.processEvents()
+            for w, h in ((1280, 800), (1920, 1080), (2560, 1440)):
+                page.resize(w, h)
+                _APP.processEvents()
+                hero = page.hero
+                self.assertGreaterEqual(
+                    hero.lbl_headline.height(),
+                    hero.lbl_headline.sizeHint().height(),
+                    f"headline clipped at {w}x{h}",
+                )
+                self.assertGreaterEqual(
+                    hero.btn_import.height(),
+                    34,
+                    f"Import Dataset button crushed at {w}x{h}",
+                )
+                self.assertGreaterEqual(
+                    hero._copy_wrap.height(),
+                    hero.lbl_headline.height() + hero.lbl_subtitle.height() + hero.btn_import.height(),
+                    f"_copy_wrap too short at {w}x{h}",
+                )
+                self.assertGreaterEqual(hero.height(), hero._copy_wrap.height())
+
+            # Multi-monitor DPR switch triggers rescale without error
+            page.banner.changeEvent(QEvent(QEvent.DevicePixelRatioChange))
+            _APP.processEvents()
+        finally:
+            page.close()
+            page.deleteLater()
+            _APP.processEvents()
 
 
 if __name__ == "__main__":
