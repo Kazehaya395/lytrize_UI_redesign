@@ -63,7 +63,7 @@ class HomeHero(QFrame):
         self._copy_lay.addWidget(self.lbl_headline)
 
         self.lbl_subtitle = QLabel(
-            "Zero cloud, zero subscriptions — turn raw files into fast, "
+            "Zero cloud, zero subscriptions! Just turn raw files into fast, "
             "interactive charts and dashboards right on your machine."
         )
         self.lbl_subtitle.setProperty("class", "heroSubtitle")
