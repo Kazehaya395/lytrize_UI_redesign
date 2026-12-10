@@ -607,6 +607,33 @@ class TransformationEngineTests(unittest.TestCase):
             up._transform_tabs.setCurrentWidget(dt)
             _APP.processEvents()
             self.assertGreaterEqual(dt._body_splitter.sizes()[1], 400)
+
+            # Merged column-filter dropdown + universal search
+            self.assertEqual(up.cmb_filter_col.itemText(0), "All columns")
+            self.assertEqual(up.cmb_filter_col.itemText(1), "city")
+            up.cmb_filter_col.setCurrentText("city")
+            up._pending_search_text = "Berlin"
+            self.assertEqual(up._current_view_df().height, 1)
+
+            # Switch editor row height avoids clipping while editing
+            cm.cmb_calc_type.setCurrentText("Map Values (SWITCH / Exact Lookup)")
+            self.assertGreaterEqual(cm.tbl_switch.verticalHeader().defaultSectionSize(), 34)
+
+            # Real dataset weather_code complete unique list (all 13 distinct codes, no 10-row cutoff)
+            weather_csv = ROOT / "extra(Do Not Delete)" / "historical_weather_data.csv"
+            if weather_csv.exists():
+                from services.data_profiler import profile_column
+                wdf = pl.read_csv(str(weather_csv))
+                prof = profile_column(wdf, "weather_code", sample_max=None)
+                top = prof["distribution"]["top_values"]
+                self.assertEqual(len(top), 13)
+                self.assertTrue(prof["distribution"]["is_complete_unique"])
+                self.assertEqual(sum(r["count"] for r in top), 14_868)
+                counts = {r["value"]: r["count"] for r in top}
+                self.assertEqual(counts["3"], 5147)
+                self.assertEqual(counts["71"], 382)
+                self.assertEqual(counts["75"], 169)
+                self.assertEqual(counts["65"], 74)
         finally:
             up.close()
             up.deleteLater()

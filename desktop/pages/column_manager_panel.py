@@ -1013,8 +1013,14 @@ class ColumnManagerPanel(QWidget):
         self.tbl_switch = QTableWidget(3, 2)
         self.tbl_switch.setHorizontalHeaderLabels(["Source Value", "Output Label"])
         self.tbl_switch.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
-        self.tbl_switch.setMinimumHeight(130)
-        self.tbl_switch.setMaximumHeight(200)
+        self.tbl_switch.verticalHeader().setSectionResizeMode(QHeaderView.Fixed)
+        self.tbl_switch.verticalHeader().setDefaultSectionSize(34)
+        self.tbl_switch.verticalHeader().setMinimumSectionSize(34)
+        self.tbl_switch.setStyleSheet(
+            "QTableWidget QLineEdit { padding: 1px 6px; margin: 0px; min-height: 20px; border-radius: 3px; }"
+        )
+        self.tbl_switch.setMinimumHeight(140)
+        self.tbl_switch.setMaximumHeight(220)
         self.options_layout.addWidget(self.tbl_switch)
 
         btn_load.clicked.connect(lambda: self._populate_distinct_rows(self.cmb_sw_col.currentText(), self.tbl_switch, group_mode=False))
@@ -1173,8 +1179,14 @@ class ColumnManagerPanel(QWidget):
         self.tbl_groups = QTableWidget(2, 2)
         self.tbl_groups.setHorizontalHeaderLabels(["Group Label", "Source Values (comma-separated)"])
         self.tbl_groups.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
-        self.tbl_groups.setMinimumHeight(130)
-        self.tbl_groups.setMaximumHeight(200)
+        self.tbl_groups.verticalHeader().setSectionResizeMode(QHeaderView.Fixed)
+        self.tbl_groups.verticalHeader().setDefaultSectionSize(34)
+        self.tbl_groups.verticalHeader().setMinimumSectionSize(34)
+        self.tbl_groups.setStyleSheet(
+            "QTableWidget QLineEdit { padding: 1px 6px; margin: 0px; min-height: 20px; border-radius: 3px; }"
+        )
+        self.tbl_groups.setMinimumHeight(140)
+        self.tbl_groups.setMaximumHeight(220)
         self.options_layout.addWidget(self.tbl_groups)
 
         btn_load.clicked.connect(lambda: self._populate_distinct_rows(self.cmb_grp_col.currentText(), self.tbl_groups, group_mode=True))
@@ -1679,7 +1691,9 @@ class ColumnManagerPanel(QWidget):
         if res.warnings:
             parts.append(f"\n⚠ {'; '.join(res.warnings)}")
 
-        self.lbl_preview_status.setText(" · ".join(parts[:4]) + "".join(parts[4:]))
+        line_parts = [p for p in parts if not p.startswith("\n")]
+        extra_lines = [p for p in parts if p.startswith("\n")]
+        self.lbl_preview_status.setText(" · ".join(line_parts) + "".join(extra_lines))
         self._add_preview_rev = res.input_revision
 
     def _on_apply_add(self) -> None:

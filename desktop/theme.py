@@ -112,6 +112,13 @@ THEMES = {
         "warning_text": "#b45309",
         "warning_fill": "#2a1f0a",
         "warning_border": "#5c4214",
+        "hero_bg": "#111c33",
+        "hero_border": "#2a3b63",
+        "hero_badge_bg": "#1e2a4a",
+        "resume_bg": "#1e1b4b",
+        "resume_border": "#4338ca",
+        "resume_text": "#e0e7ff",
+        "empty_border": "#334155",
     },
     "light": {
         "window_bg": "#f1f5f9",
@@ -159,6 +166,13 @@ THEMES = {
         "warning_text": "#b45309",
         "warning_fill": "#fef3c7",
         "warning_border": "#fcd34d",
+        "hero_bg": "#ffffff",
+        "hero_border": "#dbe4ff",
+        "hero_badge_bg": "#eef2ff",
+        "resume_bg": "#eef2ff",
+        "resume_border": "#c7d2fe",
+        "resume_text": "#312e81",
+        "empty_border": "#cbd5e1",
     },
 }
 
@@ -281,8 +295,10 @@ QLabel[class="faint"] {{ color: palette(dark); }}
 QLabel[class="kpiLabel"] {{ font-size: 11px; font-weight: 600; color: palette(window-text); }}
 QLabel[class="kpiValue"] {{ font-size: 14px; font-weight: 700; color: palette(window-text); }}
 QLabel[class="kpiDelta"] {{ font-size: 11px; color: #34d399; }}
-QLabel[class="statValue"] {{ font-size: 24px; font-weight: 700; color: palette(window-text); }}
-QLabel[class="statLabel"] {{ font-size: 12px; font-weight: 600; color: palette(window-text); }}
+QLabel[class="heroHeadline"] {{ font-size: 21px; font-weight: 700; color: palette(window-text); }}
+QLabel[class="heroSubtitle"] {{ font-size: 13px; color: palette(dark); }}
+QLabel[class="statValue"] {{ font-size: 26px; font-weight: 700; color: palette(window-text); }}
+QLabel[class="statLabel"] {{ font-size: 12px; font-weight: 600; color: palette(dark); }}
 QLabel[class="warning"] {{ font-size: 12px; font-weight: 600; color: #b45309; background: {WARNING_RGBA}; border: 1px solid {WARNING_RGBA_BORDER}; border-radius: 6px; padding: 8px; }}
 QLabel[class="iconEmoji"] {{ font-size: 18px; }}
 """
@@ -392,7 +408,14 @@ def _cards_qss(mode=None):
     # desktop -> backend dependency for two hex values. Keep them in sync.
     chart_canvas = CHART_CANVAS[t["chart_canvas_key"]]
     return f"""
-QFrame#kpi_card, QFrame#stat_card {{ background: palette(alternate-base); border: 1px solid palette(midlight); border-radius: 10px; }}
+QFrame#kpi_card, QFrame#stat_card {{ background: palette(alternate-base); border: 1px solid palette(midlight); border-radius: 12px; }}
+QFrame#stat_card:hover {{ border: 1px solid {ACCENT}; }}
+QLabel#stat_icon_badge {{ font-size: 18px; padding: 6px 8px; border-radius: 8px; background: {t["hero_badge_bg"]}; }}
+QFrame#home_hero {{ background: {t["hero_bg"]}; border: 1px solid {t["hero_border"]}; border-radius: 14px; }}
+QFrame#home_resume_bar {{ background: {t["resume_bg"]}; border: 1px solid {t["resume_border"]}; border-radius: 10px; }}
+QFrame#home_resume_bar QLabel {{ color: {t["resume_text"]}; background: transparent; border: none; }}
+QFrame#home_sessions_card {{ background: palette(alternate-base); border: 1px solid palette(midlight); border-radius: 12px; }}
+QFrame#home_empty_state {{ background: transparent; border: 1px dashed {t["empty_border"]}; border-radius: 10px; }}
 /* The KPI dialog's live preview card, and the inline notice that replaces it
    when the chosen metric cannot be calculated. The notice is a calm warning
    surface -- a muted amber fill with an amber hairline -- not a red error

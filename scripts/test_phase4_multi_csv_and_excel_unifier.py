@@ -287,16 +287,16 @@ def test_combine_dialog_worker_and_wide_filter_cap() -> None:
         assert_true(isinstance(out.get("ds"), PolarsDataset) and out["df"].height == 4,
                     f"DatasetComposeWorker failed: {out}")
 
-    # Wide 80-column filter cap check on UploadPage
+    # Wide 80-column merged filter dropdown check on UploadPage
     bridge = SessionBridge()
     up = UploadPage(bridge)
     wide = pl.DataFrame({f"c{i}": [i] for i in range(80)})
     up._build_filter_row(wide)
-    assert_true(len(up._filter_inputs) == 40,
-                f"Expected wide filter cap at 40, got {len(up._filter_inputs)}")
+    assert_true(up.cmb_filter_col.count() == 81 and up.cmb_filter_col.itemText(0) == "All columns",
+                f"Expected merged filter combo count 81, got {up.cmb_filter_col.count()}")
     up.deleteLater()
     bridge.deleteLater()
-    print("[PASS] CombineDatasetsDialog + DatasetComposeWorker + wide-column filter cap OK")
+    print("[PASS] CombineDatasetsDialog + DatasetComposeWorker + merged column filter OK")
 
 
 if __name__ == "__main__":

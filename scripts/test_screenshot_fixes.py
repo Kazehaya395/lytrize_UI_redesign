@@ -248,12 +248,12 @@ def test_title_card_and_timestamp():
 
 
 def test_home_banner_compact():
-    print("[10] Home banner compact so sessions stay above the fold")
+    print("[10] Home banner responsive bounds keep sessions above the fold")
     import inspect
-    from desktop.pages import home_page as hp
-    src = inspect.getsource(hp.HomePage._build_ui)
-    check("banner min lowered", "min_height=90" in src)
-    check("banner max lowered", "max_height=150" in src)
+    from desktop.widgets import home_hero as hh
+    src = inspect.getsource(hh.HomeHero.apply_layout_mode)
+    check("compact banner min lowered", "min_h = 90" in src and "90, 130" in src)
+    check("standard/wide banner bounded below 220px", "215" in src and "160" in src)
 
 
 def test_legend_transparent_default():

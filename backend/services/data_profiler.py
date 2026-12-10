@@ -22,6 +22,7 @@ def profile_column(
     col: str,
     *,
     sample_max: Optional[int] = 20_000,
+    top_limit: int = 500,
 ) -> dict[str, Any]:
     """Profile a single column of *df* over either a sample or full dataset."""
     if df is None:
@@ -84,6 +85,7 @@ def profile_column(
 
     top_values: list[dict[str, Any]] = []
     rare_count = 0
+    is_complete_unique = True
     if n > 0 and distinct_count > 0:
         try:
             vc = (
@@ -94,12 +96,15 @@ def profile_column(
                 .sort("count", descending=True)
             )
             rare_count = int(vc.filter(pl.col("count") == 1).height)
-            for r in vc.head(10).to_dicts():
+            non_null_total = max(1, int(non_null.len()))
+            is_complete_unique = vc.height <= int(top_limit)
+            for r in vc.head(int(top_limit)).to_dicts():
                 cnt = int(r["count"])
                 top_values.append({
                     "value": r["__v"],
                     "count": cnt,
                     "pct": round(cnt * 100.0 / max(1, n), 2),
+                    "non_null_pct": round(cnt * 100.0 / non_null_total, 2),
                 })
         except Exception:
             pass
@@ -188,6 +193,7 @@ def profile_column(
             "distinct_pct": distinct_pct,
             "rare_count": rare_count,
             "top_values": top_values,
+            "is_complete_unique": is_complete_unique,
         },
         "stats": stats,
         "histogram": histogram,

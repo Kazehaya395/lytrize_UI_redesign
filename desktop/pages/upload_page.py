@@ -150,8 +150,14 @@ class UploadPage(QWidget):
         controls = QHBoxLayout()
         controls.setSpacing(8)
 
+        self.cmb_filter_col = QComboBox()
+        self.cmb_filter_col.addItem("All columns")
+        self.cmb_filter_col.setMaximumWidth(200)
+        self.cmb_filter_col.setToolTip("Choose 'All columns' for universal search or pick one column to filter")
+        controls.addWidget(self.cmb_filter_col)
+
         self.search_box = QLineEdit()
-        self.search_box.setPlaceholderText("🔍 Search rows…")
+        self.search_box.setPlaceholderText("🔍 Search or filter rows…")
         self.search_box.setClearButtonEnabled(True)
 
         controls.addWidget(self.search_box, stretch=1)
@@ -192,13 +198,8 @@ class UploadPage(QWidget):
         self.lbl_stats.setStyleSheet("font-size: 12px;")
         root.addWidget(self.lbl_stats)
 
-        # -- Filter row --
-        self.filter_row = QWidget()
-        filter_layout = QHBoxLayout(self.filter_row)
-        filter_layout.setContentsMargins(0, 0, 0, 0)
-        filter_layout.setSpacing(4)
         self._filter_inputs = []
-        root.addWidget(self.filter_row)
+        self.cmb_filter_col.currentTextChanged.connect(lambda _t: self._run_search())
 
         # -- Table view --
         self.table = QTableView()
@@ -805,44 +806,39 @@ class UploadPage(QWidget):
         fit_columns_to_content(self.table)
 
     def _build_filter_row(self, df: pl.DataFrame) -> None:
-        """Build per-column filter inputs based on DataFrame columns."""
-        # Clear existing filters
-        for inp in self._filter_inputs:
-            inp.deleteLater()
-        self._filter_inputs.clear()
-
-        if df is None or df.height == 0:
+        """Populate the single merged filter-column dropdown cleanly."""
+        if not hasattr(self, "cmb_filter_col"):
             return
+        prev = self.cmb_filter_col.currentText()
+        self.cmb_filter_col.blockSignals(True)
+        try:
+            self.cmb_filter_col.clear()
+            self.cmb_filter_col.addItem("All columns")
+            if df is not None and len(df.columns) > 0:
+                self.cmb_filter_col.addItems(list(df.columns))
+                idx = self.cmb_filter_col.findText(prev)
+                if idx > 0:
+                    self.cmb_filter_col.setCurrentIndex(idx)
+        finally:
+            self.cmb_filter_col.blockSignals(False)
 
-        # Cap per-column inline filter widgets to 40 columns so wide tables
-        # never bloat Qt layout or stall sheet/CSV switches.
-        for col in list(df.columns)[:40]:
-            inp = QLineEdit()
-            inp.setPlaceholderText(f"Filter {col}")
-            inp.setClearButtonEnabled(True)
-            inp.setStyleSheet("QLineEdit { font-size: 11px; min-width: 80px; padding: 4px 6px; }")
-            inp.textChanged.connect(lambda text, c=col: self._filter_timer.start())
-            self._filter_inputs.append(inp)
-            self.filter_row.layout().addWidget(inp)
+    def _active_filter_columns(self, df: pl.DataFrame) -> Optional[list[str]]:
+        if not hasattr(self, "cmb_filter_col"):
+            return None
+        col = self.cmb_filter_col.currentText()
+        if col and col != "All columns" and col in df.columns:
+            return [col]
+        return None
 
     def _view_source(self) -> Optional[pl.DataFrame]:
-        """The frame a preview slice is taken FROM: the filtered rows.
-
-        1d: "Top 10" / "Bottom 10" / "Random 10" are a viewport over what the
-        user has narrowed to, not over the whole file. Slicing the raw frame
-        meant an active column filter showed ten rows that ignored it.
-
-        Deliberately NOT _current_view_df(): that one is a superset of this
-        (it is defined in terms of the preview-independent filters) and
-        calling it from _on_preview_mode would recurse.
-        """
+        """The frame a preview slice is taken FROM: the filtered rows."""
         df = self.bridge.df
         if df is None:
             return None
         try:
             text = (getattr(self, "_pending_search_text", "") or "").strip()
             if text:
-                df = self._rows_matching(df, text)
+                df = self._rows_matching(df, text, columns=self._active_filter_columns(df))
             for inp, col in zip(getattr(self, "_filter_inputs", []) or [],
                                 df.columns):
                 col_text = inp.text().strip()
@@ -861,34 +857,15 @@ class UploadPage(QWidget):
         return df
 
     def _current_view_df(self) -> pl.DataFrame:
-        """The rows currently on screen, as a real DataFrame.
-
-        This is the single source of truth for "what the user is looking at".
-        The grid used to be the only record of the active filters -- each of
-        ``_run_search``, ``_run_filters`` and ``_refresh_table_preserving_filter``
-        recomputed its own subset and pushed it into the model -- which meant
-        the filtering was both duplicated in three places and mutually
-        exclusive: the search path rebuilt the frame from the *unfiltered* df,
-        so typing in the search box silently discarded the per-column filters,
-        and vice-versa. Anything that needs the visible rows (Save CSV, the
-        row counts in dialogs) now asks here instead.
-
-        Note this deliberately does NOT apply the preview mode. "Top 10" /
-        "Bottom 10" / "Random 10" are a viewport over the results, not a
-        filter on the data: exporting them would silently throw away 99.99%
-        of a 149k-row file because a combo box was left on its default.
-        """
+        """The rows currently on screen, as a real DataFrame."""
         df = self.bridge.df
         if df is None:
             return pl.DataFrame()
 
-        # Global search across every column.
         text = (getattr(self, "_pending_search_text", "") or "").strip()
         if text:
-            df = self._rows_matching(df, text)
+            df = self._rows_matching(df, text, columns=self._active_filter_columns(df))
 
-        # Per-column "contains" filters, combined with (not replacing) the
-        # search. Each one narrows what the previous ones left.
         for inp, col in zip(self._filter_inputs, df.columns):
             col_text = inp.text().strip()
             if not col_text:
@@ -903,32 +880,15 @@ class UploadPage(QWidget):
         return df
 
     @staticmethod
-    def _rows_matching(df: pl.DataFrame, text: str) -> pl.DataFrame:
-        """Rows where *text* appears in ANY column, scanning one at a time.
-
-        The obvious spelling of this is a full stringified frame followed by a
-        row-wise OR, which materialises a stringified COPY of the entire frame
-        before matching anything. Measured on a 500k x 12 categorical frame
-        that copy was 286 MB against a 5.7 MB original -- a 50x amplification --
-        and it ran on every debounced keystroke, so the page allocated and
-        freed hundreds of megabytes per character typed.
-
-        Here each column is stringified, tested and released before the next
-        one, so the peak extra allocation is one column rather than the whole
-        frame. The result is identical; only the memory profile changes.
-
-        The mask is also accumulated with ``|`` per column and checked for
-        "everything already matches", so a needle found in an early column
-        stops the scan entirely -- a row-wise ``any`` could not do that,
-        because it has to build the whole boolean frame first.
-        """
+    def _rows_matching(df: pl.DataFrame, text: str, columns: Optional[list[str]] = None) -> pl.DataFrame:
+        """Rows where *text* appears in *columns* (or any column), scanning one at a time."""
         if df is None or df.height == 0 or not text:
             return df
         needle = text.lower()
         total = df.height
         keep = None
 
-        for column in df.columns:
+        for column in (columns or df.columns):
             try:
                 # One column at a time. The case folding is folded into the
                 # match so there is no second full string Series per column,

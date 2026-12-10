@@ -186,6 +186,44 @@ class BannerLabel(QLabel):
     def has_image(self) -> bool:
         return not self._source.isNull()
 
+    def set_height_bounds(self, min_height: int, max_height: int, *, min_width: int | None = None) -> None:
+        """Dynamically adjust the responsive height band without reloading source artwork."""
+        new_min = max(1, int(min_height))
+        new_max = max(new_min, int(max_height))
+        changed = (new_min != self._min_height) or (new_max != self._max_height)
+        self._min_height = new_min
+        self._max_height = new_max
+        if min_width is not None:
+            self._min_width = max(1, int(min_width))
+        if self._fill == "cover" and self._loaded_ok:
+            self.setMinimumHeight(self._min_height)
+            self.setMaximumHeight(self._max_height)
+        if changed or self._loaded_ok:
+            self._rescale()
+
+    def _scaled_pixmap(self, target_w: int, target_h: int, aspect_mode: Qt.AspectRatioMode) -> QPixmap:
+        """Scale from cached source artwork, taking physical DPR into account without double-scaling."""
+        dpr = 1.0
+        try:
+            dpr = max(1.0, float(self.devicePixelRatioF() or 1.0))
+        except Exception:
+            dpr = 1.0
+        req_w = max(1, int(round(target_w * dpr)))
+        req_h = max(1, int(round(target_h * dpr)))
+        if self._fill == "fit":
+            req_w = min(req_w, max(1, self._source.width()))
+            req_h = min(req_h, max(1, self._source.height()))
+        scaled = self._source.scaled(
+            req_w,
+            req_h,
+            aspect_mode,
+            Qt.SmoothTransformation,
+        )
+        if dpr > 1.0 and scaled.width() > target_w:
+            eff_dpr = min(dpr, scaled.width() / max(1, target_w))
+            scaled.setDevicePixelRatio(eff_dpr)
+        return scaled
+
     def _rescale(self) -> None:
         """Re-derive the displayed pixmap from the source for the current width.
 
@@ -218,12 +256,9 @@ class BannerLabel(QLabel):
         target_h = (max(1, round(target_w * src.height() / src.width()))
                     if src.width() else 1)
         self.setFixedHeight(target_h)
-        scaled = self._source.scaled(
-            target_w, target_h,
-            Qt.KeepAspectRatio,
-            Qt.SmoothTransformation,
-        )
-        if scaled.size() != self.pixmap().size() or self.pixmap().isNull():
+        scaled = self._scaled_pixmap(target_w, target_h, Qt.KeepAspectRatio)
+        cur_pm = self.pixmap()
+        if cur_pm.isNull() or scaled.size() != cur_pm.size() or scaled.devicePixelRatio() != cur_pm.devicePixelRatio():
             self.setPixmap(scaled)
 
     def _cover(self) -> None:
@@ -259,9 +294,9 @@ class BannerLabel(QLabel):
         scale = max(box_w / sw, box_h / sh)
         target_w = max(box_w, math.ceil(sw * scale))
         target_h = max(box_h, math.ceil(sh * scale))
-        scaled = src.scaled(target_w, target_h,
-                            Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
-        if scaled.size() != self.pixmap().size() or self.pixmap().isNull():
+        scaled = self._scaled_pixmap(target_w, target_h, Qt.IgnoreAspectRatio)
+        cur_pm = self.pixmap()
+        if cur_pm.isNull() or scaled.size() != cur_pm.size() or scaled.devicePixelRatio() != cur_pm.devicePixelRatio():
             self.setPixmap(scaled)
 
     def _adapt(self) -> None:
@@ -340,12 +375,9 @@ class BannerLabel(QLabel):
         # because it rounds DOWN to whichever axis binds and leaves the other
         # edge uncovered.
         box_w, box_h = max(1, self.width()), max(1, self.height())
-        scaled = self._source.scaled(
-            box_w, box_h,
-            Qt.IgnoreAspectRatio,
-            Qt.SmoothTransformation,
-        )
-        if scaled.size() != self.pixmap().size() or self.pixmap().isNull():
+        scaled = self._scaled_pixmap(box_w, box_h, Qt.IgnoreAspectRatio)
+        cur_pm = self.pixmap()
+        if cur_pm.isNull() or scaled.size() != cur_pm.size() or scaled.devicePixelRatio() != cur_pm.devicePixelRatio():
             self.setPixmap(scaled)
 
     def paintEvent(self, event) -> None:  # noqa: N802 (Qt naming)
@@ -369,8 +401,8 @@ class BannerLabel(QLabel):
             painter.end()
             super().paintEvent(event)
             return
-        x = (self.width() - pm.width()) // 2
-        y = (self.height() - pm.height()) // 2
+        x = int((self.width() - (pm.width() / max(1.0, pm.devicePixelRatio()))) // 2)
+        y = int((self.height() - (pm.height() / max(1.0, pm.devicePixelRatio()))) // 2)
         painter.drawPixmap(x, y, pm)
         painter.end()
 

@@ -566,13 +566,24 @@ class DataCleanerPanel(QWidget):
 
         tables_row = QHBoxLayout()
         tables_row.setSpacing(10)
-        self.table_prof_top = make_preview_table(["Top Value", "Count", "Share %"])
+        self.table_prof_top = make_preview_table(["Unique Value", "Count", "Share %"])
         self.table_prof_hist = make_preview_table(["Range / Bucket", "Count"])
         tables_row.addWidget(self.table_prof_top, 3)
         tables_row.addWidget(self.table_prof_hist, 2)
         left_lay.addLayout(tables_row, 1)
 
-        side, side_layout = make_side_panel()
+        side, side_inner_lay = make_side_panel()
+        prof_scroll = QScrollArea()
+        prof_scroll.setWidgetResizable(True)
+        prof_scroll.setFrameShape(QFrame.NoFrame)
+        prof_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        prof_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        prof_inner = QWidget()
+        side_layout = QVBoxLayout(prof_inner)
+        side_layout.setContentsMargins(0, 0, 0, 0)
+        side_layout.setSpacing(6)
+        prof_scroll.setWidget(prof_inner)
+        side_inner_lay.addWidget(prof_scroll, 1)
         self._attach_tab_splitter(self.tab_profile, left, side)
 
         side_layout.addWidget(QLabel("Column to profile:"))
@@ -1767,8 +1778,14 @@ class DataCleanerPanel(QWidget):
         )
         d = p["distribution"]
         st = p["stats"]
+        top_vals = d.get("top_values", [])
+        uniq_scope = (
+            f"all {len(top_vals):,} unique"
+            if d.get("is_complete_unique")
+            else f"top {len(top_vals):,} of {d['distinct_count']:,}"
+        )
         stat_lines = [
-            f"Distinct: {d['distinct_count']:,} ({d['distinct_pct']:.1f}% unique) · Rare (1x): {d['rare_count']:,}"
+            f"Distinct: {d['distinct_count']:,} ({uniq_scope}) · Rare (1x): {d['rare_count']:,}"
         ]
         if st:
             if "min" in st:
@@ -1777,10 +1794,9 @@ class DataCleanerPanel(QWidget):
                 stat_lines.append(f"Length min: {st['min_len']} · avg: {st['avg_len']} · max: {st['max_len']}")
         self.lbl_prof_stats.setText("\n".join(stat_lines))
 
-        top_vals = d.get("top_values", [])
         self.table_prof_top.setRowCount(len(top_vals))
         for i, row in enumerate(top_vals):
-            for j, val in enumerate((row["value"], f"{row['count']:,}", f"{row['pct']:.1f}%")):
+            for j, val in enumerate((row["value"], f"{row['count']:,}", f"{row['pct']:.2f}%")):
                 item = QTableWidgetItem(str(val))
                 item.setTextAlignment(Qt.AlignCenter)
                 self.table_prof_top.setItem(i, j, item)
