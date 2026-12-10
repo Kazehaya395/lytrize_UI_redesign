@@ -48,16 +48,20 @@ log = logging.getLogger(__name__)
 # to the data, the selection or the recipe misses. A frame we cannot
 # fingerprint (non-polars, or a failure inside hash_rows) bypasses the
 # cache entirely rather than guessing.
+import threading
+
 _RECIPE_CACHE_MAX = 32
+_RECIPE_CACHE_LOCK = threading.RLock()
 _RECIPE_CACHE: "OrderedDict[str, tuple]" = None  # lazily created
 
 
 def _recipe_cache():
     global _RECIPE_CACHE
-    if _RECIPE_CACHE is None:
-        from collections import OrderedDict
-        _RECIPE_CACHE = OrderedDict()
-    return _RECIPE_CACHE
+    with _RECIPE_CACHE_LOCK:
+        if _RECIPE_CACHE is None:
+            from collections import OrderedDict
+            _RECIPE_CACHE = OrderedDict()
+        return _RECIPE_CACHE
 
 
 def _canonical_json(obj: Any) -> str:
@@ -109,21 +113,23 @@ def recipe_cache_key(df_fingerprint: str, applicable_slicers, recipe) -> str:
 
 
 def recipe_cache_get(key: str):
-    cache = _recipe_cache()
-    entry = cache.pop(key, None)
-    if entry is not None:
-        cache[key] = entry  # most recently used
-    return entry
+    with _RECIPE_CACHE_LOCK:
+        cache = _recipe_cache()
+        entry = cache.pop(key, None)
+        if entry is not None:
+            cache[key] = entry  # most recently used
+        return entry
 
 
 def recipe_cache_put(key: str, value) -> None:
     if value is None:
         return
-    cache = _recipe_cache()
-    cache.pop(key, None)
-    cache[key] = value
-    while len(cache) > _RECIPE_CACHE_MAX:
-        cache.popitem(last=False)
+    with _RECIPE_CACHE_LOCK:
+        cache = _recipe_cache()
+        cache.pop(key, None)
+        cache[key] = value
+        while len(cache) > _RECIPE_CACHE_MAX:
+            cache.popitem(last=False)
 
 
 # Re-export the static constants so the Qt UI can use them directly

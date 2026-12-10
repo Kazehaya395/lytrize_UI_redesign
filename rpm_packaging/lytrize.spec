@@ -1,5 +1,5 @@
 Name:           lytrize
-Version:        1.0
+Version:        2.0.0
 Release:        1%{?dist}
 Summary:        Offline desktop analytics — CSV and Excel to interactive dashboards
 BuildArch:      x86_64

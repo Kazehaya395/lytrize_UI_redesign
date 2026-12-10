@@ -1,0 +1,1235 @@
+"""services/relationship_model.py -- Tableau-style Logical Relationship Model (Star Schema).
+
+Keeps multiple related tables (fact tables + lookup dimensions) as independent
+Polars frames linked by declarative relationship edges, and resolves minimal
+lazy joins / semi-joins at query time.
+
+Why this exists
+---------------
+Denormalizing everything into One Big Table (OBT) breaks on two real-world
+business intelligence cases:
+  1. Mixed-grain fan-out: joining ``Orders`` (shipping cost per order) to
+     ``Order_Items`` (5 rows per order) multiplies shipping cost by 5x.
+  2. Multi-fact analysis: plotting ``Sales`` (daily/product/store) alongside
+     ``Targets`` (monthly/store) with a shared ``Region`` or ``Date`` slicer.
+
+This module implements a lightweight logical layer inspired by Tableau's
+Relationships ("Noodles") on top of Polars LazyFrame:
+  * Every table retains its own native grain and content-addressed Parquet
+    snapshot (``session_bundle``).
+  * Relationships declare ``from_table.from_col <-> to_table.to_col`` with
+    cardinality (``N:1``, ``1:1``, ``1:N``, ``M:N``) and active state.
+  * ``resolve_query_frame(base_table, required_columns, filters)`` executes
+    filter pushdown + semi-joins (for filter-only tables) + deduplicated
+    left/inner joins (for projected lookup columns) lazily on only the needed
+    columns — preventing fan-out and avoiding eager wide-table memory bloat.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import logging
+import uuid
+from collections import deque
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+log = logging.getLogger(__name__)
+
+VALID_CARDINALITIES = ("N:1", "1:1", "1:N", "M:N")
+VALID_ROLES = ("fact", "dim")
+
+
+def _new_rel_id() -> str:
+    return f"rel_{uuid.uuid4().hex[:8]}"
+
+
+def _dtype_family(dtype: Any) -> str:
+    text = str(dtype or "").strip().lower()
+    if any(t in text for t in ("int", "uint", "float", "decimal")):
+        return "numeric"
+    if any(t in text for t in ("date", "datetime", "time", "duration")):
+        return "datetime"
+    if "bool" in text:
+        return "boolean"
+    if any(t in text for t in ("utf8", "string", "str", "categorical", "enum", "object")):
+        return "string"
+    return "other"
+
+
+def _strip_internal_cols(df: Any) -> Any:
+    cols = list(getattr(df, "columns", []))
+    drop = [c for c in cols if c == "__ly_row_id" or str(c).endswith("__ly_row_id")]
+    if drop:
+        return df.drop(drop)
+    return df
+
+
+@dataclass
+class ModelTable:
+    """Metadata for one logical table in a RelationshipModel."""
+
+    name: str
+    role: str = "fact"                    # "fact" | "dim"
+    source_path: str = ""
+    sheet_name: Any = None
+    dataset_uri: str = ""
+    dataset_hash: str = ""
+    rows: int = 0
+    cols: int = 0
+    columns: List[str] = field(default_factory=list)
+    dtypes: Dict[str, str] = field(default_factory=dict)
+    position: Tuple[float, float] = (0.0, 0.0)
+
+    def to_dict(self) -> dict:
+        return {
+            "name": self.name,
+            "role": self.role if self.role in VALID_ROLES else "fact",
+            "source_path": self.source_path,
+            "sheet_name": self.sheet_name,
+            "dataset_uri": self.dataset_uri,
+            "dataset_hash": self.dataset_hash,
+            "rows": int(self.rows),
+            "cols": int(self.cols),
+            "columns": list(self.columns),
+            "dtypes": dict(self.dtypes),
+            "position": [float(self.position[0]), float(self.position[1])],
+        }
+
+    @classmethod
+    def from_dict(cls, raw: dict) -> "ModelTable":
+        pos = raw.get("position") or [0.0, 0.0]
+        px = float(pos[0]) if isinstance(pos, (list, tuple)) and len(pos) >= 2 else 0.0
+        py = float(pos[1]) if isinstance(pos, (list, tuple)) and len(pos) >= 2 else 0.0
+        return cls(
+            name=str(raw.get("name") or ""),
+            role=str(raw.get("role") or "fact"),
+            source_path=str(raw.get("source_path") or ""),
+            sheet_name=raw.get("sheet_name"),
+            dataset_uri=str(raw.get("dataset_uri") or ""),
+            dataset_hash=str(raw.get("dataset_hash") or ""),
+            rows=int(raw.get("rows") or 0),
+            cols=int(raw.get("cols") or 0),
+            columns=[str(c) for c in (raw.get("columns") or [])],
+            dtypes={str(k): str(v) for k, v in (raw.get("dtypes") or {}).items()},
+            position=(px, py),
+        )
+
+
+@dataclass
+class Relationship:
+    """Directed relationship edge linking two logical tables on a key pair."""
+
+    from_table: str
+    from_col: str
+    to_table: str
+    to_col: str
+    cardinality: str = "N:1"              # "N:1" | "1:1" | "1:N" | "M:N"
+    active: bool = True
+    id: str = field(default_factory=_new_rel_id)
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id,
+            "from_table": self.from_table,
+            "from_col": self.from_col,
+            "to_table": self.to_table,
+            "to_col": self.to_col,
+            "cardinality": self.cardinality if self.cardinality in VALID_CARDINALITIES else "N:1",
+            "active": bool(self.active),
+        }
+
+    @classmethod
+    def from_dict(cls, raw: dict) -> "Relationship":
+        return cls(
+            id=str(raw.get("id") or _new_rel_id()),
+            from_table=str(raw.get("from_table") or ""),
+            from_col=str(raw.get("from_col") or ""),
+            to_table=str(raw.get("to_table") or ""),
+            to_col=str(raw.get("to_col") or ""),
+            cardinality=str(raw.get("cardinality") or "N:1"),
+            active=bool(raw.get("active", True)),
+        )
+
+
+@dataclass
+class RelationshipDiagnostics:
+    """Cardinality, key match rate, and fan-out risk assessment for one edge."""
+
+    relationship_id: str
+    detected_cardinality: str
+    match_rate_from: float                # 0.0 .. 1.0
+    match_rate_to: float                  # 0.0 .. 1.0
+    fanout_risk: bool
+    null_keys_from: int = 0
+    null_keys_to: int = 0
+    message: str = ""
+
+    def to_dict(self) -> dict:
+        return {
+            "relationship_id": self.relationship_id,
+            "detected_cardinality": self.detected_cardinality,
+            "match_rate_from": round(self.match_rate_from, 4),
+            "match_rate_to": round(self.match_rate_to, 4),
+            "fanout_risk": self.fanout_risk,
+            "null_keys_from": int(self.null_keys_from),
+            "null_keys_to": int(self.null_keys_to),
+            "message": self.message,
+        }
+
+
+class RelationshipModel:
+    """Container for logical tables, relationship edges, and lazy query resolution."""
+
+    VERSION = 1
+
+    def __init__(
+        self,
+        *,
+        tables: Optional[Dict[str, ModelTable]] = None,
+        relationships: Optional[List[Relationship]] = None,
+        default_table: str = "",
+        frames: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        self.tables: Dict[str, ModelTable] = dict(tables or {})
+        self.relationships: List[Relationship] = list(relationships or [])
+        self.frames: Dict[str, Any] = {}
+        if frames:
+            for name, df in frames.items():
+                self.set_frame(name, df)
+        self.default_table: str = (
+            default_table
+            if default_table in self.tables
+            else (next(iter(self.tables), "") if self.tables else "")
+        )
+
+    # -- Table & frame accessors --------------------------------------------
+
+    def add_table(
+        self,
+        name: str,
+        df: Any = None,
+        *,
+        role: str = "fact",
+        source_path: str = "",
+        sheet_name: Any = None,
+        position: Tuple[float, float] = (0.0, 0.0),
+    ) -> ModelTable:
+        meta = ModelTable(
+            name=name,
+            role=role if role in VALID_ROLES else "fact",
+            source_path=source_path,
+            sheet_name=sheet_name,
+            position=position,
+        )
+        self.tables[name] = meta
+        if df is not None:
+            self.set_frame(name, df)
+        if not self.default_table:
+            self.default_table = name
+        return meta
+
+    def set_frame(self, name: str, df: Any) -> None:
+        cleaned = _strip_internal_cols(df)
+        self.frames[name] = cleaned
+        if name not in self.tables:
+            self.tables[name] = ModelTable(name=name)
+        t = self.tables[name]
+        t.rows = int(getattr(cleaned, "height", len(cleaned)))
+        t.cols = int(getattr(cleaned, "width", len(getattr(cleaned, "columns", []))))
+        t.columns = [str(c) for c in getattr(cleaned, "columns", [])]
+        schema = getattr(cleaned, "schema", {}) or {}
+        t.dtypes = {str(k): str(v) for k, v in schema.items()}
+
+    def get_frame(self, name: str) -> Any:
+        """Return eager Polars DataFrame for *name*, loading lazily from Parquet URI if needed."""
+        if name in self.frames and self.frames[name] is not None:
+            return self.frames[name]
+        tbl = self.tables.get(name)
+        if tbl and tbl.dataset_uri:
+            from services.session_bundle import load_frame
+            loaded = load_frame(tbl.dataset_uri)
+            if loaded is not None:
+                cleaned = _strip_internal_cols(loaded)
+                self.frames[name] = cleaned
+                return cleaned
+        return None
+
+    def default_frame(self) -> Any:
+        if not self.default_table and self.tables:
+            self.default_table = next(iter(self.tables))
+        return self.get_frame(self.default_table) if self.default_table else None
+
+    def add_relationship(self, rel: Relationship) -> None:
+        self.relationships.append(rel)
+
+    def remove_relationship(self, rel_id: str) -> bool:
+        before = len(self.relationships)
+        self.relationships = [r for r in self.relationships if r.id != rel_id]
+        return len(self.relationships) < before
+
+    def active_relationships(self) -> List[Relationship]:
+        return [r for r in self.relationships if r.active]
+
+    # -- Persistence --------------------------------------------------------
+
+    def persist_tables(self) -> Dict[str, Tuple[str, str]]:
+        """Persist every loaded table via ``session_bundle.save_dataset``."""
+        from services.session_bundle import save_dataset
+
+        saved: Dict[str, Tuple[str, str]] = {}
+        for name, tbl in self.tables.items():
+            df = self.frames.get(name)
+            if df is None:
+                continue
+            dhash, duri = save_dataset(df)
+            tbl.dataset_hash = dhash
+            tbl.dataset_uri = duri
+            saved[name] = (dhash, duri)
+        return saved
+
+    def to_dict(self) -> dict:
+        return {
+            "version": self.VERSION,
+            "default_table": self.default_table,
+            "tables": {name: tbl.to_dict() for name, tbl in self.tables.items()},
+            "relationships": [r.to_dict() for r in self.relationships],
+        }
+
+    def persist_all_tables(self) -> Dict[str, str]:
+        """Persist every loaded table frame to ``session_bundle`` as content-addressed Parquet.
+
+        Updates each ``ModelTable.dataset_uri`` and ``dataset_hash`` in-place so
+        saved sessions and ``.lybackup`` archives stay 100% self-contained.
+        Returns ``{table_name: dataset_uri}``.
+        """
+        from services.session_bundle import save_dataset
+
+        saved: Dict[str, str] = {}
+        for name, meta in self.tables.items():
+            df = self._frames.get(name)
+            if df is None and meta.dataset_uri:
+                saved[name] = meta.dataset_uri
+                continue
+            if df is not None:
+                try:
+                    h, uri = save_dataset(df)
+                    if uri:
+                        meta.dataset_uri = uri
+                        meta.dataset_hash = h
+                        saved[name] = uri
+                except Exception as exc:
+                    log.warning("RelationshipModel: failed to persist table '%s': %s", name, exc)
+        return saved
+
+    def to_json(self) -> str:
+        return json.dumps(self.to_dict(), ensure_ascii=False)
+
+    @classmethod
+    def from_dict(cls, raw: Optional[dict]) -> Optional["RelationshipModel"]:
+        if not isinstance(raw, dict) or not raw.get("tables"):
+            return None
+        tables = {
+            str(k): ModelTable.from_dict(v)
+            for k, v in (raw.get("tables") or {}).items()
+            if isinstance(v, dict)
+        }
+        rels = [
+            Relationship.from_dict(r)
+            for r in (raw.get("relationships") or [])
+            if isinstance(r, dict)
+        ]
+        default_table = str(raw.get("default_table") or "")
+        return cls(tables=tables, relationships=rels, default_table=default_table)
+
+    @classmethod
+    def from_json(cls, text: Optional[str]) -> Optional["RelationshipModel"]:
+        if not text:
+            return None
+        try:
+            raw = json.loads(text) if isinstance(text, str) else text
+        except Exception:
+            return None
+        return cls.from_dict(raw)
+
+    # -- Graph traversal ----------------------------------------------------
+
+    def shortest_path(
+        self, start_table: str, target_table: str
+    ) -> Optional[List[Tuple[Relationship, str]]]:
+        """BFS shortest active path from *start_table* to *target_table*.
+
+        Returns a list of ``(relationship, direction)`` hops where direction is
+        ``"forward"`` (moving ``from_table -> to_table``) or ``"reverse"``
+        (moving ``to_table -> from_table``). Returns ``[]`` if start == target,
+        or ``None`` if unreachable.
+        """
+        if start_table == target_table:
+            return []
+        if start_table not in self.tables or target_table not in self.tables:
+            return None
+
+        adj: Dict[str, List[Tuple[str, Relationship, str]]] = {t: [] for t in self.tables}
+        for rel in self.active_relationships():
+            if rel.from_table in adj and rel.to_table in adj:
+                adj[rel.from_table].append((rel.to_table, rel, "forward"))
+                adj[rel.to_table].append((rel.from_table, rel, "reverse"))
+
+        visited = {start_table}
+        q: deque[Tuple[str, List[Tuple[Relationship, str]]]] = deque([(start_table, [])])
+        while q:
+            cur, path = q.popleft()
+            for nxt, rel, direction in adj.get(cur, []):
+                if nxt in visited:
+                    continue
+                new_path = path + [(rel, direction)]
+                if nxt == target_table:
+                    return new_path
+                visited.add(nxt)
+                q.append((nxt, new_path))
+        return None
+
+    def reachable_tables(self, start_table: str) -> List[str]:
+        """All tables reachable from *start_table* through active relationships."""
+        out: List[str] = []
+        for t in self.tables:
+            if t != start_table and self.shortest_path(start_table, t) is not None:
+                out.append(t)
+        return out
+
+    # -- Diagnostics & validation -------------------------------------------
+
+    def diagnose_relationship(
+        self, rel: Relationship, *, sample_limit: int = 50_000
+    ) -> RelationshipDiagnostics:
+        """Inspect key uniqueness, match percentage, and fan-out risk for one edge."""
+        f_from = self.get_frame(rel.from_table)
+        f_to = self.get_frame(rel.to_table)
+        if f_from is None or f_to is None:
+            return RelationshipDiagnostics(
+                relationship_id=rel.id,
+                detected_cardinality=rel.cardinality,
+                match_rate_from=0.0,
+                match_rate_to=0.0,
+                fanout_risk=False,
+                message="Table frame not loaded for diagnostics.",
+            )
+        if rel.from_col not in f_from.columns or rel.to_col not in f_to.columns:
+            return RelationshipDiagnostics(
+                relationship_id=rel.id,
+                detected_cardinality="invalid",
+                match_rate_from=0.0,
+                match_rate_to=0.0,
+                fanout_risk=True,
+                message="Join key column missing from one of the tables.",
+            )
+
+        s_from = f_from[rel.from_col].head(sample_limit)
+        s_to = f_to[rel.to_col].head(sample_limit)
+
+        null_from = int(s_from.null_count())
+        null_to = int(s_to.null_count())
+        nn_from = s_from.drop_nulls()
+        nn_to = s_to.drop_nulls()
+
+        n_from = len(nn_from)
+        n_to = len(nn_to)
+        u_from = int(nn_from.n_unique()) if n_from else 0
+        u_to = int(nn_to.n_unique()) if n_to else 0
+
+        from_unique = (n_from > 0 and u_from == n_from)
+        to_unique = (n_to > 0 and u_to == n_to)
+
+        if from_unique and to_unique:
+            detected = "1:1"
+        elif (not from_unique) and to_unique:
+            detected = "N:1"
+        elif from_unique and (not to_unique):
+            detected = "1:N"
+        else:
+            detected = "M:N"
+
+        # Match rate (cast to String for safe cross-int/str key comparison)
+        set_from = set(nn_from.cast(str).unique().to_list()) if n_from else set()
+        set_to = set(nn_to.cast(str).unique().to_list()) if n_to else set()
+        inter = len(set_from & set_to)
+        rate_from = (inter / len(set_from)) if set_from else 0.0
+        rate_to = (inter / len(set_to)) if set_to else 0.0
+
+        # Only flag a warning when keys have 0% overlap OR the user declared 1:1 / N:1
+        # on a non-unique target key. Valid M:N / 1:N edges are already guarded by
+        # lookup deduplication + semi-join filtering and should not alarm the user.
+        if rate_from == 0.0:
+            fanout_risk = True
+            msg = (
+                f"0.0% keys matched between '{rel.from_table}.{rel.from_col}' "
+                f"and '{rel.to_table}.{rel.to_col}' — verify join columns."
+            )
+        elif (not to_unique) and rel.cardinality in ("N:1", "1:1"):
+            fanout_risk = True
+            msg = (
+                f"{rate_from * 100:.1f}% keys matched · Detected {detected} "
+                f"(non-unique '{rel.to_table}.{rel.to_col}' — lookup deduplication will guard against fan-out)"
+            )
+        elif not to_unique:
+            fanout_risk = False
+            msg = (
+                f"{rate_from * 100:.1f}% keys matched · {detected} "
+                f"(lookup deduplication active)"
+            )
+        else:
+            fanout_risk = False
+            msg = f"{rate_from * 100:.1f}% keys matched · Safe {detected} lookup · 0 fan-out risk"
+
+        return RelationshipDiagnostics(
+            relationship_id=rel.id,
+            detected_cardinality=detected,
+            match_rate_from=rate_from,
+            match_rate_to=rate_to,
+            fanout_risk=fanout_risk,
+            null_keys_from=null_from,
+            null_keys_to=null_to,
+            message=msg,
+        )
+
+    def validate_model(self) -> dict:
+        """Validate graph structure, key existence, dtype compatibility, and fan-out risks."""
+        errors: List[str] = []
+        warnings: List[str] = []
+        diagnostics: Dict[str, dict] = {}
+
+        if not self.tables:
+            errors.append("Relationship model has no tables.")
+            return {"ok": False, "errors": errors, "warnings": warnings, "diagnostics": diagnostics}
+
+        for rel in self.relationships:
+            if rel.from_table == rel.to_table:
+                errors.append(f"Self-referencing relationship on '{rel.from_table}' is not supported.")
+                continue
+            if rel.from_table not in self.tables:
+                errors.append(f"Relationship references unknown table '{rel.from_table}'.")
+                continue
+            if rel.to_table not in self.tables:
+                errors.append(f"Relationship references unknown table '{rel.to_table}'.")
+                continue
+            t_from = self.tables[rel.from_table]
+            t_to = self.tables[rel.to_table]
+            if t_from.columns and rel.from_col not in t_from.columns:
+                errors.append(f"Column '{rel.from_col}' not found in '{rel.from_table}'.")
+                continue
+            if t_to.columns and rel.to_col not in t_to.columns:
+                errors.append(f"Column '{rel.to_col}' not found in '{rel.to_table}'.")
+                continue
+
+            # Dtype family check
+            f1 = _dtype_family(t_from.dtypes.get(rel.from_col, ""))
+            f2 = _dtype_family(t_to.dtypes.get(rel.to_col, ""))
+            if f1 != "other" and f2 != "other" and f1 != f2:
+                warnings.append(
+                    f"Key type mismatch on {rel.from_table}.{rel.from_col} ({f1}) = "
+                    f"{rel.to_table}.{rel.to_col} ({f2}); keys will be cast to String at query time."
+                )
+
+            diag = self.diagnose_relationship(rel)
+            diagnostics[rel.id] = diag.to_dict()
+            if diag.fanout_risk and rel.active:
+                warnings.append(
+                    f"{rel.from_table}.{rel.from_col} ↔ {rel.to_table}.{rel.to_col}: {diag.message}"
+                )
+
+        # Check disconnected tables
+        if len(self.tables) > 1 and self.default_table in self.tables:
+            reached = set(self.reachable_tables(self.default_table)) | {self.default_table}
+            isolated = sorted(set(self.tables.keys()) - reached)
+            if isolated:
+                warnings.append(
+                    f"Unlinked table(s) not connected to '{self.default_table}': {', '.join(isolated)}."
+                )
+
+        return {
+            "ok": len(errors) == 0,
+            "errors": errors,
+            "warnings": warnings,
+            "diagnostics": diagnostics,
+        }
+
+    # -- Lazy Query-Time Resolution (Tableau "Noodles" Engine) --------------
+
+    def resolve_query_frame(
+        self,
+        base_table: str,
+        *,
+        required_columns: Optional[Dict[str, Sequence[str]]] = None,
+        filters: Optional[Dict[str, List[dict]]] = None,
+        deduplicate_lookups: bool = True,
+    ) -> Any:
+        """Build a minimal Polars DataFrame at *base_table*'s native grain.
+
+        Parameters
+        ----------
+        base_table:
+            The primary (grain) table for the chart or KPI (e.g. ``"Sales"`` or ``"Targets"``).
+        required_columns:
+            Optional mapping ``{table_name: [col, ...]}`` of columns to project.
+            If ``base_table`` is omitted from ``required_columns``, all of
+            ``base_table``'s columns are kept.
+        filters:
+            Optional mapping ``{table_name: [filter_spec_dict, ...]}`` compatible
+            with ``services.filter_service.apply_specs``. Filters on lookup/dimension
+            tables are pushed down BEFORE joining and applied via semi-join (if no
+            columns from that table are projected) or inner-join (if columns are projected).
+        deduplicate_lookups:
+            When True (default), lookup tables are deduplicated on their join key
+            before a left/inner join so ``base_table``'s row count and measures can
+            NEVER fan out or double-count.
+        """
+        import polars as pl
+        from services.filter_service import apply_specs
+
+        if base_table not in self.tables:
+            raise ValueError(f"Unknown base_table '{base_table}'.")
+
+        base_df = self.get_frame(base_table)
+        if base_df is None:
+            raise ValueError(f"Frame for table '{base_table}' is not loaded.")
+
+        req_map: Dict[str, List[str]] = {
+            t: [str(c) for c in cols]
+            for t, cols in (required_columns or {}).items()
+            if cols
+        }
+        filt_map: Dict[str, List[dict]] = {
+            t: list(specs)
+            for t, specs in (filters or {}).items()
+            if specs
+        }
+
+        # 1. Apply direct filters on base_table first
+        if base_table in filt_map:
+            base_df = apply_specs(base_df, filt_map[base_table])
+
+        # Determine which other tables are touched by projections or filters
+        other_tables = sorted(
+            (set(req_map.keys()) | set(filt_map.keys())) - {base_table}
+        )
+        if not other_tables:
+            if base_table in req_map:
+                keep = [c for c in req_map[base_table] if c in base_df.columns]
+                return base_df.select(keep) if keep else base_df
+            return base_df
+
+        # Build a lazy execution plan rooted at base_table
+        # Track which tables have been joined into `cur_lf` and which join-key column represents them
+        cur_lf = base_df.lazy()
+        cur_cols = set(base_df.columns)
+        # Map (table_name, col_name) -> actual column name in cur_lf
+        col_alias: Dict[Tuple[str, str], str] = {(base_table, c): c for c in base_df.columns}
+        joined_tables = {base_table}
+
+        def _cast_key_pair(
+            left_lf: pl.LazyFrame,
+            left_col: str,
+            right_lf: pl.LazyFrame,
+            right_col: str,
+            left_dtype: Any,
+            right_dtype: Any,
+        ) -> Tuple[pl.LazyFrame, pl.LazyFrame]:
+            if _dtype_family(left_dtype) != _dtype_family(right_dtype):
+                return (
+                    left_lf.with_columns(pl.col(left_col).cast(pl.String)),
+                    right_lf.with_columns(pl.col(right_col).cast(pl.String)),
+                )
+            return left_lf, right_lf
+
+        # Order other_tables by path length from base_table so intermediate hops join first
+        paths: Dict[str, List[Tuple[Relationship, str]]] = {}
+        for target in other_tables:
+            p = self.shortest_path(base_table, target)
+            if p is None:
+                log.warning(
+                    "RelationshipModel: table '%s' is unreachable from '%s'; skipping.",
+                    target, base_table,
+                )
+                continue
+            paths[target] = p
+
+        ordered_targets = sorted(paths.keys(), key=lambda t: len(paths[t]))
+
+        for target in ordered_targets:
+            path = paths[target]
+            # Walk each hop in the path, ensuring intermediate tables are joined if needed
+            for hop_idx, (rel, direction) in enumerate(path):
+                src_tbl = rel.from_table if direction == "forward" else rel.to_table
+                src_key = rel.from_col if direction == "forward" else rel.to_col
+                dst_tbl = rel.to_table if direction == "forward" else rel.from_table
+                dst_key = rel.to_col if direction == "forward" else rel.from_col
+
+                if dst_tbl in joined_tables:
+                    continue
+
+                dst_df = self.get_frame(dst_tbl)
+                if dst_df is None:
+                    raise ValueError(f"Frame for related table '{dst_tbl}' is not loaded.")
+
+                # Push filters down into dst_df BEFORE joining
+                has_filter = dst_tbl in filt_map
+                if has_filter:
+                    dst_df = apply_specs(dst_df, filt_map[dst_tbl])
+
+                is_final_hop = (hop_idx == len(path) - 1)
+                wanted_cols = list(req_map.get(dst_tbl) or [])
+
+                # Also keep any outgoing join key needed by subsequent hops in this path
+                extra_hop_keys: List[str] = []
+                if not is_final_hop:
+                    next_rel, next_dir = path[hop_idx + 1]
+                    next_key = next_rel.from_col if next_dir == "forward" else next_rel.to_col
+                    if next_key != dst_key:
+                        extra_hop_keys.append(next_key)
+
+                left_key_col = col_alias.get((src_tbl, src_key), src_key)
+                left_schema = cur_lf.collect_schema()
+                left_dtype = left_schema.get(left_key_col)
+                right_dtype = dst_df.schema.get(dst_key)
+
+                # Case A: Filter-only final hop (no columns projected -> fast semi-join, zero fan-out!)
+                if is_final_hop and has_filter and not wanted_cols and not extra_hop_keys:
+                    right_lf = dst_df.select([dst_key]).unique().lazy()
+                    cur_lf, right_lf = _cast_key_pair(
+                        cur_lf, left_key_col, right_lf, dst_key, left_dtype, right_dtype
+                    )
+                    cur_lf = cur_lf.join(
+                        right_lf,
+                        left_on=left_key_col,
+                        right_on=dst_key,
+                        how="semi",
+                    )
+                    joined_tables.add(dst_tbl)
+                    continue
+
+                # Case B: Need columns (or intermediate hop) -> project minimal columns + dedupe lookup
+                proj = [dst_key]
+                for c in wanted_cols + extra_hop_keys:
+                    if c in dst_df.columns and c not in proj:
+                        proj.append(c)
+
+                right_lf = dst_df.select(proj).lazy()
+                if deduplicate_lookups:
+                    # Check if right key has duplicate values (e.g. linked FACT / M:N table)
+                    non_key_cols = [c for c in proj if c != dst_key]
+                    is_non_unique = (
+                        bool(non_key_cols)
+                        and dst_df.height > 0
+                        and int(dst_df[dst_key].n_unique()) < dst_df.height
+                    )
+                    if is_non_unique:
+                        agg_exprs = []
+                        for c in non_key_cols:
+                            dt = dst_df.schema.get(c)
+                            if dt is not None and (
+                                (hasattr(dt, "is_numeric") and dt.is_numeric())
+                                or str(dt) in ("Int8", "Int16", "Int32", "Int64", "UInt8", "UInt16", "UInt32", "UInt64", "Float32", "Float64")
+                            ):
+                                agg_exprs.append(pl.col(c).mean().alias(c))
+                            else:
+                                agg_exprs.append(pl.col(c).drop_nulls().first().alias(c))
+                        right_lf = right_lf.group_by(dst_key).agg(agg_exprs)
+                    else:
+                        right_lf = right_lf.unique(subset=[dst_key], keep="first")
+
+                # Rename non-key columns that collide with cur_cols
+                rename_map: Dict[str, str] = {}
+                for c in proj:
+                    if c == dst_key:
+                        continue
+                    target_name = c if c not in cur_cols else f"{dst_tbl}.{c}"
+                    if target_name != c:
+                        rename_map[c] = target_name
+                    col_alias[(dst_tbl, c)] = target_name
+                    cur_cols.add(target_name)
+
+                # Ensure right join key doesn't collide with an unrelated column
+                right_join_col = dst_key
+                if dst_key in cur_cols and dst_key != left_key_col:
+                    right_join_col = f"__rel_key_{dst_tbl}_{dst_key}"
+                    rename_map[dst_key] = right_join_col
+
+                if rename_map:
+                    right_lf = right_lf.rename(rename_map)
+
+                cur_lf, right_lf = _cast_key_pair(
+                    cur_lf, left_key_col, right_lf, right_join_col, left_dtype, right_dtype
+                )
+                join_how = "inner" if has_filter else "left"
+                cur_lf = cur_lf.join(
+                    right_lf,
+                    left_on=left_key_col,
+                    right_on=right_join_col,
+                    how=join_how,
+                )
+                if right_join_col.startswith("__rel_key_"):
+                    cur_lf = cur_lf.drop(right_join_col)
+                col_alias[(dst_tbl, dst_key)] = left_key_col
+                joined_tables.add(dst_tbl)
+
+        # Final column selection when base_table explicitly listed required columns
+        if base_table in req_map:
+            final_cols: List[str] = []
+            for t, cols in req_map.items():
+                for c in cols:
+                    actual = col_alias.get((t, c), c)
+                    if actual not in final_cols:
+                        final_cols.append(actual)
+            avail = set(cur_lf.collect_schema().names())
+            final_cols = [c for c in final_cols if c in avail]
+            if final_cols:
+                cur_lf = cur_lf.select(final_cols)
+
+        return cur_lf.collect()
+
+    # ------------------------------------------------------------------
+    # Phase 2: Analysis-frame, cross-table slicer & multi-fact KPI helpers
+    # ------------------------------------------------------------------
+
+    def lookup_tables_for(self, base_table: str) -> List[str]:
+        """Return linked tables whose columns can be brought into *base_table*'s grain.
+
+        Includes:
+        1. All directly linked tables (1 hop away), whether DIM or FACT — so
+           directly linked multi-fact models (e.g. daily_data ↔ sleepday_data)
+           can immediately plot columns from both tables without fan-out.
+        2. Transitive snowflake DIM tables (2+ hops where every table reached
+           along the path is a DIM), while avoiding pulling unrelated sibling
+           FACT tables through a shared conformed dimension.
+        """
+        if base_table not in self.tables:
+            return []
+        out: List[Tuple[int, int, str]] = []
+        for other_name, meta in self.tables.items():
+            if other_name == base_table:
+                continue
+            path = self.shortest_path(base_table, other_name)
+            if not path:
+                continue
+            hops = len(path)
+            if hops == 1:
+                role_prio = 0 if meta.role == "dim" else 1
+                out.append((hops, role_prio, other_name))
+            else:
+                # Only allow multi-hop traversal along pure snowflake DIM chains
+                all_dim = True
+                for rel, direction in path:
+                    dst = rel.to_table if direction == "forward" else rel.from_table
+                    if self.tables.get(dst) is None or self.tables[dst].role != "dim":
+                        all_dim = False
+                        break
+                if all_dim:
+                    out.append((hops, 0, other_name))
+        out.sort(key=lambda tup: (tup[0], tup[1], tup[2]))
+        return [name for _, _, name in out]
+
+    def build_analysis_frame(
+        self,
+        base_table: Optional[str] = None,
+        *,
+        include_lookup_dims: bool = True,
+        filters: Optional[Dict[str, List[dict]]] = None,
+    ) -> Any:
+        """Build a Polars DataFrame at *base_table*'s native grain.
+
+        When *include_lookup_dims* is True, non-key columns from reachable
+        dimension tables are lazily left-joined (deduplicated on the lookup
+        key, guaranteeing zero fan-out) so existing single-frame chart
+        builders, KPIs, and slicers can reference dimension attributes
+        directly alongside *base_table*'s measures.
+        """
+        target = base_table if (base_table and base_table in self.tables) else self.default_table
+        if not target or target not in self.tables:
+            raise ValueError(f"Unknown base_table '{base_table}'.")
+
+        req_cols: Dict[str, List[str]] = {}
+        if include_lookup_dims:
+            for dim_name in self.lookup_tables_for(target):
+                dim_df = self.get_frame(dim_name)
+                if dim_df is None:
+                    continue
+                # Collect non-internal columns from the lookup dimension table
+                cols = [
+                    str(c) for c in dim_df.columns
+                    if str(c) != "__ly_row_id"
+                ]
+                if cols:
+                    req_cols[dim_name] = cols
+
+        return self.resolve_query_frame(
+            target,
+            required_columns=req_cols or None,
+            filters=filters or None,
+            deduplicate_lookups=True,
+        )
+
+    def find_column_table(
+        self,
+        column: str,
+        preferred_table: str = "",
+    ) -> Tuple[Optional[str], str]:
+        """Resolve which table owns *column*, returning ``(table_name, raw_col)``.
+
+        Handles qualified ``"TableName.col_name"`` names created when columns
+        collide across tables, then prefers conformed dimension tables so a
+        dashboard slicer on a shared dimension (e.g. ``region_name`` or
+        ``category``) pushes filters to every linked fact table.
+        """
+        col = str(column or "").strip()
+        if not col:
+            return None, ""
+
+        # 1. Explicit "TableName.col" qualification
+        if "." in col:
+            prefix, rest = col.split(".", 1)
+            if prefix in self.tables:
+                meta = self.tables[prefix]
+                if rest in meta.columns:
+                    return prefix, rest
+
+        # 2. Explicit preferred table
+        if preferred_table and preferred_table in self.tables:
+            if col in self.tables[preferred_table].columns:
+                return preferred_table, col
+
+        # 3. Prefer conformed dimension tables first so cross-fact filtering works
+        for name, meta in self.tables.items():
+            if meta.role == "dim" and col in meta.columns:
+                return name, col
+
+        # 4. Default table next
+        if self.default_table in self.tables and col in self.tables[self.default_table].columns:
+            return self.default_table, col
+
+        # 5. Any remaining table
+        for name, meta in self.tables.items():
+            if col in meta.columns:
+                return name, col
+
+        return None, col
+
+    def slicers_to_model_filters(
+        self,
+        slicers: Optional[List[dict]],
+        *,
+        preferred_table: str = "",
+    ) -> Dict[str, List[dict]]:
+        """Translate active dashboard slicers into ``{table_name: [filter_spec]}``."""
+        from services.slicer_service import active_slicers
+
+        filt_map: Dict[str, List[dict]] = {}
+        for s in active_slicers(slicers or []):
+            if not isinstance(s, dict):
+                continue
+            spec = dict(s.get("spec") or {})
+            col = str(spec.get("column") or s.get("column") or "").strip()
+            if not col:
+                continue
+            explicit_tbl = str(s.get("table") or "").strip()
+            if explicit_tbl and explicit_tbl in self.tables and col in self.tables[explicit_tbl].columns:
+                tbl, raw_col = explicit_tbl, col
+            else:
+                tbl, raw_col = self.find_column_table(col, preferred_table=preferred_table)
+            if not tbl:
+                continue
+            spec["column"] = raw_col
+            filt_map.setdefault(tbl, []).append(spec)
+        return filt_map
+
+    def resolve_slicers_for_table(
+        self,
+        base_table: Optional[str],
+        slicers: Optional[List[dict]],
+        *,
+        include_lookup_dims: bool = True,
+    ) -> Any:
+        """Return *base_table* filtered by *slicers* across star-schema edges."""
+        target = base_table if (base_table and base_table in self.tables) else self.default_table
+        filt_map = self.slicers_to_model_filters(slicers or [])
+        return self.build_analysis_frame(
+            target,
+            include_lookup_dims=include_lookup_dims,
+            filters=filt_map or None,
+        )
+
+    def filter_frames_for_charts(
+        self,
+        charts_meta_map: Dict[str, dict],
+        slicers: Optional[List[dict]],
+        chart_uids: List[str],
+    ) -> Dict[str, Any]:
+        """Compute filtered Polars frames per chart UID, grouped by ``(grain, filter_set)``.
+
+        Charts built on different fact tables (e.g. ``Sales`` vs ``Targets``)
+        each stay at their own native grain while receiving filter pushdown
+        from shared conformed dimensions.
+        """
+        from services.slicer_service import slicers_for_chart
+
+        cache: Dict[Tuple[str, bool, str], Any] = {}
+        out: Dict[str, Any] = {}
+        all_slicers = list(slicers or [])
+
+        for uid in chart_uids:
+            meta = charts_meta_map.get(uid) or {}
+            base_tbl = str(meta.get("base_table") or "").strip()
+            if not base_tbl or base_tbl not in self.tables:
+                base_tbl = self.default_table
+            inc_dims = bool(meta.get("include_lookup_dims", True))
+            eff = slicers_for_chart(all_slicers, uid)
+            sig = json.dumps(
+                [
+                    (
+                        str(s.get("table") or ""),
+                        str(s.get("column") or ""),
+                        s.get("spec") or {},
+                    )
+                    for s in eff
+                    if isinstance(s, dict)
+                ],
+                sort_keys=True,
+                default=str,
+            )
+            key = (base_tbl, inc_dims, sig)
+            if key not in cache:
+                cache[key] = self.resolve_slicers_for_table(
+                    base_tbl, eff, include_lookup_dims=inc_dims
+                )
+            out[uid] = cache[key]
+        return out
+
+    def recompute_kpis_for_model(
+        self,
+        kpis: List[dict],
+        slicers: Optional[List[dict]] = None,
+    ) -> List[dict]:
+        """Recompute KPIs against each KPI's own ``base_table`` with model filter pushdown."""
+        if not kpis:
+            return []
+        from services import kpi_service as kpi_svc
+        from services.slicer_service import active_slicers, slicers_for_kpi
+
+        kpi_slicers = slicers_for_kpi(slicers or []) if active_slicers(slicers or []) else []
+        grouped: Dict[str, List[Tuple[int, dict]]] = {}
+        for idx, k in enumerate(kpis):
+            if not isinstance(k, dict):
+                grouped.setdefault(self.default_table, []).append((idx, k))
+                continue
+            rec = k.get("_recipe") if isinstance(k.get("_recipe"), dict) else {}
+            tbl = str(rec.get("base_table") or k.get("base_table") or "").strip()
+            if not tbl or tbl not in self.tables:
+                tbl = self.default_table
+            grouped.setdefault(tbl, []).append((idx, k))
+
+        results: List[Optional[dict]] = [None] * len(kpis)
+        for tbl, items in grouped.items():
+            sub_kpis = [k for _, k in items]
+            frame = self.resolve_slicers_for_table(
+                tbl, kpi_slicers, include_lookup_dims=True
+            )
+            recomputed = kpi_svc.recompute_all(sub_kpis, frame)
+            for (orig_idx, _), updated in zip(items, recomputed):
+                results[orig_idx] = updated
+
+        return [r if r is not None else k for r, k in zip(results, kpis)]
+
+    def distinct_values_for_slicer(
+        self,
+        slicer: dict,
+        other_slicers: Optional[List[dict]] = None,
+        limit: int = 500,
+    ) -> List[str]:
+        """Return distinct values for a slicer column across the model (with cascading)."""
+        import polars as pl
+
+        if not isinstance(slicer, dict):
+            return []
+        col = str(slicer.get("column") or "").strip()
+        if not col:
+            return []
+        explicit_tbl = str(slicer.get("table") or "").strip()
+        if explicit_tbl and explicit_tbl in self.tables and col in self.tables[explicit_tbl].columns:
+            tbl, raw_col = explicit_tbl, col
+        else:
+            tbl, raw_col = self.find_column_table(col)
+        if not tbl:
+            return []
+
+        from services.slicer_service import active_slicers
+
+        if other_slicers and active_slicers(other_slicers):
+            sub_df = self.resolve_slicers_for_table(
+                tbl, other_slicers, include_lookup_dims=False
+            )
+        else:
+            sub_df = self.get_frame(tbl)
+        if sub_df is None or raw_col not in sub_df.columns:
+            return []
+        vals = (
+            sub_df.lazy()
+            .select(pl.col(raw_col).drop_nulls().unique(maintain_order=True).head(limit))
+            .collect()[raw_col]
+            .to_list()
+        )
+        return [str(v) for v in vals]
+
+
+# ---------------------------------------------------------------------------
+# Auto-detection & builder from ComposeSources
+# ---------------------------------------------------------------------------
+
+def auto_detect_relationships(
+    frames: Dict[str, Any],
+    *,
+    default_table: str = "",
+) -> Tuple[List[Relationship], Dict[str, str]]:
+    """Heuristically detect table roles (fact/dim) and relationship edges.
+
+    Returns ``(relationships, roles_map)``.
+    """
+    from services.dataset_composer import suggest_join_keys
+
+    names = list(frames.keys())
+    if len(names) < 2:
+        return [], {n: "fact" for n in names}
+
+    # Estimate uniqueness per column to distinguish dimension (unique key) vs fact (larger / repeated keys)
+    heights = {n: int(getattr(frames[n], "height", len(frames[n]))) for n in names}
+    cols_map = {n: [str(c) for c in getattr(frames[n], "columns", [])] for n in names}
+
+    # Heuristic: tables with unique primary-key-like columns and smaller height are dims
+    # Start by picking the largest table (or explicit default_table) as primary fact
+    primary = default_table if default_table in frames else max(names, key=lambda n: heights[n])
+
+    rels: List[Relationship] = []
+    roles: Dict[str, str] = {n: "fact" for n in names}
+    linked_pairs: set[Tuple[str, str]] = set()
+
+    def _is_unique_col(df: Any, col: str) -> bool:
+        if col not in df.columns or df.height == 0:
+            return False
+        s = df[col].head(25_000).drop_nulls()
+        return len(s) > 0 and int(s.n_unique()) == len(s)
+
+    # First pass: link every other table to primary (or any already-unique dim table)
+    # Sort candidate dims smallest-first so lookup dimensions are discovered cleanly
+    ordered = [n for n in sorted(names, key=lambda x: heights[x]) if n != primary]
+    dims: List[str] = []
+
+    for other in ordered:
+        fk, dk = suggest_join_keys(cols_map[primary], cols_map[other])
+        if not fk or not dk:
+            continue
+        # Only accept if exact match or strong id/key overlap (avoid random unrelated column pairing)
+        norm_fk = fk.lower().replace("_", "")
+        norm_dk = dk.lower().replace("_", "")
+        if norm_fk != norm_dk and not (
+            (norm_fk.endswith("id") and norm_dk.endswith("id"))
+            or (norm_fk in norm_dk or norm_dk in norm_fk)
+        ):
+            continue
+
+        other_unique = _is_unique_col(frames[other], dk)
+        prim_unique = _is_unique_col(frames[primary], fk)
+        if other_unique and not prim_unique:
+            card = "N:1"
+            roles[other] = "dim"
+            dims.append(other)
+            rels.append(Relationship(from_table=primary, from_col=fk, to_table=other, to_col=dk, cardinality=card))
+        elif prim_unique and not other_unique:
+            card = "N:1"
+            roles[primary] = "dim"
+            dims.append(primary)
+            rels.append(Relationship(from_table=other, from_col=dk, to_table=primary, to_col=fk, cardinality=card))
+        elif prim_unique and other_unique:
+            card = "1:1"
+            roles[other] = "dim"
+            dims.append(other)
+            rels.append(Relationship(from_table=primary, from_col=fk, to_table=other, to_col=dk, cardinality=card))
+        else:
+            card = "M:N"
+            rels.append(Relationship(from_table=primary, from_col=fk, to_table=other, to_col=dk, cardinality=card))
+        linked_pairs.add(tuple(sorted((primary, other))))
+
+    # Second pass: link any remaining unlinked fact tables to discovered dimension tables (multi-fact star schema!)
+    linked_tables = {primary} | {r.from_table for r in rels} | {r.to_table for r in rels}
+    for other in names:
+        if other in linked_tables:
+            continue
+        for dim in dims:
+            fk, dk = suggest_join_keys(cols_map[other], cols_map[dim])
+            if not fk or not dk:
+                continue
+            if fk.lower().replace("_", "") != dk.lower().replace("_", ""):
+                continue
+            if _is_unique_col(frames[dim], dk):
+                rels.append(Relationship(from_table=other, from_col=fk, to_table=dim, to_col=dk, cardinality="N:1"))
+                roles[other] = "fact"
+                linked_tables.add(other)
+                break
+
+    return rels, roles
+
+
+def build_model_from_sources(
+    sources: Sequence[Any],
+    relationships: Sequence[dict | Relationship],
+    *,
+    default_table: str = "",
+    roles: Optional[Dict[str, str]] = None,
+    positions: Optional[Dict[str, Tuple[float, float]]] = None,
+    persist: bool = True,
+) -> Tuple[RelationshipModel, List[str]]:
+    """Load multiple ``ComposeSource`` inputs into a ``RelationshipModel``."""
+    from services.dataset_composer import coerce_source, load_source_lazy
+
+    model = RelationshipModel()
+    log_lines: List[str] = []
+    roles = dict(roles or {})
+    positions = dict(positions or {})
+
+    for raw_src in sources:
+        src = coerce_source(raw_src)
+        df = load_source_lazy(src).collect()
+        df = _strip_internal_cols(df)
+        role = roles.get(src.name, "fact")
+        pos = positions.get(src.name, (0.0, 0.0))
+        model.add_table(
+            src.name,
+            df,
+            role=role,
+            source_path=str(src.path or ""),
+            sheet_name=src.sheet_name,
+            position=pos,
+        )
+        log_lines.append(
+            f"Loaded table '{src.name}' ({role.upper()}): {df.height:,} rows × {df.width} cols"
+        )
+
+    if default_table and default_table in model.tables:
+        model.default_table = default_table
+
+    for r in relationships:
+        rel = r if isinstance(r, Relationship) else Relationship.from_dict(r)
+        if rel.from_table in model.tables and rel.to_table in model.tables:
+            model.add_relationship(rel)
+            diag = model.diagnose_relationship(rel)
+            log_lines.append(
+                f"Linked {rel.from_table}.{rel.from_col} ↔ {rel.to_table}.{rel.to_col} "
+                f"[{rel.cardinality}]: {diag.message}"
+            )
+
+    if persist:
+        try:
+            model.persist_tables()
+        except Exception as exc:
+            log.warning("RelationshipModel.persist_tables failed: %s", exc)
+
+    return model, log_lines

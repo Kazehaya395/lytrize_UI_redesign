@@ -431,6 +431,8 @@ def init_db() -> None:
             pages_json            TEXT DEFAULT '{}',
             export_colours_json   TEXT DEFAULT '{}',
             pipeline_json         TEXT DEFAULT '[]',
+            source_spec_json      TEXT DEFAULT '{}',
+            model_json            TEXT DEFAULT '{}',
             updated_at            TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             FOREIGN KEY (user_id) REFERENCES users(id)
         )""")
@@ -478,6 +480,8 @@ def init_db() -> None:
                 #  "page_geometry":{pid:blob},"page_kpis":{pid:[k...]},"page_slicers":{pid:[s...]}}
                 ("pages_json",          "TEXT DEFAULT '{}'"),
                 ("pipeline_json",       "TEXT DEFAULT '[]'"),
+                ("source_spec_json",    "TEXT DEFAULT '{}'"),
+                ("model_json",          "TEXT DEFAULT '{}'"),
             ],
             "draft_sessions": [
                 # Free-canvas placement. Absent on installs created before the
@@ -487,6 +491,8 @@ def init_db() -> None:
                 ("pages_json",          "TEXT DEFAULT '{}'"),
                 ("export_colours_json", "TEXT DEFAULT '{}'"),
                 ("pipeline_json",       "TEXT DEFAULT '[]'"),
+                ("source_spec_json",    "TEXT DEFAULT '{}'"),
+                ("model_json",          "TEXT DEFAULT '{}'"),
             ],
         }
 
@@ -895,6 +901,8 @@ def save_session_db(
     session_uuid: Optional[str] = None,
     source: str = "local",
     pipeline_json: str = "[]",
+    source_spec_json: str = "{}",
+    model_json: str = "{}",
 ) -> int:
     """Insert a new saved session and return its DB row ID."""
     session_uuid = session_uuid or uuid.uuid4().hex
@@ -905,13 +913,15 @@ def save_session_db(
                (user_id, session_uuid, session_name, file_name, rows_count, cols_count,
                 analysis_types, charts_json, dashboard_title, kpis_json, layout_mode,
                 grid_cols_n, grid_order_json, grid_fullwidth_json, export_text_json, export_colours_json,
-                dataset_uri, dataset_hash, slicers_json, pages_json, source, pipeline_json, updated_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)"""),
+                dataset_uri, dataset_hash, slicers_json, pages_json, source, pipeline_json,
+                source_spec_json, model_json, updated_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)"""),
             (user_id, session_uuid, session_name, file_name, rows, cols,
              json.dumps(analysis_types), charts_json,
              dashboard_title, kpis_json, layout_mode,
              grid_cols_n, grid_order_json, grid_fullwidth_json, export_text_json, export_colours_json,
-             dataset_uri, dataset_hash, slicers_json, pages_json, source, pipeline_json),
+             dataset_uri, dataset_hash, slicers_json, pages_json, source, pipeline_json,
+             source_spec_json or "{}", model_json or "{}"),
         )
         sid = _last_id(c)
     log_activity(user_id, "dashboard_saved",
@@ -1064,6 +1074,11 @@ def update_session_db(
     pages_json: str = "{}",
     session_uuid: Optional[str] = None,
     pipeline_json: Optional[str] = None,
+    file_name: Optional[str] = None,
+    rows: Optional[int] = None,
+    cols: Optional[int] = None,
+    source_spec_json: Optional[str] = None,
+    model_json: Optional[str] = None,
 ) -> None:
     """Overwrite a saved session in-place. user_id guard enforces ownership."""
     with _db() as conn:
@@ -1080,6 +1095,11 @@ def update_session_db(
             "    grid_order_json=?, grid_fullwidth_json=?, export_text_json=?, export_colours_json=?, "
             "    dataset_uri=?, dataset_hash=?, slicers_json=?, pages_json=?, "
             "    pipeline_json=COALESCE(?, pipeline_json), "
+            "    file_name=COALESCE(?, file_name), "
+            "    rows_count=COALESCE(?, rows_count), "
+            "    cols_count=COALESCE(?, cols_count), "
+            "    source_spec_json=COALESCE(?, source_spec_json), "
+            "    model_json=COALESCE(?, model_json), "
             "    updated_at=CURRENT_TIMESTAMP "
             "WHERE id=? AND user_id=?"),
             (session_name, charts_json, json.dumps(analysis_types),
@@ -1087,6 +1107,7 @@ def update_session_db(
              grid_order_json, grid_fullwidth_json, export_text_json, export_colours_json,
              dataset_uri, dataset_hash, slicers_json, pages_json,
              pipeline_json,
+             file_name, rows, cols, source_spec_json, model_json,
              session_id, user_id),
         )
     log_activity(user_id, "session_updated",
@@ -1302,37 +1323,47 @@ def get_user_sessions(user_id: int) -> list:
 
 
 def get_session_meta(session_id: int, user_id=None) -> Optional[dict]:
-    """Fetch dashboard metadata (title, KPIs, layout) for a session."""
+    """Fetch dashboard metadata (title, KPIs, layout, source spec) for a session."""
     try:
         with _db() as conn:
             c = conn.cursor()
+            cols = (
+                "dashboard_title, kpis_json, layout_mode, grid_cols_n, "
+                "grid_order_json, grid_fullwidth_json, export_text_json, "
+                "export_colours_json, dataset_uri, dataset_hash, slicers_json, "
+                "pages_json, pipeline_json, session_name, file_name, "
+                "rows_count, cols_count, analysis_types, source_spec_json, model_json"
+            )
             if user_id is None:
-                c.execute(
-                    _ph("SELECT dashboard_title, kpis_json, layout_mode, grid_cols_n, grid_order_json, grid_fullwidth_json, export_text_json, export_colours_json, dataset_uri, dataset_hash, slicers_json, pages_json, pipeline_json FROM sessions WHERE id=?"),
-                    (session_id,),
-                )
+                c.execute(_ph(f"SELECT {cols} FROM sessions WHERE id=?"), (session_id,))
             else:
                 c.execute(
-                    _ph("SELECT dashboard_title, kpis_json, layout_mode, grid_cols_n, grid_order_json, grid_fullwidth_json, export_text_json, export_colours_json, dataset_uri, dataset_hash, slicers_json, pages_json, pipeline_json "
-                        "FROM sessions WHERE id=? AND user_id=?"),
+                    _ph(f"SELECT {cols} FROM sessions WHERE id=? AND user_id=?"),
                     (session_id, user_id),
                 )
             row = c.fetchone()
             if row:
                 return {
-                    "dashboard_title":    row[0] or "",
-                    "kpis_json":          row[1] or "[]",
-                    "layout_mode":        row[2] or "portrait",
-                    "grid_cols_n":        row[3] if row[3] is not None else 2,
-                    "grid_order_json":    row[4] or "[]",
+                    "dashboard_title":     row[0] or "",
+                    "kpis_json":           row[1] or "[]",
+                    "layout_mode":         row[2] or "portrait",
+                    "grid_cols_n":         row[3] if row[3] is not None else 2,
+                    "grid_order_json":     row[4] or "[]",
                     "grid_fullwidth_json": row[5] or "{}",
-                    "export_text_json":   row[6] or "{}",
+                    "export_text_json":    row[6] or "{}",
                     "export_colours_json": row[7] or "{}",
-                    "dataset_uri":        row[8] or "",
-                    "dataset_hash":       row[9] or "",
-                    "slicers_json":       row[10] or "[]",
-                    "pages_json":         row[11] or "{}",
-                    "pipeline_json":      row[12] or "[]",
+                    "dataset_uri":         row[8] or "",
+                    "dataset_hash":        row[9] or "",
+                    "slicers_json":        row[10] or "[]",
+                    "pages_json":          row[11] or "{}",
+                    "pipeline_json":       row[12] or "[]",
+                    "session_name":        row[13] or "",
+                    "file_name":           row[14] or "",
+                    "rows_count":          int(row[15]) if row[15] is not None else 0,
+                    "cols_count":          int(row[16]) if row[16] is not None else 0,
+                    "analysis_types":      row[17] or "[]",
+                    "source_spec_json":    row[18] or "{}",
+                    "model_json":          row[19] or "{}",
                 }
     except Exception as exc:
         logging.getLogger(__name__).debug("Suppressed error: %s", exc, exc_info=True)
@@ -1427,6 +1458,7 @@ def export_sessions_to_dict(
                 # slicers (no data behind them) -- the same bug as reopening
                 # a session whose parquet was never persisted.
                 "dataset_uri", "dataset_hash", "slicers_json", "pages_json",
+                "pipeline_json", "source_spec_json", "model_json",
                 "source", "created_at",
             ]
             select_parts = [col for col in wanted if col in available]
@@ -1507,6 +1539,7 @@ def import_sessions_from_dict(
                 "kpis_json", "layout_mode", "grid_cols_n", "grid_order_json", "grid_fullwidth_json",
                 "export_text_json", "export_colours_json",
                 "dataset_uri", "dataset_hash", "slicers_json", "pages_json",
+                "pipeline_json", "source_spec_json", "model_json",
                 "source", "created_at"]
         _vals = {
             "user_id": user_id,
@@ -1529,6 +1562,9 @@ def import_sessions_from_dict(
             "dataset_hash": payload.get("dataset_hash") or "",
             "slicers_json": payload.get("slicers_json") or "[]",
             "pages_json": payload.get("pages_json") or "{}",
+            "pipeline_json": payload.get("pipeline_json") or "[]",
+            "source_spec_json": payload.get("source_spec_json") or "{}",
+            "model_json": payload.get("model_json") or "{}",
             "source": payload.get("source") or "local",
             "created_at": payload.get("created_at"),
         }
@@ -1581,7 +1617,8 @@ def import_sessions_from_dict(
                                          "grid_cols_n", "grid_order_json", "grid_fullwidth_json",
                                          "export_text_json", "export_colours_json",
                                          "dataset_uri", "dataset_hash", "slicers_json",
-                                         "pages_json", "source"]
+                                         "pages_json", "pipeline_json", "source_spec_json",
+                                         "model_json", "source"]
                             try:
                                 _have = {row[1] for row in
                                          conn.execute("PRAGMA table_info(sessions)")}
@@ -1607,6 +1644,9 @@ def import_sessions_from_dict(
                                 "dataset_hash": s.get("dataset_hash") or "",
                                 "slicers_json": s.get("slicers_json") or "[]",
                                 "pages_json": s.get("pages_json") or "{}",
+                                "pipeline_json": s.get("pipeline_json") or "[]",
+                                "source_spec_json": s.get("source_spec_json") or "{}",
+                                "model_json": s.get("model_json") or "{}",
                                 "source": source,
                             }
                             _execute(

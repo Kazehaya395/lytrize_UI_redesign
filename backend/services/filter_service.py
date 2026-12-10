@@ -542,6 +542,9 @@ def apply_specs(df: pl.DataFrame, specs: Optional[Sequence[dict]]) -> pl.DataFra
 # recomputing the masks and the filtered copy each time is pure repetition.
 # Bounded + frame-held (STRONGLY, so ``id()`` cannot be recycled onto a
 # different object while the entry is live), like the distinct cache below.
+import threading
+
+_MASK_CACHE_LOCK = threading.RLock()
 _MASK_CACHE: Dict[tuple, tuple] = {}   # key -> (df, filtered)
 
 
@@ -559,9 +562,10 @@ def _mask_cache_get(df: pl.DataFrame, sig: str) -> Optional[pl.DataFrame]:
     key = _mask_cache_key(df, sig)
     if key is None:
         return None
-    hit = _MASK_CACHE.get(key)
-    if hit is not None and hit[0] is df:
-        return hit[1]
+    with _MASK_CACHE_LOCK:
+        hit = _MASK_CACHE.get(key)
+        if hit is not None and hit[0] is df:
+            return hit[1]
     return None
 
 
@@ -569,9 +573,10 @@ def _mask_cache_put(df: pl.DataFrame, sig: str, out: pl.DataFrame) -> None:
     key = _mask_cache_key(df, sig)
     if key is None:
         return
-    if len(_MASK_CACHE) >= 8:
-        _MASK_CACHE.clear()
-    _MASK_CACHE[key] = (df, out)
+    with _MASK_CACHE_LOCK:
+        if len(_MASK_CACHE) >= 8:
+            _MASK_CACHE.clear()
+        _MASK_CACHE[key] = (df, out)
 
 
 def filterable_columns(df: pl.DataFrame,
@@ -784,12 +789,14 @@ def distinct_values(df: pl.DataFrame, column: str, *,
 # key includes the column + limit so a dialog asking a different question
 # still gets its own answer. The frame is held STRONGLY so ``id()`` cannot be
 # recycled onto a different object while the entry is live.
+_DISTINCT_CACHE_LOCK = threading.RLock()
 _DISTINCT_CACHE: Dict[tuple, tuple] = {}   # key -> (df, values)
 
 
 def clear_distinct_cache() -> None:
     """Drop every memoised distinct list (called when the DataFrame changes)."""
-    _DISTINCT_CACHE.clear()
+    with _DISTINCT_CACHE_LOCK:
+        _DISTINCT_CACHE.clear()
 
 
 def _distinct_cache_key(df: pl.DataFrame, column: str, limit):
@@ -806,11 +813,12 @@ def _distinct_cache_get(df, column, limit):
     key = _distinct_cache_key(df, column, limit)
     if key is None:
         return None
-    hit = _DISTINCT_CACHE.get(key)
-    if hit is not None and hit[0] is df:
-        # A copy: callers hand this straight to a QListWidget and may sort or
-        # filter it in place without poisoning the next reader.
-        return list(hit[1])
+    with _DISTINCT_CACHE_LOCK:
+        hit = _DISTINCT_CACHE.get(key)
+        if hit is not None and hit[0] is df:
+            # A copy: callers hand this straight to a QListWidget and may sort or
+            # filter it in place without poisoning the next reader.
+            return list(hit[1])
     return None
 
 
@@ -818,9 +826,10 @@ def _distinct_cache_put(df, column, limit, values) -> None:
     key = _distinct_cache_key(df, column, limit)
     if key is None:
         return
-    if len(_DISTINCT_CACHE) >= 8:          # bounded; the live frame dominates
-        _DISTINCT_CACHE.clear()
-    _DISTINCT_CACHE[key] = (df, list(values))
+    with _DISTINCT_CACHE_LOCK:
+        if len(_DISTINCT_CACHE) >= 8:          # bounded; the live frame dominates
+            _DISTINCT_CACHE.clear()
+        _DISTINCT_CACHE[key] = (df, list(values))
 
 
 def clear_mask_cache() -> None:

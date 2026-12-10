@@ -120,6 +120,9 @@ def value_sig_map(df: pl.DataFrame) -> Dict[Any, tuple]:
 # answer is memoised. One entry per DataFrame is enough (the session has
 # exactly one live frame), and the frame is held STRONGLY so ``id()`` cannot
 # be recycled onto a different object while its entry is still cached.
+import threading
+
+_ROLES_CACHE_LOCK = threading.RLock()
 _ROLES_CACHE: Dict[tuple, tuple] = {}   # key -> (df, roles)
 
 
@@ -148,7 +151,8 @@ def _roles_cache_key(df: pl.DataFrame, explicit, value_sig_map):
 
 def clear_roles_cache() -> None:
     """Drop every memoised resolution (called when the DataFrame changes)."""
-    _ROLES_CACHE.clear()
+    with _ROLES_CACHE_LOCK:
+        _ROLES_CACHE.clear()
 
 
 def resolve_roles(df: pl.DataFrame,
@@ -182,17 +186,19 @@ def resolve_roles(df: pl.DataFrame,
 
     key = _roles_cache_key(df, explicit, value_sig_map)
     if key is not None:
-        hit = _ROLES_CACHE.get(key)
-        if hit is not None and hit[0] is df:
-            return {f: list(hit[1].get(f) or []) for f in FAMILIES}
+        with _ROLES_CACHE_LOCK:
+            hit = _ROLES_CACHE.get(key)
+            if hit is not None and hit[0] is df:
+                return {f: list(hit[1].get(f) or []) for f in FAMILIES}
 
     roles = _resolve_roles_uncached(df, explicit, value_sig_map)
     if key is not None:
-        # One live frame; never grow a pile.
-        _ROLES_CACHE.clear()
-        # Store a COPY: ``roles`` is also handed to this caller, and a caller
-        # that appends to a family must not rewrite what the next one reads.
-        _ROLES_CACHE[key] = (df, {f: list(roles.get(f) or []) for f in FAMILIES})
+        with _ROLES_CACHE_LOCK:
+            # One live frame; never grow a pile.
+            _ROLES_CACHE.clear()
+            # Store a COPY: ``roles`` is also handed to this caller, and a caller
+            # that appends to a family must not rewrite what the next one reads.
+            _ROLES_CACHE[key] = (df, {f: list(roles.get(f) or []) for f in FAMILIES})
     return roles
 
 

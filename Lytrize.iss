@@ -10,7 +10,7 @@
 #define AppName      "Lytrize"
 #define AppPublisher "Lytrize"
 #ifndef AppVersion
-  #define AppVersion "1.0.0"
+  #define AppVersion "2.0.0"
 #endif
 
 ; AppId is the identity used for upgrades and uninstall entries. NEVER change

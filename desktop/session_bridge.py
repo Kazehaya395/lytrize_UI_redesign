@@ -39,6 +39,7 @@ class SessionBridge(QObject):
     user_changed = Signal(object)      # emits user_id int
     theme_changed = Signal(str)        # emits theme_mode ("dark" | "light")
     pipeline_changed = Signal()        # emits whenever pipeline steps or undo/redo state changes
+    data_model_changed = Signal(object)  # emits Optional[RelationshipModel]
 
     def __init__(self, manager: Optional[SessionManager] = None, parent=None) -> None:
         super().__init__(parent)
@@ -51,6 +52,7 @@ class SessionBridge(QObject):
         # Internal mirror to avoid emitting the same df twice
         self._last_df: Optional[pl.DataFrame] = None
         self._polars_dataset = None
+        self._data_model = None
         self.pipeline = TransformationPipeline()
 
         # save_draft() is synchronous: the SQLite write is small enough
@@ -223,6 +225,27 @@ class SessionBridge(QObject):
     def set_polars_dataset(self, dataset) -> None:
         """Store the optional native query snapshot associated with this data."""
         self._polars_dataset = dataset
+
+    @property
+    def data_model(self):
+        """Return the active multi-table ``RelationshipModel``, or None."""
+        return self._data_model
+
+    def set_data_model(self, model) -> None:
+        """Attach or clear the session's Tableau-style ``RelationshipModel``."""
+        self._data_model = model
+        self.data_model_changed.emit(model)
+
+    def model_json(self) -> str:
+        """Serialize the active ``RelationshipModel`` to JSON (or '{}' when single-table)."""
+        if self._data_model is None:
+            return "{}"
+        try:
+            if hasattr(self._data_model, "persist_all_tables"):
+                self._data_model.persist_all_tables()
+            return self._data_model.to_json()
+        except Exception:
+            return "{}"
 
     def polars_dataset(self, *, create_if_missing: bool = True):
         """Return the current Polars snapshot, creating a compatibility copy.

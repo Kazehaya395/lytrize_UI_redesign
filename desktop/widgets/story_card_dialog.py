@@ -120,7 +120,7 @@ class StoryCardDialog(QDialog):
         align_row.addWidget(self.cmb_valign)
         align_row.addStretch()
         tf.addRow("Alignment:", align_row)
-        self.tabs.addTab(tab_text, "📝 Text & Typography")
+        self.tabs.addTab(tab_text, "📝 Text && Typography")
 
         # Tab 2: Background Image & Appearance
         tab_vis = QWidget()
@@ -204,7 +204,7 @@ class StoryCardDialog(QDialog):
         vf.addRow("", self.chk_border)
         vf.addRow("", self.chk_shadow)
 
-        self.tabs.addTab(tab_vis, "🎨 Background Image & Style")
+        self.tabs.addTab(tab_vis, "🎨 Background Image && Style")
         root.addWidget(self.tabs, stretch=1)
 
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)

@@ -95,10 +95,12 @@ class UploadPage(QWidget):
         # behind a "Top 10" label: the very mismatch the compact-index
         # work is about. _on_preview_mode slices the frame AND re-fits the
         # gutter, so the two can never disagree.
+        self._switching_model_table = False
         if self.bridge.df is not None:
             self._on_preview_mode()
             self._update_preview_label()
             self._auto_fit_index_width()
+        self._sync_model_bar(getattr(self.bridge, "data_model", None))
 
     # -- UI construction ----------------------------------------------------
 
@@ -191,6 +193,31 @@ class UploadPage(QWidget):
         controls.addWidget(self.btn_redo_pipe)
 
         root.addLayout(controls)
+
+        # -- Relationship Model active table switcher (visible only when a model is loaded) --
+        self.model_bar = QFrame()
+        self.model_bar.setObjectName("modelSwitcherBar")
+        mb_lay = QHBoxLayout(self.model_bar)
+        mb_lay.setContentsMargins(10, 6, 10, 6)
+        mb_lay.setSpacing(10)
+        lbl_m = QLabel("🧩 Relationship Model — Inspect / Clean Table:")
+        lbl_m.setStyleSheet("font-weight: 600;")
+        mb_lay.addWidget(lbl_m)
+        self.cmb_model_table = QComboBox()
+        self.cmb_model_table.setMinimumWidth(260)
+        mb_lay.addWidget(self.cmb_model_table)
+        self.lbl_model_meta = QLabel("")
+        self.lbl_model_meta.setProperty("class", "faint")
+        self.lbl_model_meta.setStyleSheet("font-size: 12px;")
+        mb_lay.addWidget(self.lbl_model_meta)
+        mb_lay.addStretch()
+        self.btn_edit_relationships = QPushButton("✏️ Edit Relationships")
+        self.btn_edit_relationships.setProperty("kind", "ghost")
+        self.btn_edit_relationships.setToolTip("Re-open the Relationship Model canvas to edit links, keys, or add tables.")
+        self.btn_edit_relationships.clicked.connect(self._on_edit_relationships)
+        mb_lay.addWidget(self.btn_edit_relationships)
+        self.model_bar.setVisible(False)
+        root.addWidget(self.model_bar)
 
         # -- Stats label --
         self.lbl_stats = QLabel("")
@@ -332,6 +359,9 @@ class UploadPage(QWidget):
         self.bridge.theme_changed.connect(self._on_theme_changed)
         if hasattr(self.bridge, "pipeline_changed"):
             self.bridge.pipeline_changed.connect(self._sync_pipeline_buttons)
+        if hasattr(self.bridge, "data_model_changed"):
+            self.bridge.data_model_changed.connect(self._sync_model_bar)
+        self.cmb_model_table.currentIndexChanged.connect(self._on_model_table_selected)
         QShortcut(QKeySequence("Ctrl+Z"), self, activated=self._on_undo_pipeline)
         QShortcut(QKeySequence("Ctrl+Y"), self, activated=self._on_redo_pipeline)
 
@@ -376,7 +406,7 @@ class UploadPage(QWidget):
             self,
             "Import Dataset",
             str(Path.home()),
-            "Data Files (*.csv *.xlsx *.xls);;CSV Files (*.csv);;Excel Files (*.xlsx *.xls)",
+            "Data Files (*.csv *.parquet *.pq *.xlsx *.xls);;CSV Files (*.csv);;Parquet Files (*.parquet *.pq);;Excel Files (*.xlsx *.xls)",
         )
         if not file_path:
             return
@@ -396,17 +426,30 @@ class UploadPage(QWidget):
 
     def _on_import_finished(self, df: pl.DataFrame) -> None:
         """Handle successful import from the worker thread."""
+        if hasattr(self.bridge, "set_data_model") and self.bridge.data_model is not None:
+            self.bridge.set_data_model(None)
         path = Path(self._current_file or "")
         suffix = path.suffix.lower()
         try:
             signature = f"{path.name}:{path.stat().st_size}"
         except OSError:
             signature = path.name
+        from services.session_refresh_service import (
+            infer_format_from_name,
+            redact_source_spec,
+        )
+        source_spec = redact_source_spec({
+            "kind": "file",
+            "format": infer_format_from_name(path.name),
+            "file_name": path.name or "dataset",
+            "label": path.name or "dataset",
+        }, df=df)
         self._ingest_loaded(
             df, source_name=path.name or "dataset",
             signature=signature,
             is_excel=suffix in (".xlsx", ".xls"),
             display=path.name or "dataset",
+            source_spec=source_spec,
         )
 
     def _on_db_import(self) -> None:
@@ -433,6 +476,8 @@ class UploadPage(QWidget):
         worker.start()
 
     def _on_db_loaded(self, df: pl.DataFrame) -> None:
+        if hasattr(self.bridge, "set_data_model") and self.bridge.data_model is not None:
+            self.bridge.set_data_model(None)
         """Route a successful database load through the common ingest path."""
         spec = getattr(self, "_db_spec", {}) or {}
         try:
@@ -449,8 +494,22 @@ class UploadPage(QWidget):
         except Exception:
             signature = "db:unknown"
         label = self._db_label(spec)
+        from services.session_refresh_service import redact_source_spec
+        source_spec = redact_source_spec({
+            "kind": str(spec.get("kind") or "sql"),
+            "format": str(spec.get("kind") or "sql"),
+            "uri": str(spec.get("uri") or ""),
+            "table": str(spec.get("table") or ""),
+            "query": str(spec.get("query") or ""),
+            "engine": str(spec.get("engine") or ""),
+            "limit": spec.get("limit"),
+            "label": label,
+            "file_name": label,
+            "fingerprint": signature,
+        }, df=df)
         self._ingest_loaded(df, source_name=label, signature=signature,
-                            is_excel=False, display=label)
+                            is_excel=False, display=label,
+                            source_spec=source_spec)
         self.btn_db.setEnabled(True)
         self.btn_import.setEnabled(True)
 
@@ -484,7 +543,7 @@ class UploadPage(QWidget):
 
     def _ingest_loaded(self, df: pl.DataFrame, *, source_name: str,
                        signature: str, is_excel: bool,
-                       display: str) -> None:
+                       display: str, source_spec: Optional[dict] = None) -> None:
         """Shared ingest path for file and database imports."""
         self.progress.setValue(60)
 
@@ -492,6 +551,7 @@ class UploadPage(QWidget):
         self.bridge.set_df(df)
         self.bridge.set("file_name", source_name)
         self.bridge.set("file_signature", signature)
+        self.bridge.set("source_spec", dict(source_spec or {}))
 
         # Update model -- through the preview path so the grid always shows
         # what the combo says (and the gutter is sized to those rows), not
@@ -571,6 +631,7 @@ class UploadPage(QWidget):
         worker = DatasetComposeWorker(spec, self)
         worker.finished_ok.connect(self._on_compose_finished)
         worker.polars_ready.connect(self.bridge.set_polars_dataset)
+        worker.model_ready.connect(self.bridge.set_data_model)
         worker.failed.connect(self._on_compose_failed)
         worker.finished.connect(worker.deleteLater)
         self._compose_worker = worker
@@ -578,6 +639,9 @@ class UploadPage(QWidget):
 
     def _on_compose_finished(self, df: pl.DataFrame, summary: str, label: str) -> None:
         self.progress.setRange(0, 100)
+        self.btn_import.setEnabled(True)
+        self.btn_combine.setEnabled(True)
+        self.btn_db.setEnabled(True)
         self._ingest_loaded(
             df,
             source_name=f"{label}.parquet",
@@ -600,8 +664,111 @@ class UploadPage(QWidget):
         self.lbl_file.setText("Combine failed")
         QMessageBox.critical(self, "Combine Failed", f"Failed to combine datasets:\n{error}")
 
+    def _sync_model_bar(self, model=None) -> None:
+        """Show/hide and populate the multi-table Relationship Model switcher."""
+        if model is None:
+            model = getattr(self.bridge, "data_model", None)
+        if model is None or not getattr(model, "tables", None):
+            self.model_bar.setVisible(False)
+            return
+        self.cmb_model_table.blockSignals(True)
+        try:
+            self.cmb_model_table.clear()
+            active = str(self.bridge.get("active_model_table") or model.default_table or "")
+            selected_idx = 0
+            for idx, (name, meta) in enumerate(model.tables.items()):
+                role_tag = str(getattr(meta, "role", "fact") or "fact").upper()
+                label = f"{name} ({role_tag} · {int(meta.rows):,} × {int(meta.cols)})"
+                self.cmb_model_table.addItem(label, name)
+                if name == active:
+                    selected_idx = idx
+            if self.cmb_model_table.count() > 0:
+                self.cmb_model_table.setCurrentIndex(selected_idx)
+                chosen = self.cmb_model_table.itemData(selected_idx)
+                if chosen:
+                    self.bridge.set("active_model_table", str(chosen))
+        finally:
+            self.cmb_model_table.blockSignals(False)
+        n_tbl = len(model.tables)
+        n_rel = len(getattr(model, "relationships", []) or [])
+        self.lbl_model_meta.setText(
+            f"{n_tbl} table{'s' if n_tbl != 1 else ''} · "
+            f"{n_rel} relationship{'s' if n_rel != 1 else ''}"
+        )
+        self.model_bar.setVisible(True)
+
+    def _on_edit_relationships(self) -> None:
+        """Re-open the Relationship Model dialog preloaded with the current model."""
+        model = getattr(self.bridge, "data_model", None)
+        if model is None:
+            return
+        from desktop.widgets.combine_dialog import CombineDatasetsDialog
+
+        dialog = CombineDatasetsDialog(self)
+        dialog.load_existing_model(model)
+        if dialog.exec() != QDialog.Accepted:
+            return
+        try:
+            updated = dialog.apply_to_model(model)
+            self.bridge.set_data_model(updated)
+            active_tbl = str(self.bridge.get("active_model_table") or updated.default_table or "")
+            if active_tbl not in updated.tables:
+                active_tbl = updated.default_table
+                self.bridge.set("active_model_table", active_tbl)
+            frame = updated.get_frame(active_tbl)
+            if frame is not None:
+                self._switching_model_table = True
+                try:
+                    self.bridge.set_df(frame)
+                finally:
+                    self._switching_model_table = False
+            self._sync_model_bar(updated)
+        except Exception as exc:
+            QMessageBox.critical(self, "Edit Relationships Failed", str(exc))
+
+    def _on_model_table_selected(self, idx: int) -> None:
+        """Switch the active preview/cleaning table inside a loaded Relationship Model."""
+        if idx < 0:
+            return
+        model = getattr(self.bridge, "data_model", None)
+        if model is None:
+            return
+        table_name = self.cmb_model_table.itemData(idx)
+        if not table_name or table_name not in model.tables:
+            return
+        try:
+            frame = model.get_frame(str(table_name))
+        except Exception as exc:
+            log.warning("Failed to load model table '%s': %s", table_name, exc)
+            return
+        if frame is None:
+            return
+        self.bridge.set("active_model_table", str(table_name))
+        self._switching_model_table = True
+        try:
+            self.bridge.set_df(frame)
+            self.lbl_file.setText(
+                f"🧩 {table_name} ({model.tables[table_name].role.upper()}) — "
+                f"{frame.height:,} rows × {frame.width} columns"
+            )
+        finally:
+            self._switching_model_table = False
+
     def _on_df_changed(self, df: pl.DataFrame) -> None:
         """Handle a DataFrame change from the session bridge."""
+        model = getattr(self.bridge, "data_model", None)
+        if (
+            model is not None
+            and df is not None
+            and not getattr(self, "_switching_model_table", False)
+        ):
+            active_tbl = str(self.bridge.get("active_model_table") or model.default_table or "")
+            if active_tbl and active_tbl in model.tables:
+                try:
+                    model.set_frame(active_tbl, df)
+                    self._sync_model_bar(model)
+                except Exception:
+                    log.debug("Could not sync cleaned frame back to model table %s", active_tbl, exc_info=True)
         # 1d: go through the preview path, not straight into the model. The
         # combo already reads "Top 10", so pushing the raw frame rendered the
         # whole file behind a "Top 10" label whenever df_changed fired outside

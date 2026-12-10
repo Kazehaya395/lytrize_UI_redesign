@@ -141,13 +141,16 @@ def execute_pipeline_step(df: pl.DataFrame, step: PipelineStep) -> pl.DataFrame:
             if action == "nan":
                 return validate_replace_failures_with_nan(df, col, res["fail_index"])
             if action == "flag":
-                fail_set = set(res.get("fail_index") or [])
-                mask = [
-                    (False if i in fail_set else (df[col][i] is not None))
-                    for i in range(df.height)
+                fail_indices = [
+                    int(i) for i in (res.get("fail_index") or [])
+                    if 0 <= int(i) < df.height
                 ]
+                valid_expr = pl.col(col).is_not_null()
+                if fail_indices:
+                    is_fail = pl.int_range(0, pl.len()).is_in(fail_indices)
+                    valid_expr = valid_expr & (~is_fail)
                 return df.with_columns(
-                    pl.Series(f"_valid_{col}", mask).cast(pl.Boolean)
+                    valid_expr.cast(pl.Boolean).alias(f"_valid_{col}")
                 )
         else:
             pattern = p.get("pattern", "")

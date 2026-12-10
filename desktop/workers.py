@@ -66,6 +66,12 @@ class ImportWorker(QThread):
                             if polars_data is not None else _to_polars(df))
                         self.polars_ready.emit(polars_data)
                         return
+            elif path.suffix.lower() in (".parquet", ".pq"):
+                from services.data_source import ParquetSource
+                src = ParquetSource(path)
+                polars_data = src.to_dataset()
+                self.finished_ok.emit(self._user_frame(polars_data))
+                self.polars_ready.emit(polars_data)
             else:
                 # Rust calamine Excel reader -> Polars directly (with openpyxl fallback).
                 from services.data_engine import read_excel_fast
@@ -148,6 +154,132 @@ class DatabaseLoadWorker(QThread):
         except Exception as exc:
             from services.data_source import _redact
             log.error("DatabaseLoadWorker failed: %s", exc)
+            self.failed.emit(_redact(str(exc)))
+
+
+
+
+class SessionRefreshLoadWorker(QThread):
+    """Load a replacement file or DB source and validate it against a saved session."""
+
+    validated = Signal(object, object, object)  # df, source_spec, validation_report
+    failed = Signal(str)
+
+    def __init__(
+        self,
+        *,
+        user_id: int,
+        session_id: int,
+        file_path: str = "",
+        db_spec: Optional[dict] = None,
+        replay_pipeline: bool = True,
+        target_table: Optional[str] = None,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self._user_id = user_id
+        self._session_id = session_id
+        self._file_path = file_path
+        self._db_spec = dict(db_spec or {}) if db_spec else None
+        self._replay_pipeline = bool(replay_pipeline)
+        self._target_table = str(target_table).strip() if target_table else None
+
+    def run(self) -> None:
+        try:
+            from services.database_service import get_session_charts, get_session_meta
+            from services.session_bundle import load_frame
+            from services.session_refresh_service import (
+                extract_session_requirements,
+                load_replacement_database,
+                load_replacement_file,
+                validate_replacement_dataset,
+            )
+
+            meta = get_session_meta(self._session_id, self._user_id)
+            if not meta:
+                raise ValueError("Selected session could not be found.")
+            charts = get_session_charts(self._session_id, self._user_id)
+            old_df = None
+            if meta.get("dataset_uri"):
+                try:
+                    old_df = load_frame(meta["dataset_uri"])
+                except Exception:
+                    old_df = None
+
+            if self._db_spec:
+                new_df, _ds, source_spec = load_replacement_database(self._db_spec)
+            else:
+                new_df, _ds, source_spec = load_replacement_file(self._file_path)
+
+            if self._target_table:
+                from services.session_refresh_service import validate_model_table_replacement
+                report = validate_model_table_replacement(
+                    new_df,
+                    meta,
+                    self._target_table,
+                    session_charts=charts,
+                    new_source_spec=source_spec,
+                )
+            else:
+                reqs = extract_session_requirements(meta, charts, old_df=old_df)
+                report = validate_replacement_dataset(
+                    new_df,
+                    reqs,
+                    old_meta=meta,
+                    new_source_spec=source_spec,
+                    old_df=old_df,
+                    replay_pipeline=self._replay_pipeline,
+                )
+            self.validated.emit(new_df, source_spec, report)
+        except Exception as exc:
+            from services.data_source import _redact
+            log.error("SessionRefreshLoadWorker failed: %s", exc)
+            self.failed.emit(_redact(str(exc)))
+
+
+class SessionRefreshApplyWorker(QThread):
+    """Apply a validated replacement dataset to a saved session in-place."""
+
+    completed = Signal(object)  # summary dict
+    failed = Signal(str)
+
+    def __init__(
+        self,
+        *,
+        user_id: int,
+        session_id: int,
+        new_df: Any,
+        new_file_name: str,
+        source_spec: Optional[dict] = None,
+        replay_pipeline: bool = True,
+        target_table: Optional[str] = None,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self._user_id = user_id
+        self._session_id = session_id
+        self._new_df = new_df
+        self._new_file_name = new_file_name
+        self._source_spec = dict(source_spec or {}) if source_spec else None
+        self._replay_pipeline = bool(replay_pipeline)
+        self._target_table = str(target_table).strip() if target_table else None
+
+    def run(self) -> None:
+        try:
+            from services.session_refresh_service import refresh_session_with_dataset
+            result = refresh_session_with_dataset(
+                user_id=self._user_id,
+                session_id=self._session_id,
+                new_df=self._new_df,
+                new_file_name=self._new_file_name,
+                source_spec=self._source_spec,
+                replay_pipeline=self._replay_pipeline,
+                target_table=self._target_table,
+            )
+            self.completed.emit(result)
+        except Exception as exc:
+            from services.data_source import _redact
+            log.error("SessionRefreshApplyWorker failed: %s", exc)
             self.failed.emit(_redact(str(exc)))
 
 
@@ -711,6 +843,8 @@ class ReportInputsWorker(QThread):
             slicers = list(self._snapshot.get("slicers") or [])
             df = self._snapshot.get("df")
             dataset = self._snapshot.get("polars_dataset")
+            data_model = self._snapshot.get("data_model")
+            meta_map = self._snapshot.get("meta_map") or {}
             recipes = self._snapshot.get("recipes") or {}
             payload_recipes = self._snapshot.get("payload_recipes") or recipes
             payload_slicers = self._snapshot.get("payload_slicers") or slicers
@@ -727,7 +861,7 @@ class ReportInputsWorker(QThread):
             # payload present, the already-loaded ECharts document can filter
             # and update itself; Python only needs to rebuild chart snapshots
             # when interactive data is unavailable.
-            pushdown_mode = bool(self._snapshot.get("pushdown_mode"))
+            pushdown_mode = bool(self._snapshot.get("pushdown_mode")) or (data_model is not None)
             total_rows = int(
                 self._snapshot.get("row_count")
                 or (df.height if hasattr(df, "height") else (len(df) if has_df else 0))
@@ -779,9 +913,13 @@ class ReportInputsWorker(QThread):
                     # with each distinct filter set computed once. A report
                     # slicer is universal, so this re-runs every chart, but a
                     # report-only board still filters the data a single time.
-                    frames = filter_frames_by_chart(
-                        df, slicers,
-                        [c[0] for c in charts if c[0] in hit])
+                    target_uids = [c[0] for c in charts if c[0] in hit]
+                    if data_model is not None:
+                        frames = data_model.filter_frames_for_charts(
+                            meta_map, slicers, target_uids
+                        )
+                    else:
+                        frames = filter_frames_by_chart(df, slicers, target_uids)
                 except Exception:
                     log.warning("ReportInputsWorker: filter failed; "
                                 "charts left unfiltered", exc_info=True)
@@ -796,7 +934,7 @@ class ReportInputsWorker(QThread):
                     # per regen. None -> cache bypassed for this pass
                     # (correctness first: a frame we cannot fingerprint is
                     # never served from cache).
-                    df_fingerprint = frame_fingerprint(df)
+                    df_fingerprint = None if data_model is not None else frame_fingerprint(df)
                     out = []
                     for chart in charts:
                         # A newer regen superseded this one: stop re-running
@@ -840,8 +978,11 @@ class ReportInputsWorker(QThread):
                 try:
                     kpi_slicers = slicers_for_kpi(slicers)
                     if kpi_slicers:
-                        from services import kpi_service as kpi_svc
-                        kpis = kpi_svc.recompute_all(kpis, filter_frame(df, kpi_slicers))
+                        if data_model is not None:
+                            kpis = data_model.recompute_kpis_for_model(kpis, slicers)
+                        else:
+                            from services import kpi_service as kpi_svc
+                            kpis = kpi_svc.recompute_all(kpis, filter_frame(df, kpi_slicers))
                 except Exception:
                     log.debug("ReportInputsWorker: static KPI recompute skipped", exc_info=True)
 
@@ -864,7 +1005,11 @@ class ReportInputsWorker(QThread):
                         continue
                     try:
                         column = str(s.get("column") or "")
-                        if dataset is not None and column in dataset.schema:
+                        if data_model is not None:
+                            vals = data_model.distinct_values_for_slicer(s, limit=500)
+                            if vals:
+                                slicer_values[str(i)] = vals
+                        elif dataset is not None and column in dataset.schema:
                             import polars as pl
                             candidates = (dataset.frame.select(
                                 pl.col(column).drop_nulls().unique(
@@ -969,6 +1114,7 @@ class DatasetComposeWorker(QThread):
 
     finished_ok = Signal(object, str, str)  # (pl.DataFrame, summary, display_name)
     polars_ready = Signal(object)            # emits PolarsDataset
+    model_ready = Signal(object)             # emits Optional[RelationshipModel]
     failed = Signal(str)
 
     def __init__(self, spec: dict, parent=None) -> None:
@@ -986,7 +1132,23 @@ class DatasetComposeWorker(QThread):
 
             mode = str(self._spec.get("mode") or "union").lower()
             out_parquet = self._spec.get("out_parquet")
-            if mode == "join":
+            model = None
+            if mode == "model":
+                from services.relationship_model import build_model_from_sources
+                model, log_lines = build_model_from_sources(
+                    self._spec.get("sources") or [],
+                    self._spec.get("relationships") or [],
+                    default_table=str(self._spec.get("default_table") or ""),
+                    roles=self._spec.get("roles"),
+                    positions=self._spec.get("positions"),
+                    persist=True,
+                )
+                df = model.default_frame()
+                if df is None:
+                    raise ValueError("Relationship model produced no default table.")
+                summary = "\n".join(log_lines)
+                label = str(self._spec.get("label") or f"{model.default_table}_model")
+            elif mode == "join":
                 res = compose_join(
                     self._spec["fact_source"],
                     self._spec.get("join_configs") or [],
@@ -1028,6 +1190,7 @@ class DatasetComposeWorker(QThread):
                 source=f"composed:{label}",
                 revision=f"compose:{df.height}x{df.width}",
             )
+            self.model_ready.emit(model)
             self.polars_ready.emit(dataset)
             self.finished_ok.emit(df, summary, label)
         except Exception as exc:
@@ -1096,6 +1259,7 @@ class SlicerPushdownWorker(QThread):
         slicers: list,
         polars_dataset=None,
         df=None,
+        data_model=None,
         total_rows: int = 0,
         parent=None,
     ) -> None:
@@ -1109,6 +1273,7 @@ class SlicerPushdownWorker(QThread):
         self._slicers = list(slicers or [])
         self._dataset = polars_dataset
         self._df = df
+        self._data_model = data_model
         self._total_rows = int(total_rows or 0)
 
     def run(self) -> None:
@@ -1137,7 +1302,16 @@ class SlicerPushdownWorker(QThread):
             charts = list(self._charts)
 
             if charts and self._recipes:
-                if active:
+                if self._data_model is not None:
+                    if active:
+                        hit = set(affected_charts(self._recipes, self._slicers))
+                        target_uids = [c[0] for c in charts if c[0] in hit]
+                    else:
+                        target_uids = [c[0] for c in charts if c and c[0] in self._recipes]
+                    frames = self._data_model.filter_frames_for_charts(
+                        self._meta_map, self._slicers if active else [], target_uids
+                    )
+                elif active:
                     hit = set(affected_charts(self._recipes, self._slicers))
                     frames = filter_frames_by_chart(
                         df, self._slicers,
@@ -1146,7 +1320,7 @@ class SlicerPushdownWorker(QThread):
                 else:
                     frames = {c[0]: df for c in charts if c and c[0] in self._recipes}
 
-                df_fp = frame_fingerprint(df)
+                df_fp = None if self._data_model is not None else frame_fingerprint(df)
                 rebuilt_charts = []
                 for chart in charts:
                     if self.isInterruptionRequested():
@@ -1205,10 +1379,15 @@ class SlicerPushdownWorker(QThread):
             kpi_out = []
             if self._kpis:
                 try:
-                    kpi_slicers = slicers_for_kpi(self._slicers)
-                    kpi_df = filter_frame(df, kpi_slicers) if (active and kpi_slicers) else df
-                    from services import kpi_service as kpi_svc
-                    fresh_kpis = kpi_svc.recompute_all(self._kpis, kpi_df)
+                    if self._data_model is not None:
+                        fresh_kpis = self._data_model.recompute_kpis_for_model(
+                            self._kpis, self._slicers if active else []
+                        )
+                    else:
+                        kpi_slicers = slicers_for_kpi(self._slicers)
+                        kpi_df = filter_frame(df, kpi_slicers) if (active and kpi_slicers) else df
+                        from services import kpi_service as kpi_svc
+                        fresh_kpis = kpi_svc.recompute_all(self._kpis, kpi_df)
                     for idx, k in enumerate(fresh_kpis):
                         kpi_out.append({
                             "index": idx,
@@ -1236,17 +1415,24 @@ class SlicerPushdownWorker(QThread):
                     continue
                 col = str(s.get("column") or "")
                 suid = str(s.get("uid") or f"slicer-{idx}")
-                if not col or col not in df.columns:
+                if not col:
                     continue
                 others = [o for o_i, o in enumerate(self._slicers) if o_i != idx]
-                sub_df = filter_frame(df, others) if active_slicers(others) else df
                 try:
-                    vals = (
-                        sub_df.lazy()
-                        .select(pl.col(col).drop_nulls().unique(maintain_order=True).head(500))
-                        .collect()[col]
-                        .to_list()
-                    )
+                    if self._data_model is not None:
+                        vals = self._data_model.distinct_values_for_slicer(
+                            s, other_slicers=others, limit=500
+                        )
+                    else:
+                        if col not in df.columns:
+                            continue
+                        sub_df = filter_frame(df, others) if active_slicers(others) else df
+                        vals = (
+                            sub_df.lazy()
+                            .select(pl.col(col).drop_nulls().unique(maintain_order=True).head(500))
+                            .collect()[col]
+                            .to_list()
+                        )
                     slicer_options[suid] = [{"value": str(v), "label": str(v)} for v in vals]
                 except Exception:
                     continue
@@ -1254,7 +1440,14 @@ class SlicerPushdownWorker(QThread):
             selected_count = total
             if active:
                 try:
-                    sel_df = filter_frame(df, self._slicers)
+                    if self._data_model is not None:
+                        sel_df = self._data_model.resolve_slicers_for_table(
+                            self._data_model.default_table,
+                            self._slicers,
+                            include_lookup_dims=False,
+                        )
+                    else:
+                        sel_df = filter_frame(df, self._slicers)
                     selected_count = int(sel_df.height if hasattr(sel_df, "height") else len(sel_df))
                 except Exception:
                     selected_count = total

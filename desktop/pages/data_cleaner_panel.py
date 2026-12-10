@@ -257,7 +257,7 @@ class DataCleanerPanel(QWidget):
 
         self.tab_find = QWidget()
         self._build_find_tab()
-        self.tabs.addTab(self.tab_find, "🔄 Find & Replace")
+        self.tabs.addTab(self.tab_find, "🔄 Find && Replace")
 
         self.tab_validate = QWidget()
         self._build_validate_tab()
@@ -277,7 +277,7 @@ class DataCleanerPanel(QWidget):
 
         self.tab_dups = QWidget()
         self._build_duplicates_tab()
-        self.tabs.addTab(self.tab_dups, "🔁 Duplicates & Rows")
+        self.tabs.addTab(self.tab_dups, "🔁 Duplicates && Rows")
 
         root.addWidget(self.tabs, stretch=1)
 

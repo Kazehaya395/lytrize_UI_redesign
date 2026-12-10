@@ -155,6 +155,38 @@ class AnalysisPage(QWidget):
         header.addWidget(self.btn_dashboard)
         root.addLayout(header)
 
+        # -- Relationship Model Table / Grain bar (visible only when a model is active) --
+        self.model_grain_bar = QFrame()
+        self.model_grain_bar.setObjectName("modelGrainBar")
+        mg_lay = QHBoxLayout(self.model_grain_bar)
+        mg_lay.setContentsMargins(10, 6, 10, 6)
+        mg_lay.setSpacing(10)
+        lbl_g = QLabel("🧩 Table / Grain:")
+        lbl_g.setStyleSheet("font-weight: 600;")
+        mg_lay.addWidget(lbl_g)
+        self.cmb_grain_table = QComboBox()
+        self.cmb_grain_table.setMinimumWidth(240)
+        mg_lay.addWidget(self.cmb_grain_table)
+        self.chk_include_lookups = QCheckBox("Include linked tables' columns")
+        self.chk_include_lookups.setChecked(True)
+        self.chk_include_lookups.setToolTip(
+            "Bring dimension attributes from related lookup tables via deduplicated joins (zero fan-out)."
+        )
+        mg_lay.addWidget(self.chk_include_lookups)
+        self.lbl_grain_hint = QLabel("")
+        self.lbl_grain_hint.setProperty("class", "faint")
+        self.lbl_grain_hint.setStyleSheet("font-size: 12px;")
+        mg_lay.addWidget(self.lbl_grain_hint)
+        mg_lay.addStretch()
+        self.btn_edit_relationships = QPushButton("✏️ Edit Relationships")
+        self.btn_edit_relationships.setProperty("kind", "ghost")
+        self.btn_edit_relationships.setToolTip("Re-open the Relationship Model canvas to edit links, keys, or add tables.")
+        self.btn_edit_relationships.clicked.connect(self._on_edit_relationships)
+        mg_lay.addWidget(self.btn_edit_relationships)
+        self.model_grain_bar.setVisible(False)
+        root.addWidget(self.model_grain_bar)
+        self._grain_frame_cache = None
+
         # -- Splitter: left = analysis types, right = content --
         # Same handle styling as Upload/Dashboard splitters -- previously
         # this one had no setHandleWidth/setStyleSheet at all, so it fell
@@ -299,6 +331,115 @@ class AnalysisPage(QWidget):
         self.config_panel.settings_changed.connect(self._on_settings_changed)
         self.bridge.charts_changed.connect(self._on_charts_changed)
         self.bridge.theme_changed.connect(self._on_theme_changed)
+        if hasattr(self.bridge, "data_model_changed"):
+            self.bridge.data_model_changed.connect(self._sync_model_grain_bar)
+        self.cmb_grain_table.currentIndexChanged.connect(self._on_grain_changed)
+        self.chk_include_lookups.toggled.connect(self._on_grain_changed)
+        self._sync_model_grain_bar(getattr(self.bridge, "data_model", None))
+
+    def _sync_model_grain_bar(self, model=None) -> None:
+        """Populate and toggle the Relationship Model Table/Grain selector."""
+        self._grain_frame_cache = None
+        if model is None:
+            model = getattr(self.bridge, "data_model", None)
+        if model is None or not getattr(model, "tables", None):
+            self.model_grain_bar.setVisible(False)
+            return
+        self.cmb_grain_table.blockSignals(True)
+        try:
+            prev = self.cmb_grain_table.currentData()
+            self.cmb_grain_table.clear()
+            preferred = str(prev or self.bridge.get("active_model_table") or model.default_table or "")
+            selected_idx = 0
+            for idx, (name, meta) in enumerate(model.tables.items()):
+                role_tag = str(getattr(meta, "role", "fact") or "fact").upper()
+                label = f"{name} ({role_tag} · {int(meta.rows):,} × {int(meta.cols)})"
+                self.cmb_grain_table.addItem(label, name)
+                if name == preferred:
+                    selected_idx = idx
+            if self.cmb_grain_table.count() > 0:
+                self.cmb_grain_table.setCurrentIndex(selected_idx)
+        finally:
+            self.cmb_grain_table.blockSignals(False)
+        self._update_grain_hint()
+        self.model_grain_bar.setVisible(True)
+
+    def _selected_grain_table(self) -> Optional[str]:
+        """Return the currently selected Relationship Model base table, or None."""
+        model = getattr(self.bridge, "data_model", None)
+        if model is None or not getattr(model, "tables", None):
+            return None
+        chosen = self.cmb_grain_table.currentData()
+        if chosen and chosen in model.tables:
+            return str(chosen)
+        return str(model.default_table) if model.default_table in model.tables else None
+
+    def _update_grain_hint(self) -> None:
+        model = getattr(self.bridge, "data_model", None)
+        tbl = self._selected_grain_table()
+        if model is None or not tbl:
+            self.lbl_grain_hint.setText("")
+            return
+        lookups = model.lookup_tables_for(tbl)
+        if lookups and self.chk_include_lookups.isChecked():
+            self.lbl_grain_hint.setText(f"Linked tables: {', '.join(lookups)}")
+        elif lookups:
+            self.lbl_grain_hint.setText(f"{len(lookups)} linked table(s) available")
+        else:
+            self.lbl_grain_hint.setText("Native table grain")
+
+    def _active_analysis_df(self) -> Optional[pl.DataFrame]:
+        """Return the active DataFrame for analysis (model-resolved grain or bridge.df)."""
+        model = getattr(self.bridge, "data_model", None)
+        tbl = self._selected_grain_table()
+        if model is None or not tbl:
+            return self.bridge.df
+        inc_lookups = bool(self.chk_include_lookups.isChecked())
+        sig = (
+            id(model),
+            tbl,
+            inc_lookups,
+            tuple((k, v.rows, v.cols) for k, v in model.tables.items()),
+            len(model.relationships),
+        )
+        if self._grain_frame_cache is not None and self._grain_frame_cache[0] == sig:
+            return self._grain_frame_cache[1]
+        try:
+            frame = model.build_analysis_frame(tbl, include_lookup_dims=inc_lookups)
+            self._grain_frame_cache = (sig, frame)
+            return frame
+        except Exception as exc:
+            log.warning("RelationshipModel analysis frame failed for '%s': %s", tbl, exc)
+            return self.bridge.df
+
+    def _on_edit_relationships(self) -> None:
+        """Re-open the Relationship Model dialog from Analysis and refresh column pools."""
+        model = getattr(self.bridge, "data_model", None)
+        if model is None:
+            return
+        from desktop.widgets.combine_dialog import CombineDatasetsDialog
+
+        dialog = CombineDatasetsDialog(self)
+        dialog.load_existing_model(model)
+        if dialog.exec() != QDialog.Accepted:
+            return
+        try:
+            updated = dialog.apply_to_model(model)
+            self._grain_frame_cache = None
+            self.bridge.set_data_model(updated)
+            self._sync_model_grain_bar(updated)
+            self._on_grain_changed()
+        except Exception as exc:
+            QMessageBox.critical(self, "Edit Relationships Failed", str(exc))
+
+    def _on_grain_changed(self, *_args) -> None:
+        """Refresh column dropdowns / descriptive stats when the user switches grain table."""
+        self._grain_frame_cache = None
+        self._update_grain_hint()
+        if self._active_analysis == "descriptive":
+            self._refresh_descriptive_table()
+        elif self._active_analysis:
+            self._build_config_panel(self._active_analysis, bind=False)
 
     def _on_theme_changed(self, _mode: str) -> None:
         """Re-apply the per-widget token styles on a dark<->light switch.
@@ -386,7 +527,7 @@ class AnalysisPage(QWidget):
             return
 
         self._active_analysis = aid
-        df = self.bridge.df
+        df = self._active_analysis_df()
         if df is None:
             self.config_panel.setVisible(False)
             return
@@ -598,7 +739,7 @@ class AnalysisPage(QWidget):
         when the user switches type mid-run. Widget creation stays on the UI
         thread in the completion slot -- Qt forbids it anywhere else.
         """
-        df = self.bridge.df
+        df = self._active_analysis_df()
         if df is None:
             return
         while self.descriptive_container_layout.count():
@@ -833,7 +974,7 @@ class AnalysisPage(QWidget):
             log.info("generate ignored: a %s generation is still running",
                      self._gen_analysis)
             return
-        df = self.bridge.df
+        df = self._active_analysis_df()
         if df is None:
             QMessageBox.warning(self, "No Data", "Please upload a dataset first.")
             return
@@ -851,17 +992,26 @@ class AnalysisPage(QWidget):
         self._gen_analysis = self._active_analysis
         self._gen_mode = mode
         self._gen_target = target
+        self._gen_base_table = self._selected_grain_table()
+        self._gen_include_lookups = bool(self.chk_include_lookups.isChecked())
 
         # Disable both action buttons while working.
         self.config_panel.set_actions_busy(True, "⏳ Working…")
 
-        # Use a background worker to avoid blocking the UI
+        # Use a background worker to avoid blocking the UI.
+        # When a multi-table Relationship Model is active, pass polars_dataset=None
+        # so the worker uses the grain-resolved DataFrame (with lookup dims) directly.
+        p_ds = (
+            None
+            if self._gen_base_table
+            else self.bridge.polars_dataset(create_if_missing=False)
+        )
         self._gen_worker = ChartGenerationWorker(
             self._active_analysis, df, self._collect_at_generate, self,
             layout_opts=self._collect_layout,
             typography_opts=self._collect_typo,
             roles=getattr(self, "_roles", None),
-            polars_dataset=self.bridge.polars_dataset(create_if_missing=False),
+            polars_dataset=p_ds,
         )
         self._gen_worker.finished_ok.connect(self._on_generate_finished)
         self._gen_worker.failed.connect(self._on_generate_failed)
@@ -898,6 +1048,9 @@ class AnalysisPage(QWidget):
             "layout": dict(self._collect_layout),
             "typography": dict(self._collect_typo),
         }
+        if getattr(self, "_gen_base_table", None):
+            meta["base_table"] = str(self._gen_base_table)
+            meta["include_lookup_dims"] = bool(getattr(self, "_gen_include_lookups", True))
         if new_charts and isinstance(new_charts[0][2], dict):
             engine = (new_charts[0][2].get("source") or {}).get("engine")
             if engine:
@@ -1335,7 +1488,7 @@ class AnalysisPage(QWidget):
         slicers belong to the report, not to the analysis page, and the
         dashboard rebuilds itself when it sees ``state_changed("slicers")``.
         """
-        df = self.bridge.df
+        df = self._active_analysis_df()
         if df is None or (hasattr(df, "is_empty") and callable(df.is_empty)
                           and df.is_empty()):
             QMessageBox.warning(self, "No Data",

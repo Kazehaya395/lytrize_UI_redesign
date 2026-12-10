@@ -1,7 +1,8 @@
-"""desktop/widgets/combine_dialog.py -- Multi-CSV / Multi-Dataset Combine & Merge dialog."""
+"""desktop/widgets/combine_dialog.py -- Multi-Dataset Union, Join & Relationship Model dialog."""
 from __future__ import annotations
 
 import logging
+import uuid
 from pathlib import Path
 from typing import Any, Optional
 
@@ -13,6 +14,7 @@ from PySide6.QtWidgets import (
     QDialogButtonBox,
     QFileDialog,
     QFormLayout,
+    QFrame,
     QGroupBox,
     QHBoxLayout,
     QInputDialog,
@@ -28,27 +30,43 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from desktop.widgets.relationship_canvas import RelationshipCanvas
 from services.data_engine import excel_sheet_names
 from services.dataset_composer import (
     ComposeSource,
     compose_join,
     compose_union,
     inspect_source_schema,
+    load_source_lazy,
     suggest_join_keys,
+)
+from services.relationship_model import (
+    ModelTable,
+    Relationship,
+    RelationshipModel,
+    VALID_CARDINALITIES,
+    auto_detect_relationships,
 )
 
 log = logging.getLogger(__name__)
 
 
 class CombineDatasetsDialog(QDialog):
-    """Combine multiple CSV/Parquet/Excel datasets via Union (append) or Join (merge)."""
+    """Combine multiple CSV/Parquet/Excel datasets via Union, Join, or Relationship Model."""
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.setWindowTitle("Combine / Merge Datasets")
-        self.setMinimumSize(720, 560)
-        self._sources: list[dict[str, Any]] = []  # [{"name": str, "path": str, "sheet_name": Any, "columns": list[str]}]
+        self.setMinimumSize(820, 660)
+        self._sources: list[dict[str, Any]] = []  # [{"name": str, "path": str, "sheet_name": Any, "columns": list[str], "dtypes": dict}]
         self._join_rows: list[dict[str, Any]] = []
+        # Relationship Model state
+        self._model_roles: dict[str, str] = {}
+        self._model_rels: list[dict[str, Any]] = []
+        self._selected_rel_id: str = ""
+        self._model_diagnostics: dict[str, dict] = {}
+        self._existing_model: Optional[RelationshipModel] = None
+        self._syncing_rel_editor = False
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -56,8 +74,8 @@ class CombineDatasetsDialog(QDialog):
         root.setSpacing(10)
 
         intro = QLabel(
-            "Combine CSV, Parquet, or Excel files from multiple departments into a single "
-            "Polars/DuckDB analysis dataset (processed offline)."
+            "Combine CSV, Parquet, or Excel files via Append (Union), flat Merge (Join), "
+            "or a Tableau-style Relationship Model (Star Schema) that keeps each table at its native grain."
         )
         intro.setWordWrap(True)
         intro.setProperty("class", "muted")
@@ -76,10 +94,10 @@ class CombineDatasetsDialog(QDialog):
         root.addLayout(file_bar)
 
         self.list_files = QListWidget()
-        self.list_files.setMaximumHeight(130)
+        self.list_files.setMaximumHeight(110)
         root.addWidget(self.list_files)
 
-        # Mode tabs: Union vs Join
+        # Mode tabs: Union vs Join vs Relationship Model
         self.tabs = QTabWidget()
 
         # Tab 0: Union / Append
@@ -104,7 +122,7 @@ class CombineDatasetsDialog(QDialog):
         u_form.addRow(union_hint)
         self.tabs.addTab(union_tab, "📚 Append Rows (Union)")
 
-        # Tab 1: Join / Star-Schema Merge
+        # Tab 1: Join / Flat Denormalized Merge
         join_tab = QWidget()
         j_lay = QVBoxLayout(join_tab)
         top_row = QHBoxLayout()
@@ -124,14 +142,19 @@ class CombineDatasetsDialog(QDialog):
         j_lay.addWidget(self._join_scroll, stretch=1)
         self.tabs.addTab(join_tab, "🔗 Merge Columns (Join)")
 
+        # Tab 2: Tableau-style Relationship Model (Star Schema)
+        model_tab = self._build_relationship_tab()
+        self.tabs.addTab(model_tab, "🧩 Relationship Model (Star Schema)")
+
+        self.tabs.currentChanged.connect(self._on_tab_changed)
         root.addWidget(self.tabs, stretch=1)
 
         # Schema preview strip
         prev_row = QHBoxLayout()
-        self.btn_preview = QPushButton("🔍 Test & Preview Schema (50 rows)")
+        self.btn_preview = QPushButton("🔍 Test && Preview Schema (50 rows)")
         self.btn_preview.clicked.connect(self._on_preview)
-        self.lbl_preview = QLabel("Add 2+ files to combine or merge.")
-        self.lbl_preview.setWordWrap(True)
+        self.lbl_preview = QLabel("Add 2+ files to combine, merge, or build a Relationship Model.")
+        self.lbl_preview.setWordWrap(False)
         self.lbl_preview.setProperty("class", "faint")
         prev_row.addWidget(self.btn_preview)
         prev_row.addWidget(self.lbl_preview, stretch=1)
@@ -143,10 +166,134 @@ class CombineDatasetsDialog(QDialog):
         )
         ok_btn = self.buttons.button(QDialogButtonBox.Ok)
         if ok_btn is not None:
-            ok_btn.setText("Combine & Load Dataset →")
+            ok_btn.setText("Combine && Load Dataset →")
         self.buttons.accepted.connect(self._on_accept)
         self.buttons.rejected.connect(self.reject)
         root.addWidget(self.buttons)
+
+    def _build_relationship_tab(self) -> QWidget:
+        tab = QWidget()
+        lay = QVBoxLayout(tab)
+        lay.setContentsMargins(6, 8, 6, 6)
+        lay.setSpacing(8)
+
+        # Toolbar: Primary table + Auto-Detect + Add/Remove Link
+        bar = QHBoxLayout()
+        bar.setSpacing(6)
+        bar.addWidget(QLabel("Primary table:"))
+        self.cmb_model_default = QComboBox()
+        self.cmb_model_default.setMinimumWidth(160)
+        self.cmb_model_default.currentTextChanged.connect(self._on_model_default_changed)
+        bar.addWidget(self.cmb_model_default)
+
+        self.btn_auto_rel = QPushButton("✨ Auto-Detect Keys")
+        self.btn_auto_rel.setProperty("kind", "ghost")
+        self.btn_auto_rel.setToolTip(
+            "Inspect table schemas and key uniqueness to automatically link Fact & Dim tables."
+        )
+        self.btn_auto_rel.clicked.connect(self._on_auto_detect_relationships)
+        bar.addWidget(self.btn_auto_rel)
+
+        self.btn_add_rel = QPushButton("➕ Add Link")
+        self.btn_add_rel.setProperty("kind", "ghost")
+        self.btn_add_rel.clicked.connect(self._on_add_relationship)
+        bar.addWidget(self.btn_add_rel)
+
+        self.btn_del_rel = QPushButton("🗑 Remove Link")
+        self.btn_del_rel.setProperty("kind", "ghost")
+        self.btn_del_rel.setEnabled(False)
+        self.btn_del_rel.clicked.connect(self._on_remove_relationship)
+        bar.addWidget(self.btn_del_rel)
+        bar.addStretch(1)
+        lay.addLayout(bar)
+
+        # Interactive Tableau-style Node & Noodle Canvas
+        self.rel_canvas = RelationshipCanvas(tab)
+        self.rel_canvas.relationship_selected.connect(self._on_canvas_rel_selected)
+        lay.addWidget(self.rel_canvas, stretch=1)
+
+        # Compact Inspector Panel for the currently selected relationship
+        insp_frame = QFrame()
+        insp_frame.setObjectName("relInspectorBar")
+        insp_frame.setStyleSheet(
+            "QFrame#relInspectorBar { border: 1px solid rgba(128,128,128,0.28); "
+            "border-radius: 6px; padding: 6px; }"
+        )
+        insp_lay = QVBoxLayout(insp_frame)
+        insp_lay.setContentsMargins(8, 6, 8, 6)
+        insp_lay.setSpacing(6)
+
+        row1 = QHBoxLayout()
+        row1.setSpacing(6)
+        row1.addWidget(QLabel("From:"))
+        self.cmb_rel_from_tbl = QComboBox()
+        self.cmb_rel_from_col = QComboBox()
+        row1.addWidget(self.cmb_rel_from_tbl, stretch=1)
+        row1.addWidget(self.cmb_rel_from_col, stretch=1)
+
+        row1.addWidget(QLabel("→ To:"))
+        self.cmb_rel_to_tbl = QComboBox()
+        self.cmb_rel_to_col = QComboBox()
+        row1.addWidget(self.cmb_rel_to_tbl, stretch=1)
+        row1.addWidget(self.cmb_rel_to_col, stretch=1)
+        insp_lay.addLayout(row1)
+
+        row2 = QHBoxLayout()
+        row2.setSpacing(8)
+        row2.addWidget(QLabel("Match Type:"))
+        self.cmb_rel_card = QComboBox()
+        _card_choices = [
+            ("Many → One (N:1)", "N:1"),
+            ("One → One (1:1)", "1:1"),
+            ("One → Many (1:N)", "1:N"),
+            ("Many ↔ Many (M:N)", "M:N"),
+        ]
+        for _lbl, _code in _card_choices:
+            self.cmb_rel_card.addItem(_lbl, _code)
+        self.cmb_rel_card.setToolTip(
+            "How keys match between the two tables:\n"
+            "• Many → One (N:1): Many rows on left match one unique row on right (Fact → Lookup).\n"
+            "• One → One (1:1): Unique key on both sides.\n"
+            "• One → Many (1:N): One unique row on left matches many rows on right.\n"
+            "• Many ↔ Many (M:N): Repeated keys on both sides (auto-deduplicated to prevent row inflation)."
+        )
+        row2.addWidget(self.cmb_rel_card)
+
+        self.chk_rel_active = QCheckBox("Active")
+        self.chk_rel_active.setChecked(True)
+        row2.addWidget(self.chk_rel_active)
+
+        self.lbl_rel_diag = QLabel(
+            "Click a noodle line to edit keys, or click Auto-Detect Keys."
+        )
+        self.lbl_rel_diag.setProperty("class", "faint")
+        self.lbl_rel_diag.setWordWrap(False)
+        row2.addWidget(self.lbl_rel_diag, stretch=1)
+        insp_lay.addLayout(row2)
+
+        # Wire inspector controls
+        self.cmb_rel_from_tbl.currentTextChanged.connect(self._on_rel_from_table_changed)
+        self.cmb_rel_to_tbl.currentTextChanged.connect(self._on_rel_to_table_changed)
+        self.cmb_rel_from_col.currentTextChanged.connect(self._on_rel_editor_changed)
+        self.cmb_rel_to_col.currentTextChanged.connect(self._on_rel_editor_changed)
+        self.cmb_rel_card.currentTextChanged.connect(self._on_rel_editor_changed)
+        self.chk_rel_active.toggled.connect(self._on_rel_editor_changed)
+
+        self._set_rel_editor_enabled(False)
+        lay.addWidget(insp_frame)
+        return tab
+
+    def _on_tab_changed(self, index: int) -> None:
+        ok_btn = self.buttons.button(QDialogButtonBox.Ok)
+        if ok_btn is not None:
+            if index == 2:
+                ok_btn.setText("Load Relationship Model →")
+                self.btn_preview.setText("🔍 Validate Relationship Model")
+            else:
+                ok_btn.setText("Combine && Load Dataset →")
+                self.btn_preview.setText("🔍 Test && Preview Schema (50 rows)")
+        if index == 2:
+            self._redraw_relationship_canvas()
 
     # -- Public helpers -----------------------------------------------------
 
@@ -168,7 +315,14 @@ class CombineDatasetsDialog(QDialog):
             ComposeSource(name=p.stem, path=p, sheet_name=sheet_name),
             sample_rows=5,
         )
-        disp_name = p.stem if sheet_name is None else f"{p.stem}:{sheet_name}"
+        base_name = p.stem if sheet_name is None else f"{p.stem}:{sheet_name}"
+        disp_name = base_name
+        existing_names = {s["name"] for s in self._sources}
+        suffix_n = 2
+        while disp_name in existing_names:
+            disp_name = f"{base_name}_{suffix_n}"
+            suffix_n += 1
+
         entry = {
             "name": disp_name,
             "path": str(p),
@@ -177,8 +331,118 @@ class CombineDatasetsDialog(QDialog):
             "dtypes": dict(info["dtypes"]),
         }
         self._sources.append(entry)
+        self._model_roles.setdefault(disp_name, "fact" if len(self._sources) == 1 else "dim")
         self._refresh_source_widgets()
         return entry
+
+    def load_existing_model(self, model: RelationshipModel) -> None:
+        """Pre-populate the dialog from an already-loaded RelationshipModel for re-editing."""
+        self._existing_model = model
+        self._sources.clear()
+        self._model_roles = {}
+        self._model_diagnostics = {}
+
+        for name, meta in model.tables.items():
+            self._sources.append({
+                "name": name,
+                "path": str(meta.dataset_uri or ""),
+                "sheet_name": None,
+                "columns": list(meta.columns or []),
+                "dtypes": dict(meta.dtypes or {}),
+                "in_memory": True,
+            })
+            self._model_roles[name] = str(meta.role or "fact")
+
+        self._model_rels = [r.to_dict() for r in (model.relationships or [])]
+        self._selected_rel_id = self._model_rels[0]["id"] if self._model_rels else ""
+
+        self._refresh_source_widgets()
+        if model.default_table:
+            idx = self.cmb_model_default.findText(model.default_table)
+            if idx >= 0:
+                self.cmb_model_default.setCurrentIndex(idx)
+
+        # Switch directly to Relationship Model tab
+        self.tabs.setCurrentIndex(2)
+        self.setWindowTitle("Edit Relationship Model")
+        ok_btn = self.buttons.button(QDialogButtonBox.Ok)
+        if ok_btn is not None:
+            ok_btn.setText("Save Relationships ✓")
+
+        # Restore saved node coordinates if present
+        positions = {
+            name: tuple(meta.position)
+            for name, meta in model.tables.items()
+            if getattr(meta, "position", None)
+        }
+        self._redraw_relationship_canvas(saved_positions=positions or None)
+        self._load_selected_rel_into_editor()
+
+    def _sample_frame_for_source(self, src_dict: dict, max_rows: int = 5_000):
+        name = src_dict["name"]
+        if self._existing_model is not None and name in self._existing_model.tables:
+            df = self._existing_model.get_frame(name)
+            if df is not None:
+                return df.head(max_rows)
+        src = ComposeSource(
+            name=name,
+            path=Path(src_dict["path"]),
+            sheet_name=src_dict.get("sheet_name"),
+        )
+        return load_source_lazy(src).head(max_rows).collect()
+
+    def apply_to_model(self, model: RelationshipModel) -> RelationshipModel:
+        """Return an updated RelationshipModel reflecting edits made in this dialog."""
+        positions = saved_positions if saved_positions is not None else self.rel_canvas.node_positions()
+        new_tables: dict[str, ModelTable] = {}
+        new_frames: dict[str, Any] = {}
+
+        for s in self._sources:
+            name = s["name"]
+            role = self._model_roles.get(name, "fact")
+            pos = positions.get(name)
+            if name in model.tables:
+                old_meta = model.tables[name]
+                df = model.get_frame(name)
+                new_tables[name] = ModelTable(
+                    name=name,
+                    role=role,
+                    rows=int(df.height) if df is not None else old_meta.rows,
+                    cols=int(df.width) if df is not None else old_meta.cols,
+                    columns=list(df.columns) if df is not None else list(old_meta.columns),
+                    dtypes={c: str(dt) for c, dt in df.schema.items()} if df is not None else dict(old_meta.dtypes),
+                    dataset_uri=old_meta.dataset_uri,
+                    dataset_hash=old_meta.dataset_hash,
+                    position=pos or old_meta.position,
+                )
+                if df is not None:
+                    new_frames[name] = df
+            else:
+                src = ComposeSource(name=name, path=Path(s["path"]), sheet_name=s.get("sheet_name"))
+                df = load_source_lazy(src).collect()
+                new_tables[name] = ModelTable(
+                    name=name,
+                    role=role,
+                    rows=int(df.height),
+                    cols=int(df.width),
+                    columns=list(df.columns),
+                    dtypes={c: str(dt) for c, dt in df.schema.items()},
+                    dataset_uri=str(s["path"]),
+                    position=pos,
+                )
+                new_frames[name] = df
+
+        default_tbl = self.cmb_model_default.currentText()
+        if default_tbl not in new_tables and new_tables:
+            default_tbl = next(iter(new_tables.keys()))
+
+        new_rels = [Relationship.from_dict(r) for r in self._model_rels]
+        return RelationshipModel(
+            tables=new_tables,
+            relationships=new_rels,
+            default_table=default_tbl,
+            frames=new_frames,
+        )
 
     def compose_spec(self) -> dict[str, Any]:
         """Build specification dictionary consumable by ``DatasetComposeWorker``."""
@@ -190,6 +454,19 @@ class CombineDatasetsDialog(QDialog):
             )
             for s in self._sources
         ]
+        if self.tabs.currentIndex() == 2:
+            default_tbl = self.cmb_model_default.currentText() or (
+                sources[0].name if sources else ""
+            )
+            return {
+                "mode": "model",
+                "sources": sources,
+                "relationships": [dict(r) for r in self._model_rels],
+                "default_table": default_tbl,
+                "roles": dict(self._model_roles),
+                "positions": self.rel_canvas.node_positions(),
+                "label": f"{default_tbl}_model" if default_tbl else "relationship_model",
+            }
         if self.tabs.currentIndex() == 1:
             fact_idx = max(0, self.cmb_fact.currentIndex())
             fact_src = sources[fact_idx]
@@ -231,14 +508,14 @@ class CombineDatasetsDialog(QDialog):
             "label": f"combined_{len(sources)}_datasets",
         }
 
-    # -- Slots --------------------------------------------------------------
+    # -- Slots: File list ---------------------------------------------------
 
     def _on_add_files(self) -> None:
         files, _ = QFileDialog.getOpenFileNames(
             self,
             "Select Datasets to Combine",
             str(Path.home()),
-            "Data Files (*.csv *.tsv *.parquet *.xlsx *.xlsm *.xlsb);;CSV Files (*.csv *.tsv);;All Files (*)",
+            "Data Files (*.csv *.tsv *.parquet *.pq *.xlsx *.xlsm *.xlsb);;CSV Files (*.csv *.tsv);;All Files (*)",
         )
         for fp in files:
             try:
@@ -249,14 +526,26 @@ class CombineDatasetsDialog(QDialog):
     def _on_remove_selected(self) -> None:
         row = self.list_files.currentRow()
         if 0 <= row < len(self._sources):
-            self._sources.pop(row)
+            removed = self._sources.pop(row)
+            rname = removed["name"]
+            self._model_roles.pop(rname, None)
+            self._model_rels = [
+                r for r in self._model_rels
+                if r.get("from_table") != rname and r.get("to_table") != rname
+            ]
+            if not any(r.get("id") == self._selected_rel_id for r in self._model_rels):
+                self._selected_rel_id = self._model_rels[0]["id"] if self._model_rels else ""
             self._refresh_source_widgets()
 
     def _refresh_source_widgets(self) -> None:
         self.list_files.clear()
         self.cmb_fact.blockSignals(True)
+        self.cmb_model_default.blockSignals(True)
         cur_fact = self.cmb_fact.currentIndex()
+        cur_def = self.cmb_model_default.currentText()
         self.cmb_fact.clear()
+        self.cmb_model_default.clear()
+
         for s in self._sources:
             self.list_files.addItem(
                 QListWidgetItem(
@@ -264,10 +553,260 @@ class CombineDatasetsDialog(QDialog):
                 )
             )
             self.cmb_fact.addItem(f"{s['name']} ({len(s['columns'])} cols)")
+            self.cmb_model_default.addItem(s["name"])
+
         if 0 <= cur_fact < self.cmb_fact.count():
             self.cmb_fact.setCurrentIndex(cur_fact)
+        if cur_def and self.cmb_model_default.findText(cur_def) >= 0:
+            self.cmb_model_default.setCurrentText(cur_def)
+
         self.cmb_fact.blockSignals(False)
+        self.cmb_model_default.blockSignals(False)
         self._rebuild_join_configs()
+        self._sync_rel_table_combos()
+        self._redraw_relationship_canvas()
+
+    # -- Slots: Relationship Model tab --------------------------------------
+
+    def _source_by_name(self, name: str) -> Optional[dict]:
+        for s in self._sources:
+            if s["name"] == name:
+                return s
+        return None
+
+    def _rel_by_id(self, rel_id: str) -> Optional[dict]:
+        for r in self._model_rels:
+            if r.get("id") == rel_id:
+                return r
+        return None
+
+    def _set_rel_editor_enabled(self, enabled: bool) -> None:
+        for w in (
+            self.cmb_rel_from_tbl, self.cmb_rel_from_col,
+            self.cmb_rel_to_tbl, self.cmb_rel_to_col,
+            self.cmb_rel_card, self.chk_rel_active, self.btn_del_rel,
+        ):
+            w.setEnabled(enabled)
+
+    def _sync_rel_table_combos(self) -> None:
+        names = [s["name"] for s in self._sources]
+        self._syncing_rel_editor = True
+        try:
+            for cmb in (self.cmb_rel_from_tbl, self.cmb_rel_to_tbl):
+                cur = cmb.currentText()
+                cmb.clear()
+                cmb.addItems(names)
+                if cur in names:
+                    cmb.setCurrentText(cur)
+        finally:
+            self._syncing_rel_editor = False
+        self._load_selected_rel_into_editor()
+
+    def _redraw_relationship_canvas(self, saved_positions=None) -> None:
+        tables = [
+            {
+                "name": s["name"],
+                "role": self._model_roles.get(s["name"], "fact"),
+                "columns": s["columns"],
+            }
+            for s in self._sources
+        ]
+        self.rel_canvas.set_graph(
+            tables,
+            self._model_rels,
+            default_table=self.cmb_model_default.currentText(),
+            selected_rel_id=self._selected_rel_id,
+            diagnostics=self._model_diagnostics,
+        )
+
+    def _on_model_default_changed(self, table_name: str) -> None:
+        if table_name:
+            self._model_roles[table_name] = "fact"
+        self._redraw_relationship_canvas()
+
+    def _on_auto_detect_relationships(self) -> None:
+        if len(self._sources) < 2:
+            self.lbl_rel_diag.setText("Add at least 2 tables first to auto-detect relationships.")
+            return
+        try:
+            sample_frames = {
+                s["name"]: self._sample_frame_for_source(s, max_rows=5_000)
+                for s in self._sources
+            }
+
+            rels, roles = auto_detect_relationships(
+                sample_frames,
+                default_table=self.cmb_model_default.currentText(),
+            )
+            self._model_roles.update(roles)
+            self._model_rels = [r.to_dict() for r in rels]
+            self._selected_rel_id = self._model_rels[0]["id"] if self._model_rels else ""
+
+            # Run quick diagnostics on the sampled frames
+            model = RelationshipModel(frames=sample_frames, default_table=self.cmb_model_default.currentText())
+            for r in rels:
+                model.add_relationship(r)
+            val = model.validate_model()
+            self._model_diagnostics = val.get("diagnostics") or {}
+
+            self._load_selected_rel_into_editor()
+            self._redraw_relationship_canvas()
+            if rels:
+                if val["ok"] and not val["warnings"]:
+                    ok_msg = (
+                        f"✅ Model valid: {len(sample_frames)} tables, "
+                        f"{len(rels)} active link(s)"
+                    )
+                    self.lbl_preview.setText(ok_msg)
+                    self.lbl_preview.setToolTip(
+                        "\n".join(
+                            f"• {d.get('message', '')}"
+                            for d in self._model_diagnostics.values()
+                            if d.get("message")
+                        ) or ok_msg
+                    )
+                elif val["warnings"]:
+                    self.lbl_preview.setText(
+                        f"⚠️ Model valid ({len(sample_frames)} tables, {len(rels)} links) · "
+                        f"{len(val['warnings'])} note(s) (hover for details)"
+                    )
+                    self.lbl_preview.setToolTip("\n".join(f"• {w}" for w in val["warnings"]))
+            else:
+                self.lbl_rel_diag.setText(
+                    "No obvious shared key columns found automatically — click '➕ Add Link' to connect tables manually."
+                )
+        except Exception as exc:
+            self.lbl_rel_diag.setText(f"Auto-detect failed: {exc}")
+
+    def _on_add_relationship(self) -> None:
+        if len(self._sources) < 2:
+            self.lbl_rel_diag.setText("Add at least 2 tables before creating a relationship.")
+            return
+        t1 = self.cmb_model_default.currentText() or self._sources[0]["name"]
+        other = next((s["name"] for s in self._sources if s["name"] != t1), self._sources[1]["name"])
+        s1 = self._source_by_name(t1)
+        s2 = self._source_by_name(other)
+        c1s = s1["columns"] if s1 else []
+        c2s = s2["columns"] if s2 else []
+        fk, dk = suggest_join_keys(c1s, c2s)
+        rid = f"rel_{uuid.uuid4().hex[:8]}"
+        self._model_rels.append({
+            "id": rid,
+            "from_table": t1,
+            "from_col": fk or (c1s[0] if c1s else ""),
+            "to_table": other,
+            "to_col": dk or (c2s[0] if c2s else ""),
+            "cardinality": "N:1",
+            "active": True,
+        })
+        self._selected_rel_id = rid
+        self._load_selected_rel_into_editor()
+        self._redraw_relationship_canvas()
+
+    def _on_remove_relationship(self) -> None:
+        if not self._selected_rel_id:
+            return
+        self._model_rels = [r for r in self._model_rels if r.get("id") != self._selected_rel_id]
+        self._model_diagnostics.pop(self._selected_rel_id, None)
+        self._selected_rel_id = self._model_rels[0]["id"] if self._model_rels else ""
+        self._load_selected_rel_into_editor()
+        self._redraw_relationship_canvas()
+
+    def _on_canvas_rel_selected(self, rel_id: str) -> None:
+        self._selected_rel_id = rel_id
+        self._load_selected_rel_into_editor()
+
+    def _load_selected_rel_into_editor(self) -> None:
+        rel = self._rel_by_id(self._selected_rel_id)
+        if not rel:
+            self._set_rel_editor_enabled(False)
+            return
+        self._set_rel_editor_enabled(True)
+        self._syncing_rel_editor = True
+        try:
+            self.cmb_rel_from_tbl.setCurrentText(rel["from_table"])
+            s_from = self._source_by_name(rel["from_table"])
+            self.cmb_rel_from_col.clear()
+            if s_from:
+                self.cmb_rel_from_col.addItems(s_from["columns"])
+                self.cmb_rel_from_col.setCurrentText(rel["from_col"])
+
+            self.cmb_rel_to_tbl.setCurrentText(rel["to_table"])
+            s_to = self._source_by_name(rel["to_table"])
+            self.cmb_rel_to_col.clear()
+            if s_to:
+                self.cmb_rel_to_col.addItems(s_to["columns"])
+                self.cmb_rel_to_col.setCurrentText(rel["to_col"])
+
+            card_code = rel.get("cardinality") or "N:1"
+            c_idx = self.cmb_rel_card.findData(card_code)
+            if c_idx >= 0:
+                self.cmb_rel_card.setCurrentIndex(c_idx)
+            self.chk_rel_active.setChecked(bool(rel.get("active", True)))
+
+            diag = self._model_diagnostics.get(rel["id"])
+            if diag and diag.get("message"):
+                full_msg = str(diag["message"])
+                pct = diag.get("match_rate_pct")
+                badge = "⚠️" if diag.get("fanout_risk") else "✅"
+                short_txt = (
+                    f"{badge} {pct:.1f}% matched — hover for details"
+                    if pct is not None
+                    else f"{badge} Validated — hover for details"
+                )
+                self.lbl_rel_diag.setText(short_txt)
+                self.lbl_rel_diag.setToolTip(full_msg)
+            else:
+                edit_msg = (
+                    f"Editing: {rel['from_table']}.{rel['from_col']} = "
+                    f"{rel['to_table']}.{rel['to_col']}"
+                )
+                self.lbl_rel_diag.setText(edit_msg)
+                self.lbl_rel_diag.setToolTip(edit_msg)
+        finally:
+            self._syncing_rel_editor = False
+
+    def _on_rel_from_table_changed(self, table_name: str) -> None:
+        if self._syncing_rel_editor:
+            return
+        s = self._source_by_name(table_name)
+        self._syncing_rel_editor = True
+        try:
+            self.cmb_rel_from_col.clear()
+            if s:
+                self.cmb_rel_from_col.addItems(s["columns"])
+        finally:
+            self._syncing_rel_editor = False
+        self._on_rel_editor_changed()
+
+    def _on_rel_to_table_changed(self, table_name: str) -> None:
+        if self._syncing_rel_editor:
+            return
+        s = self._source_by_name(table_name)
+        self._syncing_rel_editor = True
+        try:
+            self.cmb_rel_to_col.clear()
+            if s:
+                self.cmb_rel_to_col.addItems(s["columns"])
+        finally:
+            self._syncing_rel_editor = False
+        self._on_rel_editor_changed()
+
+    def _on_rel_editor_changed(self, *_args) -> None:
+        if self._syncing_rel_editor:
+            return
+        rel = self._rel_by_id(self._selected_rel_id)
+        if not rel:
+            return
+        rel["from_table"] = self.cmb_rel_from_tbl.currentText()
+        rel["from_col"] = self.cmb_rel_from_col.currentText()
+        rel["to_table"] = self.cmb_rel_to_tbl.currentText()
+        rel["to_col"] = self.cmb_rel_to_col.currentText()
+        rel["cardinality"] = self.cmb_rel_card.currentData() or "N:1"
+        rel["active"] = self.chk_rel_active.isChecked()
+        self._redraw_relationship_canvas()
+
+    # -- Slots: Flat Join tab -----------------------------------------------
 
     def _rebuild_join_configs(self) -> None:
         while self._join_layout.count():
@@ -341,12 +880,52 @@ class CombineDatasetsDialog(QDialog):
 
         self._join_layout.addStretch()
 
+    # -- Preview & Accept ---------------------------------------------------
+
     def _on_preview(self) -> None:
         if len(self._sources) < 2:
             self.lbl_preview.setText("Select at least 2 datasets first.")
             return
         try:
             spec = self.compose_spec()
+            if spec["mode"] == "model":
+                sample_frames = {
+                    s["name"]: self._sample_frame_for_source(s, max_rows=5_000)
+                    for s in self._sources
+                }
+                model = RelationshipModel(
+                    frames=sample_frames,
+                    default_table=spec["default_table"],
+                )
+                for r in spec["relationships"]:
+                    model.add_relationship(Relationship.from_dict(r))
+                val = model.validate_model()
+                self._model_diagnostics = val.get("diagnostics") or {}
+                self._redraw_relationship_canvas()
+                self._load_selected_rel_into_editor()
+                if not val["ok"]:
+                    full_err = "\n".join(val["errors"])
+                    self.lbl_preview.setText(
+                        f"❌ Model error ({len(val['errors'])} issue{'s' if len(val['errors']) != 1 else ''}) — hover for details"
+                    )
+                    self.lbl_preview.setToolTip(full_err)
+                elif val["warnings"]:
+                    full_warn = "\n".join(f"• {w}" for w in val["warnings"])
+                    n_warn = len(val["warnings"])
+                    self.lbl_preview.setText(
+                        f"⚠️ Model valid ({len(sample_frames)} tables, {len(spec['relationships'])} links) · "
+                        f"{n_warn} note{'s' if n_warn != 1 else ''} (hover for details)"
+                    )
+                    self.lbl_preview.setToolTip(full_warn)
+                else:
+                    ok_msg = (
+                        f"✅ Model valid: {len(sample_frames)} tables, "
+                        f"{len(spec['relationships'])} active link(s), 0 fan-out risk."
+                    )
+                    self.lbl_preview.setText(ok_msg)
+                    self.lbl_preview.setToolTip(ok_msg)
+                return
+
             if spec["mode"] == "join":
                 res = compose_join(
                     spec["fact_source"], spec["join_configs"], preview_rows=50,
@@ -370,7 +949,18 @@ class CombineDatasetsDialog(QDialog):
         if len(self._sources) < 2:
             QMessageBox.warning(
                 self, "Need More Files",
-                "Please add at least 2 datasets to combine or merge.",
+                "Please add at least 2 datasets to combine, merge, or link.",
             )
             return
+        if self.tabs.currentIndex() == 2 and not self._model_rels:
+            ans = QMessageBox.question(
+                self,
+                "No Relationships Defined",
+                "No links have been defined between tables yet. Load them as "
+                "unlinked tables anyway, or click No to add/auto-detect links?",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            if ans != QMessageBox.Yes:
+                return
         self.accept()

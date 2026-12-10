@@ -251,7 +251,7 @@ class HomePage(QWidget):
         # -- 1. Top Heading & Action Row ------------------------------------
         top_row = QHBoxLayout()
         top_row.setSpacing(12)
-        self.lbl_page_title = QLabel("🏠 Workspace Home")
+        self.lbl_page_title = QLabel("🏠 Home Workspace")
         self.lbl_page_title.setProperty("class", "pageTitle")
         top_row.addWidget(self.lbl_page_title, 1, Qt.AlignVCenter | Qt.AlignLeft)
 
@@ -619,7 +619,7 @@ class HomePage(QWidget):
         action_rename = menu.addAction("✏️ Rename")
         action_delete = menu.addAction("🗑 Delete")
 
-        action = menu.exec_(self.session_list.viewport().mapToGlobal(position))
+        action = menu.exec(self.session_list.viewport().mapToGlobal(position))
         if action == action_open:
             self._on_session_open(item)
         elif action == action_rename:

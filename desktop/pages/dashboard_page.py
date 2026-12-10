@@ -675,6 +675,15 @@ class DashboardPage(QWidget):
         self.btn_export_png.setProperty("kind", "ghost")
         header.addWidget(self.btn_export_png)
 
+        self.btn_update_data = QPushButton("🔄 Update Data")
+        self.btn_update_data.setProperty("kind", "ghost")
+        self.btn_update_data.setToolTip(
+            "Replace this saved session's dataset with a newer CSV, Parquet, "
+            "Excel, or database table and refresh all charts & KPIs."
+        )
+        self.btn_update_data.clicked.connect(self._on_open_dataset_refresh)
+        header.addWidget(self.btn_update_data)
+
         self.btn_save = QPushButton("💾 Save Session")
         self.btn_save.setProperty("kind", "success")
         header.addWidget(self.btn_save)
@@ -699,8 +708,7 @@ class DashboardPage(QWidget):
         self.btn_reupload.setToolTip(
             "Go to the Upload page to load the dataset for this session again.")
         self.btn_reupload.setVisible(False)
-        self.btn_reupload.clicked.connect(
-            lambda: self.navigate_requested.emit("upload"))
+        self.btn_reupload.clicked.connect(self._on_open_dataset_refresh)
         _notice_row.addWidget(self.data_notice, stretch=1)
         _notice_row.addWidget(self.btn_reupload)
         root.addLayout(_notice_row)
@@ -2842,6 +2850,7 @@ class DashboardPage(QWidget):
             # when available; creating a compatibility copy here would put a
             # full-frame conversion back on the UI thread.
             "polars_dataset": self.bridge.polars_dataset(create_if_missing=False),
+            "data_model": getattr(self.bridge, "data_model", None),
             "recipes": {c[0]: r for c in charts
                           for r in (self._chart_recipe(c[0]),) if r},
             "payload_recipes": all_recipes,
@@ -2869,7 +2878,7 @@ class DashboardPage(QWidget):
             "chart_pages": chart_pages,
             "raw_charts": raw_charts,
             "row_count": row_count,
-            "pushdown_mode": pushdown_mode,
+            "pushdown_mode": bool(pushdown_mode or getattr(self.bridge, "data_model", None) is not None),
             # The report timestamp travels as its own card (see
             # _timestamp_tile); None when the switch is off, which is what
             # keeps a timestamp-free export byte-identical.
@@ -3911,6 +3920,7 @@ class DashboardPage(QWidget):
             slicers=slicers,
             polars_dataset=dataset,
             df=df,
+            data_model=getattr(self.bridge, "data_model", None),
             total_rows=self._dataset_row_count(),
             parent=self,
         )
@@ -4219,12 +4229,34 @@ class DashboardPage(QWidget):
             QMessageBox.warning(self, "No Data",
                                 "Load a dataset before adding KPIs.")
             return
+        data_model = getattr(self.bridge, "data_model", None)
+        kpi_base_table = None
+        kpi_df = df
+        calc_data = self.bridge.polars_dataset(create_if_missing=False)
+        if data_model is not None and getattr(data_model, "tables", None):
+            kpi_base_table = str(
+                self.bridge.get("active_model_table") or data_model.default_table or ""
+            )
+            if kpi_base_table in data_model.tables:
+                try:
+                    kpi_df = data_model.build_analysis_frame(
+                        kpi_base_table, include_lookup_dims=True
+                    )
+                    calc_data = None
+                except Exception:
+                    kpi_df = df
         dialog = KpiDialog(
-            df, parent=self,
-            calculation_data=self.bridge.polars_dataset(create_if_missing=False))
+            kpi_df, parent=self,
+            calculation_data=calc_data)
         if dialog.exec() != QDialog.Accepted:
             return
         kpi = dialog.result_kpi()
+        if kpi_base_table and isinstance(kpi, dict):
+            recipe = kpi.get("_recipe")
+            if isinstance(recipe, dict):
+                recipe["base_table"] = kpi_base_table
+            else:
+                kpi["base_table"] = kpi_base_table
         if str(kpi.get("value", "")).startswith("Err:"):
             # Adding a card that is already broken helps nobody; the form's own
             # preview showed the same error before OK was pressed.
@@ -4611,8 +4643,20 @@ class DashboardPage(QWidget):
         from desktop.widgets.slicer_dialog import SlicerDialog
 
         charts = self.bridge.get("charts", [])
+        data_model = getattr(self.bridge, "data_model", None)
+        slicer_df = df
+        if data_model is not None and getattr(data_model, "tables", None):
+            try:
+                base_tbl = str(
+                    self.bridge.get("active_model_table") or data_model.default_table or ""
+                )
+                slicer_df = data_model.build_analysis_frame(
+                    base_tbl, include_lookup_dims=True
+                )
+            except Exception:
+                slicer_df = df
         dialog = SlicerDialog(
-            df, parent=self, charts=charts,
+            slicer_df, parent=self, charts=charts,
             # Recipes drive the dialog's live "Affects N of M charts" line --
             # computed with the same affected_charts() the recompute path
             # uses, so the promise matches the behaviour.
@@ -4622,6 +4666,10 @@ class DashboardPage(QWidget):
             return
         try:
             slicer = dialog.result_slicer()
+            if data_model is not None and isinstance(slicer, dict):
+                tbl, _raw = data_model.find_column_table(str(slicer.get("column") or ""))
+                if tbl:
+                    slicer["table"] = tbl
         except ValueError as exc:
             # make_slicer refuses an unknown widget and a chart-scoped slicer
             # with no target. Both are form errors, so they are shown as such
@@ -4661,12 +4709,30 @@ class DashboardPage(QWidget):
         # drift from behaviour. Passed even though the scope is fixed to this
         # chart, so the dialog has no chart-type-specific blind spot.
         recipes = {c[0]: self.bridge.get_chart_meta(c[0]) for c in charts}
-        dialog = SlicerDialog(df, parent=self, charts=charts, recipes=recipes,
+        data_model = getattr(self.bridge, "data_model", None)
+        slicer_df = df
+        if data_model is not None and getattr(data_model, "tables", None):
+            try:
+                chart_base = str(
+                    (recipes.get(uid) or {}).get("base_table")
+                    or data_model.default_table
+                    or ""
+                )
+                slicer_df = data_model.build_analysis_frame(
+                    chart_base, include_lookup_dims=True
+                )
+            except Exception:
+                slicer_df = df
+        dialog = SlicerDialog(slicer_df, parent=self, charts=charts, recipes=recipes,
                               preset_scope="One chart", preset_target=uid)
         if dialog.exec() != QDialog.Accepted:
             return
         try:
             slicer = dialog.result_slicer()
+            if data_model is not None and isinstance(slicer, dict):
+                tbl, _raw = data_model.find_column_table(str(slicer.get("column") or ""))
+                if tbl:
+                    slicer["table"] = tbl
         except ValueError as exc:
             # make_slicer refuses a chart-scoped slicer with no target; shown as
             # the form error it is rather than swallowed, because a dropped
@@ -4892,8 +4958,13 @@ class DashboardPage(QWidget):
             return list(charts)
 
         try:
-            frames = filter_frames_by_chart(
-                df, slicers, [c[0] for c in charts if c[0] in hit])
+            data_model = getattr(self.bridge, "data_model", None)
+            target_uids = [c[0] for c in charts if c[0] in hit]
+            if data_model is not None and getattr(data_model, "tables", None):
+                meta_map = {c[0]: self.bridge.get_chart_meta(c[0]) for c in charts if c}
+                frames = data_model.filter_frames_for_charts(meta_map, slicers, target_uids)
+            else:
+                frames = filter_frames_by_chart(df, slicers, target_uids)
         except Exception:
             log.warning("_apply_slicers: filter failed; charts left unfiltered",
                         exc_info=True)
@@ -5577,6 +5648,23 @@ class DashboardPage(QWidget):
             log.warning("page state assembly failed; saving default pages: %s", exc)
             pages_json = "{}"
         try:
+            from services.session_refresh_service import (
+                infer_format_from_name,
+                redact_source_spec,
+            )
+            _raw_spec = self.bridge.get("source_spec")
+            if not isinstance(_raw_spec, dict) or not _raw_spec:
+                _fn = str(self.bridge.get("file_name", "") or "")
+                _raw_spec = {
+                    "kind": "file",
+                    "format": infer_format_from_name(_fn),
+                    "file_name": _fn,
+                    "label": _fn,
+                }
+            source_spec_json = json.dumps(redact_source_spec(_raw_spec, df=df))
+        except Exception:
+            source_spec_json = "{}"
+        try:
             if editing_sid:
                 # Update existing session.
                 #
@@ -5614,6 +5702,11 @@ class DashboardPage(QWidget):
                     slicers_json=slicers_json,
                     pages_json=pages_json,
                     pipeline_json=self.bridge.pipeline.to_json(),
+                    file_name=self.bridge.get("file_name") or None,
+                    rows=df.shape[0] if df is not None else None,
+                    cols=df.shape[1] if df is not None else None,
+                    source_spec_json=source_spec_json,
+                    model_json=self.bridge.model_json(),
                 )
                 clear_draft(user_id)
                 invalidate_sessions_cache()
@@ -5642,6 +5735,8 @@ class DashboardPage(QWidget):
                     slicers_json=slicers_json,
                     pages_json=pages_json,
                     pipeline_json=self.bridge.pipeline.to_json(),
+                    source_spec_json=source_spec_json,
+                    model_json=self.bridge.model_json(),
                 )
                 clear_draft(user_id)
                 invalidate_sessions_cache()
@@ -5874,6 +5969,20 @@ class DashboardPage(QWidget):
         of only living on the in-memory ChartCard instance."""
         self.bridge.set_chart_meta(uid, display_options=style)
 
+    def _on_open_dataset_refresh(self) -> None:
+        """Jump to Backup & Restore's Update Session Dataset workflow."""
+        sid = self.bridge.get("editing_session_id")
+        if sid:
+            self.bridge.set("refresh_target_session_id", sid)
+            self.navigate_requested.emit("profile")
+        else:
+            QMessageBox.information(
+                self,
+                "Save Session First",
+                "Save this dashboard as a session first, or open an existing "
+                "saved session, to update its dataset in place.",
+            )
+
     # -- Public API ----------------------------------------------------------
 
     def refresh(self) -> None:
@@ -5910,6 +6019,17 @@ class DashboardPage(QWidget):
                         self.bridge.pipeline_changed.emit()
                     except Exception as exc:
                         log.debug("Failed to load pipeline_json from session %s: %s", view_sid, exc)
+                    if sm.get("file_name"):
+                        self.bridge.set("file_name", sm.get("file_name"))
+                    try:
+                        self.bridge.set("source_spec", json.loads(sm.get("source_spec_json") or "{}"))
+                    except Exception:
+                        self.bridge.set("source_spec", {})
+                    try:
+                        from services.relationship_model import RelationshipModel
+                        self.bridge.set_data_model(RelationshipModel.from_json(sm.get("model_json")))
+                    except Exception:
+                        self.bridge.set_data_model(None)
                     self._syncing_widgets = True
                     try:
                         self.dash_title.setText(sm.get("dashboard_title", ""))
