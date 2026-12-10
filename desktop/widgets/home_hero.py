@@ -54,7 +54,7 @@ class HomeHero(QFrame):
         self._copy_lay.addStretch(1)  # top vertical centering stretch
 
         self.lbl_headline = QLabel(
-            f"Welcome, {username} 👋 — to your local-first analytics workspace."
+            f"Welcome, {username} 👋 to your local-first analytics workspace."
         )
         self.lbl_headline.setProperty("class", "heroHeadline")
         self.lbl_headline.setWordWrap(True)
