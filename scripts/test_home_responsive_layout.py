@@ -203,14 +203,15 @@ class HomeResponsiveTests(unittest.TestCase):
                     hero.lbl_headline.sizeHint().height(),
                     f"headline clipped at {w}x{h}",
                 )
+                self.assertFalse(hasattr(hero, "btn_import"))
                 self.assertGreaterEqual(
-                    hero.btn_import.height(),
-                    34,
-                    f"Import Dataset button crushed at {w}x{h}",
+                    hero.lbl_subtitle.height(),
+                    hero.lbl_subtitle.sizeHint().height(),
+                    f"subtitle clipped at {w}x{h}",
                 )
                 self.assertGreaterEqual(
                     hero._copy_wrap.height(),
-                    hero.lbl_headline.height() + hero.lbl_subtitle.height() + hero.btn_import.height(),
+                    hero.lbl_headline.height() + hero.lbl_subtitle.height(),
                     f"_copy_wrap too short at {w}x{h}",
                 )
                 self.assertGreaterEqual(hero.height(), hero._copy_wrap.height())

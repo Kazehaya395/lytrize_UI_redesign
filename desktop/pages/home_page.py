@@ -251,7 +251,7 @@ class HomePage(QWidget):
         # -- 1. Top Heading & Action Row ------------------------------------
         top_row = QHBoxLayout()
         top_row.setSpacing(12)
-        self.lbl_page_title = QLabel("🏠 Home Workspace")
+        self.lbl_page_title = QLabel("🏠 Workspace Home")
         self.lbl_page_title.setProperty("class", "pageTitle")
         top_row.addWidget(self.lbl_page_title, 1, Qt.AlignVCenter | Qt.AlignLeft)
 
@@ -407,7 +407,6 @@ class HomePage(QWidget):
     def _connect_signals(self) -> None:
         self.bridge.user_changed.connect(lambda _uid: self.refresh())
         self.btn_new.clicked.connect(self._start_new_analysis)
-        self.hero.import_clicked.connect(self._start_new_analysis)
         self.session_list.itemDoubleClicked.connect(self._on_session_open)
         self.session_list.itemSelectionChanged.connect(self._on_selection_changed)
         self.btn_rename.clicked.connect(self._on_session_rename)

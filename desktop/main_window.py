@@ -181,18 +181,13 @@ class MainWindow(QMainWindow):
             ("upload",    "📂  Upload"),
             ("analysis",  "📊  Analysis"),
             ("dashboard", "📈  Dashboard"),
-            ("profile",   "👤  Profile & Backup"),
+            ("profile",   "💾  Backup & Restore"),
         ]
         for key, label in self.nav_items:
             item = QListWidgetItem(label)
             item.setData(Qt.UserRole, key)
             self.nav_list.addItem(item)
         side_layout.addWidget(self.nav_list, stretch=1)
-
-        # Version footer
-        version = QLabel("v2.0 · local-first")
-        version.setObjectName("version")
-        side_layout.addWidget(version)
 
         body.addWidget(self.sidebar)
 
@@ -366,10 +361,9 @@ class MainWindow(QMainWindow):
     def _build_statusbar(self) -> None:
         self.status = QStatusBar()
         self.setStatusBar(self.status)
-        self.status.showMessage("Ready")
-        # Add a persistent status label on the right
-        self.status_user = QLabel("")
-        self.status.addPermanentWidget(self.status_user)
+        self.status_version = QLabel("v2.0")
+        self.status_version.setObjectName("version")
+        self.status.addWidget(self.status_version)
 
     def _connect_signals(self) -> None:
         self.bridge.user_changed.connect(self._on_user_changed)
@@ -461,7 +455,6 @@ class MainWindow(QMainWindow):
         key = self.nav_items[row][0]
         self.stack.setCurrentWidget(self.pages[key])
         self.bridge.set("page", key)
-        self.status.showMessage(f"Page: {key}")
 
         # Refresh page-specific data when navigating
         if key == "home" and hasattr(self, "home_page"):
@@ -474,7 +467,6 @@ class MainWindow(QMainWindow):
             self.profile_page.refresh()
 
     def _on_user_changed(self, user_id) -> None:
-        self.status_user.setText(f"User: {user_id}")
         if hasattr(self, "home_page"):
             try:
                 self.home_page.refresh()

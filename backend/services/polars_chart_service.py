@@ -2944,7 +2944,8 @@ def build_map_plot_chart(dataset: PolarsDataset, config: dict, *,
     else:
         map_render_kind = "density" if grid_density else "scatter"
 
-    def _cap_scatter_frame(lf: pl.LazyFrame, cap: int, cat_col: Optional[str]) -> tuple[pl.LazyFrame, bool, int]:
+    def _cap_scatter_frame(lf: pl.LazyFrame, cap: int, cat_col: Optional[str], *,
+                           proportional: bool = False) -> tuple[pl.LazyFrame, bool, int]:
         total_n = int(lf.select(pl.len()).collect().item())
         if total_n <= cap:
             return lf, False, total_n
@@ -2960,10 +2961,15 @@ def build_map_plot_chart(dataset: PolarsDataset, config: dict, *,
                     rem_groups = len(pairs)
                     stride_map: dict[str, int] = {}
                     for k_val, cnt in pairs:
-                        share = max(1, rem_cap // max(1, rem_groups))
+                        if proportional:
+                            # Preserve real class proportions (e.g. 99.4% vs 0.6%)
+                            # while guaranteeing >= 1 representative point per rare class.
+                            share = min(cnt, max(1, int(round(cap * (cnt / max(1, total_n))))))
+                        else:
+                            share = max(1, rem_cap // max(1, rem_groups))
                         if cnt <= share:
                             stride_map[str(k_val)] = 1
-                            rem_cap -= cnt
+                            rem_cap = max(0, rem_cap - cnt)
                         else:
                             stride_map[str(k_val)] = max(1, (cnt + share - 1) // share)
                             rem_cap = max(0, rem_cap - share)
@@ -3127,7 +3133,8 @@ def build_map_plot_chart(dataset: PolarsDataset, config: dict, *,
     elif sampled or clustered_mode or kde_mode:
         cap = 5000 if sampled else 30000
         frame, effective_sampled, input_count = _cap_scatter_frame(
-            frame, cap, color_col if (_colour_is_categorical and not kde_mode) else None
+            frame, cap, color_col if (_colour_is_categorical and not kde_mode) else None,
+            proportional=sampled,
         )
         effective_sampled = bool(effective_sampled and sampled)
     elif grid_density:
@@ -3194,6 +3201,9 @@ def build_map_plot_chart(dataset: PolarsDataset, config: dict, *,
     if explicit_size_col not in schema or schema.get(explicit_size_col) == pl.Boolean or explicit_size_col == dataset.row_id:
         explicit_size_col = None
     effective_size_by_value = bool(layout.get("size_by_value", False) or explicit_size_col is not None)
+    size_legend_min_val: Optional[float] = None
+    size_legend_max_val: Optional[float] = None
+    size_legend_title: str = ""
     if hexbin_mode:
         pass
     elif grid_density and not group_location:
@@ -3208,6 +3218,9 @@ def build_map_plot_chart(dataset: PolarsDataset, config: dict, *,
                 except (TypeError, ValueError):
                     continue
         d_smin, d_smax = ((min(raw_d_sizes), max(raw_d_sizes)) if raw_d_sizes else (0.0, 0.0))
+        if explicit_size_col and raw_d_sizes and d_smax > d_smin:
+            size_legend_min_val, size_legend_max_val = float(d_smin), float(d_smax)
+            size_legend_title = f"{agg_label}({explicit_size_col})" 
         d_low, d_high = float(config.get("marker_size_min", 6)), float(config.get("marker_size_max", 28))
         for row in rows:
             raw_measure = row.get("__ly_metric")
@@ -3308,6 +3321,41 @@ def build_map_plot_chart(dataset: PolarsDataset, config: dict, *,
         size_high = float(config.get("marker_size_max", 22))
         size_min_raw, size_max_raw = ((min(raw_sizes), max(raw_sizes))
                                       if raw_sizes else (0.0, 0.0))
+        if raw_sizes and size_max_raw > size_min_raw:
+            size_legend_min_val, size_legend_max_val = float(size_min_raw), float(size_max_raw)
+            if explicit_size_col:
+                size_legend_title = (
+                    f"{agg_label}({explicit_size_col})"
+                    if (group_location or exact_coord_scatter)
+                    else str(explicit_size_col)
+                )
+            elif size_key == "__ly_metric" and metric_col:
+                size_legend_title = f"{agg_label}({metric_col})"
+            elif size_col:
+                size_legend_title = str(size_col)
+        # Precompute total row count per shared coordinate/location so tooltips
+        # can surface both record count and location share (%) for co-located categories.
+        loc_totals: dict[Any, int] = {}
+        if group_location or exact_coord_scatter:
+            for _r in rows:
+                _rcnt = _r.get("__ly_count")
+                if _rcnt is None:
+                    continue
+                try:
+                    _rcnt_i = int(_rcnt)
+                except (TypeError, ValueError):
+                    continue
+                if group_location and location:
+                    _lk: Any = str(_r.get(location) or "")
+                else:
+                    try:
+                        _lk = (
+                            round(float(_r.get("__ly_lon", 0.0)), 5),
+                            round(float(_r.get("__ly_lat", 0.0)), 5),
+                        )
+                    except (TypeError, ValueError):
+                        continue
+                loc_totals[_lk] = loc_totals.get(_lk, 0) + _rcnt_i
         # Category colours come from a QUALITATIVE palette. Slicing a
         # continuous Viridis ramp gave "fraud" and "not fraud" two shades of
         # the same blue, which is why a categorical map looked like one flat
@@ -3396,6 +3444,20 @@ def build_map_plot_chart(dataset: PolarsDataset, config: dict, *,
                     "displayName": str(point_name),
                     "value": [longitude, latitude, numeric_color, size_value],
                     "details": details}
+                if (group_location or exact_coord_scatter) and row.get("__ly_count") is not None:
+                    try:
+                        _pt_cnt = int(row.get("__ly_count"))
+                        point["count"] = _pt_cnt
+                        _pt_lk: Any = (
+                            str(row.get(location) or "")
+                            if (group_location and location)
+                            else (round(longitude, 5), round(latitude, 5))
+                        )
+                        _pt_tot = loc_totals.get(_pt_lk, _pt_cnt)
+                        if _pt_tot > _pt_cnt and _pt_tot > 0:
+                            point["locationShare"] = round(100.0 * _pt_cnt / _pt_tot, 1)
+                    except (TypeError, ValueError):
+                        pass
                 if categorical:
                     point["itemColor"] = palette[group_index % len(palette)]
                 values.append(point)
@@ -3550,6 +3612,15 @@ def build_map_plot_chart(dataset: PolarsDataset, config: dict, *,
         "map_marker_min": int(config.get("marker_size_min", 4)), "map_marker_max": int(config.get("marker_size_max", 22)),
         "map_marker_size": int(layout.get("marker_size", 6)),
         "map_size_by_value": effective_size_by_value,
+        "map_size_title": size_legend_title,
+        "map_size_min_val": size_legend_min_val,
+        "map_size_max_val": size_legend_max_val,
+        "map_notice": (
+            f"Proportional sample: {sum(len(s.get('values') or []) for s in series):,} of {input_count:,} rows"
+            if (effective_sampled and input_count) else
+            (f"Grouped {input_count:,} rows into {len(rows):,} markers"
+             if (exact_coord_scatter and input_count and input_count > len(rows)) else "")
+        ),
         "map_diagnostics_notice": (
             f"Possible swapped lat/lon ({coord_diag['swapped_candidate_rows']:,} rows)"
             if coord_diag.get("swap_likely") else

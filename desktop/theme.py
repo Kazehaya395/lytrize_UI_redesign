@@ -278,7 +278,7 @@ QWidget {{ color: palette(window-text); font-weight: 600; font-family: 'Inter'; 
 QFrame#sidebar {{ background: palette(window); border-right: 1px solid palette(midlight); }}
 QLabel#brand {{ font-size: 20px; font-weight: 700; color: palette(window-text); }}
 QLabel#brand_sub {{ font-size: 12px; font-weight: 600; color: palette(window-text); padding: 0 0 12px; }}
-QLabel#version {{ font-size: 10px; color: palette(dark); padding: 8px 12px; }}
+QLabel#version {{ font-size: 11px; color: palette(dark); padding: 0px 8px; }}
 QListWidget#nav_list {{ background: transparent; border: none; font-size: 14px; font-weight: 600; color: palette(window-text); outline: none; }}
 QListWidget#nav_list::item {{ background: transparent; padding: 10px 12px; border-radius: 8px; margin: 2px 0; }}
 QListWidget#nav_list::item:hover {{ background: {ACCENT_RGBA_HOVER}; }}
@@ -297,8 +297,8 @@ QLabel[class="faint"] {{ color: palette(dark); }}
 QLabel[class="kpiLabel"] {{ font-size: 11px; font-weight: 600; color: palette(window-text); }}
 QLabel[class="kpiValue"] {{ font-size: 14px; font-weight: 700; color: palette(window-text); }}
 QLabel[class="kpiDelta"] {{ font-size: 11px; color: #34d399; }}
-QLabel[class="heroHeadline"] {{ font-size: 21px; font-weight: 700; color: palette(window-text); }}
-QLabel[class="heroSubtitle"] {{ font-size: 13px; color: palette(dark); }}
+QLabel[class="heroHeadline"] {{ font-size: 25px; font-weight: 700; color: palette(window-text); }}
+QLabel[class="heroSubtitle"] {{ font-size: 15px; color: palette(dark); }}
 QLabel[class="statValue"] {{ font-size: 26px; font-weight: 700; color: palette(window-text); }}
 QLabel[class="statLabel"] {{ font-size: 12px; font-weight: 600; color: palette(dark); }}
 QLabel[class="warning"] {{ font-size: 12px; font-weight: 600; color: #b45309; background: {WARNING_RGBA}; border: 1px solid {WARNING_RGBA_BORDER}; border-radius: 6px; padding: 8px; }}
@@ -436,7 +436,6 @@ QFrame#config_panel {{ background: palette(alternate-base); border: 1px solid pa
    and the settings form read as "see-through" -- worst in light mode).
    Give it the same opaque card surface as the other panels. */
 QFrame#analysis_config_panel {{ background: palette(alternate-base); border: 1px solid palette(midlight); border-radius: 8px; }}
-QFrame#user_card {{ background: palette(alternate-base); border: 1px solid palette(midlight); border-radius: 10px; }}
 
 /* Tiling affordances on a dashboard card.
    These were previously unstyled QLabels: the drag grip was a bare braille

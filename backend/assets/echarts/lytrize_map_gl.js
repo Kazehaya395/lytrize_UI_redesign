@@ -269,6 +269,8 @@
                 __lyWeight: numVal !== null ? Math.max(0.05, Math.min(1, (numVal - loD) / (hiD - loD))) : 0.4,
                 __lyColor: col,
                 __lyRadius: rad,
+                __lyCount: (pt.count !== undefined && pt.count !== null) ? Number(pt.count) : null,
+                __lyShare: (pt.locationShare !== undefined && pt.locationShare !== null) ? Number(pt.locationShare) : null,
                 __lyDetails: JSON.stringify(pt.details || {}),
               },
             });
@@ -396,6 +398,9 @@
       layers.push({
         id: "ly-points", type: "circle", source: "ly-data",
         filter: ["!", ["has", "point_count"]],
+        layout: {
+          "circle-sort-key": ["-", ["coalesce", ["get", "__lyRadius"], 5.5]],
+        },
         paint: {
           "circle-color": ["coalesce", ["get", "__lyColor"], "#4f46e5"],
           "circle-radius": ["coalesce", ["get", "__lyRadius"], 5.5],
@@ -417,6 +422,9 @@
     } else if (!isChoroOrGeom) {
       layers.push({
         id: "ly-points", type: "circle", source: "ly-data",
+        layout: {
+          "circle-sort-key": ["-", ["coalesce", ["get", "__lyRadius"], 5.5]],
+        },
         paint: {
           "circle-color": ["coalesce", ["get", "__lyColor"], "#4f46e5"],
           "circle-radius": ["coalesce", ["get", "__lyRadius"], 5.5],
@@ -498,36 +506,105 @@
     }
     var legend = disp.legend || {};
     var series = (model.data && model.data.series) || [];
+    var seriesNames = series.map(function (s) { return String(s.name || "Locations"); });
+    var seriesSig = seriesNames.join("\u0001");
+    if (state.legendSeriesSig !== seriesSig) {
+      state.legendSeriesSig = seriesSig;
+      state.hiddenSeries = Object.create(null);
+    }
+    var hiddenSeries = state.hiddenSeries || (state.hiddenSeries = Object.create(null));
+    var showColorbar = false;
     if (legend.show && series.length > 1 && series.length <= 25) {
       var lpos = String(legend.position || "bottom left");
-      var lStyle = (lpos.indexOf("top") >= 0 ? "top:38px;" : "bottom:26px;") + (lpos.indexOf("right") >= 0 ? "right:10px;" : "left:10px;");
+      var lStyle = (lpos.indexOf("top") >= 0 ? "top:38px;" : "bottom:28px;") + (lpos.indexOf("right") >= 0 ? "right:10px;" : "left:10px;");
       var legSz = Math.max(8, Math.min(24, Number(typ.legend_item_size || legend.font_size || 11)));
       var legRawClr = String(typ.legend_item_color || "").trim();
       var legInk = (legRawClr && legRawClr.toLowerCase() !== "auto") ? legRawClr : ink;
-      html += '<div style="position:absolute;' + lStyle + 'display:flex;flex-wrap:wrap;gap:6px;max-width:60%;padding:4px 8px;border-radius:6px;background:' + pillBg + ';color:' + esc(legInk) + ';font-size:' + legSz + 'px;">';
+      html += '<div class="ly-gl-legend" style="position:absolute;' + lStyle + 'display:flex;flex-wrap:wrap;gap:8px;max-width:60%;padding:4px 9px;border-radius:6px;background:' + pillBg + ';color:' + esc(legInk) + ';font-size:' + legSz + 'px;pointer-events:auto;user-select:none;box-shadow:0 1px 4px rgba(15,23,42,0.12);">';
       series.forEach(function (s) {
+        var sName = String(s.name || "Locations");
+        var isHidden = !!hiddenSeries[sName];
         var c = ((s.values && s.values[0] && s.values[0].itemColor) || "#6366f1");
-        html += '<span style="display:inline-flex;align-items:center;gap:4px;"><span style="width:9px;height:9px;border-radius:50%;background:' + esc(c) + ';display:inline-block;"></span>' + esc(s.name) + '</span>';
+        html += '<span class="ly-gl-leg-item" data-series="' + esc(sName) + '" title="Click to toggle ' + esc(sName) + '" style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;opacity:' + (isHidden ? "0.38" : "1") + ';text-decoration:' + (isHidden ? "line-through" : "none") + ';"><span style="width:9px;height:9px;border-radius:50%;background:' + esc(c) + ';display:inline-block;"></span>' + esc(sName) + '</span>';
       });
       html += '</div>';
     } else if (disp.show_colorbar !== false && (disp.map_numeric_color || ((model.data && model.data.map && model.data.map.mode) || "") === "choropleth" || ((model.data && model.data.map && model.data.map.mode) || "") === "hexbin" || ((model.data && model.data.map && model.data.map.mode) || "") === "kde") && disp.map_colour_constant !== true) {
+      showColorbar = true;
       var pal = disp.heatmap_colors || ["#eff6ff", "#1d4ed8"];
       var lo = disp.heatmap_color_min != null ? disp.heatmap_color_min : (disp.heatmap_min || 0);
       var hi = disp.heatmap_color_max != null ? disp.heatmap_color_max : (disp.heatmap_max || 1);
       var grad = "linear-gradient(90deg," + pal.join(",") + ")";
-      html += '<div style="position:absolute;bottom:24px;right:10px;padding:5px 8px;border-radius:6px;background:' + pillBg + ';color:' + ink + ';font-size:10px;min-width:130px;">';
+      html += '<div style="position:absolute;bottom:26px;right:10px;padding:5px 8px;border-radius:6px;background:' + pillBg + ';color:' + ink + ';font-size:10px;min-width:130px;">';
       if (disp.colorbar_title) html += '<div style="font-weight:600;margin-bottom:3px;">' + esc(disp.colorbar_title) + '</div>';
       html += '<div style="height:7px;border-radius:4px;background:' + grad + ';"></div>';
       html += '<div style="display:flex;justify-content:space-between;margin-top:2px;"><span>' + esc(fmtVal(lo)) + '</span><span>' + esc(fmtVal(hi)) + (Number(disp.heatmap_outliers || 0) > 0 ? "+" : "") + '</span></div></div>';
     }
+    // Compact bubble-size legend when Size is mapped to a numeric measure
+    if (disp.map_size_by_value === true && disp.map_size_title &&
+        disp.map_size_min_val != null && disp.map_size_max_val != null &&
+        Number(disp.map_size_max_val) > Number(disp.map_size_min_val)) {
+      var sLo = Number(disp.map_size_min_val), sHi = Number(disp.map_size_max_val);
+      var sMid = (sLo + sHi) * 0.5;
+      var szBottom = showColorbar ? "74px" : "26px";
+      var strokeCol = (dark || !cardLight) ? "rgba(226,232,240,0.75)" : "rgba(51,65,85,0.65)";
+      html += '<div style="position:absolute;bottom:' + szBottom + ';right:10px;padding:4px 8px;border-radius:6px;background:' + pillBg + ';color:' + ink + ';font-size:10px;">';
+      html += '<div style="font-weight:600;margin-bottom:3px;">Size: ' + esc(disp.map_size_title) + '</div>';
+      html += '<div style="display:flex;align-items:center;gap:8px;">';
+      html += '<span style="display:inline-flex;align-items:center;gap:3px;"><span style="width:6px;height:6px;border-radius:50%;border:1.5px solid ' + strokeCol + ';display:inline-block;"></span>' + esc(fmtVal(sLo)) + '</span>';
+      html += '<span style="display:inline-flex;align-items:center;gap:3px;"><span style="width:10px;height:10px;border-radius:50%;border:1.5px solid ' + strokeCol + ';display:inline-block;"></span>' + esc(fmtVal(sMid)) + '</span>';
+      html += '<span style="display:inline-flex;align-items:center;gap:3px;"><span style="width:15px;height:15px;border-radius:50%;border:1.5px solid ' + strokeCol + ';display:inline-block;"></span>' + esc(fmtVal(sHi)) + '</span>';
+      html += '</div></div>';
+    }
     var noticeText = [disp.map_notice, disp.map_diagnostics_notice].filter(Boolean).join(" · ");
     if (noticeText) {
-      html += '<div style="position:absolute;bottom:26px;left:10px;max-width:65%;padding:4px 8px;border-radius:6px;background:rgba(15,23,42,0.84);color:#f8fafc;font-size:11px;">' + esc(noticeText) + '</div>';
+      html += '<div style="position:absolute;bottom:4px;left:10px;max-width:62%;padding:2px 7px;border-radius:4px;background:' + pillBg + ';color:' + ink + ';opacity:.86;font-size:10px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">' + esc(noticeText) + '</div>';
     }
     var sat = String(disp.map_basemap || "").toLowerCase() === "satellite";
     var attr = sat ? "Imagery © Esri, Maxar · Natural Earth" : "Natural Earth (offline)";
     html += '<div style="position:absolute;bottom:4px;right:8px;padding:1px 6px;border-radius:4px;background:' + pillBg + ';color:' + ink + ';opacity:.78;font-size:10px;">' + attr + '</div>';
     hud.innerHTML = html;
+    // Wire interactive category legend clicks to MapLibre GPU filter
+    var applySeriesFilter = function () {
+      var map = state.map;
+      if (!map) return;
+      var meta2 = (state.model && state.model.data && state.model.data.map) || {};
+      var mMode = String(meta2.mode || "scatter").toLowerCase();
+      var hiddenList = Object.keys(hiddenSeries).filter(function (k) { return !!hiddenSeries[k]; });
+      var visClause = hiddenList.length ? ["!", ["in", ["get", "__lySeries"], ["literal", hiddenList]]] : null;
+      if (map.getLayer("ly-points")) {
+        if (mMode === "cluster") {
+          map.setFilter("ly-points", visClause ? ["all", ["!", ["has", "point_count"]], visClause] : ["!", ["has", "point_count"]]);
+        } else {
+          map.setFilter("ly-points", visClause);
+        }
+      }
+      if (map.getLayer("ly-city-extrude")) {
+        map.setFilter("ly-city-extrude", visClause);
+      }
+    };
+    var legItems = hud.querySelectorAll(".ly-gl-leg-item");
+    for (var li = 0; li < legItems.length; li++) {
+      legItems[li].addEventListener("click", function (ev) {
+        ev.stopPropagation();
+        var sName = this.getAttribute("data-series");
+        if (!sName) return;
+        if (hiddenSeries[sName]) {
+          delete hiddenSeries[sName];
+        } else {
+          hiddenSeries[sName] = true;
+          // Never leave all categories hidden: reset all to visible if last one was toggled off
+          var anyVis = seriesNames.some(function (n) { return !hiddenSeries[n]; });
+          if (!anyVis) {
+            Object.keys(hiddenSeries).forEach(function (k) { delete hiddenSeries[k]; });
+          }
+        }
+        applySeriesFilter();
+        ensureHud(root, state.model, state);
+      });
+    }
+    if (state.loaded || (state.map && state.map.isStyleLoaded())) {
+      applySeriesFilter();
+    }
   }
 
   function drawLabelsOverlay(root, state) {
@@ -640,17 +717,70 @@
         lines.push("<strong>Cluster</strong>");
         lines.push("Points: " + esc(props.point_count_abbreviated || props.point_count));
       } else {
-        lines.push("<strong>" + esc(props.__lyLabel || "Location") + "</strong>");
-        if (props.__lyVal !== undefined && props.__lyVal !== null && props.__lyVal !== "null") {
-          var vtitle = (state.model && state.model.display && state.model.display.map_value_title) || "Value";
-          lines.push(esc(vtitle) + ": " + esc(fmtVal(props.__lyVal)));
+        var vtitle = (state.model && state.model.display && state.model.display.map_value_title) || "Value";
+        var colocated = [];
+        if (top.layer && top.layer.id === "ly-points" && top.geometry && Array.isArray(top.geometry.coordinates)) {
+          var tLon = top.geometry.coordinates[0], tLat = top.geometry.coordinates[1];
+          var tLbl = String(props.__lyLabel || "");
+          var seenKeys = Object.create(null);
+          for (var hi3 = 0; hi3 < hits.length && colocated.length < 6; hi3++) {
+            var hf = hits[hi3];
+            if (!hf || !hf.layer || hf.layer.id !== "ly-points") continue;
+            var hp = hf.properties || {};
+            var hc = hf.geometry && hf.geometry.coordinates;
+            var sameCoord = hc && Math.abs(hc[0] - tLon) < 1e-4 && Math.abs(hc[1] - tLat) < 1e-4;
+            var sameLabel = tLbl && String(hp.__lyLabel || "") === tLbl && sameCoord;
+            if (!sameCoord && !sameLabel) continue;
+            var dk = String(hp.__lySeries || "") + "|" + String(hf.id != null ? hf.id : hi3);
+            if (seenKeys[dk]) continue;
+            seenKeys[dk] = true;
+            colocated.push(hp);
+          }
         }
-        try {
-          var det = JSON.parse(props.__lyDetails || "{}");
-          Object.keys(det).forEach(function (k) {
-            if (det[k] !== null && det[k] !== undefined) lines.push(esc(k) + ": " + esc(fmtVal(det[k])));
+        var appendCountLine = function (pObj, outArr) {
+          if (pObj.__lyCount !== undefined && pObj.__lyCount !== null && pObj.__lyCount !== "null") {
+            var cNum = Number(pObj.__lyCount);
+            if (Number.isFinite(cNum) && cNum > 0) {
+              var sPart = "";
+              if (pObj.__lyShare !== undefined && pObj.__lyShare !== null && pObj.__lyShare !== "null") {
+                var shNum = Number(pObj.__lyShare);
+                if (Number.isFinite(shNum)) sPart = " (" + fmtVal(shNum) + "%)";
+              }
+              outArr.push("Records: " + esc(fmtVal(cNum)) + sPart);
+            }
+          }
+        };
+        if (colocated.length > 1) {
+          lines.push("<strong>" + esc(props.__lyLabel || "Location") + "</strong>");
+          colocated.forEach(function (cp, ci2) {
+            var dot = '<span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:' + esc(cp.__lyColor || "#6366f1") + ';margin-right:5px;vertical-align:middle;"></span>';
+            var sub = [];
+            if (cp.__lyVal !== undefined && cp.__lyVal !== null && cp.__lyVal !== "null") {
+              sub.push(esc(vtitle) + ": " + esc(fmtVal(cp.__lyVal)));
+            }
+            try {
+              var cdet = JSON.parse(cp.__lyDetails || "{}");
+              Object.keys(cdet).forEach(function (k) {
+                if (cdet[k] !== null && cdet[k] !== undefined) sub.push(esc(k) + ": " + esc(fmtVal(cdet[k])));
+              });
+            } catch (_) {}
+            appendCountLine(cp, sub);
+            var sep = ci2 > 0 ? "border-top:1px solid rgba(148,163,184,0.22);margin-top:4px;padding-top:4px;" : "margin-top:3px;";
+            lines.push('<div style="' + sep + '">' + dot + sub.join(" · ") + "</div>");
           });
-        } catch (_) {}
+        } else {
+          lines.push("<strong>" + esc(props.__lyLabel || "Location") + "</strong>");
+          if (props.__lyVal !== undefined && props.__lyVal !== null && props.__lyVal !== "null") {
+            lines.push(esc(vtitle) + ": " + esc(fmtVal(props.__lyVal)));
+          }
+          try {
+            var det = JSON.parse(props.__lyDetails || "{}");
+            Object.keys(det).forEach(function (k) {
+              if (det[k] !== null && det[k] !== undefined) lines.push(esc(k) + ": " + esc(fmtVal(det[k])));
+            });
+          } catch (_) {}
+          appendCountLine(props, lines);
+        }
       }
       tip.innerHTML = lines.join("<br>");
       tip.style.display = "block";

@@ -245,32 +245,14 @@ class ProfilePage(QWidget):
 
         # -- Header --
         header = QHBoxLayout()
-        title = QLabel("👤 Profile")
+        title = QLabel("💾 Backup & Restore")
         title.setProperty("class", "pageTitle")
         header.addWidget(title)
         header.addStretch()
         root.addLayout(header)
 
-        # -- User info card --
-        user_card = QFrame()
-        user_card.setObjectName("user_card")
-        # (background themed by global QSS via objectName "user_card")
-        user_layout = QVBoxLayout(user_card)
-        user_layout.setContentsMargins(16, 16, 16, 16)
-        user_layout.setSpacing(8)
-
-        self.lbl_username = QLabel("")
-        self.lbl_username.setProperty("class", "cardTitle"); self.lbl_username.setStyleSheet("font-size: 16px; font-weight: 700;")
-        user_layout.addWidget(self.lbl_username)
-
-        self.lbl_session_count = QLabel("")
-        self.lbl_session_count.setProperty("class", "faint"); self.lbl_session_count.setStyleSheet("font-size: 12px;")
-        user_layout.addWidget(self.lbl_session_count)
-
-        root.addWidget(user_card)
-
         # -- Backup / Restore section --
-        backup_group = QGroupBox("💾 Backup & Restore")
+        backup_group = QGroupBox("📦 Session Packages")
         # (GroupBox themed globally via QSS)
         backup_layout = QVBoxLayout(backup_group)
         backup_layout.setContentsMargins(16, 12, 16, 16)
@@ -331,20 +313,8 @@ class ProfilePage(QWidget):
     # -- User info ----------------------------------------------------------
 
     def _refresh_user_info(self) -> None:
-        """Refresh the displayed user information."""
-        user_id = self.bridge.get("user_id")
-        username = self.bridge.get("username", "")
-
-        self.lbl_username.setText(username or "User")
-
-        from services.database_service import get_user_sessions, DB_PATH
-        try:
-            count = len(get_user_sessions(user_id)) if user_id else 0
-        except Exception:
-            count = 0
-        self.lbl_session_count.setText(
-            f"{count} saved session{'s' if count != 1 else ''}"
-        )
+        """Refresh the displayed local database location."""
+        from services.database_service import DB_PATH
         self.lbl_db_path.setText(f"Database: {DB_PATH}")
 
     # -- Backup / Restore ---------------------------------------------------
