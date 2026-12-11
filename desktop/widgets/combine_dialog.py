@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QGroupBox,
     QHBoxLayout,
+    QHeaderView,
     QInputDialog,
     QLabel,
     QLineEdit,
@@ -25,11 +26,13 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QTabWidget,
+    QTableView,
     QVBoxLayout,
     QWidget,
 )
 
 from desktop.widgets.relationship_canvas import RelationshipCanvas
+from desktop.widgets.resizable_table import ResizableTableView
 from services.data_engine import excel_sheet_names
 from services.dataset_composer import (
     ComposeSource,
@@ -56,7 +59,7 @@ class CombineDatasetsDialog(QDialog):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.setWindowTitle("Combine / Merge Datasets")
-        self.setMinimumSize(820, 660)
+        self.setMinimumSize(860, 720)
         self._sources: list[dict[str, Any]] = []  # [{"name": str, "path": str, "sheet_name": Any, "columns": list[str], "dtypes": dict}]
         self._join_rows: list[dict[str, Any]] = []
         # Relationship Model state
@@ -121,24 +124,35 @@ class CombineDatasetsDialog(QDialog):
         union_desc.setProperty("class", "muted")
         u_lay.addWidget(union_desc)
 
-        # Option 1: Source filename tag (flush-left aligned with Option 2)
+        # Option 1: Optional source filename column (off by default to avoid surprise columns)
         src_row = QHBoxLayout()
         src_row.setContentsMargins(0, 4, 0, 0)
         src_row.setSpacing(10)
-        self.chk_source_col = QCheckBox("Tag each row with its source filename")
-        self.chk_source_col.setChecked(True)
-        lbl_col_name = QLabel("Column name:")
-        lbl_col_name.setProperty("class", "muted")
+        self.chk_source_col = QCheckBox("Add source file name column (optional)")
+        self.chk_source_col.setChecked(False)
+        self.chk_source_col.setToolTip(
+            "Adds a column that records which input file each row came from. "
+            "Useful when appending monthly/regional files; leave off if you don't need it."
+        )
+        self.lbl_source_col_name = QLabel("Column name:")
+        self.lbl_source_col_name.setProperty("class", "muted")
         self.txt_source_col = QLineEdit("_source_file")
         self.txt_source_col.setMaximumWidth(220)
         self.txt_source_col.setPlaceholderText("_source_file")
-        self.chk_source_col.toggled.connect(self.txt_source_col.setEnabled)
-        self.chk_source_col.toggled.connect(lbl_col_name.setEnabled)
+        self.txt_source_col.setToolTip("Name for the added source-file column")
+
+        def _sync_source_col_ui(checked: bool) -> None:
+            self.lbl_source_col_name.setVisible(checked)
+            self.txt_source_col.setVisible(checked)
+            self.txt_source_col.setEnabled(checked)
+
+        self.chk_source_col.toggled.connect(_sync_source_col_ui)
         src_row.addWidget(self.chk_source_col)
-        src_row.addWidget(lbl_col_name)
+        src_row.addWidget(self.lbl_source_col_name)
         src_row.addWidget(self.txt_source_col)
         src_row.addStretch()
         u_lay.addLayout(src_row)
+        _sync_source_col_ui(self.chk_source_col.isChecked())
 
         # Option 2: DuckDB streaming (flush-left aligned directly under Option 1)
         self.chk_duckdb_union = QCheckBox(
@@ -199,11 +213,21 @@ class CombineDatasetsDialog(QDialog):
         self.btn_preview = QPushButton("🔍 Test && Preview Schema (50 rows)")
         self.btn_preview.clicked.connect(self._on_preview)
         self.lbl_preview = QLabel("Add 2+ files to combine, merge, or build a Relationship Model.")
-        self.lbl_preview.setWordWrap(False)
+        self.lbl_preview.setWordWrap(True)
         self.lbl_preview.setProperty("class", "faint")
         prev_row.addWidget(self.btn_preview)
         prev_row.addWidget(self.lbl_preview, stretch=1)
         root.addLayout(prev_row)
+
+        # Actual data preview table (populated by "Test & Preview Schema")
+        self.preview_table = ResizableTableView(None, self)
+        self.preview_table.setMinimumHeight(160)
+        self.preview_table.setMaximumHeight(260)
+        self.preview_table.setVisible(False)
+        self.preview_table.setToolTip(
+            "Sampled preview of the combined result. Use this to confirm columns/rows before loading."
+        )
+        root.addWidget(self.preview_table)
 
         # Accept / Cancel buttons
         self.buttons = QDialogButtonBox(
@@ -620,6 +644,13 @@ class CombineDatasetsDialog(QDialog):
         self._rebuild_join_configs()
         self._sync_rel_table_combos()
         self._redraw_relationship_canvas()
+        # Source/schema changes invalidate the previous preview.
+        if hasattr(self, "preview_table"):
+            self._clear_preview_table()
+            if len(self._sources) < 2:
+                self.lbl_preview.setText("Add 2+ files to combine, merge, or build a Relationship Model.")
+            else:
+                self.lbl_preview.setText("Settings changed — click Test & Preview to inspect sampled rows.")
 
     # -- Slots: Relationship Model tab --------------------------------------
 
@@ -942,10 +973,12 @@ class CombineDatasetsDialog(QDialog):
     def _on_preview(self) -> None:
         if len(self._sources) < 2:
             self.lbl_preview.setText("Select at least 2 datasets first.")
+            self._clear_preview_table()
             return
         try:
             spec = self.compose_spec()
             if spec["mode"] == "model":
+                self._clear_preview_table()
                 sample_frames = {
                     s["name"]: self._sample_frame_for_source(s, max_rows=5_000)
                     for s in self._sources
@@ -993,14 +1026,44 @@ class CombineDatasetsDialog(QDialog):
                     source_column=spec["source_column"],
                     preview_rows=50,
                 )
-            head_cols = ", ".join(res.df.columns[:8])
-            if len(res.df.columns) > 8:
-                head_cols += f", … (+{len(res.df.columns) - 8} more)"
+            preview_df = getattr(res, "df", None)
+            self._show_preview_table(preview_df)
+            n_rows = int(preview_df.height) if preview_df is not None else 0
+            n_cols = int(preview_df.width) if preview_df is not None else 0
             self.lbl_preview.setText(
-                f"Preview OK: {res.df.height} sampled rows × {res.df.width} cols [{head_cols}]"
+                f"Preview OK: {n_rows} sampled rows × {n_cols} cols. "
+                "Scroll the table below to inspect actual values before loading."
             )
+            self.lbl_preview.setToolTip("")
         except Exception as exc:
+            self._clear_preview_table()
             self.lbl_preview.setText(f"Preview error: {exc}")
+            self.lbl_preview.setToolTip(str(exc))
+
+    def _show_preview_table(self, df) -> None:
+        """Render a sampled preview dataframe in the dialog table."""
+        table = getattr(self, "preview_table", None)
+        if table is None:
+            return
+        try:
+            if df is None:
+                self._clear_preview_table()
+                return
+            table.set_dataframe(df)
+            table.setVisible(True)
+        except Exception:
+            self._clear_preview_table()
+
+    def _clear_preview_table(self) -> None:
+        table = getattr(self, "preview_table", None)
+        if table is None:
+            return
+        try:
+            import polars as pl
+            table.set_dataframe(pl.DataFrame())
+        except Exception:
+            pass
+        table.setVisible(False)
 
     def _on_accept(self) -> None:
         if len(self._sources) < 2:

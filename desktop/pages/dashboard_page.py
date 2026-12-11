@@ -6035,6 +6035,13 @@ class DashboardPage(QWidget):
                 if sm:
                     try:
                         self.bridge.pipeline.load_json(sm.get("pipeline_json") or "[]", replace=True)
+                        # Restored session snapshot is the current (possibly transformed)
+                        # dataset; original pre-transform base is not persisted.
+                        # Keep steps for audit/export, but do not assume replay is safe.
+                        if self.bridge.pipeline.steps:
+                            self.bridge.pipeline.base_df = None
+                        else:
+                            self.bridge.pipeline.base_df = None  # set after df restore if available
                         self.bridge.pipeline_changed.emit()
                     except Exception as exc:
                         log.debug("Failed to load pipeline_json from session %s: %s", view_sid, exc)
@@ -6124,7 +6131,10 @@ class DashboardPage(QWidget):
                         # reopen, killing the restore half-way.
                         restored_df = load_frame(sm.get("dataset_uri", ""))
                         if restored_df is not None and len(restored_df):
-                            self.bridge.set_df(restored_df)
+                            # Do not reset pipeline: we already restored pipeline_json above.
+                            self.bridge.set_df(restored_df, reset_pipeline=False)
+                            if not self.bridge.pipeline.steps:
+                                self.bridge.pipeline.base_df = restored_df
                             self.data_notice.setVisible(False)
                             self.btn_reupload.setVisible(False)
                         if restored_polars is not None:

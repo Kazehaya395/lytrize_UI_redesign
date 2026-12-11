@@ -151,13 +151,41 @@ class SessionBridge(QObject):
         return True
 
     def toggle_pipeline_step(self, step_id: str) -> tuple[bool, str]:
-        """Toggle a step's enabled state and deterministically replay if base_df is available."""
-        toggled = self.pipeline.toggle_step(step_id)
-        if toggled is None:
+        """Toggle a step's enabled state and deterministically replay from base_df."""
+        step = next((s for s in self.pipeline.steps if s.id == step_id), None)
+        if step is None:
             return False, "Step not found."
         if self.pipeline.base_df is None:
+            return False, (
+                "Cannot toggle this step because the original pre-transform dataset is "
+                "not available in this restored session. Steps are preserved for "
+                "audit/export only."
+            )
+        previous = bool(step.enabled)
+        step.enabled = not previous
+        out_df, errors = self.pipeline.replay(self.pipeline.base_df)
+        if errors:
+            step.enabled = previous
             self.pipeline_changed.emit()
-            return False, "Base dataset not cached in this restored session; step state updated for export."
+            return False, errors[0]["error"]
+        self._manager.set_df(out_df)
+        self.pipeline_changed.emit()
+        return True, ""
+
+    def delete_pipeline_step(self, step_id: str) -> tuple[bool, str]:
+        """Remove a step and replay from base_df (keeps Undo checkpoint)."""
+        step = next((s for s in self.pipeline.steps if s.id == step_id), None)
+        if step is None:
+            return False, "Step not found."
+        if self.pipeline.base_df is None:
+            return False, (
+                "Cannot delete/replay this step because the original pre-transform "
+                "dataset is not available in this restored session. Steps are "
+                "preserved for audit/export only."
+            )
+        ok = self.pipeline.delete_step(step_id, prev_df=self._manager.df)
+        if not ok:
+            return False, "Step not found."
         out_df, errors = self.pipeline.replay(self.pipeline.base_df)
         if errors:
             self.pipeline_changed.emit()
@@ -166,25 +194,18 @@ class SessionBridge(QObject):
         self.pipeline_changed.emit()
         return True, ""
 
-    def delete_pipeline_step(self, step_id: str) -> tuple[bool, str]:
-        """Remove a step and replay from base_df if available (keeps Undo checkpoint)."""
-        ok = self.pipeline.delete_step(step_id, prev_df=self._manager.df)
-        if not ok:
-            return False, "Step not found."
-        if self.pipeline.base_df is not None:
-            out_df, errors = self.pipeline.replay(self.pipeline.base_df)
-            if errors:
-                self.pipeline_changed.emit()
-                return False, errors[0]["error"]
-            self._manager.set_df(out_df)
-        self.pipeline_changed.emit()
-        return True, ""
-
     def replay_pipeline(self) -> tuple[bool, str]:
-        """Replay all enabled steps on ``pipeline.base_df`` (or current df if no steps yet)."""
-        start = self.pipeline.base_df if self.pipeline.base_df is not None else self._manager.df
+        """Replay all enabled steps on ``pipeline.base_df``."""
+        start = self.pipeline.base_df
+        if start is None and not self.pipeline.steps:
+            start = self._manager.df
         if start is None:
-            return False, "No dataset loaded."
+            return False, (
+                "Cannot replay pipeline because the original pre-transform dataset is "
+                "not available in this restored session."
+                if self.pipeline.steps
+                else "No dataset loaded."
+            )
         if self.pipeline.base_df is None:
             self.pipeline.base_df = start
         out_df, errors = self.pipeline.replay(start)
@@ -421,8 +442,10 @@ class SessionBridge(QObject):
         self._manager._state.update(preserved)
         self._last_df = None
         self._polars_dataset = None
+        self._data_model = None
         self.pipeline.reset(None)
         self.pipeline_changed.emit()
+        self.data_model_changed.emit(None)
         # 1e: two bugs here.
         #  (a) SessionManager stores the frame in self._state["df"] behind a
         #      property -- there is no _manager._df attribute. Assigning one
@@ -520,6 +543,13 @@ class SessionBridge(QObject):
             from services.chart_service import charts_to_json
             charts_json = charts_to_json(full_charts, notes=notes,
                                          meta_map=chart_meta)
+            source_spec = self._manager.get("source_spec", {}) or {}
+            if not isinstance(source_spec, dict):
+                source_spec = {}
+            try:
+                source_spec_json = json.dumps(source_spec, default=str)
+            except Exception:
+                source_spec_json = "{}"
             db_save_draft(
                 user_id,
                 self._manager.get("page") or "analysis",
@@ -536,6 +566,8 @@ class SessionBridge(QObject):
                 pages_json=pages_json,
                 export_colours_json=export_colours_json,
                 pipeline_json=self.pipeline.to_json(),
+                source_spec_json=source_spec_json,
+                model_json=self.model_json(),
             )
         except Exception as exc:
             log.error("save_draft: %s", exc)
@@ -565,7 +597,9 @@ class SessionBridge(QObject):
                 log.warning("restore_draft: load_df_snapshot failed: %s", exc)
                 df = None
             if df is not None:
-                self._manager.df = df
+                # Use bridge.set_df() so df_changed/cache/polars invariants run.
+                # Do not reset pipeline here; pipeline_json is restored below.
+                self.set_df(df, reset_pipeline=False)
 
         # -- Charts: one bulk write so charts_changed fires once --
         try:
@@ -620,11 +654,35 @@ class SessionBridge(QObject):
 
         try:
             self.pipeline.load_json(draft.get("pipeline_json") or "[]", replace=True)
-            if not self.pipeline.steps and self._manager.df is not None:
+            # Draft snapshot is the current (possibly transformed) df. The
+            # original pre-transform base is not persisted, so we cannot safely
+            # replay toggled/deleted steps after restart. Keep steps for
+            # audit/export and block replay-dependent mutations when base_df
+            # is unavailable.
+            if self.pipeline.steps:
+                self.pipeline.base_df = None
+            else:
                 self.pipeline.base_df = self._manager.df
             self.pipeline_changed.emit()
         except Exception as exc:
             log.warning("restore_draft: pipeline_json failed: %s", exc)
+
+        # Restore source spec (DB/import metadata) and multi-table model.
+        try:
+            source_spec = json.loads(draft.get("source_spec_json") or "{}")
+            if isinstance(source_spec, dict):
+                self._manager.set("source_spec", source_spec)
+        except Exception as exc:
+            log.warning("restore_draft: source_spec_json failed: %s", exc)
+
+        try:
+            model_json = draft.get("model_json") or "{}"
+            from services.relationship_model import RelationshipModel
+            model = RelationshipModel.from_json(model_json)
+            self.set_data_model(model)
+        except Exception as exc:
+            log.warning("restore_draft: model_json failed: %s", exc)
+            self.set_data_model(None)
 
         # -- Free-canvas placement BEFORE charts_changed fires --
         try:

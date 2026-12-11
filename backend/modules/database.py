@@ -825,6 +825,8 @@ def save_draft(
     pages_json: str = "{}",
     export_colours_json: str = "{}",
     pipeline_json: str = "[]",
+    source_spec_json: str = "{}",
+    model_json: str = "{}",
 ) -> None:
     """Upsert the user's current in-progress state to draft_sessions."""
     try:
@@ -834,16 +836,17 @@ def save_draft(
                         (user_id, page, charts_json, file_name, editing_session_id,
                          editing_session_name, editing_file_name, dashboard_title,
                          kpis_json, chart_meta_json, layout_mode,
-                         tile_geometry_json, pages_json, export_colours_json, pipeline_json, updated_at)
-                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)""",
+                         tile_geometry_json, pages_json, export_colours_json, pipeline_json,
+                         source_spec_json, model_json, updated_at)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)""",
                     (user_id, page, charts_json, file_name,
                      editing_session_id, editing_session_name, editing_file_name,
                      dashboard_title, kpis_json, chart_meta_json, layout_mode,
-                     tile_geometry_json, pages_json, export_colours_json, pipeline_json),
+                     tile_geometry_json, pages_json, export_colours_json, pipeline_json,
+                     source_spec_json or "{}", model_json or "{}"),
                 )
     except Exception as exc:
-        logging.getLogger(__name__).debug("Suppressed error: %s", exc, exc_info=True)
-        pass
+        logging.getLogger(__name__).warning("save_draft failed for user %s: %s", user_id, exc)
 
 
 
