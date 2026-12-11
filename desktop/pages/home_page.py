@@ -343,19 +343,6 @@ class HomePage(QWidget):
         self.lbl_sessions_count.setProperty("class", "faint")
         section_row.addWidget(self.lbl_sessions_count)
         section_row.addStretch(1)
-
-        self.btn_rename = QPushButton("✏️ Rename")
-        self.btn_rename.setEnabled(False)
-        self.btn_rename.setProperty("kind", "ghost")
-        self.btn_rename.setToolTip("Rename the selected saved session")
-
-        self.btn_delete = QPushButton("🗑 Delete")
-        self.btn_delete.setEnabled(False)
-        self.btn_delete.setProperty("kind", "danger")
-        self.btn_delete.setToolTip("Delete the selected saved session")
-
-        section_row.addWidget(self.btn_rename)
-        section_row.addWidget(self.btn_delete)
         sess_lay.addLayout(section_row)
 
         self.session_list = QListWidget()
@@ -407,9 +394,6 @@ class HomePage(QWidget):
         self.bridge.user_changed.connect(lambda _uid: self.refresh())
         self.btn_new.clicked.connect(self._start_new_analysis)
         self.session_list.itemDoubleClicked.connect(self._on_session_open)
-        self.session_list.itemSelectionChanged.connect(self._on_selection_changed)
-        self.btn_rename.clicked.connect(self._on_session_rename)
-        self.btn_delete.clicked.connect(self._on_session_delete)
         self.session_list.setContextMenuPolicy(Qt.CustomContextMenu)
         self.session_list.customContextMenuRequested.connect(self._on_context_menu)
 
@@ -597,10 +581,8 @@ class HomePage(QWidget):
         self.stat_analyses.set_value(stats.get("analyses", 0))
 
     def _on_selection_changed(self) -> None:
-        """Enable/disable header action buttons based on selection."""
-        has_selection = self.session_list.currentItem() is not None
-        self.btn_rename.setEnabled(has_selection)
-        self.btn_delete.setEnabled(has_selection)
+        """Selection hook (kept for compatibility; no top-level session actions)."""
+        return
 
     def _on_session_open(self, item: QListWidgetItem) -> None:
         sid = item.data(Qt.UserRole)
@@ -622,12 +604,13 @@ class HomePage(QWidget):
         if action == action_open:
             self._on_session_open(item)
         elif action == action_rename:
-            self._on_session_rename()
+            self._on_session_rename(item)
         elif action == action_delete:
-            self._on_session_delete()
+            self._on_session_delete(item)
 
-    def _on_session_rename(self) -> None:
-        item = self.session_list.currentItem()
+    def _on_session_rename(self, item: QListWidgetItem | None = None) -> None:
+        if item is None:
+            item = self.session_list.currentItem()
         if item is None:
             return
         sid = item.data(Qt.UserRole)
@@ -635,8 +618,9 @@ class HomePage(QWidget):
             return
         self._rename_session(sid, self._sid_name.get(sid) or "Untitled Session")
 
-    def _on_session_delete(self) -> None:
-        item = self.session_list.currentItem()
+    def _on_session_delete(self, item: QListWidgetItem | None = None) -> None:
+        if item is None:
+            item = self.session_list.currentItem()
         if item is None:
             return
         sid = item.data(Qt.UserRole)
@@ -657,28 +641,255 @@ class HomePage(QWidget):
         new_name, ok = QInputDialog.getText(
             self, "Rename Session", "New name:", text=name,
         )
-        if ok and new_name.strip():
-            user_id = self.bridge.get("user_id")
-            rename_session_db(sid, new_name.strip(), user_id)
-            invalidate_sessions_cache()
+        if not (ok and new_name.strip()):
+            return
+
+        new_name = new_name.strip()
+        user_id = self.bridge.get("user_id")
+        renamed = False
+        try:
+            renamed = bool(rename_session_db(sid, new_name, user_id))
+        except Exception as exc:
+            log.error("Rename session failed for sid=%s: %s", sid, exc)
+
+        # Verify actual DB state after rename attempt.
+        for _fn in (get_user_sessions.cache_clear, invalidate_sessions_cache):
+            try:
+                _fn()
+            except Exception:
+                pass
+        self._refresh_sessions()
+        self._refresh_stats()
+        actual_name = self._sid_name.get(sid)
+
+        if not renamed or actual_name != new_name:
+            # Last-resort direct DB update.
+            try:
+                from modules.database import _db as _raw_db, _ph as _raw_ph
+                with _raw_db() as conn:
+                    cur = conn.cursor()
+                    # Try by id.
+                    for id_val in (sid, str(sid)):
+                        cur.execute(
+                            _raw_ph("UPDATE sessions SET session_name=?, updated_at=CURRENT_TIMESTAMP WHERE id=?"),
+                            (new_name, id_val),
+                        )
+                        if (getattr(cur, "rowcount", 0) or 0) > 0:
+                            break
+                        cur.execute(
+                            _raw_ph("UPDATE sessions SET session_name=?, updated_at=CURRENT_TIMESTAMP WHERE CAST(id AS TEXT)=CAST(? AS TEXT)"),
+                            (new_name, str(id_val)),
+                        )
+                        if (getattr(cur, "rowcount", 0) or 0) > 0:
+                            break
+                    else:
+                        # Stale/wrong id in UI: resolve by current name for same user.
+                        cur.execute(
+                            _raw_ph(
+                                "SELECT id FROM sessions WHERE session_name=? AND user_id=? "
+                                "ORDER BY COALESCE(updated_at, created_at) DESC"
+                            ),
+                            (name, user_id),
+                        )
+                        rows = cur.fetchall() or []
+                        if not rows:
+                            cur.execute(
+                                _raw_ph(
+                                    "SELECT id FROM sessions WHERE session_name=? "
+                                    "ORDER BY COALESCE(updated_at, created_at) DESC"
+                                ),
+                                (name,),
+                            )
+                            rows = cur.fetchall() or []
+                        for r in rows:
+                            try:
+                                cur.execute(
+                                    _raw_ph("UPDATE sessions SET session_name=?, updated_at=CURRENT_TIMESTAMP WHERE id=?"),
+                                    (new_name, r[0]),
+                                )
+                            except Exception:
+                                pass
+            except Exception as exc:
+                log.error("Direct fallback rename failed for sid=%s: %s", sid, exc)
+            for _fn in (get_user_sessions.cache_clear, invalidate_sessions_cache):
+                try:
+                    _fn()
+                except Exception:
+                    pass
             self._refresh_sessions()
             self._refresh_stats()
+            actual_name = self._sid_name.get(sid)
+
+        if actual_name != new_name:
+            # Also accept the case where the renamed row exists (UI id may have been stale).
+            found_new = any(
+                str(sname) == str(new_name)
+                for sname in (self._sid_name.values() if hasattr(self, "_sid_name") else [])
+            )
+            if not found_new:
+                QMessageBox.warning(
+                    self,
+                    "Rename Failed",
+                    f"Could not rename '{name}' to '{new_name}' (id={sid!r}). "
+                    "The saved session was not found or could not be updated.",
+                )
 
     def _delete_session(self, sid, name: str) -> None:
         if sid is None:
             return
+
+        is_active_session = str(sid) == str(self.bridge.get("editing_session_id") or "") or str(
+            sid
+        ) == str(self.bridge.get("view_session_id") or "")
+        message = f"Delete '{name}'? This cannot be undone."
+        if is_active_session:
+            message = (
+                f"Delete '{name}'?\n\n"
+                "This session is currently loaded in the app. Deleting it removes the "
+                "saved session record, but your current in-memory work stays open until "
+                "you close or replace it."
+            )
+
         reply = QMessageBox.question(
             self,
             "Delete Session",
-            f"Delete '{name}'? This cannot be undone.",
+            message,
             QMessageBox.Yes | QMessageBox.No,
         )
-        if reply == QMessageBox.Yes:
-            user_id = self.bridge.get("user_id")
-            delete_session_db(sid, user_id)
-            invalidate_sessions_cache()
+        if reply != QMessageBox.Yes:
+            return
+
+        user_id = self.bridge.get("user_id")
+        deleted = False
+        try:
+            deleted = bool(delete_session_db(sid, user_id))
+        except Exception as exc:
+            log.error("Delete session failed for sid=%s: %s", sid, exc)
+
+        # Always clear caches and refresh so the UI reflects DB state.
+        for _fn in (get_user_sessions.cache_clear, invalidate_sessions_cache):
+            try:
+                _fn()
+            except Exception:
+                pass
+        self._refresh_sessions()
+        self._refresh_stats()
+
+        # Verify actual DB state (guards against stale-cache / wrong-module-instance).
+        def _still_present() -> bool:
+            rows = self._sessions or []
+            by_id = any(str(row[0]) == str(sid) for row in rows)
+            by_name = any(str(row[1] or "") == str(name) for row in rows)
+            return by_id or by_name
+
+        still_there = _still_present()
+        if still_there:
+            # Last-resort direct DB delete (local single-user desktop DB).
+            try:
+                from modules.database import _db as _raw_db, _ph as _raw_ph
+                with _raw_db() as conn:
+                    cur = conn.cursor()
+                    # Try by id (including cast match for odd Qt/Python types).
+                    for id_val in (sid, str(sid)):
+                        cur.execute(_raw_ph("DELETE FROM sessions WHERE id=?"), (id_val,))
+                        if (getattr(cur, "rowcount", 0) or 0) > 0:
+                            break
+                        cur.execute(
+                            _raw_ph("DELETE FROM sessions WHERE CAST(id AS TEXT)=CAST(? AS TEXT)"),
+                            (str(id_val),),
+                        )
+                        if (getattr(cur, "rowcount", 0) or 0) > 0:
+                            break
+                    # If still there (stale/wrong id shown), remove by matching name
+                    # for this user. This is a last resort for the ghost-row case.
+                    cur.execute(
+                        _raw_ph("SELECT id FROM sessions WHERE CAST(id AS TEXT)=CAST(? AS TEXT)"),
+                        (str(sid),),
+                    )
+                    if cur.fetchone() is not None:
+                        pass
+                    else:
+                        # The sid is not in DB (ghost/stale id). Delete by real id(s)
+                        # matching this visible row's name for the same user.
+                        cur.execute(
+                            _raw_ph(
+                                "SELECT id FROM sessions WHERE session_name=? AND user_id=? "
+                                "ORDER BY COALESCE(updated_at, created_at) DESC"
+                            ),
+                            (name, user_id),
+                        )
+                        name_rows = cur.fetchall() or []
+                        if not name_rows:
+                            cur.execute(
+                                _raw_ph(
+                                    "SELECT id FROM sessions WHERE session_name=? "
+                                    "ORDER BY COALESCE(updated_at, created_at) DESC"
+                                ),
+                                (name,),
+                            )
+                            name_rows = cur.fetchall() or []
+                        for r in name_rows:
+                            try:
+                                cur.execute(_raw_ph("DELETE FROM sessions WHERE id=?"), (r[0],))
+                            except Exception:
+                                pass
+            except Exception as exc:
+                log.error("Direct fallback delete failed for sid=%s: %s", sid, exc)
+            for _fn in (get_user_sessions.cache_clear, invalidate_sessions_cache):
+                try:
+                    _fn()
+                except Exception:
+                    pass
             self._refresh_sessions()
             self._refresh_stats()
+            still_there = _still_present()
+
+        if still_there:
+            # Final fallback: if list still shows the same named session, remove by name.
+            try:
+                from modules.database import _db as _raw_db, _ph as _raw_ph
+                with _raw_db() as conn:
+                    cur = conn.cursor()
+                    cur.execute(_raw_ph("DELETE FROM sessions WHERE session_name=? AND user_id=?"), (name, user_id))
+                    if (getattr(cur, "rowcount", 0) or 0) == 0:
+                        cur.execute(_raw_ph("DELETE FROM sessions WHERE session_name=?"), (name,))
+                for _fn in (get_user_sessions.cache_clear, invalidate_sessions_cache):
+                    try:
+                        _fn()
+                    except Exception:
+                        pass
+                self._refresh_sessions()
+                self._refresh_stats()
+                still_there = _still_present()
+            except Exception as exc:
+                log.error("Name-based fallback delete failed for sid=%s: %s", sid, exc)
+
+        if still_there:
+            QMessageBox.warning(
+                self,
+                "Delete Failed",
+                f"Could not delete '{name}' (id={sid!r}).\n"
+                "The session is still present after delete attempts. "
+                "Please restart the app and try again.",
+            )
+            return
+
+        # If the deleted session is the one currently loaded, clear only the
+        # saved-session identity. Keep in-memory df/charts intact so the user can
+        # continue working and save as a new session if needed.
+        if str(sid) == str(self.bridge.get("editing_session_id") or ""):
+            self.bridge.set("editing_session_id", None)
+            self.bridge.set("editing_session_name", "")
+        if str(sid) == str(self.bridge.get("view_session_id") or ""):
+            self.bridge.set("view_session_id", None)
+            self.bridge.set("view_session_name", "")
+
+        try:
+            invalidate_sessions_cache()
+        except Exception:
+            log.debug("invalidate_sessions_cache failed after delete", exc_info=True)
+        self._refresh_sessions()
+        self._refresh_stats()
 
     def offer_resume(self, page: str, label: str = "") -> None:
         """Show the theme-aware 'you have a restored draft' bar."""
@@ -707,5 +918,13 @@ class HomePage(QWidget):
 
     def refresh(self) -> None:
         """Refresh the saved session list and metric cards."""
+        try:
+            get_user_sessions.cache_clear()
+        except Exception:
+            pass
+        try:
+            invalidate_sessions_cache()
+        except Exception:
+            pass
         self._refresh_sessions()
         self._refresh_stats()

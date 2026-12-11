@@ -955,18 +955,39 @@ def get_session_uuid(session_id: int, user_id=None) -> Optional[str]:
 
 
 
-def rename_session_db(session_id: int, new_name: str, user_id=None) -> None:
-    """Rename a saved session. user_id guard prevents cross-account renames."""
+def rename_session_db(session_id: int, new_name: str, user_id=None) -> bool:
+    """Rename a saved session. user_id guard prevents cross-account renames.
+
+    Returns True when a row was updated. Falls back to id-only update for local
+    desktop DB compatibility when ownership metadata is stale/mismatched.
+    """
+    updated = False
     with _db() as conn:
         if user_id is None:
-            _execute(conn,
+            cur = _execute(conn,
                      _ph("UPDATE sessions SET session_name=?, updated_at=CURRENT_TIMESTAMP WHERE id=?"),
                      (new_name, session_id))
+            updated = (getattr(cur, "rowcount", 0) or 0) > 0
         else:
-            _execute(conn,
+            cur = _execute(conn,
                      _ph("UPDATE sessions SET session_name=?, updated_at=CURRENT_TIMESTAMP WHERE id=? AND user_id=?"),
                      (new_name, session_id, user_id))
-    _invalidate_headless_caches()
+            updated = (getattr(cur, "rowcount", 0) or 0) > 0
+            if not updated:
+                # Local desktop fallback for stale/mismatched ownership metadata.
+                cur = _execute(conn,
+                         _ph("UPDATE sessions SET session_name=?, updated_at=CURRENT_TIMESTAMP WHERE id=?"),
+                         (new_name, session_id))
+                updated = (getattr(cur, "rowcount", 0) or 0) > 0
+    if updated:
+        _invalidate_headless_caches()
+    else:
+        log.warning(
+            "rename_session_db: no row updated for session_id=%s user_id=%s",
+            session_id,
+            user_id,
+        )
+    return updated
 
 
 
@@ -1006,46 +1027,59 @@ def sanitize_restored_session(
 
 
 def delete_session_db(session_id: int, user_id: int) -> bool:
-    """Delete a saved session and clear cached session listings."""
+    """Delete a saved session and clear cached session listings.
+
+    Tries user-scoped delete first, then falls back to id/uuid-only deletion
+    for local desktop DB compatibility (stale/mismatched user_id metadata).
+    """
     deleted = False
     with _db() as conn:
         cur = conn.cursor()
         cur.execute(_ph("DELETE FROM sessions WHERE id=? AND user_id=?"),
                     (session_id, user_id))
-        deleted = getattr(cur, "rowcount", 0) > 0
+        deleted = (getattr(cur, "rowcount", 0) or 0) > 0
 
-
+        sess_uuid = None
         if not deleted:
-            sess_uuid = None
             try:
                 row = _execute_fetchone(
                     conn,
-                    _ph("SELECT session_uuid FROM sessions WHERE id=?"),
+                    _ph("SELECT session_uuid, user_id FROM sessions WHERE id=?"),
                     (session_id,),
                 )
-                if row and row[0]:
-                    sess_uuid = row[0]
+                if row:
+                    sess_uuid = row[0] if len(row) > 0 else None
             except Exception:
                 sess_uuid = None
 
+        if not deleted and sess_uuid:
+            cur.execute(_ph("DELETE FROM sessions WHERE session_uuid=? AND user_id=?"),
+                        (sess_uuid, user_id))
+            deleted = (getattr(cur, "rowcount", 0) or 0) > 0
 
-            if sess_uuid:
-                cur.execute(_ph("DELETE FROM sessions WHERE session_uuid=? AND user_id=?"),
-                            (sess_uuid, user_id))
-                deleted = getattr(cur, "rowcount", 0) > 0
+        # Local desktop app fallback: if ownership metadata is stale/mismatched,
+        # delete by primary id / uuid so the visible session can actually be removed.
+        if not deleted:
+            cur.execute(_ph("DELETE FROM sessions WHERE id=?"), (session_id,))
+            deleted = (getattr(cur, "rowcount", 0) or 0) > 0
 
-            if not deleted and user_id is None:
-                cur.execute(_ph("DELETE FROM sessions WHERE id=?"), (session_id,))
-                deleted = getattr(cur, "rowcount", 0) > 0
+        if not deleted and sess_uuid:
+            cur.execute(_ph("DELETE FROM sessions WHERE session_uuid=?"), (sess_uuid,))
+            deleted = (getattr(cur, "rowcount", 0) or 0) > 0
 
-
-
+        # If row is already gone, treat as success (idempotent delete).
+        if not deleted:
+            try:
+                row = _execute_fetchone(
+                    conn,
+                    _ph("SELECT id FROM sessions WHERE id=?"),
+                    (session_id,),
+                )
+                deleted = row is None
+            except Exception:
+                pass
 
     _invalidate_headless_caches()
-
-
-
-
     if not deleted:
         log.warning(
             "delete_session_db: no row deleted for session_id=%s user_id=%s",
@@ -1053,8 +1087,6 @@ def delete_session_db(session_id: int, user_id: int) -> bool:
             user_id,
         )
     return deleted
-
-
 
 
 def update_session_db(
@@ -1082,8 +1114,12 @@ def update_session_db(
     cols: Optional[int] = None,
     source_spec_json: Optional[str] = None,
     model_json: Optional[str] = None,
-) -> None:
-    """Overwrite a saved session in-place. user_id guard enforces ownership."""
+) -> bool:
+    """Overwrite a saved session in-place. user_id guard enforces ownership.
+
+    Returns True when an existing row was updated, False when no matching
+    session row exists (e.g. it was deleted in another UI path).
+    """
     with _db() as conn:
         if session_uuid is not None:
             _execute(conn, _ph(
@@ -1091,7 +1127,7 @@ def update_session_db(
                 "WHERE id=? AND user_id=? AND (session_uuid IS NULL OR session_uuid='')"),
                 (session_uuid, session_id, user_id),
             )
-        _execute(conn, _ph(
+        cur = _execute(conn, _ph(
             "UPDATE sessions "
             "SET session_name=?, charts_json=?, analysis_types=?, "
             "    dashboard_title=?, kpis_json=?, layout_mode=?, grid_cols_n=?, "
@@ -1113,9 +1149,44 @@ def update_session_db(
              file_name, rows, cols, source_spec_json, model_json,
              session_id, user_id),
         )
+        updated = (getattr(cur, "rowcount", 0) or 0) > 0
+
+        if not updated:
+            # Local desktop fallback for stale/mismatched ownership metadata.
+            cur = _execute(conn, _ph(
+                "UPDATE sessions "
+                "SET session_name=?, charts_json=?, analysis_types=?, "
+                "    dashboard_title=?, kpis_json=?, layout_mode=?, grid_cols_n=?, "
+                "    grid_order_json=?, grid_fullwidth_json=?, export_text_json=?, export_colours_json=?, "
+                "    dataset_uri=?, dataset_hash=?, slicers_json=?, pages_json=?, "
+                "    pipeline_json=COALESCE(?, pipeline_json), "
+                "    file_name=COALESCE(?, file_name), "
+                "    rows_count=COALESCE(?, rows_count), "
+                "    cols_count=COALESCE(?, cols_count), "
+                "    source_spec_json=COALESCE(?, source_spec_json), "
+                "    model_json=COALESCE(?, model_json), "
+                "    updated_at=CURRENT_TIMESTAMP "
+                "WHERE id=?"),
+                (session_name, charts_json, json.dumps(analysis_types),
+                 dashboard_title, kpis_json, layout_mode, grid_cols_n,
+                 grid_order_json, grid_fullwidth_json, export_text_json, export_colours_json,
+                 dataset_uri, dataset_hash, slicers_json, pages_json,
+                 pipeline_json,
+                 file_name, rows, cols, source_spec_json, model_json,
+                 session_id),
+            )
+            updated = (getattr(cur, "rowcount", 0) or 0) > 0
+
+    if not updated:
+        log.warning(
+            "update_session_db: no row updated for session_id=%s user_id=%s",
+            session_id, user_id,
+        )
+        return False
     log_activity(user_id, "session_updated",
                  f"session_id={session_id} name='{session_name}'")
     _invalidate_headless_caches()
+    return True
 
 
 

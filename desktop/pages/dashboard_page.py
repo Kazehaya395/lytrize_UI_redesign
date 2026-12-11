@@ -5700,42 +5700,8 @@ class DashboardPage(QWidget):
         except Exception:
             source_spec_json = "{}"
         try:
-            if editing_sid:
-                # Update existing session (pass keyword args; update_session_db
-                # has a different parameter order than save_session_db).
-                from services.database_service import update_session_db
-                update_session_db(
-                    session_id=editing_sid,
-                    session_name=session_name,
-                    charts_json=charts_json,
-                    analysis_types=self.bridge.get("selected_analyses", []),
-                    user_id=user_id,
-                    dashboard_title=dash_title,
-                    kpis_json=json.dumps(self.bridge.get("kpis", [])),
-                    layout_mode=layout_mode,
-                    grid_cols_n=grid_cols_n,
-                    grid_fullwidth_json=grid_fullwidth_json,
-                    export_colours_json=export_colours_json,
-                    dataset_uri=dataset_uri,
-                    dataset_hash=dataset_hash,
-                    slicers_json=slicers_json,
-                    pages_json=pages_json,
-                    pipeline_json=self.bridge.pipeline.to_json(),
-                    file_name=self.bridge.get("file_name") or None,
-                    rows=df.shape[0] if df is not None else None,
-                    cols=df.shape[1] if df is not None else None,
-                    source_spec_json=source_spec_json,
-                    model_json=self.bridge.model_json(),
-                )
-                clear_draft(user_id)
-                invalidate_sessions_cache()
-                QMessageBox.information(self, "Updated",
-                                        f"Session '{session_name}' updated successfully.")
-                self.bridge.set("editing_session_id", editing_sid)
-                self.bridge.set("editing_session_name", session_name)
-            else:
-                # Create new session
-                sid = save_session_db(
+            def _save_as_new_session() -> int | None:
+                new_sid = save_session_db(
                     user_id=user_id,
                     session_name=session_name,
                     file_name=self.bridge.get("file_name", ""),
@@ -5759,11 +5725,80 @@ class DashboardPage(QWidget):
                 )
                 clear_draft(user_id)
                 invalidate_sessions_cache()
-                if sid:
-                    self.bridge.set("editing_session_id", sid)
+                if new_sid:
+                    self.bridge.set("editing_session_id", new_sid)
                     self.bridge.set("editing_session_name", session_name)
-                QMessageBox.information(self, "Saved",
-                                        f"Session '{session_name}' saved successfully.")
+                return new_sid
+
+            if editing_sid:
+                # Update existing session (pass keyword args; update_session_db
+                # has a different parameter order than save_session_db).
+                from services.database_service import update_session_db
+                updated = update_session_db(
+                    session_id=editing_sid,
+                    session_name=session_name,
+                    charts_json=charts_json,
+                    analysis_types=self.bridge.get("selected_analyses", []),
+                    user_id=user_id,
+                    dashboard_title=dash_title,
+                    kpis_json=json.dumps(self.bridge.get("kpis", [])),
+                    layout_mode=layout_mode,
+                    grid_cols_n=grid_cols_n,
+                    grid_fullwidth_json=grid_fullwidth_json,
+                    export_colours_json=export_colours_json,
+                    dataset_uri=dataset_uri,
+                    dataset_hash=dataset_hash,
+                    slicers_json=slicers_json,
+                    pages_json=pages_json,
+                    pipeline_json=self.bridge.pipeline.to_json(),
+                    file_name=self.bridge.get("file_name") or None,
+                    rows=df.shape[0] if df is not None else None,
+                    cols=df.shape[1] if df is not None else None,
+                    source_spec_json=source_spec_json,
+                    model_json=self.bridge.model_json(),
+                )
+                if updated:
+                    clear_draft(user_id)
+                    invalidate_sessions_cache()
+                    QMessageBox.information(self, "Updated",
+                                            f"Session '{session_name}' updated successfully.")
+                    self.bridge.set("editing_session_id", editing_sid)
+                    self.bridge.set("editing_session_name", session_name)
+                else:
+                    # The target row no longer exists (for example, the session was
+                    # deleted from Home while still loaded). Preserve the user's work
+                    # by saving as a new session instead of reporting a false update.
+                    log.warning(
+                        "update_session_db returned False for session_id=%s; "
+                        "saving as a new session to preserve work.",
+                        editing_sid,
+                    )
+                    self.bridge.set("editing_session_id", None)
+                    self.bridge.set("editing_session_name", "")
+                    sid = _save_as_new_session()
+                    if sid:
+                        QMessageBox.information(
+                            self,
+                            "Saved As New Session",
+                            f"The original saved session was no longer available, so "
+                            f"'{session_name}' was saved as a new session.",
+                        )
+                    else:
+                        QMessageBox.warning(
+                            self,
+                            "Save Issue",
+                            "The original saved session was no longer available, and a "
+                            "new session could not be created. Please try again.",
+                        )
+            else:
+                # Create new session
+                sid = _save_as_new_session()
+                if sid:
+                    QMessageBox.information(self, "Saved",
+                                            f"Session '{session_name}' saved successfully.")
+                else:
+                    QMessageBox.warning(self, "Save Issue",
+                                        "The session could not be saved. Please try again.")
         except Exception as exc:
             log.error("Save failed: %s", exc)
             QMessageBox.critical(self, "Save Error", str(exc))

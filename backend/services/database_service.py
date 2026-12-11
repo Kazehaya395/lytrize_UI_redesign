@@ -71,17 +71,16 @@ DB_PATH = _db.DB_PATH
 # -- Headless session listing (replaces @st.cache_data) ----------------------
 
 # The original get_user_sessions uses @st.cache_data, which requires a running
-# Streamlit runtime. We re-implement it here with a plain functools cache.
-# Call sites should use this version and call invalidate_sessions_cache()
-# after any write to the sessions table.
+# Streamlit runtime. We keep this as a direct DB read (no lru_cache) because a
+# stale cache in the desktop app makes deleted/renamed sessions appear to "not work".
+# Call sites may still call invalidate_sessions_cache() / cache_clear().
 
-@functools.lru_cache(maxsize=128)
 def get_user_sessions(user_id: int) -> list:
     """Return the 20 most recent sessions for a user, newest first.
 
-    Cached with ``functools.lru_cache``. Call ``invalidate_sessions_cache()``
-    after any write to the ``sessions`` table.
+    Reads directly from DB (no stale in-process cache).
     """
+
     if user_id is None:
         return []
 
@@ -128,9 +127,16 @@ def get_user_sessions(user_id: int) -> list:
         conn.close()
 
 
+# Backward-compatible no-op: callers still invalidate after writes.
+get_user_sessions.cache_clear = lambda: None  # type: ignore[attr-defined]
+
+
 def invalidate_sessions_cache() -> None:
     """Clear the cached session listings and user stats."""
-    get_user_sessions.cache_clear()
+    try:
+        get_user_sessions.cache_clear()
+    except Exception:
+        pass
     try:
         _db.get_user_stats.clear()
         _db.get_user_sessions.clear()
