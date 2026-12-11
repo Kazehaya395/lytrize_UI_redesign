@@ -54,6 +54,46 @@ from services.relationship_model import (
 log = logging.getLogger(__name__)
 
 
+class _ModeTabWidget(QTabWidget):
+    """QTabWidget that uses current-page sizeHint for compact tabs.
+
+    QTabWidget's default sizeHint is the max across all pages, which makes the
+    compact Union tab leave a large empty gap. For compact indices we report the
+    current page sizeHint; other tabs keep the normal Qt behavior.
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._compact_indices = {0}  # Union tab
+
+    def _use_compact(self) -> bool:
+        return self.currentIndex() in self._compact_indices
+
+    def sizeHint(self):  # noqa: N802
+        if not self._use_compact():
+            return super().sizeHint()
+        cur = self.currentWidget()
+        if cur is None:
+            return super().sizeHint()
+        hint = cur.sizeHint()
+        bar = self.tabBar()
+        if bar is not None:
+            hint.setHeight(hint.height() + bar.sizeHint().height() + 8)
+        return hint
+
+    def minimumSizeHint(self):  # noqa: N802
+        if not self._use_compact():
+            return super().minimumSizeHint()
+        cur = self.currentWidget()
+        if cur is None:
+            return super().minimumSizeHint()
+        hint = cur.minimumSizeHint()
+        bar = self.tabBar()
+        if bar is not None:
+            hint.setHeight(hint.height() + bar.minimumSizeHint().height() + 8)
+        return hint
+
+
 class CombineDatasetsDialog(QDialog):
     """Combine multiple CSV/Parquet/Excel datasets via Union, Join, or Relationship Model."""
 
@@ -104,7 +144,7 @@ class CombineDatasetsDialog(QDialog):
         root.addWidget(self.list_files)
 
         # Mode tabs: Union vs Join vs Relationship Model
-        self.tabs = QTabWidget()
+        self.tabs = _ModeTabWidget()
 
         # Tab 0: Union / Append
         union_tab = QWidget()
@@ -164,10 +204,8 @@ class CombineDatasetsDialog(QDialog):
             # Union tab is compact-sized to content; update cap when content height changes.
             if getattr(self, "tabs", None) is not None and self.tabs.currentIndex() == 0:
                 try:
-                    w = self.tabs.currentWidget()
-                    bar = self.tabs.tabBar()
-                    if w is not None and bar is not None:
-                        self.tabs.setMaximumHeight(w.sizeHint().height() + bar.sizeHint().height() + 18)
+                    self.tabs.setMaximumHeight(225)
+                    self.tabs.updateGeometry()
                 except Exception:
                     pass
 
@@ -188,8 +226,6 @@ class CombineDatasetsDialog(QDialog):
             "Recommended for large multi-hundred-MB CSVs to keep RAM usage low."
         )
         u_lay.addWidget(self.chk_duckdb_union)
-
-        u_lay.addStretch()
 
         self.tabs.addTab(union_tab, "📚 Append Rows (Union)")
 
@@ -383,10 +419,8 @@ class CombineDatasetsDialog(QDialog):
             # QTabWidget sizeHint is based on the largest tab; cap Union explicitly.
             self.tabs.setMaximumHeight(16777215)
             if is_union:
-                w = self.tabs.currentWidget()
-                bar = self.tabs.tabBar()
-                if w is not None and bar is not None:
-                    self.tabs.setMaximumHeight(w.sizeHint().height() + bar.sizeHint().height() + 18)
+                # Compact cap: avoid tallest-tab / word-wrap sizeHint inflation gap.
+                self.tabs.setMaximumHeight(225)
 
             if hasattr(self, "preview_table"):
                 # Data preview is for Union/Join; Relationship Model is validated separately.
@@ -404,6 +438,7 @@ class CombineDatasetsDialog(QDialog):
                 else:
                     root.setStretchFactor(self.tabs, 1)
                     root.setStretchFactor(self.preview_table, 1)
+            self.tabs.updateGeometry()
         except Exception:
             pass
 
