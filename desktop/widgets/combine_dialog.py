@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QTabWidget,
     QTableView,
     QVBoxLayout,
@@ -76,12 +77,14 @@ class CombineDatasetsDialog(QDialog):
         root = QVBoxLayout(self)
         root.setSpacing(10)
 
-        intro = QLabel(
-            "Combine CSV, Parquet, or Excel files via Append (Union), flat Merge (Join), "
-            "or a Tableau-style Relationship Model (Star Schema) that keeps each table at its native grain."
+        # Keep header clean; full help is available on hover.
+        intro = QLabel("ℹ  Hover for mode details")
+        intro.setProperty("class", "faint")
+        intro.setToolTip(
+            "Append (Union): stack rows from files with the same structure.\n"
+            "Merge (Join): combine columns using matching keys.\n"
+            "Relationship Model: keep tables separate and link them (star schema)."
         )
-        intro.setWordWrap(True)
-        intro.setProperty("class", "muted")
         root.addWidget(intro)
 
         # File picker bar + list
@@ -109,20 +112,33 @@ class CombineDatasetsDialog(QDialog):
         u_lay.setContentsMargins(14, 14, 14, 14)
         u_lay.setSpacing(12)
 
-        union_title = QLabel("Stack files vertically into one combined table")
-        union_title.setProperty("class", "cardSub")
-        u_lay.addWidget(union_title)
+        # Consolidated guide note (compact, so preview area gets space)
+        note_frame = QFrame()
+        note_frame.setObjectName("unionGuideNote")
+        note_frame.setStyleSheet(
+            "QFrame#unionGuideNote {"
+            "  border: 1px solid rgba(120, 120, 120, 0.25);"
+            "  border-radius: 8px;"
+            "  background: rgba(127, 127, 127, 0.06);"
+            "}"
+        )
+        note_lay = QVBoxLayout(note_frame)
+        note_lay.setContentsMargins(12, 10, 12, 10)
+        note_lay.setSpacing(4)
+
+        union_title = QLabel("Stack files vertically (Append / Union)")
+        union_title.setStyleSheet("font-size: 13px; font-weight: 600;")
+        note_lay.addWidget(union_title)
 
         union_desc = QLabel(
-            "Use Append (Union) when your files share the same structure — for example, "
-            "monthly exports (Jan.csv + Feb.csv + Mar.csv) or regional splits. "
-            "Rows from every file listed above are stacked top-to-bottom. "
-            "Columns are matched by name even if their order differs, and any column "
-            "missing from a file is kept and filled with nulls."
+            "Use when files share the same structure (e.g. monthly or regional exports). "
+            "Rows are appended top-to-bottom, columns match by name, and missing columns are filled with nulls. "
+            "Steps: Add 2+ files → choose options → Test & Preview → Combine & Load."
         )
         union_desc.setWordWrap(True)
         union_desc.setProperty("class", "muted")
-        u_lay.addWidget(union_desc)
+        note_lay.addWidget(union_desc)
+        u_lay.addWidget(note_frame)
 
         # Option 1: Optional source filename column (off by default to avoid surprise columns)
         src_row = QHBoxLayout()
@@ -145,6 +161,15 @@ class CombineDatasetsDialog(QDialog):
             self.lbl_source_col_name.setVisible(checked)
             self.txt_source_col.setVisible(checked)
             self.txt_source_col.setEnabled(checked)
+            # Union tab is compact-sized to content; update cap when content height changes.
+            if getattr(self, "tabs", None) is not None and self.tabs.currentIndex() == 0:
+                try:
+                    w = self.tabs.currentWidget()
+                    bar = self.tabs.tabBar()
+                    if w is not None and bar is not None:
+                        self.tabs.setMaximumHeight(w.sizeHint().height() + bar.sizeHint().height() + 18)
+                except Exception:
+                    pass
 
         self.chk_source_col.toggled.connect(_sync_source_col_ui)
         src_row.addWidget(self.chk_source_col)
@@ -159,24 +184,11 @@ class CombineDatasetsDialog(QDialog):
             "Stream large CSVs via embedded DuckDB (out-of-core disk spill)"
         )
         self.chk_duckdb_union.setChecked(True)
-        u_lay.addWidget(self.chk_duckdb_union)
-
-        duck_hint = QLabel(
+        self.chk_duckdb_union.setToolTip(
             "Recommended for large multi-hundred-MB CSVs to keep RAM usage low."
         )
-        duck_hint.setWordWrap(True)
-        duck_hint.setProperty("class", "faint")
-        duck_hint.setContentsMargins(24, 0, 0, 0)
-        u_lay.addWidget(duck_hint)
+        u_lay.addWidget(self.chk_duckdb_union)
 
-        union_steps = QLabel(
-            "How to use: 1) Add 2+ files above  ·  2) Adjust options if needed  ·  "
-            "3) Click Test & Preview Schema or Combine & Load Dataset."
-        )
-        union_steps.setWordWrap(True)
-        union_steps.setProperty("class", "faint")
-        union_steps.setContentsMargins(0, 6, 0, 0)
-        u_lay.addWidget(union_steps)
         u_lay.addStretch()
 
         self.tabs.addTab(union_tab, "📚 Append Rows (Union)")
@@ -206,7 +218,10 @@ class CombineDatasetsDialog(QDialog):
         self.tabs.addTab(model_tab, "🧩 Relationship Model (Star Schema)")
 
         self.tabs.currentChanged.connect(self._on_tab_changed)
-        root.addWidget(self.tabs, stretch=1)
+        self._root_layout = root
+        # Union tab is compact; give the preview table the extra space by default.
+        self.tabs.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
+        root.addWidget(self.tabs, stretch=0)
 
         # Schema preview strip
         prev_row = QHBoxLayout()
@@ -221,13 +236,12 @@ class CombineDatasetsDialog(QDialog):
 
         # Actual data preview table (populated by "Test & Preview Schema")
         self.preview_table = ResizableTableView(None, self)
-        self.preview_table.setMinimumHeight(160)
-        self.preview_table.setMaximumHeight(260)
-        self.preview_table.setVisible(False)
+        self.preview_table.setMinimumHeight(180)
+        self.preview_table.setVisible(True)
         self.preview_table.setToolTip(
             "Sampled preview of the combined result. Use this to confirm columns/rows before loading."
         )
-        root.addWidget(self.preview_table)
+        root.addWidget(self.preview_table, stretch=1)
 
         # Accept / Cancel buttons
         self.buttons = QDialogButtonBox(
@@ -239,6 +253,9 @@ class CombineDatasetsDialog(QDialog):
         self.buttons.accepted.connect(self._on_accept)
         self.buttons.rejected.connect(self.reject)
         root.addWidget(self.buttons)
+
+        # Apply initial compact sizing for Union tab (after all widgets exist).
+        self._on_tab_changed(self.tabs.currentIndex())
 
     def _build_relationship_tab(self) -> QWidget:
         tab = QWidget()
@@ -353,6 +370,43 @@ class CombineDatasetsDialog(QDialog):
         return tab
 
     def _on_tab_changed(self, index: int) -> None:
+        # Keep Union tab compact so the preview table gets the free vertical space.
+        # Join needs some room but still benefits from preview; Model needs full space.
+        is_union = index == 0
+        is_model = index == 2
+        root = getattr(self, "_root_layout", None)
+        try:
+            self.tabs.setSizePolicy(
+                QSizePolicy.Preferred,
+                QSizePolicy.Maximum if is_union else QSizePolicy.Expanding,
+            )
+            # QTabWidget sizeHint is based on the largest tab; cap Union explicitly.
+            self.tabs.setMaximumHeight(16777215)
+            if is_union:
+                w = self.tabs.currentWidget()
+                bar = self.tabs.tabBar()
+                if w is not None and bar is not None:
+                    self.tabs.setMaximumHeight(w.sizeHint().height() + bar.sizeHint().height() + 18)
+
+            if hasattr(self, "preview_table"):
+                # Data preview is for Union/Join; Relationship Model is validated separately.
+                self.preview_table.setVisible(not is_model)
+                if is_model and "Preview OK:" in (self.lbl_preview.text() or ""):
+                    self.lbl_preview.setText("Validate the relationship model to check links and keys.")
+
+            if root is not None and hasattr(self, "preview_table"):
+                if is_model:
+                    root.setStretchFactor(self.tabs, 1)
+                    root.setStretchFactor(self.preview_table, 0)
+                elif is_union:
+                    root.setStretchFactor(self.tabs, 0)
+                    root.setStretchFactor(self.preview_table, 1)
+                else:
+                    root.setStretchFactor(self.tabs, 1)
+                    root.setStretchFactor(self.preview_table, 1)
+        except Exception:
+            pass
+
         ok_btn = self.buttons.button(QDialogButtonBox.Ok)
         if ok_btn is not None:
             if index == 2:
@@ -1050,7 +1104,14 @@ class CombineDatasetsDialog(QDialog):
                 self._clear_preview_table()
                 return
             table.set_dataframe(df)
-            table.setVisible(True)
+            # Data preview is useful for Union/Join; keep hidden on Relationship Model tab.
+            is_model = bool(getattr(self, "tabs", None) is not None and self.tabs.currentIndex() == 2)
+            table.setVisible(not is_model)
+            # Let the last column absorb extra width so the table uses full dialog width.
+            try:
+                table.horizontalHeader().setStretchLastSection(True)
+            except Exception:
+                pass
         except Exception:
             self._clear_preview_table()
 
@@ -1063,7 +1124,8 @@ class CombineDatasetsDialog(QDialog):
             table.set_dataframe(pl.DataFrame())
         except Exception:
             pass
-        table.setVisible(False)
+        is_model = bool(getattr(self, "tabs", None) is not None and self.tabs.currentIndex() == 2)
+        table.setVisible(not is_model)
 
     def _on_accept(self) -> None:
         if len(self._sources) < 2:
