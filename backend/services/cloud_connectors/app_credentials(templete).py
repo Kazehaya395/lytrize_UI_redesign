@@ -22,15 +22,15 @@ import os
 # ---------------------------------------------------------------------------
 # Paste your one-time Google Cloud Desktop OAuth credentials here before
 # packaging Lytrize, or supply them via environment variables during dev.
-DEFAULT_GOOGLE_CLIENT_ID: str = "###"
-DEFAULT_GOOGLE_CLIENT_SECRET: str = "###"
-DEFAULT_GOOGLE_PICKER_API_KEY: str = "###"
+DEFAULT_GOOGLE_CLIENT_ID: str = ""
+DEFAULT_GOOGLE_CLIENT_SECRET: str = ""
+DEFAULT_GOOGLE_PICKER_API_KEY: str = ""
 
 # ---------------------------------------------------------------------------
 # Microsoft Entra ID (Public Client / PKCE — no secret used)
 # ---------------------------------------------------------------------------
 # Paste your one-time Microsoft Entra Application (Client) ID here (Phase 2).
-DEFAULT_MS_CLIENT_ID: str = "###"
+DEFAULT_MS_CLIENT_ID: str = ""
 
 
 def get_google_client_id() -> str:
