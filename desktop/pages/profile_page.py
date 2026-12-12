@@ -1,0 +1,972 @@
+"""desktop/pages/profile_page.py -- Backup, Restore & Session Dataset Refresh page (Qt).
+
+Provides portable session package backup/restore, in-place dataset replacement
+and dashboard refresh (for CSV, Parquet, Excel, and SQL database sources), and
+local database location info.
+"""
+
+from __future__ import annotations
+
+import json
+import hashlib
+import logging
+import os
+from pathlib import Path
+import tempfile
+from typing import Any, Optional
+import zipfile
+
+from PySide6.QtCore import Signal, Slot, QRunnable, QThreadPool, QObject
+from PySide6.QtWidgets import (
+    QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
+    QFileDialog, QMessageBox, QFrame, QGroupBox, QComboBox,
+    QCheckBox, QDialog, QScrollArea,
+)
+
+from desktop.theme import PAGE_MARGINS
+from desktop.session_bridge import SessionBridge
+from desktop.workers import SessionRefreshApplyWorker, SessionRefreshLoadWorker
+from services.database_service import (
+    get_or_create_guest_user, export_sessions_to_dict,
+    import_sessions_from_dict, invalidate_sessions_cache,
+    get_user_sessions,
+)
+
+log = logging.getLogger(__name__)
+
+_BACKUP_FORMAT = "lytrize-session-package"
+_BACKUP_VERSION = 2
+_MAX_BACKUP_UNPACKED = 8 * 1024 * 1024 * 1024
+
+
+class _BackupSignals(QObject):
+    exported = Signal(str, int, object)  # path, session count, missing datasets
+    restored = Signal(object, object)    # sessions, warnings
+    failed = Signal(str, str)            # operation, error
+
+
+class _BackupTask(QRunnable):
+    """Run archive compression, hashing, or extraction away from the UI."""
+
+    def __init__(self, operation: str, signals: _BackupSignals, *,
+                 path: Path, sessions: list[dict] | None = None) -> None:
+        super().__init__()
+        self.operation = operation
+        self.signals = signals
+        self.path = path
+        self.sessions = sessions
+
+    def run(self) -> None:
+        try:
+            if self.operation == "export":
+                sessions = self.sessions or []
+                missing = _package_backup(self.path, sessions)
+                self.signals.exported.emit(str(self.path), len(sessions), missing)
+            else:
+                sessions, warnings = _read_backup(self.path)
+                self.signals.restored.emit(sessions, warnings)
+        except Exception as exc:
+            log.exception("Backup %s failed", self.operation)
+            self.signals.failed.emit(self.operation, str(exc))
+
+
+def _package_backup(path: Path, sessions: list[dict]) -> list[str]:
+    """Write sessions and available Parquet snapshots as one portable package.
+
+    Large datasets remain separate ZIP members rather than being base64
+    expanded into the session JSON. Images are already portable data URIs in
+    the saved style record and are checksum-covered with the manifest.
+    Returns dataset URIs that could not be included.
+    """
+    from services.session_bundle import _bundle_dir
+
+    datasets = _bundle_dir()
+    assets: list[dict] = []
+    missing: set[str] = set()
+    files: dict[str, Path] = {}
+    def _collect_uri(raw_uri: str) -> None:
+        uri = str(raw_uri or "").strip()
+        if not uri:
+            return
+        name = Path(uri).name
+        source = datasets / name
+        if not name or name in {".", ".."} or not source.is_file():
+            missing.add(uri)
+            return
+        archive_name = f"datasets/{name}"
+        if archive_name not in files:
+            files[archive_name] = source
+            digest = hashlib.sha256()
+            size = 0
+            with source.open("rb") as stream:
+                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest.update(chunk)
+                    size += len(chunk)
+            assets.append({"uri": name, "path": archive_name,
+                           "sha256": digest.hexdigest(), "size": size})
+
+    for session in sessions:
+        _collect_uri(str(session.get("dataset_uri") or ""))
+        raw_model = session.get("model_json")
+        if raw_model and isinstance(raw_model, str) and raw_model.strip() not in ("", "{}"):
+            try:
+                mdata = json.loads(raw_model)
+                for _tname, tmeta in (mdata.get("tables") or {}).items():
+                    if isinstance(tmeta, dict) and tmeta.get("dataset_uri"):
+                        _collect_uri(str(tmeta.get("dataset_uri") or ""))
+            except Exception:
+                pass
+
+    manifest = {
+        "app": "lytrize", "format": _BACKUP_FORMAT,
+        "version": _BACKUP_VERSION,
+        "exported_at": __import__("datetime").datetime.now().isoformat(),
+        "sessions": sessions, "assets": assets,
+        "missing_datasets": sorted(missing),
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED,
+                         compresslevel=6) as archive:
+        archive.writestr("manifest.json", json.dumps(
+            manifest, ensure_ascii=False, separators=(",", ":"),
+            default=str).encode("utf-8"))
+        for archive_name, source in files.items():
+            archive.write(source, archive_name)
+    return sorted(missing)
+
+
+def _read_backup(path: Path) -> tuple[list[dict], list[str]]:
+    """Read and validate a package, with backward compatibility for JSON v1.
+
+    Package contents are staged and all checksums verified before any session
+    row is imported. Dataset files are then installed atomically into Lytrize's
+    local bundle directory. A legacy JSON backup remains restorable, but its
+    machine-local dataset references are cleared because it cannot contain the
+    referenced Parquet files.
+    """
+    if not zipfile.is_zipfile(path):
+        data = json.loads(path.read_text(encoding="utf-8"))
+        sessions = data.get("sessions", []) if isinstance(data, dict) else data
+        if not isinstance(sessions, list) or not all(
+                isinstance(item, dict) for item in sessions):
+            raise ValueError("Backup must contain a list of session records.")
+        for item in sessions:
+            if item.get("dataset_uri"):
+                item["dataset_uri"] = ""
+                item["dataset_hash"] = ""
+            raw_m = item.get("model_json")
+            if raw_m and isinstance(raw_m, str) and raw_m.strip() not in ("", "{}"):
+                try:
+                    mdata = json.loads(raw_m)
+                    for tmeta in (mdata.get("tables") or {}).values():
+                        if isinstance(tmeta, dict):
+                            tmeta["dataset_uri"] = ""
+                            tmeta["dataset_hash"] = ""
+                    item["model_json"] = json.dumps(mdata)
+                except Exception:
+                    pass
+        return sessions, ["Legacy JSON backup: dataset files were not included."]
+
+    with zipfile.ZipFile(path, "r") as archive:
+        infos = archive.infolist()
+        if sum(max(0, info.file_size) for info in infos) > _MAX_BACKUP_UNPACKED:
+            raise ValueError("Backup exceeds the 8 GiB expanded-size limit.")
+        names = [info.filename for info in infos]
+        if len(names) != len(set(names)) or "manifest.json" not in names:
+            raise ValueError("Backup package has duplicate entries or no manifest.")
+        manifest = json.loads(archive.read("manifest.json").decode("utf-8"))
+        if (not isinstance(manifest, dict)
+                or manifest.get("format") != _BACKUP_FORMAT
+                or manifest.get("version") != _BACKUP_VERSION):
+            raise ValueError("Unsupported Lytrize backup package version.")
+        sessions = manifest.get("sessions")
+        assets = manifest.get("assets", [])
+        if (not isinstance(sessions, list)
+                or not all(isinstance(item, dict) for item in sessions)
+                or not isinstance(assets, list)):
+            raise ValueError("Backup manifest has invalid session or asset data.")
+
+        from services.session_bundle import _bundle_dir
+        bundle_dir = _bundle_dir()
+        bundle_dir.mkdir(parents=True, exist_ok=True)
+        installs: list[tuple[Path, str, str]] = []
+        # Stage inside bundle_dir so os.replace() stays on the same filesystem (avoids EXDEV on tmpfs /tmp)
+        staged_dir = tempfile.TemporaryDirectory(prefix=".lytrize-restore-", dir=str(bundle_dir))
+        try:
+            staging = Path(staged_dir.name)
+            archived = set(names)
+            mapped_uris: set[str] = set()
+            for asset in assets:
+                if not isinstance(asset, dict):
+                    raise ValueError("Backup contains an invalid asset record.")
+                uri = str(asset.get("uri") or "")
+                member = str(asset.get("path") or "")
+                digest_expected = str(asset.get("sha256") or "")
+                if (not uri or Path(uri).name != uri or not member.startswith("datasets/")
+                        or Path(member).name != uri or member not in archived
+                        or uri in mapped_uris or len(digest_expected) != 64):
+                    raise ValueError("Backup contains an unsafe dataset asset path.")
+                mapped_uris.add(uri)
+                staged_file = staging / uri
+                digest = hashlib.sha256()
+                size = 0
+                with archive.open(member, "r") as source, staged_file.open("wb") as target:
+                    for chunk in iter(lambda: source.read(1024 * 1024), b""):
+                        size += len(chunk)
+                        if size > int(asset.get("size", -1)):
+                            raise ValueError(f"Dataset asset size mismatch: {uri}")
+                        digest.update(chunk)
+                        target.write(chunk)
+                if (size != int(asset.get("size", -1))
+                        or digest.hexdigest() != digest_expected):
+                    raise ValueError(f"Dataset asset checksum mismatch: {uri}")
+                installs.append((staged_file, uri, digest_expected))
+
+            for staged_file, uri, expected_hash in installs:
+                destination = bundle_dir / uri
+                current_hash = ""
+                if destination.is_file():
+                    current = hashlib.sha256()
+                    with destination.open("rb") as stream:
+                        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                            current.update(chunk)
+                    current_hash = current.hexdigest()
+                if current_hash != expected_hash:
+                    os.replace(staged_file, destination)
+
+            unavailable = set(str(uri) for uri in manifest.get("missing_datasets", []))
+            for session in sessions:
+                uri = str(session.get("dataset_uri") or "")
+                if uri and Path(uri).name not in mapped_uris:
+                    unavailable.add(uri)
+                    session["dataset_uri"] = ""
+                    session["dataset_hash"] = ""
+                raw_m = session.get("model_json")
+                if raw_m and isinstance(raw_m, str) and raw_m.strip() not in ("", "{}"):
+                    try:
+                        mdata = json.loads(raw_m)
+                        changed_m = False
+                        for tmeta in (mdata.get("tables") or {}).values():
+                            if not isinstance(tmeta, dict):
+                                continue
+                            turi = str(tmeta.get("dataset_uri") or "")
+                            if turi and Path(turi).name not in mapped_uris:
+                                unavailable.add(turi)
+                                tmeta["dataset_uri"] = ""
+                                tmeta["dataset_hash"] = ""
+                                changed_m = True
+                        if changed_m:
+                            session["model_json"] = json.dumps(mdata)
+                    except Exception:
+                        pass
+            warnings = ([f"Dataset unavailable: {uri}" for uri in sorted(unavailable)])
+            return sessions, warnings
+        finally:
+            staged_dir.cleanup()
+
+
+class ProfilePage(QWidget):
+    """Backup, Restore & Session Dataset Refresh page."""
+
+    navigate_requested = Signal(str)
+
+    def __init__(self, bridge: SessionBridge, parent=None) -> None:
+        super().__init__(parent)
+        self.bridge = bridge
+        self._backup_signals = _BackupSignals(self)
+        self._backup_signals.exported.connect(self._on_backup_exported)
+        self._backup_signals.restored.connect(self._on_backup_restored)
+        self._backup_signals.failed.connect(self._on_backup_failed)
+        self._backup_busy = False
+
+        # Dataset refresh workflow state
+        self._refresh_busy = False
+        self._refresh_load_worker: Optional[SessionRefreshLoadWorker] = None
+        self._refresh_apply_worker: Optional[SessionRefreshApplyWorker] = None
+        self._pending_df: Any = None
+        self._pending_source_spec: Optional[dict] = None
+        self._pending_report: Optional[dict] = None
+        self._pending_file_path: str = ""
+        self._pending_db_spec: Optional[dict] = None
+        self._last_refreshed_sid: Optional[int] = None
+        self._last_refreshed_name: str = ""
+        self._sessions_cache: list[tuple] = []
+
+        self._build_ui()
+        self._connect_signals()
+        self._refresh_user_info()
+        self._populate_sessions_combo()
+
+    # -- UI construction ----------------------------------------------------
+
+    def _build_ui(self) -> None:
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+
+        container = QWidget()
+        root = QVBoxLayout(container)
+        root.setContentsMargins(*PAGE_MARGINS)
+        root.setSpacing(12)
+
+        # -- Header --
+        header = QHBoxLayout()
+        title = QLabel("💾 Vault & Sync")
+        title.setProperty("class", "pageTitle")
+        header.addWidget(title)
+        header.addStretch()
+        root.addLayout(header)
+
+        # -- Backup / Restore section --
+        backup_group = QGroupBox("📦 Session Packages")
+        backup_layout = QVBoxLayout(backup_group)
+        backup_layout.setContentsMargins(16, 12, 16, 16)
+        backup_layout.setSpacing(8)
+
+        backup_desc = QLabel(
+            "Export saved dashboards, datasets, and their settings into one "
+            "portable Lytrize package, or restore a package or older JSON backup."
+        )
+        backup_desc.setProperty("class", "muted")
+        backup_desc.setStyleSheet("font-size: 12px;")
+        backup_desc.setWordWrap(True)
+        backup_layout.addWidget(backup_desc)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
+
+        self.btn_backup = QPushButton("⬇️ Export Backup")
+        self.btn_backup.setProperty("kind", "primary")
+        btn_row.addWidget(self.btn_backup)
+
+        self.btn_restore = QPushButton("⬆️ Restore Backup")
+        self.btn_restore.setProperty("kind", "ghost")
+        btn_row.addWidget(self.btn_restore)
+        btn_row.addStretch(1)
+
+        backup_layout.addLayout(btn_row)
+        root.addWidget(backup_group)
+
+        # -- Update Session Dataset section --
+        refresh_group = QGroupBox("🔄 Update Session Dataset")
+        refresh_layout = QVBoxLayout(refresh_group)
+        refresh_layout.setContentsMargins(16, 12, 16, 16)
+        refresh_layout.setSpacing(10)
+
+        refresh_desc = QLabel(
+            "Update an existing saved or restored dashboard with a newer dataset "
+            "(CSV, Parquet, Excel, or SQL database table). All charts, KPIs, and "
+            "slicers refresh automatically while preserving your layout, pages, "
+            "titles, notes, and styling."
+        )
+        refresh_desc.setProperty("class", "muted")
+        refresh_desc.setStyleSheet("font-size: 12px;")
+        refresh_desc.setWordWrap(True)
+        refresh_layout.addWidget(refresh_desc)
+
+        # Row 1: Target session selector
+        sess_row = QHBoxLayout()
+        sess_row.setSpacing(8)
+        lbl_sess = QLabel("Target session:")
+        lbl_sess.setStyleSheet("font-weight: 600;")
+        sess_row.addWidget(lbl_sess)
+
+        self.cmb_session = QComboBox()
+        self.cmb_session.setMinimumWidth(240)
+        self.cmb_session.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.cmb_session.setMinimumContentsLength(24)
+        sess_row.addWidget(self.cmb_session, stretch=1)
+
+        self.btn_refresh_sessions = QPushButton("↻")
+        self.btn_refresh_sessions.setProperty("kind", "ghost")
+        self.btn_refresh_sessions.setFixedWidth(36)
+        self.btn_refresh_sessions.setToolTip("Reload saved sessions list")
+        sess_row.addWidget(self.btn_refresh_sessions)
+        refresh_layout.addLayout(sess_row)
+
+        # Row 1b: Target table selector (shown only when selected session has a Relationship Model)
+        self.model_table_row = QWidget()
+        mt_lay = QHBoxLayout(self.model_table_row)
+        mt_lay.setContentsMargins(0, 0, 0, 0)
+        mt_lay.setSpacing(8)
+        lbl_mt = QLabel("🧩 Target table:")
+        lbl_mt.setStyleSheet("font-weight: 600;")
+        mt_lay.addWidget(lbl_mt)
+        self.cmb_model_table = QComboBox()
+        self.cmb_model_table.setMinimumWidth(240)
+        self.cmb_model_table.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.cmb_model_table.setMinimumContentsLength(24)
+        self.cmb_model_table.currentIndexChanged.connect(self._on_model_table_changed)
+        mt_lay.addWidget(self.cmb_model_table, stretch=1)
+        self.model_table_row.setVisible(False)
+        refresh_layout.addWidget(self.model_table_row)
+
+        # Row 2: Source pickers + replay pipeline option
+        src_row = QHBoxLayout()
+        src_row.setSpacing(8)
+
+        self.btn_pick_file = QPushButton("📂 Choose File (CSV / Parquet / Excel)")
+        self.btn_pick_file.setProperty("kind", "ghost")
+        src_row.addWidget(self.btn_pick_file)
+
+        self.btn_pick_db = QPushButton("🗄️ Choose Database Table…")
+        self.btn_pick_db.setProperty("kind", "ghost")
+        src_row.addWidget(self.btn_pick_db)
+
+        self.chk_replay_pipeline = QCheckBox("Replay saved Applied Steps")
+        self.chk_replay_pipeline.setChecked(True)
+        self.chk_replay_pipeline.setToolTip(
+            "Automatically re-run any saved cleaning and column transformation "
+            "steps on the replacement dataset before rebuilding charts and KPIs."
+        )
+        src_row.addWidget(self.chk_replay_pipeline)
+        src_row.addStretch(1)
+        refresh_layout.addLayout(src_row)
+
+        # Row 3: Validation preview card
+        self.refresh_preview_frame = QFrame()
+        self.refresh_preview_frame.setObjectName("refreshPreviewCard")
+        self.refresh_preview_frame.setFrameShape(QFrame.StyledPanel)
+        self.refresh_preview_frame.setStyleSheet(
+            "QFrame#refreshPreviewCard { border: 1px solid rgba(128,128,128,0.28); "
+            "border-radius: 6px; padding: 10px; }"
+        )
+        prev_layout = QVBoxLayout(self.refresh_preview_frame)
+        prev_layout.setContentsMargins(10, 8, 10, 8)
+        prev_layout.setSpacing(4)
+
+        self.lbl_refresh_status = QLabel(
+            "Select a saved session and choose a replacement file or database table."
+        )
+        self.lbl_refresh_status.setStyleSheet("font-weight: 600; font-size: 12px;")
+        self.lbl_refresh_status.setWordWrap(True)
+        prev_layout.addWidget(self.lbl_refresh_status)
+
+        self.lbl_refresh_details = QLabel("")
+        self.lbl_refresh_details.setProperty("class", "muted")
+        self.lbl_refresh_details.setStyleSheet("font-size: 12px;")
+        self.lbl_refresh_details.setWordWrap(True)
+        self.lbl_refresh_details.setVisible(False)
+        prev_layout.addWidget(self.lbl_refresh_details)
+
+        refresh_layout.addWidget(self.refresh_preview_frame)
+
+        # Row 4: Apply & Open Updated Dashboard buttons
+        act_row = QHBoxLayout()
+        act_row.setSpacing(8)
+
+        self.btn_apply_refresh = QPushButton("🔄 Update && Refresh Dashboard")
+        self.btn_apply_refresh.setProperty("kind", "primary")
+        self.btn_apply_refresh.setEnabled(False)
+        act_row.addWidget(self.btn_apply_refresh)
+
+        self.btn_open_refreshed = QPushButton("📈 Open Updated Dashboard")
+        self.btn_open_refreshed.setProperty("kind", "success")
+        self.btn_open_refreshed.setVisible(False)
+        act_row.addWidget(self.btn_open_refreshed)
+        act_row.addStretch(1)
+
+        refresh_layout.addLayout(act_row)
+        root.addWidget(refresh_group)
+
+        # -- Data location info --
+        data_group = QGroupBox("📁 Data Location")
+        data_layout = QVBoxLayout(data_group)
+        data_layout.setContentsMargins(16, 12, 16, 16)
+
+        data_desc = QLabel(
+            "All data is stored locally on this device. No data is sent to any server."
+        )
+        data_desc.setProperty("class", "muted")
+        data_desc.setStyleSheet("font-size: 12px;")
+        data_desc.setWordWrap(True)
+        data_layout.addWidget(data_desc)
+
+        self.lbl_db_path = QLabel("")
+        self.lbl_db_path.setProperty("class", "faint")
+        self.lbl_db_path.setStyleSheet("font-size: 11px;")
+        self.lbl_db_path.setWordWrap(True)
+        data_layout.addWidget(self.lbl_db_path)
+
+        root.addWidget(data_group)
+        root.addStretch()
+
+        scroll.setWidget(container)
+        outer.addWidget(scroll)
+
+    # -- Signal connections -------------------------------------------------
+
+    def _connect_signals(self) -> None:
+        self.btn_backup.clicked.connect(self._on_backup)
+        self.btn_restore.clicked.connect(self._on_restore)
+        self.btn_refresh_sessions.clicked.connect(self._populate_sessions_combo)
+        self.cmb_session.currentIndexChanged.connect(self._on_session_selection_changed)
+        self.btn_pick_file.clicked.connect(self._on_pick_replacement_file)
+        self.btn_pick_db.clicked.connect(self._on_pick_replacement_db)
+        self.chk_replay_pipeline.toggled.connect(self._on_replay_toggled)
+        self.btn_apply_refresh.clicked.connect(self._on_apply_refresh)
+        self.btn_open_refreshed.clicked.connect(self._on_open_refreshed_dashboard)
+
+    # -- User info ----------------------------------------------------------
+
+    def _refresh_user_info(self) -> None:
+        """Refresh the displayed local database location."""
+        from services.database_service import DB_PATH
+        self.lbl_db_path.setText(f"Database: {DB_PATH}")
+
+    # -- Session Dataset Refresh Workflow -----------------------------------
+
+    def _selected_session_id(self) -> Optional[int]:
+        idx = self.cmb_session.currentIndex()
+        if idx < 0:
+            return None
+        val = self.cmb_session.itemData(idx)
+        return int(val) if val is not None else None
+
+    def _populate_sessions_combo(self, select_session_id: Optional[int] = None) -> None:
+        user_id = self.bridge.get("user_id")
+        prev_sid = select_session_id if select_session_id is not None else self._selected_session_id()
+
+        self.cmb_session.blockSignals(True)
+        try:
+            self.cmb_session.clear()
+            self._sessions_cache = list(get_user_sessions(user_id) or []) if user_id else []
+            if not self._sessions_cache:
+                self.cmb_session.addItem("No saved sessions available", None)
+                self.cmb_session.setEnabled(False)
+                self.btn_pick_file.setEnabled(False)
+                self.btn_pick_db.setEnabled(False)
+            else:
+                self.cmb_session.setEnabled(not self._refresh_busy)
+                self.btn_pick_file.setEnabled(not self._refresh_busy)
+                self.btn_pick_db.setEnabled(not self._refresh_busy)
+                target_idx = 0
+                for idx, row in enumerate(self._sessions_cache):
+                    sid = row[0]
+                    sname = row[1] or f"Session #{sid}"
+                    fname = row[2] or "dataset"
+                    rcount = int(row[3] or 0)
+                    ccount = int(row[4] or 0)
+                    label = f"{sname} — {fname} ({rcount:,} × {ccount})"
+                    self.cmb_session.addItem(label, sid)
+                    if prev_sid is not None and int(sid) == int(prev_sid):
+                        target_idx = idx
+                self.cmb_session.setCurrentIndex(target_idx)
+        finally:
+            self.cmb_session.blockSignals(False)
+
+        self._sync_refresh_model_tables()
+        self._reset_refresh_validation()
+
+    def _reset_refresh_validation(self) -> None:
+        self._pending_df = None
+        self._pending_source_spec = None
+        self._pending_report = None
+        self._pending_file_path = ""
+        self._pending_db_spec = None
+        self.btn_apply_refresh.setEnabled(False)
+        if not self._sessions_cache:
+            self.lbl_refresh_status.setText(
+                "No saved sessions found. Save a dashboard or restore a backup first."
+            )
+        else:
+            self.lbl_refresh_status.setText(
+                "Choose a replacement file (CSV / Parquet / Excel) or database table to validate."
+            )
+        self.lbl_refresh_details.setText("")
+        self.lbl_refresh_details.setVisible(False)
+
+    def _selected_model_table(self) -> Optional[str]:
+        if not getattr(self, "model_table_row", None) or not self.model_table_row.isVisible():
+            return None
+        val = self.cmb_model_table.currentData()
+        return str(val) if val else None
+
+    def _sync_refresh_model_tables(self) -> None:
+        """Populate the Target Table picker when the selected session has a Relationship Model."""
+        user_id = self.bridge.get("user_id")
+        sid = self._selected_session_id()
+        if not user_id or sid is None:
+            self.model_table_row.setVisible(False)
+            return
+        try:
+            from services.database_service import get_session_meta
+            from services.session_refresh_service import parse_session_model_tables
+            meta = get_session_meta(sid, user_id)
+            tables = parse_session_model_tables(meta)
+        except Exception:
+            tables = []
+        self.cmb_model_table.blockSignals(True)
+        try:
+            self.cmb_model_table.clear()
+            for t in tables:
+                role = str(t.get("role") or "fact").upper()
+                tag = " · primary" if t.get("is_default") else ""
+                label = f"{t['name']} ({role}{tag} · {t.get('rows', 0):,} × {t.get('cols', 0)})"
+                self.cmb_model_table.addItem(label, t["name"])
+        finally:
+            self.cmb_model_table.blockSignals(False)
+        self.model_table_row.setVisible(len(tables) > 0)
+
+    def _on_model_table_changed(self, _index: int) -> None:
+        if self._pending_file_path or self._pending_db_spec:
+            self._start_validation_worker()
+
+    def _on_session_selection_changed(self, _index: int) -> None:
+        self.btn_open_refreshed.setVisible(False)
+        self._sync_refresh_model_tables()
+        # If a replacement source was already selected, re-validate against the newly chosen session
+        if self._pending_file_path or self._pending_db_spec:
+            self._start_validation_worker()
+        else:
+            self._reset_refresh_validation()
+
+    def _on_replay_toggled(self, _checked: bool) -> None:
+        if self._pending_file_path or self._pending_db_spec:
+            self._start_validation_worker()
+
+    def _on_pick_replacement_file(self) -> None:
+        sid = self._selected_session_id()
+        if sid is None:
+            QMessageBox.information(self, "No Session", "Select a saved session first.")
+            return
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Choose Replacement Dataset",
+            str(Path.home()),
+            "Data Files (*.csv *.parquet *.pq *.xlsx *.xls);;"
+            "CSV Files (*.csv);;Parquet Files (*.parquet *.pq);;Excel Files (*.xlsx *.xls)",
+        )
+        if not file_path:
+            return
+        self._pending_file_path = file_path
+        self._pending_db_spec = None
+        self.btn_open_refreshed.setVisible(False)
+        self._start_validation_worker()
+
+    def _on_pick_replacement_db(self) -> None:
+        sid = self._selected_session_id()
+        if sid is None:
+            QMessageBox.information(self, "No Session", "Select a saved session first.")
+            return
+        from desktop.widgets.database_dialog import DatabaseDialog
+        dialog = DatabaseDialog(self)
+        if dialog.exec() != QDialog.Accepted:
+            return
+        spec = dialog.load_spec()
+        if not spec:
+            return
+        self._pending_db_spec = dict(spec)
+        self._pending_file_path = ""
+        self.btn_open_refreshed.setVisible(False)
+        self._start_validation_worker()
+
+    def _set_refresh_busy(self, busy: bool, status_text: str = "") -> None:
+        self._refresh_busy = bool(busy)
+        has_sessions = bool(self._sessions_cache)
+        self.cmb_session.setEnabled(has_sessions and not busy)
+        self.btn_refresh_sessions.setEnabled(not busy)
+        self.btn_pick_file.setEnabled(has_sessions and not busy)
+        self.btn_pick_db.setEnabled(has_sessions and not busy)
+        self.chk_replay_pipeline.setEnabled(not busy)
+        if busy:
+            self.btn_apply_refresh.setEnabled(False)
+            if status_text:
+                self.lbl_refresh_status.setText(status_text)
+        else:
+            can_apply = bool(
+                self._pending_df is not None
+                and isinstance(self._pending_report, dict)
+                and self._pending_report.get("ok")
+            )
+            self.btn_apply_refresh.setEnabled(can_apply)
+
+    def _start_validation_worker(self) -> None:
+        user_id = self.bridge.get("user_id")
+        sid = self._selected_session_id()
+        if not user_id or sid is None:
+            return
+        self._set_refresh_busy(True, "⏳ Loading replacement dataset & validating schema…")
+        self.lbl_refresh_details.setVisible(False)
+
+        worker = SessionRefreshLoadWorker(
+            user_id=user_id,
+            session_id=sid,
+            file_path=self._pending_file_path,
+            db_spec=self._pending_db_spec,
+            replay_pipeline=self.chk_replay_pipeline.isChecked(),
+            target_table=self._selected_model_table(),
+            parent=self,
+        )
+        worker.validated.connect(self._on_refresh_validated)
+        worker.failed.connect(self._on_refresh_load_failed)
+        self._refresh_load_worker = worker
+        worker.start()
+
+    @Slot(object, object, object)
+    def _on_refresh_validated(self, new_df, source_spec: dict, report: dict) -> None:
+        self._pending_df = new_df
+        self._pending_source_spec = dict(source_spec or {})
+        self._pending_report = dict(report or {})
+        self._set_refresh_busy(False)
+
+        ok = bool(report.get("ok"))
+        scenario = report.get("scenario") or "Dataset match"
+        src_label = (
+            source_spec.get("label")
+            or source_spec.get("file_name")
+            or Path(self._pending_file_path).name
+            or "Replacement dataset"
+        )
+
+        if ok:
+            self.lbl_refresh_status.setText(f"✅ Compatible — {scenario}")
+        else:
+            self.lbl_refresh_status.setText(f"❌ Incompatible dataset — {scenario}")
+
+        lines = [
+            f"Source: {src_label}",
+            f"Dimensions: {report.get('old_rows', 0):,} × {report.get('old_cols', 0)}  →  "
+            f"{report.get('new_rows', 0):,} × {report.get('new_cols', 0)}",
+            f"Components to refresh: {report.get('charts_count', 0)} chart(s), "
+            f"{report.get('kpis_count', 0)} KPI(s), {report.get('slicers_count', 0)} slicer(s)",
+        ]
+        if report.get("pipeline_steps_count"):
+            mode = "will replay" if self.chk_replay_pipeline.isChecked() else "skipped"
+            lines.append(
+                f"Saved Applied Steps: {report['pipeline_steps_count']} step(s) ({mode})"
+            )
+
+        db_val = report.get("db_validation") or {}
+        if db_val.get("is_db"):
+            old_t = db_val.get("old_table") or "—"
+            new_t = db_val.get("new_table") or "(custom query)"
+            match = db_val.get("table_match")
+            if match is True:
+                lines.append(f"Database table: '{new_t}' (exact match)")
+            elif match is False:
+                lines.append(f"Database table: '{old_t}' → '{new_t}' (table changed)")
+            else:
+                lines.append(f"Database source: {new_t}")
+
+        for err in report.get("blocking_errors") or []:
+            lines.append(f"• Error: {err}")
+        for warn in (report.get("warnings") or [])[:5]:
+            lines.append(f"• Warning: {warn}")
+        for info_msg in (report.get("info") or [])[:4]:
+            lines.append(f"• {info_msg}")
+
+        self.lbl_refresh_details.setText("\n".join(lines))
+        self.lbl_refresh_details.setVisible(True)
+
+    @Slot(str)
+    def _on_refresh_load_failed(self, error: str) -> None:
+        self._pending_df = None
+        self._pending_source_spec = None
+        self._pending_report = None
+        self._set_refresh_busy(False)
+        self.lbl_refresh_status.setText("❌ Could not load replacement dataset.")
+        self.lbl_refresh_details.setText(str(error))
+        self.lbl_refresh_details.setVisible(True)
+
+    def _on_apply_refresh(self) -> None:
+        user_id = self.bridge.get("user_id")
+        sid = self._selected_session_id()
+        if not user_id or sid is None or self._pending_df is None:
+            return
+
+        report = self._pending_report or {}
+        warns = report.get("warnings") or []
+        if warns:
+            preview = "\n".join(f"• {w}" for w in warns[:5])
+            ans = QMessageBox.question(
+                self,
+                "Proceed with Warnings?",
+                f"The replacement dataset passed validation with warning(s):\n\n"
+                f"{preview}\n\nUpdate and refresh this dashboard anyway?",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.Yes,
+            )
+            if ans != QMessageBox.Yes:
+                return
+
+        spec = self._pending_source_spec or {}
+        new_file_name = (
+            spec.get("file_name")
+            or spec.get("label")
+            or Path(self._pending_file_path).name
+            or "updated_dataset"
+        )
+        self._set_refresh_busy(True, "⏳ Replaying steps & regenerating charts, KPIs, and slicers…")
+
+        worker = SessionRefreshApplyWorker(
+            user_id=user_id,
+            session_id=sid,
+            new_df=self._pending_df,
+            new_file_name=str(new_file_name),
+            source_spec=spec,
+            replay_pipeline=self.chk_replay_pipeline.isChecked(),
+            target_table=self._selected_model_table(),
+            parent=self,
+        )
+        worker.completed.connect(self._on_refresh_completed)
+        worker.failed.connect(self._on_refresh_apply_failed)
+        self._refresh_apply_worker = worker
+        worker.start()
+
+    @Slot(object)
+    def _on_refresh_completed(self, result: dict) -> None:
+        self._set_refresh_busy(False)
+        sid = result.get("session_id")
+        sname = result.get("session_name") or "Saved Session"
+        self._last_refreshed_sid = sid
+        self._last_refreshed_name = sname
+
+        # Refresh session list so updated filename and row/col counts appear immediately
+        self._populate_sessions_combo(select_session_id=sid)
+
+        self.lbl_refresh_status.setText(
+            f"✅ Dashboard '{sname}' updated successfully!"
+        )
+        lines = [
+            f"Dataset: {result.get('old_file_name') or '—'} → {result.get('new_file_name')}",
+            f"Dimensions: {result.get('old_rows', 0):,} × {result.get('old_cols', 0)}  →  "
+            f"{result.get('new_rows', 0):,} × {result.get('new_cols', 0)}",
+            f"Refreshed: {result.get('charts_refreshed', 0)}/{result.get('charts_total', 0)} chart(s), "
+            f"{result.get('kpis_refreshed', 0)} KPI(s), {result.get('slicers_refreshed', 0)} slicer(s)",
+        ]
+        failed_charts = result.get("charts_failed") or []
+        if failed_charts:
+            lines.append(
+                f"• {len(failed_charts)} chart(s) kept previous figure: "
+                + ", ".join(failed_charts[:4])
+            )
+        self.lbl_refresh_details.setText("\n".join(lines))
+        self.lbl_refresh_details.setVisible(True)
+        self.btn_open_refreshed.setVisible(True)
+
+    @Slot(str)
+    def _on_refresh_apply_failed(self, error: str) -> None:
+        self._set_refresh_busy(False)
+        self.lbl_refresh_status.setText("❌ Dashboard refresh failed.")
+        self.lbl_refresh_details.setText(str(error))
+        self.lbl_refresh_details.setVisible(True)
+        QMessageBox.critical(self, "Refresh Error", str(error))
+
+    def _on_open_refreshed_dashboard(self) -> None:
+        if not self._last_refreshed_sid:
+            return
+        self.bridge.set("view_session_id", self._last_refreshed_sid)
+        self.bridge.set("view_session_name", self._last_refreshed_name)
+        self.navigate_requested.emit("dashboard")
+
+    # -- Backup / Restore ---------------------------------------------------
+
+    def _on_backup(self) -> None:
+        """Export all sessions and local dataset snapshots to a package."""
+        user_id = self.bridge.get("user_id")
+        if not user_id:
+            QMessageBox.warning(self, "No User", "No user session found.")
+            return
+
+        username = self.bridge.get("username", "guest")
+        try:
+            sessions = export_sessions_to_dict(user_id, username)
+            if not sessions:
+                QMessageBox.information(self, "No Sessions",
+                                        "No saved sessions to export.")
+                return
+
+            file_path, _ = QFileDialog.getSaveFileName(
+                self, "Export Backup", str(Path.home() / "lytrize_backup.lybackup"),
+                "Lytrize Backup Package (*.lybackup)",
+            )
+            if not file_path:
+                return
+            target = Path(file_path)
+            if target.suffix.lower() != ".lybackup":
+                target = target.with_suffix(".lybackup")
+            self._set_backup_busy(True)
+            task = _BackupTask("export", self._backup_signals,
+                               path=target, sessions=sessions)
+            QThreadPool.globalInstance().start(task)
+        except Exception as exc:
+            log.error("Backup failed: %s", exc)
+            QMessageBox.critical(self, "Backup Error", str(exc))
+
+    @Slot(str, int, object)
+    def _on_backup_exported(self, path: str, count: int, missing) -> None:
+        self._set_backup_busy(False)
+        note = (f"\n{len(missing)} dataset reference(s) were unavailable "
+                "and could not be included." if missing else "")
+        QMessageBox.information(self, "Backup Complete",
+                                f"Exported {count} sessions and their available "
+                                f"datasets to:\n{path}{note}")
+
+    def _on_restore(self) -> None:
+        """Restore sessions from a backup package or legacy JSON file."""
+        user_id = self.bridge.get("user_id")
+        if not user_id:
+            QMessageBox.warning(self, "No User", "No user session found.")
+            return
+
+        file_path, _ = QFileDialog.getOpenFileName(
+            self, "Restore Backup", str(Path.home()),
+            "Lytrize Backup Package (*.lybackup);;Legacy JSON Backup (*.json)",
+        )
+        if not file_path:
+            return
+
+        self._set_backup_busy(True)
+        task = _BackupTask("restore", self._backup_signals, path=Path(file_path))
+        QThreadPool.globalInstance().start(task)
+
+    @Slot(object, object)
+    def _on_backup_restored(self, sessions, warnings) -> None:
+        self._set_backup_busy(False)
+        if not sessions:
+            QMessageBox.warning(self, "Invalid Backup",
+                                "No sessions found in the backup file.")
+            return
+        user_id = self.bridge.get("user_id")
+        try:
+            imported, updated, skipped = import_sessions_from_dict(user_id, sessions)
+            invalidate_sessions_cache()
+            # Immediately expose restored sessions in the Update Session Dataset picker
+            self._populate_sessions_combo()
+            msg = f"Imported: {imported}\nUpdated: {updated}"
+            if skipped:
+                msg += f"\nSkipped: {len(skipped)}"
+            if warnings:
+                msg += "\n\n" + "\n".join(warnings[:8])
+                if len(warnings) > 8:
+                    msg += f"\n…and {len(warnings) - 8} more unavailable datasets."
+            QMessageBox.information(self, "Restore Complete", msg)
+        except Exception as exc:
+            log.exception("Restoring sessions into the local database failed")
+            QMessageBox.critical(self, "Restore Error", str(exc))
+
+    @Slot(str, str)
+    def _on_backup_failed(self, operation: str, error: str) -> None:
+        self._set_backup_busy(False)
+        title = "Backup Error" if operation == "export" else "Restore Error"
+        QMessageBox.critical(self, title, error)
+
+    def _set_backup_busy(self, busy: bool) -> None:
+        self._backup_busy = bool(busy)
+        self.btn_backup.setEnabled(not busy)
+        self.btn_restore.setEnabled(not busy)
+        self.btn_backup.setText("Working…" if busy else "⬇️ Export Backup")
+        self.btn_restore.setText("Working…" if busy else "⬆️ Restore Backup")
+
+    # -- Public API ----------------------------------------------------------
+
+    def refresh(self) -> None:
+        """Refresh the page when navigated to."""
+        self._refresh_user_info()
+        target_sid = self.bridge.pop("refresh_target_session_id", None)
+        self._populate_sessions_combo(select_session_id=target_sid)

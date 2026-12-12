@@ -1,0 +1,14 @@
+[Unit]
+Description=Lytrize Desktop Analytics Application
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/lytrize
+Environment=LYTRIZE_DB_PATH=%h/.local/share/lytrize/lytrize.db
+ExecStart=/opt/lytrize/venv/bin/python /opt/lytrize/desktop/app.py
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
+

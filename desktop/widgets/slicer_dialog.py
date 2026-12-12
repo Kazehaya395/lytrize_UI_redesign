@@ -1,0 +1,587 @@
+"""desktop/widgets/slicer_dialog.py -- The "Add / Edit Slicer" form.
+
+Clean, modern 2-tab slicer configuration ("Filter & Scope" + "Card Appearance")
+with immediate conditional row visibility and isolated per-slicer styling.
+
+Design invariants:
+* ``Chart`` row is shown ONLY when ``Affects`` is ``One chart`` (and charts exist).
+* ``Top N`` and ``Keep`` rows are shown ONLY when ``Control`` is ``top_n``.
+* Per-card ``style`` overrides apply exclusively to this slicer card; untouched
+  settings stay omitted so the card inherits the board theme cleanly.
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import Optional
+
+import pandas as pd
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QColor
+from PySide6.QtWidgets import (
+    QCheckBox, QComboBox, QColorDialog, QDialog, QDialogButtonBox, QFrame,
+    QHBoxLayout, QLabel, QLineEdit, QPushButton, QSpinBox, QTabWidget,
+    QVBoxLayout, QWidget,
+)
+
+from services import slicer_service as slicer_svc
+from services.filter_service import distinct_values, filterable_columns, numeric_bounds
+
+log = logging.getLogger(__name__)
+
+_ALLOWED_SLICER_STYLE_KEYS = (
+    "label_color", "value_color", "card_bg", "border_color",
+    "accent_color", "label_size", "value_size", "border_radius",
+)
+
+
+def _field_row(label: str, widget: QWidget, tip: str = "", label_w: int = 100) -> QWidget:
+    """A label + control pair on one line, as a single hideable widget."""
+    row = QWidget()
+    lay = QHBoxLayout(row)
+    lay.setContentsMargins(0, 0, 0, 0)
+    lay.setSpacing(10)
+    cap = QLabel(label)
+    cap.setFixedWidth(label_w)
+    cap.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+    cap.setProperty("theme_role", "section")
+    lay.addWidget(cap)
+    lay.addWidget(widget, 1)
+    if tip:
+        row.setToolTip(tip)
+        widget.setToolTip(tip)
+    return row
+
+
+class SlicerDialog(QDialog):
+    """Build or edit one slicer against the current dataset."""
+
+    def __init__(self, df: pd.DataFrame, parent=None, charts=None,
+                 existing: Optional[dict] = None, *,
+                 recipes: Optional[dict] = None,
+                 preset_scope: Optional[str] = None,
+                 preset_target: Optional[str] = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Edit Slicer" if existing else "Add Slicer")
+        self.setMinimumWidth(560)
+        self._df = df
+        self._existing = dict(existing or {})
+        self._charts = list(charts or [])
+        self._recipes = dict(recipes or {})
+        self._preset_scope = preset_scope
+        self._preset_target = preset_target
+        self._columns = filterable_columns(df)
+
+        raw_style = self._existing.get("style")
+        self._style_override: dict = {}
+        if isinstance(raw_style, dict):
+            for key, value in raw_style.items():
+                if key in _ALLOWED_SLICER_STYLE_KEYS and value not in (None, ""):
+                    self._style_override[key] = value
+        self._style_buttons: dict[str, QPushButton] = {}
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(18, 16, 18, 16)
+        root.setSpacing(12)
+
+        self.tabs = QTabWidget()
+        self.tabs.setObjectName("slicer_dialog_tabs")
+        self.tabs.addTab(self._build_filter_tab(), "Filter && Scope")
+        self.tabs.addTab(self._build_appearance_tab(), "Card Appearance")
+        root.addWidget(self.tabs)
+
+        root.addWidget(self._build_preview())
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        ok = buttons.button(QDialogButtonBox.Ok)
+        ok.setText("Update Slicer" if existing else "Add Slicer")
+        ok.setProperty("kind", "primary")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        root.addWidget(buttons)
+
+        self._sync_style_controls_from_override()
+        self._wire()
+        self._load_existing()
+        self._apply_presets()
+        self._on_column_changed(self.cb_column.currentText())
+        self._sync_row_visibility()
+
+    # -- Tab builders -----------------------------------------------------
+
+    def _build_filter_tab(self) -> QWidget:
+        page = QWidget()
+        page.setObjectName("slicer_tab_filter")
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(14, 14, 14, 14)
+        lay.setSpacing(10)
+
+        self.cb_column = QComboBox()
+        self.cb_column.addItems(self._columns)
+        self.cb_column.setToolTip(
+            "The column this slicer filters on.\n"
+            "Other slicers dynamically narrow to matching values when active.")
+        lay.addWidget(_field_row("Column", self.cb_column))
+
+        self.cb_widget = QComboBox()
+        self.cb_widget.setToolTip(
+            "How the value is picked. Only controls valid for the chosen\n"
+            "column type are offered (list, dropdown, search, slider, top_n).")
+        lay.addWidget(_field_row("Control", self.cb_widget))
+
+        self.cb_scope = QComboBox()
+        scope_items = ["Whole report"]
+        if self._charts or str(self._existing.get("scope")) == "chart":
+            scope_items.append("One chart")
+        self.cb_scope.addItems(scope_items)
+        self.cb_scope.setToolTip(
+            "\"Whole report\" filters every chart, KPI, and cascading slicer.\n"
+            "\"One chart\" filters only the single chart chosen below.")
+        lay.addWidget(_field_row("Affects", self.cb_scope))
+
+        self.cb_target = QComboBox()
+        self.cb_target.addItem("", "")
+        for uid, title, _fig in self._charts:
+            self.cb_target.addItem(str(title or uid), str(uid))
+        self._row_target = _field_row(
+            "Chart", self.cb_target,
+            "Only this chart is filtered; the rest of the board is untouched.")
+        lay.addWidget(self._row_target)
+
+        self.cb_topn = QSpinBox()
+        self.cb_topn.setRange(1, 1000)
+        self.cb_topn.setValue(10)
+        self._row_topn = _field_row(
+            "Top N", self.cb_topn,
+            "How many of the largest (or smallest) members to keep.")
+        lay.addWidget(self._row_topn)
+
+        self.cb_least = QComboBox()
+        self.cb_least.addItems(["Largest", "Smallest"])
+        self._row_least = _field_row("Keep", self.cb_least)
+        lay.addWidget(self._row_least)
+
+        self.le_label = QLineEdit()
+        self.le_label.setPlaceholderText("Leave blank to use the column name")
+        lay.addWidget(_field_row("Card title", self.le_label,
+                                 "The heading shown on the slicer card."))
+
+        self.chk_exclude_kpis = QCheckBox("Keep KPI cards excluded from this filter")
+        self.chk_exclude_kpis.setToolTip(
+            "When checked, this slicer still filters charts and cascading slicers, "
+            "while leaving KPI card values unfiltered.")
+        self._row_exclude_kpis = _field_row("KPI cards", self.chk_exclude_kpis)
+        lay.addWidget(self._row_exclude_kpis)
+
+        self.lbl_affected = QLabel("")
+        self.lbl_affected.setWordWrap(True)
+        self.lbl_affected.setStyleSheet("font-size: 11px; opacity: 0.78;")
+        lay.addWidget(self.lbl_affected)
+
+        lay.addStretch(1)
+        return page
+
+    def _build_appearance_tab(self) -> QWidget:
+        style_box = QFrame()
+        style_box.setObjectName("slicer_style_override")
+        style_lay = QVBoxLayout(style_box)
+        style_lay.setContentsMargins(14, 14, 14, 14)
+        style_lay.setSpacing(10)
+
+        style_hint = QLabel(
+            "Appearance overrides apply to THIS slicer card only and never "
+            "affect other slicers on the canvas. Leave controls on Auto to "
+            "inherit the board theme.")
+        style_hint.setWordWrap(True)
+        style_hint.setStyleSheet("font-size: 11px; opacity: 0.75;")
+        style_lay.addWidget(style_hint)
+
+        sw_widget = QWidget()
+        style_row = QHBoxLayout(sw_widget)
+        style_row.setContentsMargins(0, 0, 0, 0)
+        style_row.setSpacing(10)
+        for key, text in (
+            ("label_color", "Label"),
+            ("value_color", "Values"),
+            ("card_bg", "Card BG"),
+            ("border_color", "Border"),
+            ("accent_color", "Accent"),
+        ):
+            style_row.addWidget(self._make_swatch(key, text))
+        style_row.addStretch()
+        btn_reset_style = QPushButton("Reset Appearance")
+        btn_reset_style.setToolTip(
+            "Clear all appearance overrides on this slicer and follow the board theme.")
+        btn_reset_style.clicked.connect(self._reset_style_override)
+        style_row.addWidget(btn_reset_style)
+        style_lay.addWidget(_field_row("Colours", sw_widget))
+
+        typo_widget = QWidget()
+        typo_lay = QHBoxLayout(typo_widget)
+        typo_lay.setContentsMargins(0, 0, 0, 0)
+        typo_lay.setSpacing(8)
+        self.sp_label_size = QSpinBox()
+        self.sp_label_size.setRange(6, 36)
+        self.sp_label_size.setSpecialValueText("Auto")
+        self.sp_label_size.setSuffix(" px")
+        self.sp_label_size.setValue(6)
+
+        self.sp_value_size = QSpinBox()
+        self.sp_value_size.setRange(6, 32)
+        self.sp_value_size.setSpecialValueText("Auto")
+        self.sp_value_size.setSuffix(" px")
+        self.sp_value_size.setValue(6)
+
+        self.sp_radius = QSpinBox()
+        self.sp_radius.setRange(-1, 36)
+        self.sp_radius.setSpecialValueText("Auto")
+        self.sp_radius.setSuffix(" px")
+        self.sp_radius.setValue(-1)
+
+        typo_lay.addWidget(QLabel("Title:"))
+        typo_lay.addWidget(self.sp_label_size)
+        typo_lay.addWidget(QLabel("Values:"))
+        typo_lay.addWidget(self.sp_value_size)
+        typo_lay.addWidget(QLabel("Radius:"))
+        typo_lay.addWidget(self.sp_radius)
+        style_lay.addWidget(_field_row("Text & Shape", typo_widget))
+
+        style_lay.addStretch(1)
+        return style_box
+
+    # -- Construction helpers ---------------------------------------------
+
+    def _make_swatch(self, key: str, text: str) -> QWidget:
+        wrap = QWidget()
+        v = QVBoxLayout(wrap)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(2)
+        btn = QPushButton()
+        btn.setFixedSize(46, 24)
+        btn.setCursor(Qt.PointingHandCursor)
+        btn.setToolTip(f"Pick a colour for this slicer's {text.lower()}.")
+        btn.clicked.connect(lambda: self._pick_style_color(key))
+        label = QLabel(text)
+        label.setAlignment(Qt.AlignCenter)
+        label.setStyleSheet("font-size: 10px; opacity: 0.75;")
+        v.addWidget(btn)
+        v.addWidget(label)
+        self._style_buttons[key] = btn
+        self._refresh_swatch(key)
+        return wrap
+
+    def _refresh_swatch(self, key: str) -> None:
+        btn = self._style_buttons[key]
+        value = str(self._style_override.get(key) or "")
+        if value:
+            btn.setStyleSheet(
+                f"background:{value}; border: 1px solid palette(mid);"
+                " border-radius: 4px;")
+            btn.setText("")
+        else:
+            btn.setStyleSheet(
+                "background: transparent; border: 1px dashed palette(mid);"
+                " border-radius: 4px; font-size: 10px;")
+            btn.setText("Auto")
+
+    def _pick_style_color(self, key: str) -> None:
+        current = str(self._style_override.get(key) or "#38bdf8")
+        color = QColorDialog.getColor(QColor(current), self)
+        if color.isValid():
+            self._style_override[key] = color.name()
+            self._refresh_swatch(key)
+            self._paint_preview_style()
+
+    def _sync_style_controls_from_override(self) -> None:
+        ov = self._style_override
+        for w in (self.sp_label_size, self.sp_value_size, self.sp_radius):
+            w.blockSignals(True)
+        try:
+            self.sp_label_size.setValue(int(ov["label_size"]) if ov.get("label_size") not in (None, "") else 6)
+            self.sp_value_size.setValue(int(ov["value_size"]) if ov.get("value_size") not in (None, "") else 6)
+            self.sp_radius.setValue(int(ov["border_radius"]) if ov.get("border_radius") not in (None, "") else -1)
+        finally:
+            for w in (self.sp_label_size, self.sp_value_size, self.sp_radius):
+                w.blockSignals(False)
+        for key in self._style_buttons:
+            self._refresh_swatch(key)
+
+    def _on_style_spin_changed(self) -> None:
+        def _put(k: str, val) -> None:
+            if val in (None, ""):
+                self._style_override.pop(k, None)
+            else:
+                self._style_override[k] = val
+
+        _put("label_size", self.sp_label_size.value() if self.sp_label_size.value() > 6 else None)
+        _put("value_size", self.sp_value_size.value() if self.sp_value_size.value() > 6 else None)
+        _put("border_radius", self.sp_radius.value() if self.sp_radius.value() >= 0 else None)
+        self._paint_preview_style()
+
+    def _reset_style_override(self) -> None:
+        self._style_override.clear()
+        self._sync_style_controls_from_override()
+        self._paint_preview_style()
+
+    def _build_preview(self) -> QWidget:
+        box = QFrame()
+        box.setObjectName("slicer_preview")
+        lay = QVBoxLayout(box)
+        lay.setContentsMargins(14, 10, 14, 10)
+        lay.setSpacing(3)
+        self.lbl_preview_head = QLabel("Values this control will offer")
+        self.lbl_preview_head.setStyleSheet("font-size: 11px; opacity: 0.75; font-weight: 600;")
+        self.lbl_preview = QLabel("--")
+        self.lbl_preview.setWordWrap(True)
+        self.lbl_preview.setStyleSheet("font-size: 12px;")
+        lay.addWidget(self.lbl_preview_head)
+        lay.addWidget(self.lbl_preview)
+        self._preview_box = box
+        return box
+
+    def _paint_preview_style(self) -> None:
+        ov = self._style_override
+        box_css = []
+        if ov.get("card_bg"):
+            box_css.append(f"background: {ov['card_bg']};")
+        if ov.get("border_color"):
+            box_css.append(f"border: 1px solid {ov['border_color']};")
+        if ov.get("border_radius") not in (None, ""):
+            box_css.append(f"border-radius: {int(ov['border_radius'])}px;")
+        self._preview_box.setStyleSheet(
+            f"#slicer_preview {{{' '.join(box_css)}}}" if box_css else "")
+
+        lsz = int(ov.get("label_size") or 11)
+        lcol = f"color: {ov['label_color']};" if ov.get("label_color") else "opacity: 0.75;"
+        self.lbl_preview_head.setStyleSheet(
+            f"font-size: {lsz}px; font-weight: 600; {lcol}")
+
+        vsz = int(ov.get("value_size") or 12)
+        vcol = f"color: {ov['value_color']};" if ov.get("value_color") else ""
+        self.lbl_preview.setStyleSheet(f"font-size: {vsz}px; {vcol}")
+
+    def _wire(self) -> None:
+        self.cb_column.currentTextChanged.connect(self._on_column_changed)
+        self.cb_widget.currentTextChanged.connect(self._on_widget_changed)
+        self.cb_scope.currentTextChanged.connect(self._on_scope_changed)
+        self.cb_target.currentIndexChanged.connect(
+            lambda _i: self._update_affected())
+        self.cb_topn.valueChanged.connect(lambda _v: self._refresh())
+        self.cb_least.currentTextChanged.connect(lambda _t: self._refresh())
+        self.le_label.textChanged.connect(lambda _t: self._refresh())
+        self.chk_exclude_kpis.toggled.connect(lambda _c: self._update_affected())
+        for sp in (self.sp_label_size, self.sp_value_size, self.sp_radius):
+            sp.valueChanged.connect(lambda _v: self._on_style_spin_changed())
+
+    @staticmethod
+    def _fill(combo: QComboBox, items: list) -> None:
+        want = combo.currentText()
+        texts = [str(i) for i in items]
+        combo.blockSignals(True)
+        combo.clear()
+        combo.addItems(texts)
+        if want and want in texts:
+            combo.setCurrentText(want)
+        combo.blockSignals(False)
+
+    # -- Behaviour ---------------------------------------------------------
+
+    def _sync_row_visibility(self) -> None:
+        """Show ONLY rows relevant to the active Control and Affects scope."""
+        one_chart = str(self.cb_scope.currentText()).strip().lower() == "one chart"
+        self._row_target.setVisible(one_chart and bool(self._charts))
+        if hasattr(self, "_row_exclude_kpis"):
+            self._row_exclude_kpis.setVisible(not one_chart)
+        is_topn = str(self.cb_widget.currentText()).strip().lower() == "top_n"
+        self._row_topn.setVisible(is_topn)
+        self._row_least.setVisible(is_topn)
+
+    def _on_widget_changed(self, _widget: str) -> None:
+        self._sync_row_visibility()
+        self._refresh()
+        self._update_affected()
+
+    def _on_column_changed(self, column: str) -> None:
+        if not column:
+            self.cb_widget.clear()
+            self._sync_row_visibility()
+            self._refresh()
+            self._update_affected()
+            return
+        try:
+            kinds = slicer_svc.available_widgets(self._df, column)
+        except Exception:
+            log.debug("available_widgets failed for %r", column, exc_info=True)
+            kinds = ["list"]
+        current = self.cb_widget.currentText()
+        self._fill(self.cb_widget, kinds)
+        if current not in kinds:
+            self.cb_widget.setCurrentText(kinds[0] if kinds else "")
+        self._sync_row_visibility()
+        self._refresh()
+        self._update_affected()
+
+    def _on_scope_changed(self, _scope: str) -> None:
+        self._sync_row_visibility()
+        self._update_affected()
+
+    def _apply_presets(self) -> None:
+        if not self._existing:
+            if self._preset_scope and self.cb_scope.findText(str(self._preset_scope)) >= 0:
+                self.cb_scope.setCurrentText(str(self._preset_scope))
+            if self._preset_target:
+                idx = self.cb_target.findData(str(self._preset_target))
+                if idx >= 0:
+                    self.cb_target.setCurrentIndex(idx)
+        self._sync_row_visibility()
+        self._update_affected()
+
+    def _update_affected(self) -> None:
+        lbl = getattr(self, "lbl_affected", None)
+        if lbl is None:
+            return
+        column = self.cb_column.currentText().strip()
+        one_chart = self.cb_scope.currentText() == "One chart"
+        if not column or not self._recipes:
+            lbl.setVisible(False)
+            return
+        draft = {
+            "widget": self.cb_widget.currentText() or "list",
+            "column": column,
+            "values": ["__draft__"], "low": 0, "high": 1,
+            "value": "__draft__", "n": 1,
+            "scope": "chart" if one_chart else "report",
+            "target": str(self.cb_target.currentData() or ""),
+        }
+        try:
+            hits = slicer_svc.affected_charts(self._recipes, [draft])
+        except Exception:
+            log.debug("affected_charts failed for %r", column, exc_info=True)
+            lbl.setVisible(False)
+            return
+        if one_chart:
+            if not draft["target"]:
+                text = "Pick the one chart this slicer will filter."
+            else:
+                title = next((str(t or u) for u, t, _f in self._charts
+                              if u == draft["target"]), draft["target"])
+                text = f"Filters 1 chart: {title}"
+        else:
+            kpi_note = ("KPI cards excluded"
+                        if self.chk_exclude_kpis.isChecked()
+                        else "KPI, and cascading slicer")
+            text = (f"Filters all {len(hits)} charts "
+                    f"(a whole-report slicer applies to every chart, {kpi_note}).")
+        lbl.setText(text)
+        lbl.setVisible(True)
+
+    def _load_existing(self) -> None:
+        s = self._existing
+        if not s:
+            return
+        column = str(s.get("column") or "")
+        if column and column in self._columns:
+            self.cb_column.setCurrentText(column)
+        widget = str(s.get("widget") or "")
+        if widget:
+            self.cb_widget.setCurrentText(widget)
+        self.cb_scope.setCurrentText(
+            "One chart" if str(s.get("scope")) == "chart" else "Whole report")
+        target = str(s.get("target") or "")
+        if target:
+            idx = self.cb_target.findData(target)
+            if idx >= 0:
+                self.cb_target.setCurrentIndex(idx)
+        spec = s.get("spec") or {}
+        if spec.get("n"):
+            self.cb_topn.setValue(int(spec["n"]))
+        if spec.get("least"):
+            self.cb_least.setCurrentText("Smallest")
+        if s.get("label"):
+            self.le_label.setText(str(s["label"]))
+        self.chk_exclude_kpis.setChecked(s.get("affect_kpis", True) is False)
+
+    def _current_args(self) -> dict:
+        one_chart = self.cb_scope.currentText() == "One chart"
+        return {
+            "column": self.cb_column.currentText().strip(),
+            "widget_kind": self.cb_widget.currentText().strip() or "list",
+            "scope": "chart" if one_chart else "report",
+            "target": (self.cb_target.currentData() or "") if one_chart else "",
+            "label": self.le_label.text().strip(),
+            "n": int(self.cb_topn.value()),
+            "least": self.cb_least.currentText() == "Smallest",
+            "affect_kpis": not self.chk_exclude_kpis.isChecked(),
+        }
+
+    def _refresh(self) -> None:
+        try:
+            column = self.cb_column.currentText()
+            title_txt = self.le_label.text().strip() or column or "Filter"
+            self.lbl_preview_head.setText(f"Preview — {title_txt}")
+            self._paint_preview_style()
+            if not column:
+                self.lbl_preview.setText("--")
+                return
+            widget = self.cb_widget.currentText().lower()
+            if widget in ("slider", "date_range"):
+                bounds = numeric_bounds(self._df, column)
+                if bounds:
+                    self.lbl_preview.setText(
+                        f"Range {bounds.get('min')} – {bounds.get('max')}")
+                else:
+                    self.lbl_preview.setText("No usable range on this column")
+                return
+            if widget == "top_n":
+                self.lbl_preview.setText(
+                    f"Top {int(self.cb_topn.value())} by {column} "
+                    f"({self.cb_least.currentText().lower()})")
+                return
+            values = distinct_values(self._df, column)
+            if not values:
+                self.lbl_preview.setText("No values in this column")
+                return
+            shown = [str(v) for v in values[:8]]
+            text = ", ".join(shown)
+            more = len(values) - len(shown)
+            if more > 0:
+                text += f" ... +{more} more"
+            if widget == "search":
+                text = f"Live autocomplete & search (substring, /regex/, >N) across: {text}"
+            self.lbl_preview.setText(text)
+        except Exception:
+            log.debug("slicer preview failed", exc_info=True)
+            self.lbl_preview.setText("--")
+
+    def result_slicer(self) -> dict:
+        """The finished slicer definition, ready to store."""
+        args = self._current_args()
+        slicer = slicer_svc.make_slicer(**args)
+        existing = self._existing if isinstance(self._existing, dict) else {}
+        if existing.get("uid"):
+            slicer["uid"] = existing["uid"]
+        if existing.get("page"):
+            slicer["page"] = existing["page"]
+        same_ctrl = (existing.get("column") == args["column"] and
+                     str(existing.get("widget") or "").lower() == str(args["widget_kind"]).lower())
+        old_spec = existing.get("spec") if isinstance(existing.get("spec"), dict) else {}
+        if same_ctrl and old_spec:
+            for k in ("values", "value", "low", "high"):
+                if k in old_spec:
+                    slicer["spec"][k] = old_spec[k]
+        clean = {
+            key: value for key, value in self._style_override.items()
+            if value not in (None, "")
+        }
+        if clean:
+            slicer["style"] = clean
+        if args["widget_kind"] == "slider":
+            bounds = numeric_bounds(self._df, args["column"])
+            if bounds:
+                slicer["spec"]["min"] = bounds.get("min")
+                slicer["spec"]["max"] = bounds.get("max")
+                slicer["spec"]["bounds_kind"] = bounds.get("kind", "numeric")
+                if not same_ctrl:
+                    slicer["spec"]["low"] = None
+                    slicer["spec"]["high"] = None
+        return slicer

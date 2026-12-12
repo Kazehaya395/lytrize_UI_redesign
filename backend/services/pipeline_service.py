@@ -1,0 +1,397 @@
+"""backend/services/pipeline_service.py -- Replayable transformation pipeline & undo/redo.
+
+Maintains an ordered list of transformation steps (`PipelineStep`), a bounded
+checkpoint history (`MAX_CHECKPOINTS = 5`) for instant Undo / Redo, JSON
+serialization (`pipeline_json`) for session & draft persistence, and deterministic
+replay (`replay()`) using `transform_service` / `transformation_runner`.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import uuid
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional, Tuple
+
+import polars as pl
+
+from services.transform_service import (
+    apply_column_update,
+    apply_dtype_conversion,
+    deduplicate_frame,
+    drop_rows_with_missing,
+    find_replace_preview,
+    numeric_clean,
+    remove_column,
+    rename_column,
+    split_column_all_parts,
+    standardize_missing_tokens,
+    text_clean_preview,
+    validate_column,
+    validate_flag_column,
+    validate_replace_failures_with_nan,
+    validate_semantic_column,
+)
+from services.transformation_models import TransformationSpec
+from services.transformation_runner import apply_transformation
+
+MAX_CHECKPOINTS = 5
+
+
+@dataclass
+class PipelineStep:
+    """Single serializable step in the dataset preparation pipeline."""
+
+    id: str
+    step_type: str
+    label: str
+    params: Dict[str, Any] = field(default_factory=dict)
+    enabled: bool = True
+    created_at: str = field(
+        default_factory=lambda: datetime.now(timezone.utc).isoformat(timespec="seconds")
+    )
+    last_error: Optional[str] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, raw: Dict[str, Any]) -> "PipelineStep":
+        return cls(
+            id=str(raw.get("id") or uuid.uuid4().hex[:10]),
+            step_type=str(raw.get("step_type") or ""),
+            label=str(raw.get("label") or raw.get("step_type") or "Step"),
+            params=copy.deepcopy(raw.get("params") or {}),
+            enabled=bool(raw.get("enabled", True)),
+            created_at=str(
+                raw.get("created_at")
+                or datetime.now(timezone.utc).isoformat(timespec="seconds")
+            ),
+            last_error=raw.get("last_error"),
+        )
+
+
+def execute_pipeline_step(df: pl.DataFrame, step: PipelineStep) -> pl.DataFrame:
+    """Execute one ``PipelineStep`` cleanly against a Polars DataFrame."""
+    st = step.step_type
+    p = step.params or {}
+
+    if st == "transformation_spec":
+        spec = TransformationSpec.from_dict(p)
+        if spec.output.name in df.columns and spec.output.mode == "replace_column":
+            spec.output.replace_confirmed = True
+        res = apply_transformation(df, spec)
+        if not res.ok or res.df is None:
+            raise ValueError(res.error or f"Step '{step.label}' failed.")
+        return res.df
+
+    if st == "remove_columns":
+        out = df
+        for c in p.get("cols", []):
+            if c in out.columns:
+                out = remove_column(out, c)
+        return out
+
+    if st == "rename_column":
+        return rename_column(df, p["old_name"], p["new_name"])
+
+    if st == "dtype_convert":
+        return apply_dtype_conversion(
+            df,
+            p["col"],
+            p["target"],
+            output_col=p.get("output_col"),
+            allow_replace=bool(p.get("allow_replace", False)),
+        )
+
+    if st == "text_clean":
+        col = p["col"]
+        series = df[col].cast(pl.String)
+        cleaned = text_clean_preview(series, p.get("ops", {}))
+        return apply_column_update(df, col, cleaned)
+
+    if st == "find_replace":
+        col = p["col"]
+        series = df[col].cast(pl.String)
+        replaced = find_replace_preview(
+            series,
+            p["find"],
+            p.get("replace", ""),
+            use_regex=bool(p.get("use_regex", False)),
+            case_insensitive=bool(p.get("ci", False)),
+        )
+        return apply_column_update(df, col, replaced)
+
+    if st == "validate":
+        col = p["col"]
+        action = p.get("action", "none")
+        if action == "none":
+            return df
+        if p.get("is_semantic"):
+            res = validate_semantic_column(
+                df,
+                col,
+                p["rule"],
+                min_val=p.get("min_val"),
+                max_val=p.get("max_val"),
+                allowed=p.get("allowed"),
+            )
+            if action == "nan":
+                return validate_replace_failures_with_nan(df, col, res["fail_index"])
+            if action == "flag":
+                fail_indices = [
+                    int(i) for i in (res.get("fail_index") or [])
+                    if 0 <= int(i) < df.height
+                ]
+                valid_expr = pl.col(col).is_not_null()
+                if fail_indices:
+                    is_fail = pl.int_range(0, pl.len()).is_in(fail_indices)
+                    valid_expr = valid_expr & (~is_fail)
+                return df.with_columns(
+                    valid_expr.cast(pl.Boolean).alias(f"_valid_{col}")
+                )
+        else:
+            pattern = p.get("pattern", "")
+            res = validate_column(df, col, pattern)
+            if action == "nan":
+                return validate_replace_failures_with_nan(df, col, res["fail_index"])
+            if action == "flag":
+                return validate_flag_column(df, col, pattern, allow_replace=True)
+        return df
+
+    if st == "numeric_clean":
+        col = p["col"]
+        op_key = p["op_key"]
+        kwargs = p.get("kwargs") or {}
+        series = df[col].cast(pl.Float64, strict=False)
+        cleaned = numeric_clean(series, op_key, **kwargs)
+        return apply_column_update(df, col, cleaned)
+
+    if st == "string_split_all":
+        col = p["col"]
+        spec = p.get("spec") or {}
+        out_df, _cols = split_column_all_parts(
+            df,
+            col,
+            spec["delim"],
+            prefix=spec.get("new_col_name") or None,
+            max_parts=int(spec.get("max_parts", 4)),
+            allow_replace=True,
+        )
+        return out_df
+
+    if st == "string_op":
+        col = p["col"]
+        op = p["op"]
+        spec = p.get("spec") or {}
+        series = df[col].cast(pl.String)
+        new_col_name = spec.get("new_col_name") or None
+        if "Trim" in op:
+            length = int(spec["length"])
+            side = spec["side"]
+            new_series = (
+                series.str.slice(0, length) if "Left" in side else series.str.slice(-length)
+            )
+        elif "Pad" in op:
+            length = int(spec["length"])
+            char = spec.get("char", " ")
+            side = spec.get("side", "Left")
+            new_series = (
+                series.str.pad_end(length, fill_char=char)
+                if side == "Right"
+                else series.str.pad_start(length, fill_char=char)
+            )
+        elif "Substring" in op:
+            start = int(spec["start"])
+            end = int(spec["end"])
+            length = end - start if end > start else None
+            new_series = series.str.slice(start, length)
+        elif "Split" in op:
+            part_idx = 0 if "First" in spec.get("part", "") else 1
+            new_series = series.str.split(spec["delim"]).list.get(part_idx, null_on_oob=True)
+        elif "Concatenate" in op:
+            new_series = df.select(
+                pl.concat_str(
+                    [pl.col(col).cast(pl.String), pl.col(spec["col2"]).cast(pl.String)],
+                    separator=spec.get("sep", " "),
+                )
+            ).to_series()
+        elif "Regex" in op:
+            pattern = spec["pattern"]
+            group_idx = 1 if "(" in pattern and ")" in pattern else 0
+            new_series = series.str.extract(pattern, group_idx)
+        else:
+            raise ValueError(f"Unsupported string_op '{op}' during replay.")
+        if isinstance(new_series, pl.Expr):
+            new_series = df.select(new_series).to_series()
+        if new_col_name:
+            return df.with_columns(new_series.alias(new_col_name))
+        return apply_column_update(df, col, new_series)
+
+    if st == "standardize_missing":
+        return standardize_missing_tokens(df, p["col"])
+
+    if st == "deduplicate":
+        out_df, _info = deduplicate_frame(
+            df,
+            subset=p.get("subset"),
+            keep=p.get("keep", "first"),
+            action=p.get("action", "remove"),
+            flag_col=p.get("flag_col", "_is_duplicate"),
+            allow_replace=True,
+        )
+        return out_df
+
+    if st == "drop_missing_rows":
+        out_df, _n = drop_rows_with_missing(
+            df, cols=p.get("cols"), how=p.get("how", "any")
+        )
+        return out_df
+
+    raise ValueError(f"Unknown pipeline step type: {st}")
+
+
+class TransformationPipeline:
+    """In-memory transformation log + bounded Undo/Redo + deterministic replay."""
+
+    def __init__(self, max_checkpoints: int = MAX_CHECKPOINTS) -> None:
+        self.max_checkpoints = max(1, int(max_checkpoints))
+        self.base_df: Optional[pl.DataFrame] = None
+        self.steps: List[PipelineStep] = []
+        # Each checkpoint stores (steps_copy, current_df)
+        self._undo_stack: List[Tuple[List[PipelineStep], Optional[pl.DataFrame]]] = []
+        self._redo_stack: List[Tuple[List[PipelineStep], Optional[pl.DataFrame]]] = []
+
+    def reset(self, base_df: Optional[pl.DataFrame] = None) -> None:
+        """Reset pipeline to a freshly uploaded base DataFrame."""
+        self.base_df = base_df
+        self.steps = []
+        self._undo_stack.clear()
+        self._redo_stack.clear()
+
+    def _snapshot_steps(self) -> List[PipelineStep]:
+        return [PipelineStep.from_dict(s.to_dict()) for s in self.steps]
+
+    def can_undo(self) -> bool:
+        return bool(self._undo_stack)
+
+    def can_redo(self) -> bool:
+        return bool(self._redo_stack)
+
+    def record_step(
+        self,
+        step_type: str,
+        label: str,
+        params: Dict[str, Any],
+        prev_df: Optional[pl.DataFrame],
+    ) -> PipelineStep:
+        """Push previous state onto bounded undo stack and append the new step."""
+        self._undo_stack.append((self._snapshot_steps(), prev_df))
+        if len(self._undo_stack) > self.max_checkpoints:
+            self._undo_stack.pop(0)
+        self._redo_stack.clear()
+        step = PipelineStep(
+            id=uuid.uuid4().hex[:10],
+            step_type=step_type,
+            label=label,
+            params=copy.deepcopy(params or {}),
+            enabled=True,
+        )
+        self.steps.append(step)
+        return step
+
+    def undo(self, current_df: Optional[pl.DataFrame]) -> Optional[pl.DataFrame]:
+        """Restore the previous DataFrame + steps snapshot and push current to redo."""
+        if not self._undo_stack:
+            return None
+        self._redo_stack.append((self._snapshot_steps(), current_df))
+        if len(self._redo_stack) > self.max_checkpoints:
+            self._redo_stack.pop(0)
+        prev_steps, prev_df = self._undo_stack.pop()
+        self.steps = prev_steps
+        return prev_df
+
+    def redo(self, current_df: Optional[pl.DataFrame]) -> Optional[pl.DataFrame]:
+        """Re-apply an undone snapshot."""
+        if not self._redo_stack:
+            return None
+        self._undo_stack.append((self._snapshot_steps(), current_df))
+        if len(self._undo_stack) > self.max_checkpoints:
+            self._undo_stack.pop(0)
+        next_steps, next_df = self._redo_stack.pop()
+        self.steps = next_steps
+        return next_df
+
+    def toggle_step(self, step_id: str) -> Optional[bool]:
+        for s in self.steps:
+            if s.id == step_id:
+                s.enabled = not s.enabled
+                return s.enabled
+        return None
+
+    def rename_step(self, step_id: str, new_label: str) -> bool:
+        clean = str(new_label or "").strip()
+        if not clean:
+            return False
+        for s in self.steps:
+            if s.id == step_id:
+                s.label = clean
+                return True
+        return False
+
+    def delete_step(self, step_id: str, prev_df: Optional[pl.DataFrame] = None) -> bool:
+        idx = next((i for i, s in enumerate(self.steps) if s.id == step_id), -1)
+        if idx < 0:
+            return False
+        if prev_df is not None:
+            self._undo_stack.append((self._snapshot_steps(), prev_df))
+            if len(self._undo_stack) > self.max_checkpoints:
+                self._undo_stack.pop(0)
+            self._redo_stack.clear()
+        self.steps.pop(idx)
+        return True
+
+    def replay(
+        self, start_df: Optional[pl.DataFrame] = None
+    ) -> Tuple[Optional[pl.DataFrame], List[Dict[str, str]]]:
+        """Replay all enabled steps deterministically from ``start_df`` or ``self.base_df``."""
+        cur = start_df if start_df is not None else self.base_df
+        if cur is None:
+            return None, [{"step_id": "", "label": "Pipeline", "error": "No base dataset available to replay."}]
+        errors: List[Dict[str, str]] = []
+        for s in self.steps:
+            s.last_error = None
+            if not s.enabled:
+                continue
+            try:
+                cur = execute_pipeline_step(cur, s)
+            except Exception as exc:
+                msg = str(exc)
+                s.last_error = msg
+                errors.append({"step_id": s.id, "label": s.label, "error": msg})
+                break
+        return cur, errors
+
+    def to_json(self) -> str:
+        """Serialize pipeline steps to compact JSON for DB storage or recipe export."""
+        return json.dumps([s.to_dict() for s in self.steps], ensure_ascii=False)
+
+    def load_json(self, raw_json: Optional[str], *, replace: bool = True) -> List[PipelineStep]:
+        """Load steps from JSON string cleanly."""
+        if not raw_json:
+            if replace:
+                self.steps = []
+            return self.steps
+        data = json.loads(raw_json)
+        if not isinstance(data, list):
+            raise ValueError("Pipeline JSON must be a list of step objects.")
+        parsed = [PipelineStep.from_dict(item) for item in data if isinstance(item, dict)]
+        if replace:
+            self.steps = parsed
+            self._undo_stack.clear()
+            self._redo_stack.clear()
+        else:
+            self.steps.extend(parsed)
+        return self.steps

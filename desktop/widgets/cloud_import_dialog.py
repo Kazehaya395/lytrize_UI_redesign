@@ -1,0 +1,434 @@
+"""desktop/widgets/cloud_import_dialog.py -- Unified Local + Cloud Import Dialog.
+
+Opens when the user clicks "📁 Import" in Data Studio, letting them choose
+between:
+  - Local File (CSV, Excel, Parquet)
+  - Google Drive & Google Sheets (OAuth PKCE + browser Picker, Phase 1)
+  - Microsoft OneDrive & SharePoint (Phase 2 placeholder)
+
+All OAuth, Google Picker, download, and sync operations run off the UI thread
+in cancellable QThread workers so Lytrize stays responsive.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+from pathlib import Path
+from typing import Any, Optional
+
+from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtWidgets import (
+    QDialog,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QMessageBox,
+    QProgressBar,
+    QPushButton,
+    QVBoxLayout,
+)
+
+log = logging.getLogger(__name__)
+
+
+# ---------------------------------------------------------------------------
+# Background Workers (Zero UI-Thread Blocking)
+# ---------------------------------------------------------------------------
+
+class GoogleDriveImportWorker(QThread):
+    """Run Google OAuth + Picker + streaming download in a background thread."""
+
+    status_changed = Signal(str)
+    progress_changed = Signal(int)   # 0-100, or -1 for indeterminate
+    picked_and_downloaded = Signal(object, str)  # (CloudFileRef, local_cache_path)
+    cancelled = Signal()
+    failed = Signal(str)
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self._cancel_event = threading.Event()
+
+    def request_cancel(self) -> None:
+        self._cancel_event.set()
+
+    def run(self) -> None:
+        try:
+            from services.cloud_connectors import (
+                CloudCancelledError,
+                GoogleDriveProvider,
+            )
+
+            provider = GoogleDriveProvider()
+            self.status_changed.emit(
+                "Sign in and select a CSV, Excel, or Google Sheet in your browser…"
+            )
+            self.progress_changed.emit(-1)
+            ref = provider.pick_file(cancel_event=self._cancel_event)
+            if ref is None:
+                self.cancelled.emit()
+                return
+
+            label = ref.effective_filename()
+            self.status_changed.emit(f"Downloading {label}…")
+            self.progress_changed.emit(0 if ref.size_bytes else -1)
+
+            def _on_progress(done: int, total: int) -> None:
+                if total > 0:
+                    pct = min(99, max(1, int(done * 100 / total)))
+                    self.progress_changed.emit(pct)
+
+            local_path = provider.download_to_cache(
+                ref,
+                progress_cb=_on_progress,
+                cancel_event=self._cancel_event,
+            )
+            self.progress_changed.emit(100)
+            self.picked_and_downloaded.emit(ref, str(local_path))
+        except Exception as exc:
+            from services.cloud_connectors import CloudCancelledError
+
+            if isinstance(exc, CloudCancelledError) or self._cancel_event.is_set():
+                self.cancelled.emit()
+            else:
+                log.warning("Google Drive import failed: %s", exc)
+                self.failed.emit(str(exc))
+
+
+class CloudSyncWorker(QThread):
+    """Check remote metadata and download + re-load only when changed."""
+
+    status_changed = Signal(str)
+    progress_changed = Signal(int)
+    up_to_date = Signal(object)            # (CloudFileRef,)
+    downloaded = Signal(object, str)       # (updated CloudFileRef, local_cache_path)
+    failed = Signal(str)
+
+    def __init__(self, cloud_ref: Any, *, force: bool = False, parent=None) -> None:
+        super().__init__(parent)
+        self._ref = cloud_ref
+        self._force = bool(force)
+        self._cancel_event = threading.Event()
+
+    def request_cancel(self) -> None:
+        self._cancel_event.set()
+
+    def run(self) -> None:
+        try:
+            from services.cloud_connectors import CloudFileRef, get_provider
+
+            ref = self._ref if isinstance(self._ref, CloudFileRef) else CloudFileRef.from_dict(self._ref)
+            provider = get_provider(ref.provider)
+            self.status_changed.emit(f"Checking {ref.name} on {provider.display_name}…")
+            self.progress_changed.emit(-1)
+            probe = provider.check_metadata(ref)
+
+            cache_exists = bool(ref.local_cache_path and Path(ref.local_cache_path).is_file())
+            if not self._force and probe.not_modified and cache_exists:
+                self.up_to_date.emit(ref)
+                return
+
+            # Update metadata fields from probe before downloading
+            if probe.modified_time:
+                ref.modified_time = probe.modified_time
+            if probe.md5_checksum:
+                ref.md5_checksum = probe.md5_checksum
+            if probe.size_bytes:
+                ref.size_bytes = probe.size_bytes
+            if probe.name:
+                ref.name = probe.name
+
+            self.status_changed.emit(f"Syncing updated {ref.effective_filename()}…")
+            self.progress_changed.emit(0 if ref.size_bytes else -1)
+
+            def _on_progress(done: int, total: int) -> None:
+                if total > 0:
+                    self.progress_changed.emit(min(99, max(1, int(done * 100 / total))))
+
+            local_path = provider.download_to_cache(
+                ref,
+                progress_cb=_on_progress,
+                cancel_event=self._cancel_event,
+            )
+            self.progress_changed.emit(100)
+            self.downloaded.emit(ref, str(local_path))
+        except Exception as exc:
+            log.warning("Cloud sync failed: %s", exc)
+            self.failed.emit(str(exc))
+
+
+# ---------------------------------------------------------------------------
+# Unified Import Source Dialog
+# ---------------------------------------------------------------------------
+
+class ImportSourceDialog(QDialog):
+    """Compact modal launcher letting the user import from Local or Cloud Drive."""
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Import Dataset")
+        self.setMinimumWidth(520)
+        self.setModal(True)
+
+        self.choice: str = ""            # "local" | "cloud"
+        self.cloud_ref: Any = None       # CloudFileRef when choice == "cloud"
+        self.local_cache_path: str = ""  # Downloaded path when choice == "cloud"
+        self._worker: Optional[GoogleDriveImportWorker] = None
+
+        self._build_ui()
+        self._refresh_account_badges()
+
+    def _build_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(20, 18, 20, 18)
+        root.setSpacing(12)
+
+        heading = QLabel("📁 Import Dataset")
+        heading.setProperty("class", "pageTitle")
+        root.addWidget(heading)
+
+        sub = QLabel("Load a dataset from your computer or connect a cloud drive.")
+        sub.setProperty("class", "muted")
+        root.addWidget(sub)
+
+        # -- 1. Local File Card --
+        local_card = self._make_card(
+            title="💻 Local Computer",
+            desc="Open CSV, Excel (.xlsx / .xls), or Parquet files stored on this machine.",
+        )
+        self.btn_local = QPushButton("Browse Local Files…")
+        self.btn_local.setProperty("kind", "primary")
+        self.btn_local.clicked.connect(self._on_pick_local)
+        local_card.layout().addWidget(self.btn_local)
+        root.addWidget(local_card)
+
+        # -- 2. Google Drive & Sheets Card --
+        gdrive_card = self._make_card(
+            title="☁️ Google Drive & Google Sheets",
+            desc="Sign in with Google and pick .csv, .xlsx, or native Google Sheets.",
+        )
+        gd_row = QHBoxLayout()
+        gd_row.setSpacing(8)
+        self.lbl_gdrive_status = QLabel("Not signed in")
+        self.lbl_gdrive_status.setProperty("class", "muted")
+        gd_row.addWidget(self.lbl_gdrive_status, stretch=1)
+
+        self.btn_gdrive_signout = QPushButton("Sign out")
+        self.btn_gdrive_signout.setProperty("kind", "ghost")
+        self.btn_gdrive_signout.setVisible(False)
+        self.btn_gdrive_signout.clicked.connect(self._on_gdrive_signout)
+        gd_row.addWidget(self.btn_gdrive_signout)
+
+        self.btn_gdrive = QPushButton("Browse Google Drive…")
+        self.btn_gdrive.setProperty("kind", "secondary")
+        self.btn_gdrive.clicked.connect(self._on_pick_gdrive)
+        gd_row.addWidget(self.btn_gdrive)
+        gdrive_card.layout().addLayout(gd_row)
+        root.addWidget(gdrive_card)
+
+        # -- 3. Microsoft OneDrive & SharePoint Card --
+        ms_card = self._make_card(
+            title="☁️ Microsoft OneDrive & SharePoint",
+            desc="Browse Personal/Business OneDrive folders or SharePoint Document Libraries.",
+        )
+        ms_row = QHBoxLayout()
+        ms_row.setSpacing(8)
+        self.lbl_ms_status = QLabel("Not signed in")
+        self.lbl_ms_status.setProperty("class", "muted")
+        ms_row.addWidget(self.lbl_ms_status, stretch=1)
+
+        self.btn_ms_signout = QPushButton("Sign out")
+        self.btn_ms_signout.setProperty("kind", "ghost")
+        self.btn_ms_signout.setVisible(False)
+        self.btn_ms_signout.clicked.connect(self._on_ms_signout)
+        ms_row.addWidget(self.btn_ms_signout)
+
+        self.btn_onedrive = QPushButton("OneDrive…")
+        self.btn_onedrive.setProperty("kind", "secondary")
+        self.btn_onedrive.clicked.connect(lambda: self._on_pick_msgraph("onedrive"))
+        ms_row.addWidget(self.btn_onedrive)
+
+        self.btn_sharepoint = QPushButton("SharePoint…")
+        self.btn_sharepoint.setProperty("kind", "secondary")
+        self.btn_sharepoint.clicked.connect(lambda: self._on_pick_msgraph("sharepoint"))
+        ms_row.addWidget(self.btn_sharepoint)
+        ms_card.layout().addLayout(ms_row)
+        root.addWidget(ms_card)
+
+        # -- Progress / Status Area (hidden until cloud flow starts) --
+        self.lbl_progress = QLabel("")
+        self.lbl_progress.setProperty("class", "muted")
+        self.lbl_progress.setWordWrap(True)
+        self.lbl_progress.setVisible(False)
+        root.addWidget(self.lbl_progress)
+
+        self.progress = QProgressBar()
+        self.progress.setTextVisible(False)
+        self.progress.setFixedHeight(5)
+        self.progress.setVisible(False)
+        root.addWidget(self.progress)
+
+        # -- Footer --
+        footer = QHBoxLayout()
+        footer.addStretch()
+        self.btn_cancel = QPushButton("Cancel")
+        self.btn_cancel.setProperty("kind", "ghost")
+        self.btn_cancel.clicked.connect(self._on_cancel)
+        footer.addWidget(self.btn_cancel)
+        root.addLayout(footer)
+
+    @staticmethod
+    def _make_card(title: str, desc: str) -> QFrame:
+        card = QFrame()
+        card.setProperty("class", "card")
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(14, 12, 14, 12)
+        lay.setSpacing(6)
+        lbl_t = QLabel(title)
+        lbl_t.setStyleSheet("font-weight: 700; font-size: 13px;")
+        lbl_d = QLabel(desc)
+        lbl_d.setProperty("class", "muted")
+        lbl_d.setWordWrap(True)
+        lay.addWidget(lbl_t)
+        lay.addWidget(lbl_d)
+        return card
+
+    def _refresh_account_badges(self) -> None:
+        try:
+            from services.cloud_connectors import GoogleDriveProvider
+
+            gd = GoogleDriveProvider()
+            if gd.is_authenticated():
+                acct = gd.get_account_label() or "Connected"
+                self.lbl_gdrive_status.setText(f"Signed in: {acct}")
+                self.btn_gdrive_signout.setVisible(True)
+            else:
+                self.lbl_gdrive_status.setText("Not signed in")
+                self.btn_gdrive_signout.setVisible(False)
+        except Exception:
+            self.lbl_gdrive_status.setText("Not signed in")
+            self.btn_gdrive_signout.setVisible(False)
+
+        try:
+            from services.cloud_connectors import MSGraphProvider
+
+            ms = MSGraphProvider("onedrive")
+            if ms.is_authenticated():
+                acct = ms.get_account_label() or "Connected"
+                self.lbl_ms_status.setText(f"Signed in: {acct}")
+                self.btn_ms_signout.setVisible(True)
+            else:
+                self.lbl_ms_status.setText("Not signed in")
+                self.btn_ms_signout.setVisible(False)
+        except Exception:
+            self.lbl_ms_status.setText("Not signed in")
+            self.btn_ms_signout.setVisible(False)
+
+    def _set_busy(self, busy: bool, message: str = "") -> None:
+        self.btn_local.setEnabled(not busy)
+        self.btn_gdrive.setEnabled(not busy)
+        self.btn_gdrive_signout.setEnabled(not busy)
+        self.btn_onedrive.setEnabled(not busy)
+        self.btn_sharepoint.setEnabled(not busy)
+        self.btn_ms_signout.setEnabled(not busy)
+        self.lbl_progress.setVisible(busy and bool(message))
+        self.lbl_progress.setText(message)
+        self.progress.setVisible(busy)
+        if busy:
+            self.progress.setRange(0, 0)
+
+    def _on_pick_local(self) -> None:
+        self.choice = "local"
+        self.accept()
+
+    def _on_ms_signout(self) -> None:
+        try:
+            from services.cloud_connectors import MSGraphProvider
+
+            MSGraphProvider("onedrive").sign_out()
+        except Exception:
+            pass
+        self._refresh_account_badges()
+
+    def _on_pick_msgraph(self, mode: str) -> None:
+        from desktop.widgets.msgraph_browser_dialog import MSGraphBrowserDialog
+
+        browser = MSGraphBrowserDialog(mode=mode, parent=self)
+        if browser.exec() == QDialog.Accepted and browser.local_cache_path:
+            self.choice = "cloud"
+            self.cloud_ref = browser.selected_cloud_ref
+            self.local_cache_path = browser.local_cache_path
+            self.accept()
+        else:
+            self._refresh_account_badges()
+
+    def _on_gdrive_signout(self) -> None:
+        try:
+            from services.cloud_connectors import GoogleDriveProvider
+
+            GoogleDriveProvider().sign_out()
+        except Exception:
+            pass
+        self._refresh_account_badges()
+
+    def _on_pick_gdrive(self) -> None:
+        from desktop.widgets.gdrive_browser_dialog import GDriveBrowserDialog
+
+        browser = GDriveBrowserDialog(parent=self)
+        if browser.exec() == QDialog.Accepted and browser.local_cache_path:
+            self.choice = "cloud"
+            self.cloud_ref = browser.selected_cloud_ref
+            self.local_cache_path = browser.local_cache_path
+            self.accept()
+        else:
+            self._refresh_account_badges()
+
+    def _on_worker_progress(self, pct: int) -> None:
+        if pct < 0:
+            self.progress.setRange(0, 0)
+        else:
+            self.progress.setRange(0, 100)
+            self.progress.setValue(pct)
+
+    def _finish_worker(self, *, cancel: bool = False) -> None:
+        w = self._worker
+        self._worker = None
+        if w is None:
+            return
+        try:
+            if cancel:
+                w.request_cancel()
+            if w.isRunning():
+                w.wait(5000)
+            w.deleteLater()
+        except RuntimeError:
+            pass
+
+    def _on_gdrive_done(self, ref: Any, local_path: str) -> None:
+        self._finish_worker(cancel=False)
+        self.choice = "cloud"
+        self.cloud_ref = ref
+        self.local_cache_path = local_path
+        self.accept()
+
+    def _on_gdrive_cancelled(self) -> None:
+        self._finish_worker(cancel=False)
+        self._set_busy(False)
+        self._refresh_account_badges()
+
+    def _on_gdrive_failed(self, error: str) -> None:
+        self._finish_worker(cancel=False)
+        self._set_busy(False)
+        self._refresh_account_badges()
+        QMessageBox.warning(self, "Google Drive Import", error)
+
+    def _on_cancel(self) -> None:
+        if self._worker is not None and self._worker.isRunning():
+            self._worker.request_cancel()
+            self.lbl_progress.setText("Cancelling…")
+            return
+        self.reject()
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        self._finish_worker(cancel=True)
+        super().closeEvent(event)
