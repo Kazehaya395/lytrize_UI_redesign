@@ -139,7 +139,7 @@ class _SessionRowWidget(QWidget):
             b.setCursor(Qt.PointingHandCursor)
             b.setFixedSize(30, 30)
             b.setStyleSheet("font-size: 14px;")
-            b.clicked.connect(slot)
+            b.clicked.connect(lambda _checked=False, fn=slot: fn())
             return b
 
         self.btn_open = _btn("📂", "Open session", on_open)
@@ -541,9 +541,9 @@ class HomePage(QWidget):
             sid,
             name,
             meta_text,
-            on_open=lambda s=sid, n=name: self._open_session(s, n),
-            on_rename=lambda s=sid, n=name: self._rename_session(s, n),
-            on_delete=lambda s=sid, n=name: self._delete_session(s, n),
+            on_open=lambda _checked=False, s=sid, n=name: self._open_session(s, n),
+            on_rename=lambda _checked=False, s=sid, n=name: self._rename_session(s, n),
+            on_delete=lambda _checked=False, s=sid, n=name: self._delete_session(s, n),
             compact=compact,
         )
 
@@ -586,6 +586,8 @@ class HomePage(QWidget):
 
     def _on_session_open(self, item: QListWidgetItem) -> None:
         sid = item.data(Qt.UserRole)
+        if isinstance(sid, bool):  # Qt may convert int 0 -> False
+            sid = int(sid)
         if sid is None:
             return
         self._open_session(sid, self._sid_name.get(sid) or "Untitled Session")
@@ -614,6 +616,8 @@ class HomePage(QWidget):
         if item is None:
             return
         sid = item.data(Qt.UserRole)
+        if isinstance(sid, bool):  # Qt may convert int 0 -> False
+            sid = int(sid)
         if sid is None:
             return
         self._rename_session(sid, self._sid_name.get(sid) or "Untitled Session")
@@ -624,6 +628,8 @@ class HomePage(QWidget):
         if item is None:
             return
         sid = item.data(Qt.UserRole)
+        if isinstance(sid, bool):  # Qt may convert int 0 -> False
+            sid = int(sid)
         if sid is None:
             return
         self._delete_session(sid, self._sid_name.get(sid) or "Untitled Session")

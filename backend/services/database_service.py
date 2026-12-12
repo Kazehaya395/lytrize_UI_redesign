@@ -54,6 +54,7 @@ rename_session_db = _invalidating(_db.rename_session_db)
 sanitize_restored_session = _db.sanitize_restored_session
 delete_session_db = _invalidating(_db.delete_session_db)
 update_session_db = _invalidating(_db.update_session_db)
+update_session_dataset_link_db = _invalidating(_db.update_session_dataset_link_db)
 get_session_meta = _db.get_session_meta
 get_session_charts = _db.get_session_charts
 get_user_stats = _db.get_user_stats

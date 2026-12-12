@@ -18,7 +18,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Optional
 
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QColor, QCursor, QFont
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
@@ -565,6 +565,54 @@ class _PageTabBar(QFrame):
             self.page_deleted.emit(pid)
 
 
+class _SessionAutoLoadWorker(QThread):
+    """Background worker that auto-loads a saved session dataset from disk."""
+
+    finished_result = Signal(int, dict)
+
+    def __init__(
+        self,
+        token: int,
+        source_spec: dict,
+        *,
+        pipeline_json: str = "[]",
+        session_meta: Optional[dict] = None,
+        session_charts: Optional[list] = None,
+        override_path: Optional[str] = None,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self._token = token
+        self._source_spec = dict(source_spec or {})
+        self._pipeline_json = pipeline_json or "[]"
+        self._session_meta = dict(session_meta or {}) if session_meta else None
+        self._session_charts = list(session_charts or []) if session_charts is not None else None
+        self._override_path = override_path
+
+    def run(self) -> None:
+        try:
+            from services.session_refresh_service import auto_load_session_dataset
+            result = auto_load_session_dataset(
+                self._source_spec,
+                pipeline_json=self._pipeline_json,
+                session_meta=self._session_meta,
+                session_charts=self._session_charts,
+                override_path=self._override_path,
+                save_bundle=True,
+            )
+        except Exception as exc:
+            log.warning("_SessionAutoLoadWorker failed: %s", exc)
+            result = {
+                "ok": False,
+                "reason": "load_error",
+                "error": str(exc),
+                "is_database": False,
+                "expected_path": str(self._override_path or self._source_spec.get("source_path") or ""),
+                "warnings": [],
+            }
+        self.finished_result.emit(self._token, result)
+
+
 class DashboardPage(QWidget):
     """Dashboard page: chart grid, KPIs, and export."""
 
@@ -597,6 +645,9 @@ class DashboardPage(QWidget):
         self._pushdown_mode = False
         self._pushdown_token = 0
         self._pushdown_worker = None
+        self._autoload_token = 0
+        self._autoload_worker = None
+        self._autoload_session_ctx: dict = {}
         self._pushdown_timer = QTimer(self)
         self._pushdown_timer.setSingleShot(True)
         self._pushdown_timer.setInterval(45)
@@ -701,12 +752,12 @@ class DashboardPage(QWidget):
             "background:#3a2b12;border:1px solid #a97b1f;border-radius:6px;"
             "padding:8px 12px;font-size:12px;")
         self.data_notice.setVisible(False)
-        self.btn_reupload = QPushButton("⬆️ Re-upload dataset")
+        self.btn_reupload = QPushButton("📂 Locate / Re-upload Dataset")
         self.btn_reupload.setProperty("kind", "ghost")
         self.btn_reupload.setToolTip(
-            "Go to the Upload page to load the dataset for this session again.")
+            "Locate the local dataset file to re-link this saved session in place.")
         self.btn_reupload.setVisible(False)
-        self.btn_reupload.clicked.connect(self._on_open_dataset_refresh)
+        self.btn_reupload.clicked.connect(self._on_relink_session_dataset)
         _notice_row.addWidget(self.data_notice, stretch=1)
         _notice_row.addWidget(self.btn_reupload)
         root.addLayout(_notice_row)
@@ -5674,6 +5725,8 @@ class DashboardPage(QWidget):
         # still saves the session (the pre-bundle behaviour), never the reverse.
         from services.session_bundle import save_dataset
         dataset_hash, dataset_uri = save_dataset(df)
+        if dataset_hash:
+            self.bridge.set("dataset_hash", dataset_hash)
         slicers_json = json.dumps(list(self.bridge.get("slicers", []) or []))
         try:
             from services import page_state
@@ -6037,6 +6090,253 @@ class DashboardPage(QWidget):
                 "saved session, to update its dataset in place.",
             )
 
+    @staticmethod
+    def _active_df_matches_session(
+        active_df,
+        active_hash: str,
+        active_file_name: str,
+        active_spec: dict,
+        session_meta: dict,
+        restored_spec: dict,
+    ) -> bool:
+        """Return True when the currently loaded in-memory DataFrame matches *session_meta*."""
+        if active_df is None:
+            return False
+        try:
+            active_rows = int(active_df.height) if hasattr(active_df, "height") else int(len(active_df))
+            active_cols = list(getattr(active_df, "columns", []) or [])
+        except Exception:
+            return False
+        if active_rows <= 0:
+            return False
+
+        saved_hash = str(session_meta.get("dataset_hash") or "").strip()
+        if saved_hash and active_hash and saved_hash == str(active_hash).strip():
+            return True
+
+        saved_path = str(restored_spec.get("source_path") or "").strip()
+        cur_path = str((active_spec or {}).get("source_path") or "").strip()
+        if saved_path and cur_path:
+            try:
+                same_path = Path(saved_path).expanduser().resolve() == Path(cur_path).expanduser().resolve()
+            except OSError:
+                same_path = saved_path == cur_path
+            saved_sheet = restored_spec.get("sheet_name")
+            cur_sheet = (active_spec or {}).get("sheet_name")
+            if same_path and saved_sheet == cur_sheet:
+                saved_rows = int(session_meta.get("rows_count") or 0)
+                saved_cols = int(session_meta.get("cols_count") or 0)
+                if (not saved_rows or saved_rows == active_rows) and (
+                    not saved_cols or saved_cols == len(active_cols)
+                ):
+                    return True
+
+        saved_fname = str(session_meta.get("file_name") or "").strip()
+        saved_rows = int(session_meta.get("rows_count") or 0)
+        saved_cols = int(session_meta.get("cols_count") or 0)
+        if saved_fname and active_file_name and saved_fname == active_file_name:
+            if saved_rows == active_rows and saved_cols == len(active_cols):
+                expected_cols = restored_spec.get("columns")
+                if isinstance(expected_cols, dict) and expected_cols:
+                    if set(expected_cols.keys()).issubset(set(active_cols)):
+                        return True
+                else:
+                    return True
+        return False
+
+    def _show_missing_dataset_notice(
+        self,
+        sm: dict,
+        source_spec: dict,
+        *,
+        reason: str = "",
+        error: str = "",
+    ) -> None:
+        """Display a non-blocking Tier-3 fallback notice while keeping restored charts visible."""
+        from services.session_refresh_service import is_database_source
+
+        expected = str((sm or {}).get("file_name") or (source_spec or {}).get("file_name") or "the original dataset")
+        expected_path = str((source_spec or {}).get("source_path") or "").strip()
+        is_db = is_database_source(source_spec)
+
+        if is_db:
+            self.data_notice.setText(
+                f"⚠️ Database dataset '{expected}' is not cached locally for this session. "
+                "Charts and settings were restored in view-only mode — click Refresh Database to reconnect."
+            )
+            self.btn_reupload.setText("🔄 Refresh Database")
+            self.btn_reupload.setToolTip("Open the Database Refresh workflow to reconnect this session.")
+        else:
+            path_hint = f" (last seen at: {expected_path})" if expected_path else ""
+            detail = f" ({error})" if error else ""
+            self.data_notice.setText(
+                f"⚠️ Dataset '{expected}'{path_hint} could not be loaded automatically{detail}. "
+                "Charts and session settings were restored — locate or re-upload the file to make slicers and edits live."
+            )
+            self.btn_reupload.setText("📂 Locate / Re-upload Dataset")
+            self.btn_reupload.setToolTip("Pick the local CSV, Parquet, or Excel file to re-link this session.")
+        self.data_notice.setVisible(True)
+        self.btn_reupload.setVisible(True)
+
+    def _start_session_autoload(
+        self,
+        *,
+        sid,
+        user_id,
+        sm: dict,
+        source_spec: dict,
+        loaded_charts: list,
+        override_path: Optional[str] = None,
+    ) -> None:
+        """Launch non-blocking background dataset load for a restored saved session."""
+        self._autoload_token += 1
+        token = self._autoload_token
+        self._autoload_session_ctx = {
+            "sid": sid,
+            "user_id": user_id,
+            "sm": dict(sm or {}),
+            "source_spec": dict(source_spec or {}),
+            "loaded_charts": list(loaded_charts or []),
+        }
+        expected = str(
+            (Path(override_path).name if override_path else "")
+            or (sm or {}).get("file_name")
+            or (source_spec or {}).get("file_name")
+            or "dataset"
+        )
+        self.data_notice.setText(f"⏳ Loading dataset '{expected}' in the background…")
+        self.data_notice.setVisible(True)
+        self.btn_reupload.setVisible(False)
+
+        worker = _SessionAutoLoadWorker(
+            token,
+            source_spec,
+            pipeline_json=str((sm or {}).get("pipeline_json") or "[]"),
+            session_meta=sm,
+            session_charts=loaded_charts,
+            override_path=override_path,
+            parent=self,
+        )
+        worker.finished_result.connect(self._on_session_autoload_done)
+        worker.finished.connect(worker.deleteLater)
+        self._autoload_worker = worker
+        worker.start()
+
+    def _on_session_autoload_done(self, token: int, result: dict) -> None:
+        """Handle completion of background session dataset auto-load or manual re-link."""
+        if token != self._autoload_token:
+            return
+        ctx = dict(self._autoload_session_ctx or {})
+        sm = ctx.get("sm") or {}
+        orig_spec = ctx.get("source_spec") or {}
+        sid = ctx.get("sid")
+        user_id = ctx.get("user_id")
+
+        if not result.get("ok"):
+            self._show_missing_dataset_notice(
+                sm,
+                orig_spec,
+                reason=str(result.get("reason") or ""),
+                error=str(result.get("error") or ""),
+            )
+            return
+
+        df = result.get("df")
+        base_df = result.get("base_df")
+        polars_ds = result.get("polars_dataset")
+        new_spec = result.get("source_spec") or orig_spec
+        new_hash = str(result.get("dataset_hash") or "")
+        new_uri = str(result.get("dataset_uri") or "")
+        warnings = list(result.get("warnings") or [])
+
+        if df is not None:
+            self.bridge.set_df(df, reset_pipeline=False)
+            if base_df is not None:
+                self.bridge.pipeline.base_df = base_df
+            elif not self.bridge.pipeline.steps:
+                self.bridge.pipeline.base_df = df
+        if polars_ds is not None:
+            self.bridge.set_polars_dataset(polars_ds)
+        if isinstance(new_spec, dict) and new_spec:
+            self.bridge.set("source_spec", new_spec)
+        if new_hash:
+            self.bridge.set("dataset_hash", new_hash)
+
+        # Best-effort persist updated bundle URI & source_path so the next open is instant.
+        if sid and (new_uri or new_spec):
+            try:
+                from services.database_service import update_session_dataset_link_db
+                update_session_dataset_link_db(
+                    session_id=sid,
+                    user_id=user_id,
+                    dataset_uri=new_uri or None,
+                    dataset_hash=new_hash or None,
+                    source_spec_json=json.dumps(new_spec) if isinstance(new_spec, dict) else None,
+                    file_name=str(new_spec.get("file_name") or "") or None if isinstance(new_spec, dict) else None,
+                    rows=int(getattr(df, "height", len(df))) if df is not None else None,
+                    cols=len(getattr(df, "columns", [])) if df is not None else None,
+                )
+            except Exception:
+                log.debug("Failed to persist refreshed session bundle metadata", exc_info=True)
+
+        if warnings:
+            self.data_notice.setText("⚠️ " + " ".join(warnings))
+            self.data_notice.setVisible(True)
+            self.btn_reupload.setText("📂 Locate / Re-link Dataset")
+            self.btn_reupload.setVisible(True)
+        else:
+            self.data_notice.setVisible(False)
+            self.btn_reupload.setVisible(False)
+
+        self._rendered_uids = None
+        self._rendered_fig_sigs = {}
+        self._refresh_charts()
+        self._refresh_kpis()
+        self._refresh_slicer_count()
+        self._schedule_regen()
+
+    def _on_relink_session_dataset(self) -> None:
+        """Tier-3 fallback action: pick a local file in place (or route DB sessions to refresh)."""
+        from services.session_refresh_service import is_database_source
+
+        ctx = dict(self._autoload_session_ctx or {})
+        spec = dict(self.bridge.get("source_spec") or ctx.get("source_spec") or {})
+        if is_database_source(spec):
+            self._on_open_dataset_refresh()
+            return
+
+        start_dir = ""
+        saved_path = str(spec.get("source_path") or "").strip()
+        if saved_path:
+            try:
+                parent = Path(saved_path).expanduser().parent
+                if parent.is_dir():
+                    start_dir = str(parent)
+            except OSError:
+                start_dir = ""
+
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Locate Dataset for Saved Session",
+            start_dir,
+            "Data Files (*.csv *.parquet *.pq *.xlsx *.xls);;All Files (*)",
+        )
+        if not file_path:
+            return
+
+        sid = ctx.get("sid") or self.bridge.get("editing_session_id")
+        user_id = ctx.get("user_id") or self.bridge.get("user_id")
+        sm = ctx.get("sm") or (get_session_meta(sid, user_id) if sid else {}) or {}
+        loaded_charts = ctx.get("loaded_charts") or (get_session_charts(sid, user_id) if sid else []) or []
+        self._start_session_autoload(
+            sid=sid,
+            user_id=user_id,
+            sm=sm,
+            source_spec=spec,
+            loaded_charts=loaded_charts,
+            override_path=file_path,
+        )
+
     # -- Public API ----------------------------------------------------------
 
     def refresh(self) -> None:
@@ -6045,17 +6345,43 @@ class DashboardPage(QWidget):
         # and back does not clobber in-memory edits with the older DB row.
         view_sid = self.bridge.pop("view_session_id", None)
         view_sname = self.bridge.pop("view_session_name", None)
-        if view_sid is not None:
+        if isinstance(view_sid, bool):
+            view_sid = None
+        if view_sid is not None or view_sname:
             self._viewing_saved = True
-            self.bridge.set("editing_session_id", view_sid)
+            if view_sid is not None:
+                self.bridge.set("editing_session_id", view_sid)
             if view_sname:
                 self.bridge.set("editing_session_name", view_sname)
 
-        if view_sid:
+        if view_sid is not None or view_sname:
+            self._autoload_token += 1
+            prev_df = self.bridge.df
+            prev_hash = str(self.bridge.get("dataset_hash") or "")
+            prev_file_name = str(self.bridge.get("file_name") or "")
+            prev_source_spec = dict(self.bridge.get("source_spec") or {})
             self._rendered_uids = None
             self._rendered_fig_sigs = {}
             user_id = self.bridge.get("user_id")
             loaded = get_session_charts(view_sid, user_id)
+            sm = get_session_meta(view_sid, user_id) if not loaded else None
+            # Fallback: stale/wrong session id (e.g. Qt 0->False) — resolve by name.
+            if not loaded and not sm and view_sname:
+                try:
+                    from services.database_service import get_user_sessions as _get_sessions
+                    for row in (_get_sessions(user_id) or []):
+                        if str(row[1] or "") == str(view_sname):
+                            resolved_sid = row[0]
+                            if isinstance(resolved_sid, bool):
+                                resolved_sid = int(resolved_sid)
+                            if str(resolved_sid) != str(view_sid):
+                                view_sid = resolved_sid
+                                self.bridge.set("editing_session_id", view_sid)
+                                loaded = get_session_charts(view_sid, user_id)
+                                sm = get_session_meta(view_sid, user_id)
+                            break
+                except Exception:
+                    log.debug("Session name fallback resolve failed", exc_info=True)
             if loaded:
                 # Convert 6-tuples to 3-tuples for the bridge
                 charts = [(uid, title, fig) for uid, title, fig, *_ in loaded]
@@ -6066,163 +6392,192 @@ class DashboardPage(QWidget):
                     if desc:
                         self.bridge.set_note(uid, desc)
 
+            if sm is None:
                 sm = get_session_meta(view_sid, user_id)
-                if sm:
-                    try:
-                        self.bridge.pipeline.load_json(sm.get("pipeline_json") or "[]", replace=True)
-                        # Restored session snapshot is the current (possibly transformed)
-                        # dataset; original pre-transform base is not persisted.
-                        # Keep steps for audit/export, but do not assume replay is safe.
-                        if self.bridge.pipeline.steps:
-                            self.bridge.pipeline.base_df = None
-                        else:
-                            self.bridge.pipeline.base_df = None  # set after df restore if available
-                        self.bridge.pipeline_changed.emit()
-                    except Exception as exc:
-                        log.debug("Failed to load pipeline_json from session %s: %s", view_sid, exc)
-                    if sm.get("file_name"):
-                        self.bridge.set("file_name", sm.get("file_name"))
-                    try:
-                        self.bridge.set("source_spec", json.loads(sm.get("source_spec_json") or "{}"))
-                    except Exception:
-                        self.bridge.set("source_spec", {})
-                    try:
-                        from services.relationship_model import RelationshipModel
-                        self.bridge.set_data_model(RelationshipModel.from_json(sm.get("model_json")))
-                    except Exception:
-                        self.bridge.set_data_model(None)
-                    self._syncing_widgets = True
-                    try:
-                        self.dash_title.setText(sm.get("dashboard_title", ""))
-                        self.session_name.setText(
-                            view_sname or sm.get("session_name") or "Saved Session"
-                        )
-                        layout = sm.get("layout_mode", "portrait")
-                        self.layout_mode.setCurrentText(
-                            "Landscape" if layout == "landscape" else "Portrait"
-                        )
-                    finally:
-                        self._syncing_widgets = False
-                    try:
-                        self.bridge.set("kpis", json.loads(sm.get("kpis_json", "[]")))
-                    except Exception:
-                        self.bridge.set("kpis", [])
-
-                    # The column count and the arrangement both have to reach
-                    # the BRIDGE, not just be read locally: the combo box shows
-                    # one value and the board reads another, and a re-save
-                    # without touching the combo then silently reverts to
-                    # whatever the bridge happened to hold.
-                    grid_cols_n = max(1, min(4, int(sm.get("grid_cols_n", 2))))
-                    self.bridge.set("grid_cols_n", grid_cols_n)
-                    # The saved blob holds per-block placement for chart tiles
-                    # (keyed by uid) and KPI tiles (keyed by index); put it in
-                    # the bridge under the key the geometry helpers read, so a
-                    # re-save keeps the arrangement instead of reverting to an
-                    # auto-arranged board.
-                    self.bridge.set("tile_geometry",
-                                    _load_saved_tiles(sm))
-
-                    # Restore the 23-key style dict (colors, typography,
-                    # layout density) into the bridge, then push those
-                    # values into the actual widgets -- see
-                    # _sync_style_widgets_from_bridge for why the second
-                    # step is necessary and not implied by the first.
-                    try:
-                        saved_style = json.loads(sm.get("export_colours_json", "{}"))
-                    except (json.JSONDecodeError, TypeError):
-                        saved_style = {}
-                    for key, default in _STYLE_DEFAULTS.items():
-                        self.bridge.set(key, saved_style.get(key, default))
-                    for img_name_key in ("ex_bg_image_name", "ex_chart_image_name",
-                                         "ex_kpi_image_name", "ex_title_image_name"):
-                        self.bridge.set(img_name_key, saved_style.get(img_name_key, ""))
-                    saved_preset = str(saved_style.get("ex_preset", "") or "")
-                    self.bridge.set("ex_preset", saved_preset)
-                    self._sync_style_widgets_from_bridge()
-                    # Re-mark the theme the session was saved with, so the
-                    # gallery shows which one is in effect instead of appearing
-                    # unselected while its exact colours are on the board.
-                    if saved_preset in EXPORT_PRESETS:
-                        self.preset_gallery.select(saved_preset)
+            if sm:
+                try:
+                    self.bridge.pipeline.load_json(sm.get("pipeline_json") or "[]", replace=True)
+                    # Restored session snapshot is the current (possibly transformed)
+                    # dataset; original pre-transform base is not persisted.
+                    # Keep steps for audit/export, but do not assume replay is safe.
+                    if self.bridge.pipeline.steps:
+                        self.bridge.pipeline.base_df = None
                     else:
-                        self.preset_gallery.clear()
+                        self.bridge.pipeline.base_df = None  # set after df restore if available
+                    self.bridge.pipeline_changed.emit()
+                except Exception as exc:
+                    log.debug("Failed to load pipeline_json from session %s: %s", view_sid, exc)
+                if sm.get("file_name"):
+                    self.bridge.set("file_name", sm.get("file_name"))
+                try:
+                    self.bridge.set("source_spec", json.loads(sm.get("source_spec_json") or "{}"))
+                except Exception:
+                    self.bridge.set("source_spec", {})
+                try:
+                    from services.relationship_model import RelationshipModel
+                    self.bridge.set_data_model(RelationshipModel.from_json(sm.get("model_json")))
+                except Exception:
+                    self.bridge.set_data_model(None)
+                self._syncing_widgets = True
+                try:
+                    self.dash_title.setText(sm.get("dashboard_title", ""))
+                    self.session_name.setText(
+                        view_sname or sm.get("session_name") or "Saved Session"
+                    )
+                    layout = sm.get("layout_mode", "portrait")
+                    self.layout_mode.setCurrentText(
+                        "Landscape" if layout == "landscape" else "Portrait"
+                    )
+                finally:
+                    self._syncing_widgets = False
+                try:
+                    self.bridge.set("kpis", json.loads(sm.get("kpis_json", "[]")))
+                except Exception:
+                    self.bridge.set("kpis", [])
 
-                    # The whole-package restore: reload the DataFrame and the
-                    # slicers so the reopened board is LIVE, not just pictures.
-                    # Without this a session reopened after the app closed had
-                    # figures but no data behind them, so every slicer was dead
-                    # -- the reported "session gets cleaned / can't filter"
-                    # bug. Best-effort: if the bundle is missing we still show
-                    # the stored figures (the pre-bundle behaviour).
+                # The column count and the arrangement both have to reach
+                # the BRIDGE, not just be read locally: the combo box shows
+                # one value and the board reads another, and a re-save
+                # without touching the combo then silently reverts to
+                # whatever the bridge happened to hold.
+                grid_cols_n = max(1, min(4, int(sm.get("grid_cols_n", 2))))
+                self.bridge.set("grid_cols_n", grid_cols_n)
+                # The saved blob holds per-block placement for chart tiles
+                # (keyed by uid) and KPI tiles (keyed by index); put it in
+                # the bridge under the key the geometry helpers read, so a
+                # re-save keeps the arrangement instead of reverting to an
+                # auto-arranged board.
+                self.bridge.set("tile_geometry",
+                                _load_saved_tiles(sm))
+
+                # Restore the 23-key style dict (colors, typography,
+                # layout density) into the bridge, then push those
+                # values into the actual widgets -- see
+                # _sync_style_widgets_from_bridge for why the second
+                # step is necessary and not implied by the first.
+                try:
+                    saved_style = json.loads(sm.get("export_colours_json", "{}"))
+                except (json.JSONDecodeError, TypeError):
+                    saved_style = {}
+                for key, default in _STYLE_DEFAULTS.items():
+                    self.bridge.set(key, saved_style.get(key, default))
+                for img_name_key in ("ex_bg_image_name", "ex_chart_image_name",
+                                     "ex_kpi_image_name", "ex_title_image_name"):
+                    self.bridge.set(img_name_key, saved_style.get(img_name_key, ""))
+                saved_preset = str(saved_style.get("ex_preset", "") or "")
+                self.bridge.set("ex_preset", saved_preset)
+                self._sync_style_widgets_from_bridge()
+                # Re-mark the theme the session was saved with, so the
+                # gallery shows which one is in effect instead of appearing
+                # unselected while its exact colours are on the board.
+                if saved_preset in EXPORT_PRESETS:
+                    self.preset_gallery.select(saved_preset)
+                else:
+                    self.preset_gallery.clear()
+
+                # The whole-package restore: reload the DataFrame and the
+                # slicers so the reopened board is LIVE, not just pictures.
+                # Without this a session reopened after the app closed had
+                # figures but no data behind them, so every slicer was dead
+                # -- the reported "session gets cleaned / can't filter"
+                # bug. Best-effort: if the bundle is missing we still show
+                # the stored figures (the pre-bundle behaviour).
+                restored_source_spec = self.bridge.get("source_spec") or {}
+                self._autoload_session_ctx = {
+                    "sid": view_sid,
+                    "user_id": user_id,
+                    "sm": dict(sm or {}),
+                    "source_spec": dict(restored_source_spec),
+                    "loaded_charts": list(loaded or []),
+                }
+
+                # Tier 1: Reuse already-loaded in-memory dataset if it was not
+                # cleared and matches this saved session's dataset identity.
+                dataset_loaded = self._active_df_matches_session(
+                    prev_df,
+                    prev_hash,
+                    prev_file_name,
+                    prev_source_spec,
+                    sm,
+                    restored_source_spec,
+                )
+                if dataset_loaded:
+                    if sm.get("dataset_hash"):
+                        self.bridge.set("dataset_hash", str(sm.get("dataset_hash")))
+                    if not self.bridge.pipeline.steps:
+                        self.bridge.pipeline.base_df = prev_df
+                    self.data_notice.setVisible(False)
+                    self.btn_reupload.setVisible(False)
+
+                # Tier 2a (Option A): Saved Parquet bundle snapshot first.
+                if not dataset_loaded:
                     try:
-                        from services.session_bundle import (load_frame,
-                                                             load_polars_dataset)
+                        from services.session_bundle import (
+                            load_frame,
+                            load_polars_dataset,
+                        )
                         restored_polars = load_polars_dataset(sm.get("dataset_uri", ""))
-                        # EAGER POLARS, not pandas: every consumer of
-                        # bridge.set_df() is written for Polars (`.height`,
-                        # `.columns`), and the old pandas frame raised
-                        # "'DataFrame' object has no attribute 'height'" on
-                        # reopen, killing the restore half-way.
                         restored_df = load_frame(sm.get("dataset_uri", ""))
-                        if restored_df is not None and len(restored_df):
-                            # Do not reset pipeline: we already restored pipeline_json above.
+                        dataset_loaded = restored_df is not None and len(restored_df) > 0
+                        if dataset_loaded:
                             self.bridge.set_df(restored_df, reset_pipeline=False)
+                            if sm.get("dataset_hash"):
+                                self.bridge.set("dataset_hash", str(sm.get("dataset_hash")))
                             if not self.bridge.pipeline.steps:
                                 self.bridge.pipeline.base_df = restored_df
+                            if restored_polars is not None:
+                                self.bridge.set_polars_dataset(restored_polars)
                             self.data_notice.setVisible(False)
                             self.btn_reupload.setVisible(False)
-                        if restored_polars is not None:
-                            # Re-attach the native snapshot AFTER set_df: the
-                            # df_changed callback deliberately wipes it (it
-                            # guards against stale rows after legacy edits).
-                            # Without this the restored board had no native
-                            # dataset, so KPIs fell back to a pandas->Polars
-                            # round-trip that raised when pyarrow was missing.
-                            self.bridge.set_polars_dataset(restored_polars)
-                        else:
-                            # Task 3: the session's data is gone (deleted
-                            # parquet, moved profile, pre-bundle row). The
-                            # stored figures still paint, but every slicer is
-                            # dead and KPI/chart edits cannot recompute --
-                            # say so and offer the re-upload path.
-                            self.data_notice.setText(
-                                "⚠️ This session's dataset is missing, so the "
-                                "board is view-only: slicers won't filter and "
-                                "edits can't recompute. Re-upload the dataset "
-                                "to make it live again.")
-                            self.data_notice.setVisible(True)
-                            self.btn_reupload.setVisible(True)
                     except Exception:
-                        log.debug("session bundle dataset restore failed",
-                                  exc_info=True)
-                        self.data_notice.setText(
-                            "⚠️ This session's dataset couldn't be loaded -- "
-                            "view-only. Re-upload the dataset to restore "
-                            "filtering.")
-                        self.data_notice.setVisible(True)
-                        self.btn_reupload.setVisible(True)
-                    try:
-                        from services.slicer_service import normalise_all
-                        self.bridge.set(
-                            "slicers",
-                            normalise_all(json.loads(sm.get("slicers_json", "[]"))),
+                        log.debug("session bundle dataset restore failed", exc_info=True)
+                        dataset_loaded = False
+
+                # Tier 2b: Silent background auto-load from saved local file path
+                # or multi-file compose spec (with pipeline replay & schema check).
+                if not dataset_loaded:
+                    from services.session_refresh_service import is_database_source
+                    has_local_target = bool(
+                        restored_source_spec.get("source_path")
+                        or restored_source_spec.get("file_path")
+                        or isinstance(restored_source_spec.get("compose_spec"), dict)
+                    )
+                    if has_local_target and not is_database_source(restored_source_spec):
+                        self._start_session_autoload(
+                            sid=view_sid,
+                            user_id=user_id,
+                            sm=sm,
+                            source_spec=restored_source_spec,
+                            loaded_charts=loaded or [],
                         )
-                    except Exception:
-                        log.debug("session bundle slicer restore failed",
-                                  exc_info=True)
-                    # Pages last: apply_to_bridge mirrors the ACTIVE page's
-                    # geometry/KPIs/slicers from the persisted maps, so it
-                    # must run after the single-page fields above. A legacy
-                    # blob ({}) installs only the Overview bookkeeping and
-                    # leaves what was just restored intact.
-                    try:
-                        from services import page_state
-                        page_state.apply_to_bridge(self.bridge.set,
-                                                   sm.get("pages_json"))
-                    except Exception:
-                        log.debug("session pages restore failed",
-                                  exc_info=True)
+                    else:
+                        # Tier 3: Fallback prompt (keep charts/settings visible).
+                        self._show_missing_dataset_notice(
+                            sm,
+                            restored_source_spec,
+                            reason="no_source_path",
+                        )
+                try:
+                    from services.slicer_service import normalise_all
+                    self.bridge.set(
+                        "slicers",
+                        normalise_all(json.loads(sm.get("slicers_json", "[]"))),
+                    )
+                except Exception:
+                    log.debug("session bundle slicer restore failed",
+                              exc_info=True)
+                # Pages last: apply_to_bridge mirrors the ACTIVE page's
+                # geometry/KPIs/slicers from the persisted maps, so it
+                # must run after the single-page fields above. A legacy
+                # blob ({}) installs only the Overview bookkeeping and
+                # leaves what was just restored intact.
+                try:
+                    from services import page_state
+                    page_state.apply_to_bridge(self.bridge.set,
+                                               sm.get("pages_json"))
+                except Exception:
+                    log.debug("session pages restore failed",
+                              exc_info=True)
         else:
             # Not viewing saved — use current session state (including draft restore)
             editing_name = self.bridge.get("editing_session_name")

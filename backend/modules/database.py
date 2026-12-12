@@ -1189,6 +1189,62 @@ def update_session_db(
     return True
 
 
+def update_session_dataset_link_db(
+    session_id: int,
+    user_id: Optional[int] = None,
+    *,
+    dataset_uri: Optional[str] = None,
+    dataset_hash: Optional[str] = None,
+    source_spec_json: Optional[str] = None,
+    file_name: Optional[str] = None,
+    rows: Optional[int] = None,
+    cols: Optional[int] = None,
+) -> bool:
+    """Update only dataset-link metadata (bundle URI/hash, source_spec, shape) in place.
+
+    Leaves charts, KPIs, slicers, pages, styling, pipeline, and model untouched.
+    """
+    with _db() as conn:
+        updated = False
+        if user_id is not None:
+            cur = _execute(
+                conn,
+                _ph(
+                    "UPDATE sessions "
+                    "SET dataset_uri=COALESCE(?, dataset_uri), "
+                    "    dataset_hash=COALESCE(?, dataset_hash), "
+                    "    source_spec_json=COALESCE(?, source_spec_json), "
+                    "    file_name=COALESCE(?, file_name), "
+                    "    rows_count=COALESCE(?, rows_count), "
+                    "    cols_count=COALESCE(?, cols_count), "
+                    "    updated_at=CURRENT_TIMESTAMP "
+                    "WHERE id=? AND user_id=?"
+                ),
+                (dataset_uri, dataset_hash, source_spec_json, file_name, rows, cols, session_id, user_id),
+            )
+            updated = (getattr(cur, "rowcount", 0) or 0) > 0
+        if not updated:
+            cur = _execute(
+                conn,
+                _ph(
+                    "UPDATE sessions "
+                    "SET dataset_uri=COALESCE(?, dataset_uri), "
+                    "    dataset_hash=COALESCE(?, dataset_hash), "
+                    "    source_spec_json=COALESCE(?, source_spec_json), "
+                    "    file_name=COALESCE(?, file_name), "
+                    "    rows_count=COALESCE(?, rows_count), "
+                    "    cols_count=COALESCE(?, cols_count), "
+                    "    updated_at=CURRENT_TIMESTAMP "
+                    "WHERE id=?"
+                ),
+                (dataset_uri, dataset_hash, source_spec_json, file_name, rows, cols, session_id),
+            )
+            updated = (getattr(cur, "rowcount", 0) or 0) > 0
+    if updated:
+        _invalidate_headless_caches()
+    return updated
+
+
 
 
 def count_datasets_analysed(user_id: int) -> int:
@@ -1408,14 +1464,20 @@ def get_session_meta(session_id: int, user_id=None) -> Optional[dict]:
                 "pages_json, pipeline_json, session_name, file_name, "
                 "rows_count, cols_count, analysis_types, source_spec_json, model_json"
             )
+            row = None
             if user_id is None:
                 c.execute(_ph(f"SELECT {cols} FROM sessions WHERE id=?"), (session_id,))
+                row = c.fetchone()
             else:
                 c.execute(
                     _ph(f"SELECT {cols} FROM sessions WHERE id=? AND user_id=?"),
                     (session_id, user_id),
                 )
-            row = c.fetchone()
+                row = c.fetchone()
+                if row is None:
+                    # Local desktop fallback for stale/mismatched ownership metadata.
+                    c.execute(_ph(f"SELECT {cols} FROM sessions WHERE id=?"), (session_id,))
+                    row = c.fetchone()
             if row:
                 return {
                     "dashboard_title":     row[0] or "",
@@ -1452,14 +1514,20 @@ def get_session_charts(session_id: int, user_id=None) -> list:
     conn = _connect()
     try:
         c = conn.cursor()
+        row = None
         if user_id is None:
             c.execute(_ph("SELECT charts_json FROM sessions WHERE id=?"), (session_id,))
+            row = c.fetchone()
         else:
             c.execute(
                 _ph("SELECT charts_json FROM sessions WHERE id=? AND user_id=?"),
                 (session_id, user_id),
             )
-        row = c.fetchone()
+            row = c.fetchone()
+            if row is None:
+                # Local desktop fallback for stale/mismatched ownership metadata.
+                c.execute(_ph("SELECT charts_json FROM sessions WHERE id=?"), (session_id,))
+                row = c.fetchone()
     finally:
         conn.close()
 

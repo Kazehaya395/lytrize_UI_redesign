@@ -126,6 +126,78 @@ def is_database_source(spec: Optional[dict]) -> bool:
     return False
 
 
+def _serialize_compose_spec(raw_compose: Any) -> Optional[dict]:
+    """Return a JSON-safe, credential-free summary of a multi-file compose spec."""
+    if not isinstance(raw_compose, dict) or not raw_compose:
+        return None
+    mode = str(raw_compose.get("mode") or "").strip().lower()
+    if mode not in ("union", "join", "model"):
+        return None
+
+    def _ser_source(src: Any) -> Optional[dict]:
+        if isinstance(src, dict):
+            p = src.get("path") or src.get("source_path")
+            name = src.get("name") or (Path(str(p)).stem if p else "")
+            sheet = src.get("sheet_name")
+            sep = src.get("separator") or ","
+        else:
+            p = getattr(src, "path", None)
+            name = getattr(src, "name", "")
+            sheet = getattr(src, "sheet_name", None)
+            sep = getattr(src, "separator", ",") or ","
+        if not p:
+            return None
+        entry: Dict[str, Any] = {"name": str(name), "path": str(p)}
+        if sheet not in (None, ""):
+            entry["sheet_name"] = sheet
+        if sep and sep != ",":
+            entry["separator"] = str(sep)
+        return entry
+
+    out: Dict[str, Any] = {"mode": mode}
+    if raw_compose.get("label"):
+        out["label"] = str(raw_compose["label"])
+    if mode == "union":
+        sources = [_ser_source(s) for s in (raw_compose.get("sources") or [])]
+        sources = [s for s in sources if s]
+        if not sources:
+            return None
+        out["sources"] = sources
+        if raw_compose.get("source_column"):
+            out["source_column"] = str(raw_compose["source_column"])
+        out["use_duckdb"] = bool(raw_compose.get("use_duckdb", False))
+        return out
+    if mode == "join":
+        fact = _ser_source(raw_compose.get("fact_source"))
+        if not fact:
+            return None
+        out["fact_source"] = fact
+        jcs = []
+        for jc in (raw_compose.get("join_configs") or []):
+            if not isinstance(jc, dict):
+                continue
+            dim = _ser_source(jc.get("dim_source"))
+            if not dim:
+                continue
+            jcs.append({
+                "dim_source": dim,
+                "dim_name": str(jc.get("dim_name") or dim["name"]),
+                "fact_key": str(jc.get("fact_key") or ""),
+                "dim_key": str(jc.get("dim_key") or ""),
+                "join_type": str(jc.get("join_type") or "left"),
+                "cols_to_bring": [str(c) for c in (jc.get("cols_to_bring") or [])],
+                "dedupe_dim": bool(jc.get("dedupe_dim", True)),
+            })
+        out["join_configs"] = jcs
+        return out
+    # model
+    sources = [_ser_source(s) for s in (raw_compose.get("sources") or [])]
+    sources = [s for s in sources if s]
+    if sources:
+        out["sources"] = sources
+    return out
+
+
 def redact_source_spec(spec: Optional[dict], *, df: Any = None) -> dict:
     """Build a credential-free, JSON-safe source metadata dict for persistence."""
     from services.data_source import _redact
@@ -133,10 +205,19 @@ def redact_source_spec(spec: Optional[dict], *, df: Any = None) -> dict:
     raw = dict(spec or {})
     out: Dict[str, Any] = {}
     for key in ("kind", "format", "label", "file_name", "table", "query",
-                "engine", "limit", "fingerprint"):
+                "engine", "limit", "fingerprint", "compose_mode"):
         val = raw.get(key)
         if val not in (None, ""):
             out[key] = val
+    raw_path = raw.get("source_path") or raw.get("file_path")
+    if raw_path not in (None, ""):
+        out["source_path"] = str(raw_path)
+    if raw.get("sheet_name") not in (None, ""):
+        out["sheet_name"] = raw["sheet_name"]
+    if raw.get("compose_spec"):
+        ser_compose = _serialize_compose_spec(raw.get("compose_spec"))
+        if ser_compose:
+            out["compose_spec"] = ser_compose
     if raw.get("uri"):
         out["uri"] = _redact(str(raw["uri"]))
     if df is not None:
@@ -164,7 +245,11 @@ def _drop_row_id(frame: Any, row_id: Optional[str]) -> Any:
     return frame
 
 
-def load_replacement_file(path: str | Path) -> Tuple[Any, Any, dict]:
+def load_replacement_file(
+    path: str | Path,
+    *,
+    sheet_name: Any = None,
+) -> Tuple[Any, Any, dict]:
     """Load a replacement CSV, Parquet, or Excel file into ``(pl.DataFrame, PolarsDataset, source_spec)``."""
     import polars as pl
     from services.polars_engine import ensure_dataset, open_csv
@@ -198,16 +283,237 @@ def load_replacement_file(path: str | Path) -> Tuple[Any, Any, dict]:
                                getattr(polars_data, "row_id", None))
     else:  # xlsx / xls
         from services.data_engine import read_excel_fast
-        df_user = read_excel_fast(p)
+        target_sheet = 0 if sheet_name in (None, "") else sheet_name
+        df_user = read_excel_fast(p, sheet_name=target_sheet)
         polars_data = ensure_dataset(df_user, source=str(p))
 
-    source_spec = redact_source_spec({
+    spec_raw: Dict[str, Any] = {
         "kind": "file",
         "format": fmt,
         "file_name": p.name,
         "label": p.name,
-    }, df=df_user)
+        "source_path": str(p),
+    }
+    if fmt in ("xlsx", "xls") and sheet_name not in (None, ""):
+        spec_raw["sheet_name"] = sheet_name
+    source_spec = redact_source_spec(spec_raw, df=df_user)
     return df_user, polars_data, source_spec
+
+
+def _safe_is_local_file(raw_path: Any) -> Optional[Path]:
+    """Return resolved Path if *raw_path* exists as a regular file on this OS, else None."""
+    if not raw_path:
+        return None
+    try:
+        p = Path(str(raw_path)).expanduser()
+        if p.is_file():
+            return p.resolve()
+    except OSError:
+        return None
+    return None
+
+
+def auto_load_session_dataset(
+    source_spec: Optional[dict],
+    *,
+    pipeline_json: str = "[]",
+    session_meta: Optional[dict] = None,
+    session_charts: Optional[list] = None,
+    override_path: Optional[str | Path] = None,
+    save_bundle: bool = True,
+) -> Dict[str, Any]:
+    """Silently reload a saved session's dataset from its local path or compose spec.
+
+    Supports single CSV/Parquet/Excel files (including Excel ``sheet_name``) and
+    multi-file Union/Join compositions, replays ``pipeline_json`` against the
+    loaded raw frame, checks for required-column drift, and optionally persists
+    a fresh Parquet bundle snapshot. Never raises into UI callers.
+    """
+    spec = dict(source_spec or {})
+    warnings: List[str] = []
+
+    if not override_path and is_database_source(spec):
+        return {
+            "ok": False,
+            "reason": "database_source",
+            "is_database": True,
+            "expected_path": "",
+            "warnings": [],
+        }
+
+    loaded_df = None
+    polars_ds = None
+    updated_spec = dict(spec)
+
+    try:
+        if override_path:
+            p = _safe_is_local_file(override_path)
+            if p is None:
+                return {
+                    "ok": False,
+                    "reason": "file_missing",
+                    "is_database": False,
+                    "expected_path": str(override_path),
+                    "warnings": [],
+                }
+            loaded_df, polars_ds, new_spec = load_replacement_file(
+                p, sheet_name=spec.get("sheet_name")
+            )
+            updated_spec = dict(spec)
+            updated_spec.update(new_spec)
+        elif isinstance(spec.get("compose_spec"), dict):
+            cspec = spec["compose_spec"]
+            mode = str(cspec.get("mode") or "").lower()
+            from services import dataset_composer as dc
+            from services.polars_engine import ensure_dataset
+
+            if mode == "union":
+                raw_sources = list(cspec.get("sources") or [])
+                missing = [
+                    str(s.get("path") or "")
+                    for s in raw_sources
+                    if _safe_is_local_file(s.get("path")) is None
+                ]
+                if not raw_sources or missing:
+                    return {
+                        "ok": False,
+                        "reason": "file_missing",
+                        "is_database": False,
+                        "expected_path": missing[0] if missing else "",
+                        "missing_paths": missing,
+                        "warnings": [],
+                    }
+                compose_sources = [dc.coerce_source(s) for s in raw_sources]
+                res = dc.union_datasets(
+                    compose_sources,
+                    source_column=cspec.get("source_column"),
+                    use_duckdb=bool(cspec.get("use_duckdb", False)),
+                )
+                loaded_df = res.df
+                polars_ds = ensure_dataset(loaded_df, source=str(cspec.get("label") or "union"))
+            elif mode == "join":
+                fact_raw = cspec.get("fact_source") or {}
+                jcs_raw = list(cspec.get("join_configs") or [])
+                all_paths = [fact_raw.get("path")] + [
+                    (jc.get("dim_source") or {}).get("path") for jc in jcs_raw
+                ]
+                missing = [str(p) for p in all_paths if _safe_is_local_file(p) is None]
+                if not fact_raw.get("path") or missing:
+                    return {
+                        "ok": False,
+                        "reason": "file_missing",
+                        "is_database": False,
+                        "expected_path": missing[0] if missing else "",
+                        "missing_paths": missing,
+                        "warnings": [],
+                    }
+                fact_src = dc.coerce_source(fact_raw)
+                join_cfgs = []
+                for jc in jcs_raw:
+                    join_cfgs.append({
+                        **jc,
+                        "dim_source": dc.coerce_source(jc["dim_source"]),
+                    })
+                res = dc.join_datasets(fact_src, join_cfgs)
+                loaded_df = res.df
+                polars_ds = ensure_dataset(loaded_df, source=str(cspec.get("label") or "join"))
+            else:
+                return {
+                    "ok": False,
+                    "reason": "unsupported_compose",
+                    "is_database": False,
+                    "expected_path": "",
+                    "warnings": [],
+                }
+        else:
+            raw_path = spec.get("source_path") or spec.get("file_path") or ""
+            p = _safe_is_local_file(raw_path)
+            if p is None:
+                return {
+                    "ok": False,
+                    "reason": "file_missing" if raw_path else "no_source_path",
+                    "is_database": False,
+                    "expected_path": str(raw_path),
+                    "warnings": [],
+                }
+            loaded_df, polars_ds, new_spec = load_replacement_file(
+                p, sheet_name=spec.get("sheet_name")
+            )
+            updated_spec = dict(spec)
+            updated_spec.update(new_spec)
+    except Exception as exc:
+        log.warning("auto_load_session_dataset load failed: %s", exc)
+        return {
+            "ok": False,
+            "reason": "load_error",
+            "error": str(exc),
+            "is_database": False,
+            "expected_path": str(override_path or spec.get("source_path") or ""),
+            "warnings": [],
+        }
+
+    base_df = loaded_df
+    final_df = loaded_df
+
+    # Replay saved transformation pipeline on the freshly loaded raw frame.
+    steps_raw = _safe_json_loads(pipeline_json, [])
+    if isinstance(steps_raw, list) and steps_raw:
+        try:
+            from services.pipeline_service import PipelineService
+            from services.polars_engine import ensure_dataset
+
+            pipe = PipelineService()
+            pipe.reset(base_df)
+            pipe.load_json(pipeline_json, replace=True)
+            replayed, err = pipe.replay()
+            if err:
+                warnings.append(f"Pipeline replay warning: {err}")
+            if replayed is not None:
+                final_df = replayed
+                polars_ds = ensure_dataset(
+                    final_df,
+                    source=str(updated_spec.get("source_path") or updated_spec.get("file_name") or "session"),
+                )
+        except Exception as exc:
+            log.warning("auto_load_session_dataset pipeline replay failed: %s", exc)
+            warnings.append(f"Saved transformations could not be fully replayed: {exc}")
+
+    # Schema drift check against session charts, KPIs, and slicers.
+    missing_columns: List[str] = []
+    if session_meta is not None or session_charts is not None:
+        try:
+            reqs = extract_session_requirements(session_meta or {}, session_charts or [])
+            needed = list(reqs.get("post_pipeline_required_columns") or [])
+            present = set(getattr(final_df, "columns", []) or [])
+            missing_columns = [c for c in needed if c not in present]
+            if missing_columns:
+                preview = ", ".join(missing_columns[:5])
+                suffix = f" (+{len(missing_columns) - 5} more)" if len(missing_columns) > 5 else ""
+                warnings.append(
+                    f"Source file schema changed — missing column(s): {preview}{suffix}."
+                )
+        except Exception:
+            log.debug("auto_load_session_dataset schema check failed", exc_info=True)
+
+    dataset_hash, dataset_uri = "", ""
+    if save_bundle and final_df is not None:
+        try:
+            from services.session_bundle import save_dataset
+            dataset_hash, dataset_uri = save_dataset(final_df)
+        except Exception:
+            log.debug("auto_load_session_dataset bundle save failed", exc_info=True)
+
+    return {
+        "ok": True,
+        "df": final_df,
+        "base_df": base_df,
+        "polars_dataset": polars_ds,
+        "source_spec": redact_source_spec(updated_spec, df=final_df),
+        "dataset_hash": dataset_hash,
+        "dataset_uri": dataset_uri,
+        "missing_columns": missing_columns,
+        "warnings": warnings,
+    }
 
 
 def load_replacement_database(spec: dict) -> Tuple[Any, Any, dict]:

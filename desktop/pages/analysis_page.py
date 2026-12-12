@@ -108,6 +108,7 @@ class AnalysisPage(QWidget):
         self._bridge_write_guard = False               # suppress charts_changed rebuild during live preview
         self._bulk_bridge_write = False                # suppress charts_changed rebuild during Generate/Re-Generate (one refresh at the end)
         self._pending_select_uid: str | None = None      # chart to select on the next refresh (Generate/Re-Generate target)
+        self._df_context_sig: Optional[tuple] = None     # last (df_id, rows, cols, cls, grain) synced into config_panel
 
         # Debounced live preview for Layout/Typography edits (design:
         # "changes appear instantly on the chart").
@@ -331,6 +332,7 @@ class AnalysisPage(QWidget):
         self.config_panel.settings_changed.connect(self._on_settings_changed)
         self.bridge.charts_changed.connect(self._on_charts_changed)
         self.bridge.theme_changed.connect(self._on_theme_changed)
+        self.bridge.df_changed.connect(self._on_df_changed)
         if hasattr(self.bridge, "data_model_changed"):
             self.bridge.data_model_changed.connect(self._sync_model_grain_bar)
         self.cmb_grain_table.currentIndexChanged.connect(self._on_grain_changed)
@@ -660,6 +662,7 @@ class AnalysisPage(QWidget):
         else:
             self._settings_target_uid = None
 
+        self._df_context_sig = self._current_df_context_sig(df)
         self.config_panel.reset_dirty()
         self.config_panel.setVisible(True)
 
@@ -1680,10 +1683,83 @@ class AnalysisPage(QWidget):
             self._refresh_charts()
             self.bridge.save_draft()
 
+    def _current_df_context_sig(self, df: Optional[pl.DataFrame]) -> Optional[tuple]:
+        """Cheap signature identifying the active dataset + column classification."""
+        if df is None:
+            return None
+        try:
+            cls = self._user_classification()
+            cls_sig = (
+                tuple(cls.get("numeric") or ()),
+                tuple(cls.get("categorical") or ()),
+                tuple(cls.get("datetime") or ()),
+            ) if isinstance(cls, dict) else None
+            rows = int(df.height) if hasattr(df, "height") else int(len(df))
+            return (
+                id(df),
+                rows,
+                tuple(df.columns),
+                cls_sig,
+                self._selected_grain_table(),
+            )
+        except Exception:
+            return (id(df),)
+
+    def _on_df_changed(self, _df=None) -> None:
+        """Synchronously clear or rebuild column dropdowns when the dataset changes."""
+        df = self._active_analysis_df()
+        if df is None:
+            self._preview_fast_timer.stop()
+            self._preview_timer.stop()
+            self._df_context_sig = None
+            self._roles = None
+            self._num = []
+            self._cat = []
+            self._dt = []
+            self._dims = []
+            self._all_cols = []
+            self._geo_profile_cache = None
+            self._settings_target_uid = None
+            if hasattr(self, "_desc_token"):
+                self._desc_token += 1
+            if hasattr(self.config_panel, "clear_active"):
+                self.config_panel.clear_active()
+            self.config_panel.setVisible(False)
+            return
+
+        cur_sig = self._current_df_context_sig(df)
+        if cur_sig == self._df_context_sig:
+            if self._active_analysis == "descriptive" or self.config_panel.has_builder():
+                return
+
+        self._geo_profile_cache = None
+
+        if self._active_analysis is None:
+            self._df_context_sig = cur_sig
+            return
+
+        if self._active_analysis == "descriptive":
+            self._df_context_sig = cur_sig
+            try:
+                self._refresh_descriptive_table()
+            except Exception:
+                log.debug("analysis df_changed: could not refresh descriptive table", exc_info=True)
+            return
+
+        try:
+            # Rebuild the active builder immediately so every dropdown reflects
+            # the new dataset's columns on the very first frame (set_context alone
+            # only stores _ctx and leaves stale combo boxes mounted).
+            has_charts = bool(self.bridge.get("charts") or [])
+            self._build_config_panel(self._active_analysis, bind=has_charts)
+        except Exception:
+            log.debug("analysis df_changed: could not rebuild config panel", exc_info=True)
+
     # -- Public API ----------------------------------------------------------
 
     def refresh(self) -> None:
         """Refresh the page when navigated to."""
+        self._on_df_changed(self.bridge.df)
         self._refresh_charts()
         # A dashboard canvas pencil lands here via navigate_requested with
         # the target uid on the bridge. Consumed once (popped first) so a

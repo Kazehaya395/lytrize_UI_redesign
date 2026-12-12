@@ -177,6 +177,13 @@ class UploadPage(QWidget):
         self.btn_save_csv.clicked.connect(self._on_save_csv)
         controls.addWidget(self.btn_save_csv)
 
+        self.btn_clear_data = QPushButton("🗑 Clear Data")
+        self.btn_clear_data.setProperty("kind", "danger")
+        self.btn_clear_data.setEnabled(False)
+        self.btn_clear_data.setToolTip("Remove the currently loaded dataset and reset to a fresh state")
+        self.btn_clear_data.clicked.connect(self._on_clear_data)
+        controls.addWidget(self.btn_clear_data)
+
         self.btn_undo_pipe = QPushButton("↩ Undo")
         self.btn_undo_pipe.setToolTip("Undo last transformation step (Ctrl+Z)")
         self.btn_undo_pipe.setEnabled(False)
@@ -435,11 +442,16 @@ class UploadPage(QWidget):
             infer_format_from_name,
             redact_source_spec,
         )
+        try:
+            resolved_path = str(path.expanduser().resolve()) if str(path) else ""
+        except OSError:
+            resolved_path = str(path)
         source_spec = redact_source_spec({
             "kind": "file",
             "format": infer_format_from_name(path.name),
             "file_name": path.name or "dataset",
             "label": path.name or "dataset",
+            "source_path": resolved_path,
         }, df=df)
         self._ingest_loaded(
             df, source_name=path.name or "dataset",
@@ -540,7 +552,8 @@ class UploadPage(QWidget):
 
     def _ingest_loaded(self, df: pl.DataFrame, *, source_name: str,
                        signature: str, is_excel: bool,
-                       display: str, source_spec: Optional[dict] = None) -> None:
+                       display: str, source_spec: Optional[dict] = None,
+                       keep_model: bool = False) -> None:
         """Shared ingest path for file and database imports."""
         self.progress.setValue(60)
 
@@ -548,6 +561,15 @@ class UploadPage(QWidget):
         prev_sig = self.bridge.get("file_signature")
         if prev_sig and prev_sig != signature:
             self.bridge.set("table_classifications", {})
+            # New dataset replaces old context: clear stale charts/analysis
+            # state that may reference old columns.
+            if self.bridge.get("charts") or []:
+                self.bridge.clear_charts()
+            if not keep_model:
+                try:
+                    self.bridge.set_data_model(None)
+                except Exception:
+                    pass
 
         # Store in session
         self.bridge.set("file_name", source_name)
@@ -613,6 +635,7 @@ class UploadPage(QWidget):
         if dialog.exec() != QDialog.Accepted:
             return
         spec = dialog.compose_spec()
+        self._last_compose_spec = spec
         self.progress.setRange(0, 0)
         self.progress.setVisible(True)
         self.btn_import.setEnabled(False)
@@ -634,12 +657,27 @@ class UploadPage(QWidget):
         self.btn_import.setEnabled(True)
         self.btn_combine.setEnabled(True)
         self.btn_db.setEnabled(True)
+        # Compose worker may have already set a RelationshipModel via signal.
+        keep_model = bool(getattr(self.bridge, "data_model", None))
+        from services.session_refresh_service import redact_source_spec
+        raw_compose = getattr(self, "_last_compose_spec", None) or {}
+        compose_mode = str(raw_compose.get("mode") or ("model" if keep_model else "union"))
+        compose_source_spec = redact_source_spec({
+            "kind": "compose",
+            "format": "parquet",
+            "file_name": f"{label}.parquet",
+            "label": label,
+            "compose_mode": compose_mode,
+            "compose_spec": raw_compose,
+        }, df=df)
         self._ingest_loaded(
             df,
             source_name=f"{label}.parquet",
             signature=f"composed:{label}:{df.height}x{df.width}",
             is_excel=False,
             display=label,
+            source_spec=compose_source_spec,
+            keep_model=keep_model,
         )
         QMessageBox.information(
             self,
@@ -781,6 +819,7 @@ class UploadPage(QWidget):
         if has_data:
             self.btn_go_analysis.setEnabled(True)
             self.btn_save_csv.setEnabled(True)
+            self.btn_clear_data.setEnabled(True)
             # Show transform tabs (now includes Column Classification as
             # its first tab, alongside Column Manager/Data Cleaner/etc.)
             self._transform_scroll.setVisible(True)
@@ -799,7 +838,58 @@ class UploadPage(QWidget):
             if self._dtype_transformer_panel is not None:
                 self._dtype_transformer_panel.set_dataframe(df)
         else:
+            # No data: reset upload UI so stale previews/labels do not linger.
+            self.btn_go_analysis.setEnabled(False)
+            self.btn_save_csv.setEnabled(False)
+            self.btn_clear_data.setEnabled(False)
+            self.btn_undo_pipe.setEnabled(False)
+            self.btn_redo_pipe.setEnabled(False)
             self._transform_scroll.setVisible(False)
+            self.lbl_file.setText("No file loaded")
+            self._current_file = None
+            self._model_table_frames = {}
+            self._model_sig = None
+            try:
+                self.search_box.blockSignals(True)
+                self.search_box.clear()
+            finally:
+                self.search_box.blockSignals(False)
+            if hasattr(self, "cmb_filter_col"):
+                self.cmb_filter_col.blockSignals(True)
+                self.cmb_filter_col.clear()
+                self.cmb_filter_col.addItem("All columns")
+                self.cmb_filter_col.blockSignals(False)
+            if self._classifier_panel is not None and hasattr(self._classifier_panel, "set_dataframe"):
+                try:
+                    self._classifier_panel.set_dataframe(None)
+                except Exception:
+                    pass
+            if self._column_manager_panel is not None and hasattr(self._column_manager_panel, "set_dataframe"):
+                try:
+                    self._column_manager_panel.set_dataframe(None)
+                except Exception:
+                    pass
+            if self._data_cleaner_panel is not None and hasattr(self._data_cleaner_panel, "set_dataframe"):
+                try:
+                    self._data_cleaner_panel.set_dataframe(None)
+                except Exception:
+                    pass
+            if self._dtype_transformer_panel is not None and hasattr(self._dtype_transformer_panel, "set_dataframe"):
+                try:
+                    self._dtype_transformer_panel.set_dataframe(None)
+                except Exception:
+                    pass
+            try:
+                self._sync_model_bar(None)
+            except Exception:
+                pass
+            try:
+                excel_tab_index = self._transform_tabs.indexOf(self._excel_loader_panel)
+                if excel_tab_index != -1:
+                    self._transform_tabs.removeTab(excel_tab_index)
+                    self._transform_tabs.setCurrentIndex(0)
+            except Exception:
+                pass
 
     def _on_preview_mode(self, index: int = -1) -> None:
         """Handle preview mode change (Top/Bottom/Random/All).
@@ -811,6 +901,8 @@ class UploadPage(QWidget):
         """
         df = self._view_source()
         if df is None:
+            self._model.set_dataframe(pl.DataFrame())
+            self._auto_fit_index_width()
             return
 
         mode = self.preview_mode.currentText()
@@ -1114,6 +1206,38 @@ class UploadPage(QWidget):
             return
         self._model.set_dataframe(self._current_view_df())
 
+    def _on_clear_data(self) -> None:
+        """Clear the currently loaded dataset and reset to a fresh state."""
+        has_data = self.bridge.df is not None
+        has_charts = bool(self.bridge.get("charts") or [])
+        if not has_data and not has_charts:
+            self._on_df_changed(None)
+            return
+        msg = "Remove the currently loaded dataset and reset the workspace to a fresh state?"
+        if has_charts:
+            msg += "\n\nThis will also clear charts/analysis state in the current session."
+        reply = QMessageBox.question(
+            self,
+            "Clear Data",
+            msg,
+            QMessageBox.Yes | QMessageBox.No,
+        )
+        if reply != QMessageBox.Yes:
+            return
+        try:
+            self.bridge.clear_session()
+        except Exception as exc:
+            log.warning("clear_session failed during Clear Data: %s", exc)
+            try:
+                self.bridge.set_df(None)
+            except Exception:
+                pass
+        # Ensure upload UI is fully reset even if a signal was missed.
+        try:
+            self._on_df_changed(None)
+        except Exception:
+            pass
+
     def _on_save_csv(self) -> None:
         """Save the rows the user is currently looking at to a CSV file.
 
@@ -1190,6 +1314,22 @@ class UploadPage(QWidget):
         self.bridge.set_df(df)
         self.bridge.set("file_name", f"{sheet_name}.xlsx")
         self.bridge.set("file_signature", f"{sheet_name}.xlsx:{df.height}x{len(df.columns)}")
+        try:
+            from services.session_refresh_service import redact_source_spec
+            cur_path = str(Path(self._current_file).expanduser().resolve()) if self._current_file else ""
+            existing_spec = dict(self.bridge.get("source_spec") or {})
+            updated_spec = redact_source_spec({
+                **existing_spec,
+                "kind": "file",
+                "format": "xlsx",
+                "file_name": f"{sheet_name}.xlsx",
+                "label": f"{sheet_name}.xlsx",
+                "source_path": cur_path or existing_spec.get("source_path", ""),
+                "sheet_name": sheet_name,
+            }, df=df)
+            self.bridge.set("source_spec", updated_spec)
+        except Exception:
+            log.debug("Failed to update source_spec for Excel sheet %s", sheet_name, exc_info=True)
         self._update_preview_label()
         self.btn_go_analysis.setEnabled(True)
 

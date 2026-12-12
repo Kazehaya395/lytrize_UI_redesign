@@ -174,6 +174,14 @@ class AnalysisConfigPanel(QFrame):
         dt_cols, palette_names, all_cols, group_cols)."""
         self._ctx = {k: v for k, v in ctx.items() if v is not None}
 
+    def clear_active(self) -> None:
+        """Tear down any mounted settings builder and clear column context."""
+        for _page in (self.body_generate, self.body_layout, self.body_typo):
+            self._clear_page(_page)
+        self._builder = None
+        self._ctx = {}
+        self._editing = False
+
     def set_chart_number(self, n: int, title: str = "") -> None:
         """Record which chart the form is bound to (header shows type only).
 
