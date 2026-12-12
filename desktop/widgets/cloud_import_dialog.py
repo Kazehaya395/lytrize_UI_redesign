@@ -157,6 +157,123 @@ class CloudSyncWorker(QThread):
             self.failed.emit(str(exc))
 
 
+
+
+class MultiCloudSyncWorker(QThread):
+    """Check and re-download any updated cloud sources inside a composed dataset/model."""
+
+    status_changed = Signal(str)
+    progress_changed = Signal(int)
+    up_to_date = Signal(dict)              # (compose_spec,)
+    synced = Signal(dict, list)            # (updated_compose_spec, changed_source_names)
+    failed = Signal(str)
+
+    def __init__(self, compose_spec: dict, *, force: bool = False, parent=None) -> None:
+        super().__init__(parent)
+        import copy
+        self._compose_spec = copy.deepcopy(compose_spec or {})
+        self._force = bool(force)
+        self._cancel_event = threading.Event()
+
+    def request_cancel(self) -> None:
+        self._cancel_event.set()
+
+    def run(self) -> None:
+        try:
+            from services.cloud_connectors import CloudFileRef, get_provider
+
+            cspec = self._compose_spec
+            cloud_sources = dict(cspec.get("cloud_sources") or {})
+            if not cloud_sources:
+                self.up_to_date.emit(cspec)
+                return
+
+            changed: list[str] = []
+            updated_paths: dict[str, str] = {}
+            updated_refs: dict[str, dict] = {}
+            total = len(cloud_sources)
+
+            for idx, (src_name, raw_ref) in enumerate(cloud_sources.items(), start=1):
+                if self._cancel_event.is_set():
+                    return
+                ref = raw_ref if isinstance(raw_ref, CloudFileRef) else CloudFileRef.from_dict(raw_ref)
+                provider = get_provider(ref.provider)
+                self.status_changed.emit(
+                    f"Checking {src_name} ({idx}/{total}) on {provider.display_name}…"
+                )
+                self.progress_changed.emit(-1)
+                probe = provider.check_metadata(ref)
+
+                cache_exists = bool(ref.local_cache_path and Path(ref.local_cache_path).is_file())
+                if not self._force and probe.not_modified and cache_exists:
+                    updated_refs[src_name] = ref.to_dict()
+                    continue
+
+                if probe.modified_time:
+                    ref.modified_time = probe.modified_time
+                if probe.md5_checksum:
+                    ref.md5_checksum = probe.md5_checksum
+                if probe.size_bytes:
+                    ref.size_bytes = probe.size_bytes
+                if probe.name:
+                    ref.name = probe.name
+
+                self.status_changed.emit(
+                    f"Syncing {ref.effective_filename()} ({idx}/{total})…"
+                )
+                self.progress_changed.emit(0 if ref.size_bytes else -1)
+
+                def _on_progress(done: int, total_b: int) -> None:
+                    if total_b > 0:
+                        self.progress_changed.emit(min(99, max(1, int(done * 100 / total_b))))
+
+                local_path = provider.download_to_cache(
+                    ref,
+                    progress_cb=_on_progress,
+                    cancel_event=self._cancel_event,
+                )
+                ref.local_cache_path = str(local_path)
+                updated_paths[src_name] = str(local_path)
+                updated_refs[src_name] = ref.to_dict()
+                changed.append(src_name)
+
+            if not changed:
+                self.up_to_date.emit(cspec)
+                return
+
+            # Patch updated local cache paths and cloud_refs back into compose_spec
+            cspec["cloud_sources"] = updated_refs
+
+            def _patch_src(s: Any) -> None:
+                if isinstance(s, dict):
+                    nm = str(s.get("name") or "")
+                    if nm in updated_paths:
+                        s["path"] = updated_paths[nm]
+                    if nm in updated_refs:
+                        s["cloud_ref"] = updated_refs[nm]
+                elif hasattr(s, "name") and hasattr(s, "path"):
+                    nm = str(getattr(s, "name", "") or "")
+                    if nm in updated_paths:
+                        try:
+                            s.path = Path(updated_paths[nm])
+                        except Exception:
+                            pass
+
+            for s in (cspec.get("sources") or []):
+                _patch_src(s)
+            if cspec.get("fact_source") is not None:
+                _patch_src(cspec["fact_source"])
+            for jc in (cspec.get("join_configs") or []):
+                if isinstance(jc, dict) and jc.get("dim_source") is not None:
+                    _patch_src(jc["dim_source"])
+
+            self.progress_changed.emit(100)
+            self.synced.emit(cspec, changed)
+        except Exception as exc:
+            log.warning("Multi-source cloud sync failed: %s", exc)
+            self.failed.emit(str(exc))
+
+
 # ---------------------------------------------------------------------------
 # Unified Import Source Dialog
 # ---------------------------------------------------------------------------
@@ -164,9 +281,10 @@ class CloudSyncWorker(QThread):
 class ImportSourceDialog(QDialog):
     """Compact modal launcher letting the user import from Local or Cloud Drive."""
 
-    def __init__(self, parent=None) -> None:
+    def __init__(self, parent=None, *, cloud_only: bool = False) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Import Dataset")
+        self._cloud_only = bool(cloud_only)
+        self.setWindowTitle("Add Cloud Dataset" if self._cloud_only else "Import Dataset")
         self.setMinimumWidth(520)
         self.setModal(True)
 
@@ -183,11 +301,15 @@ class ImportSourceDialog(QDialog):
         root.setContentsMargins(20, 18, 20, 18)
         root.setSpacing(12)
 
-        heading = QLabel("📁 Import Dataset")
+        heading = QLabel("☁️ Add Dataset from Cloud" if self._cloud_only else "📁 Import Dataset")
         heading.setProperty("class", "pageTitle")
         root.addWidget(heading)
 
-        sub = QLabel("Load a dataset from your computer or connect a cloud drive.")
+        sub = QLabel(
+            "Choose a dataset from Google Drive, OneDrive, or SharePoint to include in your model."
+            if self._cloud_only
+            else "Load a dataset from your computer or connect a cloud drive."
+        )
         sub.setProperty("class", "muted")
         root.addWidget(sub)
 
@@ -200,6 +322,7 @@ class ImportSourceDialog(QDialog):
         self.btn_local.setProperty("kind", "primary")
         self.btn_local.clicked.connect(self._on_pick_local)
         local_card.layout().addWidget(self.btn_local)
+        local_card.setVisible(not self._cloud_only)
         root.addWidget(local_card)
 
         # -- 2. Google Drive & Sheets Card --

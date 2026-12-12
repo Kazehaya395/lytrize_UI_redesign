@@ -134,17 +134,44 @@ def _serialize_compose_spec(raw_compose: Any) -> Optional[dict]:
     if mode not in ("union", "join", "model"):
         return None
 
+    def _sanitize_cloud_ref(raw_ref: Any) -> Optional[dict]:
+        if raw_ref is None:
+            return None
+        if hasattr(raw_ref, "to_dict"):
+            raw_ref = raw_ref.to_dict()
+        if not isinstance(raw_ref, dict) or not raw_ref.get("file_id"):
+            return None
+        try:
+            from services.cloud_connectors.base import CloudFileRef
+            return CloudFileRef.from_dict(raw_ref).to_dict()
+        except Exception:
+            return {
+                str(k): v
+                for k, v in raw_ref.items()
+                if not any(tok in str(k).lower() for tok in ("token", "secret", "password", "api_key", "private_key"))
+            }
+
+    raw_cloud_sources = raw_compose.get("cloud_sources")
+    clean_cloud_sources: Dict[str, dict] = {}
+    if isinstance(raw_cloud_sources, dict):
+        for cname, cref in raw_cloud_sources.items():
+            sref = _sanitize_cloud_ref(cref)
+            if sref:
+                clean_cloud_sources[str(cname)] = sref
+
     def _ser_source(src: Any) -> Optional[dict]:
         if isinstance(src, dict):
             p = src.get("path") or src.get("source_path")
             name = src.get("name") or (Path(str(p)).stem if p else "")
             sheet = src.get("sheet_name")
             sep = src.get("separator") or ","
+            sref = _sanitize_cloud_ref(src.get("cloud_ref"))
         else:
             p = getattr(src, "path", None)
             name = getattr(src, "name", "")
             sheet = getattr(src, "sheet_name", None)
             sep = getattr(src, "separator", ",") or ","
+            sref = _sanitize_cloud_ref(getattr(src, "cloud_ref", None))
         if not p:
             return None
         entry: Dict[str, Any] = {"name": str(name), "path": str(p)}
@@ -152,6 +179,11 @@ def _serialize_compose_spec(raw_compose: Any) -> Optional[dict]:
             entry["sheet_name"] = sheet
         if sep and sep != ",":
             entry["separator"] = str(sep)
+        if sref is None and str(name) in clean_cloud_sources:
+            sref = clean_cloud_sources[str(name)]
+        if sref is not None:
+            entry["cloud_ref"] = sref
+            clean_cloud_sources[str(name)] = sref
         return entry
 
     out: Dict[str, Any] = {"mode": mode}
@@ -166,6 +198,8 @@ def _serialize_compose_spec(raw_compose: Any) -> Optional[dict]:
         if raw_compose.get("source_column"):
             out["source_column"] = str(raw_compose["source_column"])
         out["use_duckdb"] = bool(raw_compose.get("use_duckdb", False))
+        if clean_cloud_sources:
+            out["cloud_sources"] = clean_cloud_sources
         return out
     if mode == "join":
         fact = _ser_source(raw_compose.get("fact_source"))
@@ -189,12 +223,27 @@ def _serialize_compose_spec(raw_compose: Any) -> Optional[dict]:
                 "dedupe_dim": bool(jc.get("dedupe_dim", True)),
             })
         out["join_configs"] = jcs
+        if clean_cloud_sources:
+            out["cloud_sources"] = clean_cloud_sources
         return out
     # model
     sources = [_ser_source(s) for s in (raw_compose.get("sources") or [])]
     sources = [s for s in sources if s]
     if sources:
         out["sources"] = sources
+    if isinstance(raw_compose.get("relationships"), list):
+        out["relationships"] = [dict(r) for r in raw_compose["relationships"] if isinstance(r, dict)]
+    if raw_compose.get("default_table"):
+        out["default_table"] = str(raw_compose["default_table"])
+    if isinstance(raw_compose.get("roles"), dict):
+        out["roles"] = {str(k): str(v) for k, v in raw_compose["roles"].items()}
+    if isinstance(raw_compose.get("positions"), dict):
+        out["positions"] = {
+            str(k): list(v) if isinstance(v, (list, tuple)) else v
+            for k, v in raw_compose["positions"].items()
+        }
+    if clean_cloud_sources:
+        out["cloud_sources"] = clean_cloud_sources
     return out
 
 
@@ -413,18 +462,48 @@ def auto_load_session_dataset(
             updated_spec["source_path"] = str(cached_p)
             updated_spec["cloud_ref"] = ref.to_dict()
         elif isinstance(spec.get("compose_spec"), dict):
-            cspec = spec["compose_spec"]
+            import copy
+            cspec = copy.deepcopy(spec["compose_spec"])
             mode = str(cspec.get("mode") or "").lower()
             from services import dataset_composer as dc
             from services.polars_engine import ensure_dataset
 
+            cloud_map = dict(cspec.get("cloud_sources") or {})
+
+            def _ensure_compose_source_local(src_dict: dict) -> Optional[str]:
+                """Return local file path, silently re-downloading from cloud if cached file is missing."""
+                p = _safe_is_local_file(src_dict.get("path"))
+                if p is not None:
+                    return str(p)
+                sname = str(src_dict.get("name") or "")
+                raw_ref = src_dict.get("cloud_ref") or cloud_map.get(sname)
+                if isinstance(raw_ref, dict) and raw_ref.get("file_id"):
+                    try:
+                        from services.cloud_connectors import CloudFileRef, get_provider
+                        ref = CloudFileRef.from_dict(raw_ref)
+                        p2 = _safe_is_local_file(ref.local_cache_path)
+                        if p2 is None:
+                            provider = get_provider(ref.provider)
+                            dl = provider.download_to_cache(ref)
+                            p2 = _safe_is_local_file(dl)
+                        if p2 is not None:
+                            ref.local_cache_path = str(p2)
+                            ref_dict = ref.to_dict()
+                            src_dict["path"] = str(p2)
+                            src_dict["cloud_ref"] = ref_dict
+                            if sname:
+                                cloud_map[sname] = ref_dict
+                            return str(p2)
+                    except Exception as c_exc:
+                        warnings.append(f"Cloud restore failed for {sname or raw_ref.get('name')}: {c_exc}")
+                return None
+
             if mode == "union":
                 raw_sources = list(cspec.get("sources") or [])
-                missing = [
-                    str(s.get("path") or "")
-                    for s in raw_sources
-                    if _safe_is_local_file(s.get("path")) is None
-                ]
+                missing = []
+                for s in raw_sources:
+                    if not isinstance(s, dict) or _ensure_compose_source_local(s) is None:
+                        missing.append(str((s or {}).get("path") or (s or {}).get("name") or ""))
                 if not raw_sources or missing:
                     return {
                         "ok": False,
@@ -432,8 +511,11 @@ def auto_load_session_dataset(
                         "is_database": False,
                         "expected_path": missing[0] if missing else "",
                         "missing_paths": missing,
-                        "warnings": [],
+                        "warnings": warnings,
                     }
+                if cloud_map:
+                    cspec["cloud_sources"] = cloud_map
+                updated_spec["compose_spec"] = cspec
                 compose_sources = [dc.coerce_source(s) for s in raw_sources]
                 res = dc.union_datasets(
                     compose_sources,
@@ -445,10 +527,13 @@ def auto_load_session_dataset(
             elif mode == "join":
                 fact_raw = cspec.get("fact_source") or {}
                 jcs_raw = list(cspec.get("join_configs") or [])
-                all_paths = [fact_raw.get("path")] + [
-                    (jc.get("dim_source") or {}).get("path") for jc in jcs_raw
-                ]
-                missing = [str(p) for p in all_paths if _safe_is_local_file(p) is None]
+                missing = []
+                if not isinstance(fact_raw, dict) or _ensure_compose_source_local(fact_raw) is None:
+                    missing.append(str(fact_raw.get("path") or fact_raw.get("name") or ""))
+                for jc in jcs_raw:
+                    dim_s = jc.get("dim_source") if isinstance(jc, dict) else None
+                    if not isinstance(dim_s, dict) or _ensure_compose_source_local(dim_s) is None:
+                        missing.append(str((dim_s or {}).get("path") or (dim_s or {}).get("name") or ""))
                 if not fact_raw.get("path") or missing:
                     return {
                         "ok": False,
@@ -456,8 +541,11 @@ def auto_load_session_dataset(
                         "is_database": False,
                         "expected_path": missing[0] if missing else "",
                         "missing_paths": missing,
-                        "warnings": [],
+                        "warnings": warnings,
                     }
+                if cloud_map:
+                    cspec["cloud_sources"] = cloud_map
+                updated_spec["compose_spec"] = cspec
                 fact_src = dc.coerce_source(fact_raw)
                 join_cfgs = []
                 for jc in jcs_raw:

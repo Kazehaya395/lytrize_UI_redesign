@@ -132,9 +132,16 @@ class CombineDatasetsDialog(QDialog):
         self.btn_add_files = QPushButton("➕ Add Files (CSV / Parquet / Excel)…")
         self.btn_add_files.setProperty("kind", "primary")
         self.btn_add_files.clicked.connect(self._on_add_files)
+        self.btn_add_cloud = QPushButton("☁️ Add from Cloud…")
+        self.btn_add_cloud.setProperty("kind", "secondary")
+        self.btn_add_cloud.setToolTip(
+            "Import a dataset from Google Drive, OneDrive, or SharePoint into this Union, Join, or Relationship Model."
+        )
+        self.btn_add_cloud.clicked.connect(self._on_add_cloud_file)
         self.btn_remove_file = QPushButton("Remove Selected")
         self.btn_remove_file.clicked.connect(self._on_remove_selected)
         file_bar.addWidget(self.btn_add_files)
+        file_bar.addWidget(self.btn_add_cloud)
         file_bar.addWidget(self.btn_remove_file)
         file_bar.addStretch()
         root.addLayout(file_bar)
@@ -464,9 +471,31 @@ class CombineDatasetsDialog(QDialog):
 
     # -- Public helpers -----------------------------------------------------
 
-    def add_source_path(self, path: str | Path, sheet_name: Any = None) -> dict[str, Any]:
+    def add_source_path(
+        self,
+        path: str | Path,
+        sheet_name: Any = None,
+        *,
+        cloud_ref: Any = None,
+    ) -> dict[str, Any]:
         """Inspect file schema cheaply (header/few rows) and register it."""
         p = Path(path).expanduser().resolve()
+        cloud_ref_dict: Optional[dict[str, Any]] = None
+        display_stem = p.stem
+        display_file = p.name
+        if cloud_ref is not None:
+            if hasattr(cloud_ref, "to_dict"):
+                cloud_ref_dict = cloud_ref.to_dict()
+                eff_name = cloud_ref.effective_filename()
+            elif isinstance(cloud_ref, dict):
+                cloud_ref_dict = dict(cloud_ref)
+                eff_name = str(cloud_ref_dict.get("name") or p.name)
+            else:
+                eff_name = p.name
+            if eff_name:
+                display_file = eff_name
+                display_stem = Path(eff_name).stem or p.stem
+
         ext = p.suffix.lower()
         if ext in (".xlsx", ".xlsm", ".xlsb", ".xls") and sheet_name is None:
             sheets = excel_sheet_names(p)
@@ -474,15 +503,15 @@ class CombineDatasetsDialog(QDialog):
             if len(sheets) > 1 and self.isVisible():
                 picked, ok = QInputDialog.getItem(
                     self, "Select Excel Sheet",
-                    f"Choose sheet from {p.name}:", sheets, 0, False,
+                    f"Choose sheet from {display_file}:", sheets, 0, False,
                 )
                 if ok and picked:
                     sheet_name = picked
         info = inspect_source_schema(
-            ComposeSource(name=p.stem, path=p, sheet_name=sheet_name),
+            ComposeSource(name=display_stem, path=p, sheet_name=sheet_name),
             sample_rows=5,
         )
-        base_name = p.stem if sheet_name is None else f"{p.stem}:{sheet_name}"
+        base_name = display_stem if sheet_name is None else f"{display_stem}:{sheet_name}"
         disp_name = base_name
         existing_names = {s["name"] for s in self._sources}
         suffix_n = 2
@@ -490,13 +519,15 @@ class CombineDatasetsDialog(QDialog):
             disp_name = f"{base_name}_{suffix_n}"
             suffix_n += 1
 
-        entry = {
+        entry: dict[str, Any] = {
             "name": disp_name,
             "path": str(p),
             "sheet_name": sheet_name,
             "columns": list(info["columns"]),
             "dtypes": dict(info["dtypes"]),
         }
+        if cloud_ref_dict:
+            entry["cloud_ref"] = cloud_ref_dict
         self._sources.append(entry)
         self._model_roles.setdefault(disp_name, "fact")
         self._auto_detected_once = False
@@ -622,11 +653,16 @@ class CombineDatasetsDialog(QDialog):
             )
             for s in self._sources
         ]
+        cloud_sources = {
+            s["name"]: dict(s["cloud_ref"])
+            for s in self._sources
+            if isinstance(s.get("cloud_ref"), dict) and s["cloud_ref"].get("file_id")
+        }
         if self.tabs.currentIndex() == 2:
             default_tbl = self.cmb_model_default.currentText() or (
                 sources[0].name if sources else ""
             )
-            return {
+            spec: dict[str, Any] = {
                 "mode": "model",
                 "sources": sources,
                 "relationships": [dict(r) for r in self._model_rels],
@@ -635,6 +671,9 @@ class CombineDatasetsDialog(QDialog):
                 "positions": self.rel_canvas.node_positions(),
                 "label": f"{default_tbl}_model" if default_tbl else "relationship_model",
             }
+            if cloud_sources:
+                spec["cloud_sources"] = cloud_sources
+            return spec
         if self.tabs.currentIndex() == 1:
             fact_idx = max(0, self.cmb_fact.currentIndex())
             fact_src = sources[fact_idx]
@@ -658,23 +697,29 @@ class CombineDatasetsDialog(QDialog):
                     "cols_to_bring": cols_to_bring,
                     "dedupe_dim": row["chk_dedupe"].isChecked(),
                 })
-            return {
+            spec = {
                 "mode": "join",
                 "fact_source": fact_src,
                 "join_configs": join_configs,
                 "label": f"{fact_src.name}_merged",
             }
+            if cloud_sources:
+                spec["cloud_sources"] = cloud_sources
+            return spec
         src_col = (
             self.txt_source_col.text().strip() or "_source_file"
             if self.chk_source_col.isChecked() else None
         )
-        return {
+        spec = {
             "mode": "union",
             "sources": sources,
             "source_column": src_col,
             "use_duckdb": self.chk_duckdb_union.isChecked(),
             "label": f"combined_{len(sources)}_datasets",
         }
+        if cloud_sources:
+            spec["cloud_sources"] = cloud_sources
+        return spec
 
     # -- Slots: File list ---------------------------------------------------
 
@@ -690,6 +735,23 @@ class CombineDatasetsDialog(QDialog):
                 self.add_source_path(fp)
             except Exception as exc:
                 QMessageBox.warning(self, "Could Not Read File", f"{Path(fp).name}:\n{exc}")
+
+    def _on_add_cloud_file(self) -> None:
+        from desktop.widgets.cloud_import_dialog import ImportSourceDialog
+
+        dlg = ImportSourceDialog(self, cloud_only=True)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        if dlg.choice == "cloud" and dlg.local_cache_path:
+            try:
+                self.add_source_path(dlg.local_cache_path, cloud_ref=dlg.cloud_ref)
+            except Exception as exc:
+                label = (
+                    dlg.cloud_ref.effective_filename()
+                    if getattr(dlg, "cloud_ref", None) is not None
+                    else Path(dlg.local_cache_path).name
+                )
+                QMessageBox.warning(self, "Could Not Read Cloud File", f"{label}:\n{exc}")
 
     def _on_remove_selected(self) -> None:
         row = self.list_files.currentRow()
@@ -714,12 +776,20 @@ class CombineDatasetsDialog(QDialog):
         self.cmb_fact.clear()
         self.cmb_model_default.clear()
 
+        _prov_names = {
+            "gdrive": "Google Drive",
+            "onedrive": "OneDrive",
+            "sharepoint": "SharePoint",
+        }
         for s in self._sources:
-            self.list_files.addItem(
-                QListWidgetItem(
-                    f"📄 {s['name']} — {len(s['columns'])} cols ({Path(s['path']).name})"
-                )
-            )
+            cref = s.get("cloud_ref")
+            if isinstance(cref, dict) and cref.get("file_id"):
+                prov = _prov_names.get(str(cref.get("provider") or ""), "Cloud")
+                orig = str(cref.get("name") or Path(s["path"]).name)
+                label_txt = f"☁️ {s['name']} — {len(s['columns'])} cols ({prov}: {orig})"
+            else:
+                label_txt = f"📄 {s['name']} — {len(s['columns'])} cols ({Path(s['path']).name})"
+            self.list_files.addItem(QListWidgetItem(label_txt))
             self.cmb_fact.addItem(f"{s['name']} ({len(s['columns'])} cols)")
             self.cmb_model_default.addItem(s["name"])
 

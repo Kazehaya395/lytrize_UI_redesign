@@ -178,6 +178,7 @@ class UploadPage(QWidget):
         root.addLayout(file_info_row)
 
         self._active_cloud_ref = None
+        self._active_compose_cloud_spec = None
         self._cloud_sync_worker = None
         self._auto_sync_ctrl = None
 
@@ -452,6 +453,7 @@ class UploadPage(QWidget):
         """Load a local or cloud-cached file via the background ImportWorker."""
         self._current_file = file_path
         self._active_cloud_ref = cloud_ref
+        self._active_compose_cloud_spec = None
         self.progress.setVisible(True)
         self.progress.setValue(10)
         self.btn_import.setEnabled(False)
@@ -536,8 +538,45 @@ class UploadPage(QWidget):
             except RuntimeError:
                 pass
 
-    def _update_cloud_sync_bar(self, cloud_ref, *, synced_note: str = "") -> None:
+    def _compose_cloud_label(self, compose_spec: Optional[dict]) -> str:
+        cs = (compose_spec or {}).get("cloud_sources") or {}
+        if not isinstance(cs, dict) or not cs:
+            return "Cloud"
+        prov_map = {
+            "gdrive": "Google Drive",
+            "onedrive": "OneDrive",
+            "sharepoint": "SharePoint",
+        }
+        provs: list[str] = []
+        for raw_ref in cs.values():
+            if isinstance(raw_ref, dict):
+                pl = prov_map.get(str(raw_ref.get("provider") or ""), "Cloud")
+                if pl not in provs:
+                    provs.append(pl)
+        n = len(cs)
+        prov_str = ", ".join(provs) if provs else "Cloud"
+        return f"{prov_str} ({n} file{'s' if n != 1 else ''})"
+
+    def _update_cloud_sync_bar(
+        self,
+        cloud_ref,
+        *,
+        synced_note: str = "",
+        compose_spec: Optional[dict] = None,
+    ) -> None:
         if cloud_ref is None:
+            if isinstance(compose_spec, dict) and compose_spec.get("cloud_sources"):
+                if getattr(self, "_auto_sync_ctrl", None) is not None:
+                    self._auto_sync_ctrl.stop()
+                lbl = self._compose_cloud_label(compose_spec)
+                suffix = f" · {synced_note}" if synced_note else ""
+                self.lbl_cloud_status.setText(f"☁️ {lbl}{suffix}")
+                self.lbl_cloud_status.setVisible(True)
+                self.btn_sync_now.setVisible(True)
+                self.btn_sync_now.setEnabled(True)
+                self.cmb_auto_sync.setVisible(False)
+                self.btn_apply_cloud_update.setVisible(False)
+                return
             self.lbl_cloud_status.setVisible(False)
             self.btn_sync_now.setVisible(False)
             self.cmb_auto_sync.setVisible(False)
@@ -616,8 +655,12 @@ class UploadPage(QWidget):
         self.cmb_auto_sync.blockSignals(False)
 
     def _on_sync_now(self) -> None:
-        """Manually check the connected cloud file for changes and refresh if updated."""
+        """Manually check connected cloud file(s) for changes and refresh if updated."""
         cloud_ref = getattr(self, "_active_cloud_ref", None)
+        compose_cloud = getattr(self, "_active_compose_cloud_spec", None)
+        if cloud_ref is None and isinstance(compose_cloud, dict) and compose_cloud.get("cloud_sources"):
+            self._on_sync_compose_cloud(compose_cloud)
+            return
         if cloud_ref is None:
             return
         from desktop.widgets.cloud_import_dialog import CloudSyncWorker
@@ -680,9 +723,109 @@ class UploadPage(QWidget):
         self.progress.setRange(0, 100)
         self.progress.setVisible(False)
         self.btn_import.setEnabled(True)
+        self.btn_combine.setEnabled(True)
         self.btn_sync_now.setEnabled(True)
-        self._update_cloud_sync_bar(self._active_cloud_ref, synced_note="Sync failed")
+        self._update_cloud_sync_bar(
+            self._active_cloud_ref,
+            synced_note="Sync failed",
+            compose_spec=self._active_compose_cloud_spec,
+        )
         QMessageBox.warning(self, "Cloud Sync Error", error)
+
+    def _on_sync_compose_cloud(self, compose_spec: dict) -> None:
+        """Check all cloud sources in a composed Union/Join/Star Schema and re-compose if changed."""
+        from desktop.widgets.cloud_import_dialog import MultiCloudSyncWorker
+
+        self.btn_apply_cloud_update.setVisible(False)
+        self.btn_sync_now.setEnabled(False)
+        self.btn_import.setEnabled(False)
+        self.btn_combine.setEnabled(False)
+        self.progress.setRange(0, 0)
+        self.progress.setVisible(True)
+        self.lbl_cloud_status.setText("☁️ Checking cloud sources…")
+
+        worker = MultiCloudSyncWorker(compose_spec, parent=None)
+        worker.status_changed.connect(lambda msg: self.lbl_cloud_status.setText(f"☁️ {msg}"))
+        worker.progress_changed.connect(
+            lambda pct: (
+                self.progress.setRange(0, 0)
+                if pct < 0
+                else (self.progress.setRange(0, 100), self.progress.setValue(pct))
+            )
+        )
+        worker.up_to_date.connect(self._on_multi_cloud_sync_up_to_date)
+        worker.synced.connect(self._on_multi_cloud_sync_synced)
+        worker.failed.connect(self._on_cloud_sync_failed)
+        self._cloud_sync_worker = worker
+        worker.start()
+
+    def _on_multi_cloud_sync_up_to_date(self, compose_spec: dict) -> None:
+        from datetime import datetime
+
+        self._finish_cloud_sync_worker()
+        self._active_compose_cloud_spec = compose_spec
+        self.progress.setRange(0, 100)
+        self.progress.setVisible(False)
+        self.btn_import.setEnabled(True)
+        self.btn_combine.setEnabled(True)
+        self.btn_sync_now.setEnabled(True)
+        stamp = datetime.now().strftime("%H:%M")
+        self._update_cloud_sync_bar(
+            None,
+            compose_spec=compose_spec,
+            synced_note=f"Up to date ({stamp})",
+        )
+
+    def _on_multi_cloud_sync_synced(self, updated_spec: dict, changed_names: list) -> None:
+        from services.dataset_composer import ComposeSource
+
+        self._finish_cloud_sync_worker()
+        self._active_compose_cloud_spec = updated_spec
+
+        def _to_cs(item):
+            if isinstance(item, ComposeSource):
+                return item
+            if isinstance(item, dict):
+                return ComposeSource(
+                    name=str(item.get("name") or ""),
+                    path=Path(str(item.get("path") or "")),
+                    sheet_name=item.get("sheet_name"),
+                )
+            return item
+
+        rebuilt = dict(updated_spec)
+        mode = str(rebuilt.get("mode") or "union").lower()
+        if mode in ("union", "model") and isinstance(rebuilt.get("sources"), list):
+            rebuilt["sources"] = [_to_cs(s) for s in rebuilt["sources"]]
+        elif mode == "join":
+            if rebuilt.get("fact_source") is not None:
+                rebuilt["fact_source"] = _to_cs(rebuilt["fact_source"])
+            if isinstance(rebuilt.get("join_configs"), list):
+                new_jcs = []
+                for jc in rebuilt["join_configs"]:
+                    if isinstance(jc, dict):
+                        jc_copy = dict(jc)
+                        if jc_copy.get("dim_source") is not None:
+                            jc_copy["dim_source"] = _to_cs(jc_copy["dim_source"])
+                        new_jcs.append(jc_copy)
+                rebuilt["join_configs"] = new_jcs
+
+        self._last_compose_spec = rebuilt
+        self.progress.setRange(0, 0)
+        self.progress.setVisible(True)
+        self.btn_import.setEnabled(False)
+        self.btn_combine.setEnabled(False)
+        self.btn_db.setEnabled(False)
+        self.lbl_file.setText(f"⏳ Re-composing updated cloud sources ({', '.join(changed_names[:3])})…")
+
+        worker = DatasetComposeWorker(rebuilt, self)
+        worker.finished_ok.connect(self._on_compose_finished)
+        worker.polars_ready.connect(self.bridge.set_polars_dataset)
+        worker.model_ready.connect(self.bridge.set_data_model)
+        worker.failed.connect(self._on_compose_failed)
+        worker.finished.connect(worker.deleteLater)
+        self._compose_worker = worker
+        worker.start()
 
     def _on_db_import(self) -> None:
         """Open the database connection dialog and load the chosen view."""
@@ -893,6 +1036,12 @@ class UploadPage(QWidget):
             "compose_mode": compose_mode,
             "compose_spec": raw_compose,
         }, df=df)
+        self._active_cloud_ref = None
+        ser_cspec = compose_source_spec.get("compose_spec") if isinstance(compose_source_spec, dict) else None
+        if isinstance(ser_cspec, dict) and ser_cspec.get("cloud_sources"):
+            self._active_compose_cloud_spec = ser_cspec
+        else:
+            self._active_compose_cloud_spec = None
         self._ingest_loaded(
             df,
             source_name=f"{label}.parquet",
@@ -902,6 +1051,14 @@ class UploadPage(QWidget):
             source_spec=compose_source_spec,
             keep_model=keep_model,
         )
+        if self._active_compose_cloud_spec is not None:
+            self._update_cloud_sync_bar(
+                None,
+                compose_spec=self._active_compose_cloud_spec,
+                synced_note="Synced just now",
+            )
+        else:
+            self._update_cloud_sync_bar(None)
         QMessageBox.information(
             self,
             "Combine Complete",
@@ -1043,20 +1200,37 @@ class UploadPage(QWidget):
             self.btn_go_analysis.setEnabled(True)
             self.btn_save_csv.setEnabled(True)
             self.btn_clear_data.setEnabled(True)
-            # Restore Cloud Sync bar if a cloud-backed saved session was opened
+            # Restore Cloud Sync bar if a cloud-backed saved session (single or composed) was opened
             src_spec = self.bridge.get("source_spec")
             if isinstance(src_spec, dict) and isinstance(src_spec.get("cloud_ref"), dict) and src_spec["cloud_ref"].get("file_id"):
                 try:
                     from services.cloud_connectors import CloudFileRef
 
+                    self._active_compose_cloud_spec = None
                     self._active_cloud_ref = CloudFileRef.from_dict(src_spec["cloud_ref"])
                     self._update_cloud_sync_bar(self._active_cloud_ref, synced_note="Connected")
                 except Exception:
                     pass
-            elif getattr(self, "_active_cloud_ref", None) is not None and not (
-                isinstance(src_spec, dict) and src_spec.get("kind") == "cloud"
+            elif (
+                isinstance(src_spec, dict)
+                and isinstance(src_spec.get("compose_spec"), dict)
+                and src_spec["compose_spec"].get("cloud_sources")
             ):
                 self._active_cloud_ref = None
+                self._active_compose_cloud_spec = src_spec["compose_spec"]
+                self._update_cloud_sync_bar(
+                    None,
+                    compose_spec=self._active_compose_cloud_spec,
+                    synced_note="Connected",
+                )
+            elif (
+                getattr(self, "_active_cloud_ref", None) is not None
+                or getattr(self, "_active_compose_cloud_spec", None) is not None
+            ) and not (
+                isinstance(src_spec, dict) and src_spec.get("kind") in ("cloud", "compose")
+            ):
+                self._active_cloud_ref = None
+                self._active_compose_cloud_spec = None
                 self._update_cloud_sync_bar(None)
             # Show transform tabs (now includes Column Classification as
             # its first tab, alongside Column Manager/Data Cleaner/etc.)
@@ -1084,6 +1258,7 @@ class UploadPage(QWidget):
             self.lbl_file.setText("No file loaded")
             self._current_file = None
             self._active_cloud_ref = None
+            self._active_compose_cloud_spec = None
             self._update_cloud_sync_bar(None)
             self._model_table_frames = {}
             self._model_sig = None
