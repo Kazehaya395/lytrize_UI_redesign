@@ -335,6 +335,9 @@ class UploadPage(QWidget):
         self._excel_loader_panel = ExcelLoaderPanel(self.bridge)
         self._excel_loader_panel.sheet_selected.connect(self._on_excel_sheet_selected)
         self._excel_loader_panel.merged_table_ready.connect(self._on_excel_merged_ready)
+        self._excel_loader_panel.settings_width_changed.connect(
+            lambda w: self._sync_transform_settings_width(self._excel_loader_panel, w)
+        )
         self._transform_tabs.addTab(self._excel_loader_panel, "📑 Excel Sheets")
 
         # Applied Steps timeline & Undo/Redo / JSON Recipe tab
@@ -368,19 +371,15 @@ class UploadPage(QWidget):
         self._transform_scroll.setVisible(False)
         splitter.addWidget(self._transform_scroll)
 
-        splitter.setStretchFactor(0, 3)
-        splitter.setStretchFactor(1, 2)
-        # childrenCollapsible defaults to True in Qt, which let either pane
-        # be dragged all the way to 0px and vanish completely (reported:
-        # dragging toward the table made the whole transform-tools section,
-        # tab bar included, disappear with no way to tell it was still
-        # there). False + explicit small floors means dragging always
-        # leaves at least the tab bar / a few table rows visible and
-        # grabbable, instead of a full disappearing act.
+        splitter.setStretchFactor(0, 0)
+        splitter.setStretchFactor(1, 1)
         splitter.setChildrenCollapsible(False)
         self.table.setMinimumHeight(100)
         self._transform_scroll.setMinimumHeight(48)
-        splitter.setSizes([400, 300])
+        splitter.setSizes([334, 420])
+        self._main_splitter = splitter
+        self._user_resized_splitter = False
+        splitter.splitterMoved.connect(self._on_main_splitter_moved)
         root.addWidget(splitter, stretch=1)
 
     # -- Signal connections -------------------------------------------------
@@ -407,9 +406,51 @@ class UploadPage(QWidget):
         if hasattr(self.bridge, "redo_pipeline") and self.bridge.redo_pipeline():
             self._on_operation_applied("↪️ Redid transformation step")
 
+    def _on_main_splitter_moved(self, _pos: int, _index: int) -> None:
+        self._user_resized_splitter = True
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        if not getattr(self, "_user_resized_splitter", False) and getattr(self, "_transform_scroll", None) is not None:
+            if self._transform_scroll.isVisible():
+                QTimer.singleShot(0, self._fit_table_splitter_to_preview)
+
+    def _fit_table_splitter_to_preview(self) -> None:
+        """Size the top preview table snugly to visible rows so there is no dead gap."""
+        splitter = getattr(self, "_main_splitter", None)
+        if splitter is None or getattr(self, "_user_resized_splitter", False):
+            return
+        if not self._transform_scroll.isVisible():
+            return
+        total_h = splitter.height()
+        if total_h <= 0:
+            return
+        mode = self.preview_mode.currentText() if hasattr(self, "preview_mode") else "Top 10"
+        row_cnt = self._model.rowCount()
+        if mode == "All rows" and row_cnt > 12:
+            top_h = max(260, int(total_h * 0.52))
+        else:
+            header_h = self.table.horizontalHeader().height() or 32
+            visible_rows = min(max(row_cnt, 1), 10)
+            rows_h = sum(
+                (self.table.rowHeight(r) or self.table.verticalHeader().defaultSectionSize() or 28)
+                for r in range(visible_rows)
+            )
+            hbar = self.table.horizontalScrollBar()
+            hbar_h = (hbar.sizeHint().height() or 14) if (hbar is not None and hbar.maximum() > 0) else 0
+            # Exact table content height: header + actual row heights + horizontal scrollbar (if needed) + 2px border
+            top_h = max(120, min(int(total_h * 0.50), header_h + rows_h + hbar_h + 2))
+        bot_h = max(220, total_h - top_h)
+        splitter.blockSignals(True)
+        try:
+            splitter.setSizes([top_h, bot_h])
+        finally:
+            splitter.blockSignals(False)
+
     def _sync_transform_settings_width(self, source_panel, width: int) -> None:
         """Keep the settings vs preview split width synchronized across all transform tabs."""
         for panel in (
+            self._excel_loader_panel,
             self._column_manager_panel,
             self._data_cleaner_panel,
             self._dtype_transformer_panel,
@@ -941,6 +982,7 @@ class UploadPage(QWidget):
         self.bridge.set("file_name", source_name)
         self.bridge.set("file_signature", signature)
         self.bridge.set("source_spec", dict(source_spec or {}))
+        self._user_resized_splitter = False
         self.bridge.set_df(df)
 
         # Update model -- through the preview path so the grid always shows
@@ -1235,6 +1277,7 @@ class UploadPage(QWidget):
             # Show transform tabs (now includes Column Classification as
             # its first tab, alongside Column Manager/Data Cleaner/etc.)
             self._transform_scroll.setVisible(True)
+            QTimer.singleShot(0, self._fit_table_splitter_to_preview)
             if self._classifier_panel is not None:
                 saved_cls = self._saved_classification_for_current_table()
                 self._classifier_panel.set_dataframe(df, saved_classification=saved_cls)
@@ -1337,6 +1380,7 @@ class UploadPage(QWidget):
             # All rows), so the index gutter has to be re-measured -- this
             # is what stops a 6-digit-wide gutter on a 10-row preview.
             self._auto_fit_index_width()
+            QTimer.singleShot(0, self._fit_table_splitter_to_preview)
 
     def _on_search(self, text: str) -> None:
         """Debounce entry point: restart the timer on every keystroke
@@ -1723,37 +1767,85 @@ class UploadPage(QWidget):
     # -- Excel handling -----------------------------------------------------
 
     def _on_excel_sheet_selected(self, df: pl.DataFrame, sheet_name: str) -> None:
-        """Handle single sheet selection from Excel loader."""
-        self.bridge.set_df(df)
-        self.bridge.set("file_name", f"{sheet_name}.xlsx")
-        self.bridge.set("file_signature", f"{sheet_name}.xlsx:{df.height}x{len(df.columns)}")
+        """Handle single sheet selection from Excel loader and record in Applied Steps."""
+        existing_spec = dict(self.bridge.get("source_spec") or {})
+        has_cloud = bool(
+            isinstance(existing_spec.get("cloud_ref"), dict)
+            and existing_spec["cloud_ref"].get("file_id")
+        )
+        cur_path = str(Path(self._current_file).expanduser().resolve()) if self._current_file else ""
+        disp_name = existing_spec.get("file_name") or (
+            Path(cur_path).name if cur_path else f"{sheet_name}.xlsx"
+        )
         try:
             from services.session_refresh_service import redact_source_spec
-            cur_path = str(Path(self._current_file).expanduser().resolve()) if self._current_file else ""
-            existing_spec = dict(self.bridge.get("source_spec") or {})
             updated_spec = redact_source_spec({
                 **existing_spec,
-                "kind": "file",
+                "kind": "cloud" if has_cloud else "file",
                 "format": "xlsx",
-                "file_name": f"{sheet_name}.xlsx",
-                "label": f"{sheet_name}.xlsx",
+                "file_name": disp_name,
+                "label": disp_name,
                 "source_path": cur_path or existing_spec.get("source_path", ""),
                 "sheet_name": sheet_name,
             }, df=df)
             self.bridge.set("source_spec", updated_spec)
         except Exception:
             log.debug("Failed to update source_spec for Excel sheet %s", sheet_name, exc_info=True)
+
+        self.bridge.set("file_name", disp_name)
+        self.bridge.set("file_signature", f"{disp_name}:{sheet_name}:{df.height}x{len(df.columns)}")
+        if self.bridge.df is not None and hasattr(self.bridge, "record_pipeline_step"):
+            self.bridge.record_pipeline_step(
+                "excel_sheet",
+                f"Use Excel sheet '{sheet_name}'",
+                {"sheet_name": sheet_name},
+                df,
+            )
+        else:
+            self.bridge.set_df(df)
+
+        self._on_preview_mode()
         self._update_preview_label()
         self.btn_go_analysis.setEnabled(True)
+        self.lbl_file.setText(
+            f"✅ {disp_name} [{sheet_name}] — {df.shape[0]:,} rows × {df.shape[1]} columns"
+        )
+        if getattr(self, "_excel_loader_panel", None) is not None:
+            self._excel_loader_panel.notify_applied(
+                f"✅ Applied sheet '{sheet_name}' ({df.shape[0]:,} rows × {df.shape[1]} cols) and recorded in Applied Steps."
+            )
 
     def _on_excel_merged_ready(self, df: pl.DataFrame, summary: str) -> None:
-        """Handle merged table from Excel loader."""
-        self.bridge.set_df(df)
+        """Handle merged table from Excel loader and record in Applied Steps."""
+        existing_spec = dict(self.bridge.get("source_spec") or {})
+        has_cloud = bool(
+            isinstance(existing_spec.get("cloud_ref"), dict)
+            and existing_spec["cloud_ref"].get("file_id")
+        )
+        first_line = (summary or "").splitlines()[0].strip() if summary else "join"
         self.bridge.set("file_name", "merged_table.xlsx")
         self.bridge.set("file_signature", f"merged_table.xlsx:{df.height}x{len(df.columns)}")
+        if self.bridge.df is not None and hasattr(self.bridge, "record_pipeline_step"):
+            self.bridge.record_pipeline_step(
+                "excel_merge",
+                f"Merge Excel sheets ({first_line})",
+                {"summary": summary},
+                df,
+            )
+        else:
+            self.bridge.set_df(df)
+
+        if has_cloud and getattr(self, "_active_cloud_ref", None) is not None:
+            self._update_cloud_sync_bar(self._active_cloud_ref, synced_note="Merged")
+
+        self._on_preview_mode()
         self._update_preview_label()
         self.btn_go_analysis.setEnabled(True)
         self.lbl_file.setText(f"✅ Merged table — {df.shape[0]:,} rows × {df.shape[1]} columns")
+        if getattr(self, "_excel_loader_panel", None) is not None:
+            self._excel_loader_panel.notify_applied(
+                f"✅ Merged table applied ({df.shape[0]:,} rows × {df.shape[1]} cols) and recorded in Applied Steps."
+            )
 
     # -- Column classification -----------------------------------------------
 
