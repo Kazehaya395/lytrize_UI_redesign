@@ -743,19 +743,44 @@ def live_preview_label(text='Preview - 123 Inter'):
         lbl.setStyleSheet(label_style())
     except Exception:
         pass
-    lbl.setProperty('theme_role', 'label')
+    lbl.setProperty('theme_role', 'preview')
     return lbl
 def apply_preview_font(lbl, family, style, size=13):
-    f = QFont(family, size)
-    s = (style or 'Normal').lower()
-    f.setBold('bold' in s)
-    it = ('italic' in s) or ('oblique' in s)
+    fam = str(family or 'Inter')
+    st = str(style or 'Normal')
+    s = st.lower()
+    is_bold = 'bold' in s
+    is_italic = ('italic' in s) or ('oblique' in s)
+    is_under = 'underline' in s
+    px = max(12, min(20, int(size or 13)))
+    f = QFont(fam, px)
+    f.setBold(is_bold)
     try:
-        f.setItalic(it)
+        f.setItalic(is_italic)
+        f.setUnderline(is_under)
     except Exception:
         pass
     lbl.setFont(f)
-    lbl.setText(f'Preview - 123 {family}')
+    try:
+        from desktop.theme import current_mode
+        ink = '#f8fafc' if current_mode() == 'dark' else '#111827'
+    except Exception:
+        ink = '#111827'
+    fam_q = fam.replace('"', '')
+    weight = '700' if is_bold else '400'
+    fstyle = 'italic' if is_italic else 'normal'
+    decor = 'underline' if is_under else 'none'
+    try:
+        lbl.setStyleSheet(
+            f'color: {ink}; background: transparent; '
+            f'font-family: "{fam_q}"; font-size: {px}px; '
+            f'font-weight: {weight}; font-style: {fstyle}; '
+            f'text-decoration: {decor};'
+        )
+    except Exception:
+        pass
+    lbl._preview_font_args = (fam, st, size)
+    lbl.setText(f'Preview - 123 {fam}')
 class AnalysisSettingsBase(QWidget):
     values_changed = Signal(dict)
     generate_requested = Signal()
@@ -1045,6 +1070,12 @@ def restyle_tree(root):
                 w.setStyleSheet(group_label_style())
             elif role == 'label':
                 w.setStyleSheet(label_style())
+            elif role == 'preview':
+                args = getattr(w, '_preview_font_args', None)
+                if args:
+                    apply_preview_font(w, *args)
+                else:
+                    w.setStyleSheet(label_style())
             elif role == 'swatch':
                 try:
                     fn = getattr(w, '_retint', None)

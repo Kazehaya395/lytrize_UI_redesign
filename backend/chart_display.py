@@ -218,7 +218,7 @@ def default_layout_opts() -> dict:
         "title_position": "top",
         "title_gap": 16,
         "show_legend": True,
-        "show_colorbar": False,
+        "show_colorbar": True,
         "colorbar_position": "right",
         "x_axes": "bottom",
         "y_axes": "left",

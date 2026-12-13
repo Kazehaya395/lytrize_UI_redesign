@@ -789,7 +789,7 @@
       tip.style.left = Math.max(6, Math.min(rw - twTip - 6, e.point.x + 12)) + "px";
       tip.style.top = Math.max(6, Math.min(rh - thTip - 6, e.point.y + 12)) + "px";
     });
-    map.on("mouseleave", function () { tip.style.display = "none"; });
+    map.on("mouseleave", function () { tip.style.display = "none"; map.getCanvas().style.cursor = ""; });
 
     map.on("click", function (e) {
       var activeLayers = queryLayers.filter(function (id) { return !!map.getLayer(id); });
@@ -847,7 +847,7 @@
       if (getComputedStyle(root).position === "static") root.style.position = "relative";
       var holder = document.createElement("div");
       holder.className = "ly-gl-canvas-wrap";
-      holder.style.cssText = "position:absolute;inset:0;width:100%;height:100%;";
+      holder.style.cssText = "position:absolute;inset:0;width:100%;height:100%;user-select:none;-webkit-user-select:none;";
       root.appendChild(holder);
       var styleSpec = createStyleSpec(model, geojson, srcs);
       var map;

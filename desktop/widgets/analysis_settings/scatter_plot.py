@@ -147,6 +147,8 @@ class ScatterPlotSettings(TimeSeriesSettings):
 
     def _on_palette(self, text):
         self._pending['palette'] = str(text)
+        self._layout_opts['palette'] = str(text)
+        self._sync_layout_palette_widget(str(text))
         self._mark_dirty(emit=True)
 
     def _on_render_mode(self, text):
@@ -190,7 +192,8 @@ class ScatterPlotSettings(TimeSeriesSettings):
         for key, dflt in (('x_col', ''), ('y_col', ''), ('color_col', ''),
                           ('size_col', ''), ('trendline', TRENDLINES[0]),
                           ('palette', '')):
-            p[key] = v.get(key, p.get(key, dflt))
+            raw = v.get(key, dflt)
+            p[key] = raw if raw is not None else dflt
         for attr, key, dflt in (('_combo_x', 'x_col', ''), ('_combo_y', 'y_col', ''),
                                 ('_combo_color', 'color_col', ''),
                                 ('_combo_size', 'size_col', ''),
@@ -201,12 +204,16 @@ class ScatterPlotSettings(TimeSeriesSettings):
                 continue
             try:
                 w.blockSignals(True)
-                want = str(p.get(key) or dflt)
-                if want and want in [w.itemText(i) for i in range(w.count())]:
+                want = str(p.get(key) if p.get(key) is not None else dflt)
+                items = [w.itemText(i) for i in range(w.count())]
+                if want in items:
                     w.setCurrentText(want)
+                elif items:
+                    w.setCurrentIndex(0)
                 w.blockSignals(False)
             except Exception:
                 pass
+        self._sync_layout_palette_widget(p.get('palette'))
 
 
     def _add_scatter_rows(self, root):

@@ -7,7 +7,7 @@ import logging
 from pathlib import Path
 from typing import Optional
 
-from PySide6.QtCore import Qt, QUrl, Signal
+from PySide6.QtCore import Qt, QTimer, QUrl, Signal
 from PySide6.QtWidgets import QWidget, QVBoxLayout, QLabel
 
 from modules.chart_model import validate_chart_model
@@ -28,10 +28,17 @@ body{font-family:Inter,'Noto Sans','Noto Emoji',sans-serif}
 (function(){
   let chart=null, model=null, renderer=null, activeThemeMode=null, resizeTimer=0, drawRevision=0;
   let lastW=0, lastH=0, lastStructSig='', hasPainted=false;
+  function legendClickModeOf(m){
+    const l=((m&&m.recipe&&m.recipe.layout)||{}), lg=((m&&m.display&&m.display.legend)||{});
+    const raw=String(l.legend_itemclick||'').toLowerCase();
+    if(lg.click===false||raw==='false'||raw==='none') return 'none';
+    if(lg.click==='single'||raw==='toggleothers'||raw==='single') return 'toggleothers';
+    return 'toggle';
+  }
   function structSigOf(m){
     const d=(m&&m.display)||{}, dt=(m&&m.data)||{}, mp=(dt.map)||{};
     const ser=(dt.series||[]).map(function(s){return String(s.type||'')+':'+String(s.axis||0);}).join(',');
-    return [m&&m.chart_type||'',d.orientation||'',d.dual_axis?1:0,d.dual_axis_orientation||'',d.map_visualization||'',mp.id||'',d.map_basemap||'',d.map_theme||'',d.map_projection||'',d.map_scope||'',d.donut?1:0,ser].join('|');
+    return [m&&m.chart_type||'',d.orientation||'',d.dual_axis?1:0,d.dual_axis_orientation||'',d.map_visualization||'',mp.id||'',d.map_basemap||'',d.map_theme||'',d.map_projection||'',d.map_scope||'',d.donut?1:0,legendClickModeOf(m),ser].join('|');
   }
   let mapLoadFailed=false;
   const pendingMaps={};
@@ -128,6 +135,24 @@ body{font-family:Inter,'Noto Sans','Noto Emoji',sans-serif}
       root.style.whiteSpace='pre-wrap';
       return;
     }
+    if(!chart.__lytrizeLegendClickBound){
+      chart.__lytrizeLegendClickBound=true;
+      chart.on('legendselectchanged',function(params){
+        if(!model || legendClickModeOf(model)!=='toggleothers') return;
+        const clicked=params&&params.name;
+        const sel=(params&&params.selected)||{};
+        const names=Object.keys(sel);
+        if(!clicked || names.length<2) return;
+        const othersVisible=names.some(function(n){return n!==clicked && sel[n]!==false;});
+        const nextSel={};
+        if(othersVisible){
+          names.forEach(function(n){nextSel[n]=(n===clicked);});
+        }else{
+          names.forEach(function(n){nextSel[n]=true;});
+        }
+        chart.setOption({legend:{selected:nextSel}},false);
+      });
+    }
     if(!chart.__lytrizeMapRoamBound){
       chart.__lytrizeMapRoamBound=true;
       chart.on('georoam',function(){
@@ -172,6 +197,16 @@ body{font-family:Inter,'Noto Sans','Noto Emoji',sans-serif}
     root.style.whiteSpace='pre-wrap';
   });
   window.lytrizeSetChartModel=function(next){model=next;draw();};
+  window.lytrizeResizeOrDraw=function(){
+    if(!model) return;
+    const cw=root.clientWidth, ch=root.clientHeight;
+    if(!cw || !ch) return;
+    if(!hasPainted){ draw(); return; }
+    if(cw!==lastW || ch!==lastH){
+      if(chart){ try{ chart.resize({width:cw,height:ch}); }catch(e){} }
+      clearTimeout(resizeTimer); resizeTimer=setTimeout(draw, 100);
+    }
+  };
   window.lytrizeDispose=function(){if(window.LytrizeGLMap)window.LytrizeGLMap.dispose(root);if(chart){chart.dispose();chart=null;}renderer=null;model=null;hasPainted=false;lastStructSig='';};
   new ResizeObserver(function(){
     const cw = root.clientWidth, ch = root.clientHeight;
@@ -403,6 +438,19 @@ class EChartsWebView(QWidget):
     def _on_render_result(self, result) -> None:
         if isinstance(result, str) and result:
             self.render_error.emit(result)
+
+    def ensure_painted(self) -> None:
+        """Paint or resize the chart once the widget has real geometry."""
+        if (self.isVisible() and self._view is not None
+                and self._loaded and self._model is not None):
+            self._view.page().runJavaScript(
+                "window.lytrizeResizeOrDraw && window.lytrizeResizeOrDraw()"
+            )
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        if self._view is not None and self._loaded and self._model is not None:
+            QTimer.singleShot(0, self.ensure_painted)
 
     def closeEvent(self, event) -> None:  # noqa: N802
         self.clear()

@@ -16,7 +16,7 @@ import tempfile
 from typing import Any, Optional
 import zipfile
 
-from PySide6.QtCore import Signal, Slot, QRunnable, QThreadPool, QObject
+from PySide6.QtCore import QSize, Signal, Slot, QRunnable, QThreadPool, QObject
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QFileDialog, QMessageBox, QFrame, QGroupBox, QComboBox,
@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
 )
 
 from desktop.theme import PAGE_MARGINS
+from desktop.widgets.icon_registry import get_icon, make_icon_title, make_info_badge
 from desktop.session_bridge import SessionBridge
 from desktop.workers import SessionRefreshApplyWorker, SessionRefreshLoadWorker
 from services.database_service import (
@@ -315,35 +316,51 @@ class ProfilePage(QWidget):
 
         # -- Header --
         header = QHBoxLayout()
-        title = QLabel("💾 Vault & Sync")
-        title.setProperty("class", "pageTitle")
-        header.addWidget(title)
+        title_wrap, _title_lbl = make_icon_title(
+            "nav.profile", "Vault & Sync", icon_size=30, title_class="pageTitle"
+        )
+        header.addWidget(title_wrap)
         header.addStretch()
         root.addLayout(header)
 
         # -- Backup / Restore section --
-        backup_group = QGroupBox("📦 Session Packages")
-        backup_layout = QVBoxLayout(backup_group)
-        backup_layout.setContentsMargins(16, 12, 16, 16)
-        backup_layout.setSpacing(8)
-
-        backup_desc = QLabel(
+        _backup_tip = (
             "Export saved dashboards, datasets, and their settings into one "
             "portable Lytrize package, or restore a package or older JSON backup."
         )
-        backup_desc.setProperty("class", "muted")
-        backup_desc.setStyleSheet("font-size: 12px;")
-        backup_desc.setWordWrap(True)
-        backup_layout.addWidget(backup_desc)
+        backup_group = QGroupBox("")
+        backup_layout = QVBoxLayout(backup_group)
+        backup_layout.setContentsMargins(16, 12, 16, 16)
+        backup_layout.setSpacing(10)
+
+        backup_head = QHBoxLayout()
+        backup_head.setSpacing(6)
+        backup_title_wrap, _ = make_icon_title(
+            "vault.save", "Session Packages", icon_size=22, title_class="cardTitle", spacing=8
+        )
+        backup_title_wrap.setToolTip(_backup_tip)
+        backup_head.addWidget(backup_title_wrap)
+        backup_head.addWidget(make_info_badge(_backup_tip))
+        backup_head.addStretch(1)
+        backup_layout.addLayout(backup_head)
 
         btn_row = QHBoxLayout()
         btn_row.setSpacing(8)
 
-        self.btn_backup = QPushButton("⬇️ Export Backup")
+        self.btn_backup = QPushButton("Export Backup")
+        self.btn_backup.setToolTip(_backup_tip)
+        _ico_save = get_icon("vault.save")
+        if not _ico_save.isNull():
+            self.btn_backup.setIcon(_ico_save)
+            self.btn_backup.setIconSize(QSize(20, 20))
         self.btn_backup.setProperty("kind", "primary")
         btn_row.addWidget(self.btn_backup)
 
-        self.btn_restore = QPushButton("⬆️ Restore Backup")
+        self.btn_restore = QPushButton("Restore Backup")
+        _ico_open = get_icon("hub.session_open")
+        if not _ico_open.isNull():
+            self.btn_restore.setIcon(_ico_open)
+            self.btn_restore.setIconSize(QSize(20, 20))
         self.btn_restore.setProperty("kind", "ghost")
         btn_row.addWidget(self.btn_restore)
         btn_row.addStretch(1)
@@ -352,21 +369,27 @@ class ProfilePage(QWidget):
         root.addWidget(backup_group)
 
         # -- Update Session Dataset section --
-        refresh_group = QGroupBox("🔄 Update Session Dataset")
-        refresh_layout = QVBoxLayout(refresh_group)
-        refresh_layout.setContentsMargins(16, 12, 16, 16)
-        refresh_layout.setSpacing(10)
-
-        refresh_desc = QLabel(
+        _refresh_tip = (
             "Update an existing saved or restored dashboard with a newer dataset "
             "(CSV, Parquet, Excel, or SQL database table). All charts, KPIs, and "
             "slicers refresh automatically while preserving your layout, pages, "
             "titles, notes, and styling."
         )
-        refresh_desc.setProperty("class", "muted")
-        refresh_desc.setStyleSheet("font-size: 12px;")
-        refresh_desc.setWordWrap(True)
-        refresh_layout.addWidget(refresh_desc)
+        refresh_group = QGroupBox("")
+        refresh_layout = QVBoxLayout(refresh_group)
+        refresh_layout.setContentsMargins(16, 12, 16, 16)
+        refresh_layout.setSpacing(10)
+
+        refresh_head = QHBoxLayout()
+        refresh_head.setSpacing(6)
+        refresh_title_wrap, _ = make_icon_title(
+            "vault.sync", "Update Session Dataset", icon_size=22, title_class="cardTitle", spacing=8
+        )
+        refresh_title_wrap.setToolTip(_refresh_tip)
+        refresh_head.addWidget(refresh_title_wrap)
+        refresh_head.addWidget(make_info_badge(_refresh_tip))
+        refresh_head.addStretch(1)
+        refresh_layout.addLayout(refresh_head)
 
         # Row 1: Target session selector
         sess_row = QHBoxLayout()
@@ -376,7 +399,8 @@ class ProfilePage(QWidget):
         sess_row.addWidget(lbl_sess)
 
         self.cmb_session = QComboBox()
-        self.cmb_session.setMinimumWidth(240)
+        self.cmb_session.setMinimumWidth(280)
+        self.cmb_session.setMaximumWidth(460)
         self.cmb_session.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.cmb_session.setMinimumContentsLength(24)
         sess_row.addWidget(self.cmb_session, stretch=1)
@@ -386,6 +410,7 @@ class ProfilePage(QWidget):
         self.btn_refresh_sessions.setFixedWidth(36)
         self.btn_refresh_sessions.setToolTip("Reload saved sessions list")
         sess_row.addWidget(self.btn_refresh_sessions)
+        sess_row.addStretch(1)
         refresh_layout.addLayout(sess_row)
 
         # Row 1b: Target table selector (shown only when selected session has a Relationship Model)
@@ -393,15 +418,17 @@ class ProfilePage(QWidget):
         mt_lay = QHBoxLayout(self.model_table_row)
         mt_lay.setContentsMargins(0, 0, 0, 0)
         mt_lay.setSpacing(8)
-        lbl_mt = QLabel("🧩 Target table:")
+        lbl_mt = QLabel("Target table:")
         lbl_mt.setStyleSheet("font-weight: 600;")
         mt_lay.addWidget(lbl_mt)
         self.cmb_model_table = QComboBox()
-        self.cmb_model_table.setMinimumWidth(240)
+        self.cmb_model_table.setMinimumWidth(280)
+        self.cmb_model_table.setMaximumWidth(460)
         self.cmb_model_table.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.cmb_model_table.setMinimumContentsLength(24)
         self.cmb_model_table.currentIndexChanged.connect(self._on_model_table_changed)
         mt_lay.addWidget(self.cmb_model_table, stretch=1)
+        mt_lay.addStretch(1)
         self.model_table_row.setVisible(False)
         refresh_layout.addWidget(self.model_table_row)
 
@@ -409,11 +436,19 @@ class ProfilePage(QWidget):
         src_row = QHBoxLayout()
         src_row.setSpacing(8)
 
-        self.btn_pick_file = QPushButton("📂 Choose File (CSV / Parquet / Excel)")
+        self.btn_pick_file = QPushButton("Choose File (CSV / Parquet / Excel)")
+        _ico_file = get_icon("nav.upload")
+        if not _ico_file.isNull():
+            self.btn_pick_file.setIcon(_ico_file)
+            self.btn_pick_file.setIconSize(QSize(20, 20))
         self.btn_pick_file.setProperty("kind", "ghost")
         src_row.addWidget(self.btn_pick_file)
 
-        self.btn_pick_db = QPushButton("🗄️ Choose Database Table…")
+        self.btn_pick_db = QPushButton("Choose Database Table…")
+        _ico_db = get_icon("hub.kpi_datasets")
+        if not _ico_db.isNull():
+            self.btn_pick_db.setIcon(_ico_db)
+            self.btn_pick_db.setIconSize(QSize(20, 20))
         self.btn_pick_db.setProperty("kind", "ghost")
         src_row.addWidget(self.btn_pick_db)
 
@@ -459,12 +494,20 @@ class ProfilePage(QWidget):
         act_row = QHBoxLayout()
         act_row.setSpacing(8)
 
-        self.btn_apply_refresh = QPushButton("🔄 Update && Refresh Dashboard")
+        self.btn_apply_refresh = QPushButton("Update && Refresh Dashboard")
+        _ico_sync = get_icon("vault.sync")
+        if not _ico_sync.isNull():
+            self.btn_apply_refresh.setIcon(_ico_sync)
+            self.btn_apply_refresh.setIconSize(QSize(20, 20))
         self.btn_apply_refresh.setProperty("kind", "primary")
         self.btn_apply_refresh.setEnabled(False)
         act_row.addWidget(self.btn_apply_refresh)
 
-        self.btn_open_refreshed = QPushButton("📈 Open Updated Dashboard")
+        self.btn_open_refreshed = QPushButton("Open Updated Dashboard")
+        _ico_dash = get_icon("nav.dashboard")
+        if not _ico_dash.isNull():
+            self.btn_open_refreshed.setIcon(_ico_dash)
+            self.btn_open_refreshed.setIconSize(QSize(20, 20))
         self.btn_open_refreshed.setProperty("kind", "success")
         self.btn_open_refreshed.setVisible(False)
         act_row.addWidget(self.btn_open_refreshed)
@@ -474,9 +517,18 @@ class ProfilePage(QWidget):
         root.addWidget(refresh_group)
 
         # -- Data location info --
-        data_group = QGroupBox("📁 Data Location")
+        data_group = QGroupBox("")
         data_layout = QVBoxLayout(data_group)
         data_layout.setContentsMargins(16, 12, 16, 16)
+        data_layout.setSpacing(6)
+        data_head = QHBoxLayout()
+        data_head.setSpacing(6)
+        data_title_wrap, _ = make_icon_title(
+            "nav.upload", "Data Location", icon_size=22, title_class="cardTitle", spacing=8
+        )
+        data_head.addWidget(data_title_wrap)
+        data_head.addStretch(1)
+        data_layout.addLayout(data_head)
 
         data_desc = QLabel(
             "All data is stored locally on this device. No data is sent to any server."
@@ -960,8 +1012,8 @@ class ProfilePage(QWidget):
         self._backup_busy = bool(busy)
         self.btn_backup.setEnabled(not busy)
         self.btn_restore.setEnabled(not busy)
-        self.btn_backup.setText("Working…" if busy else "⬇️ Export Backup")
-        self.btn_restore.setText("Working…" if busy else "⬆️ Restore Backup")
+        self.btn_backup.setText("Working…" if busy else "Export Backup")
+        self.btn_restore.setText("Working…" if busy else "Restore Backup")
 
     # -- Public API ----------------------------------------------------------
 

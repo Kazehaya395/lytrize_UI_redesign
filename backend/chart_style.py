@@ -34,7 +34,7 @@ DEFAULT_PALETTE = "🔵 Default Blue-Purple"
 # mirroring the old codebase's get_chart_type_capabilities()/has_control().
 MARKER_CHART_TYPES = {"scatter_plot", "map_plot"}
 BAR_CHART_TYPES = {"categorical", "time_series"}
-VALUE_LABEL_CHART_TYPES = {"categorical", "pie_chart", "scatter_plot", "time_series"}
+VALUE_LABEL_CHART_TYPES = {"categorical", "pie_chart", "scatter_plot", "time_series", "line_area"}
 
 FONT_FAMILIES = [
     "Inter", "Arial", "Helvetica", "Georgia", "Times New Roman",

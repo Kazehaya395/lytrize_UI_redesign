@@ -26,13 +26,14 @@ import logging
 
 from pathlib import Path
 
-from PySide6.QtCore import QRect, QRectF, Qt, Signal
-from PySide6.QtGui import QFontMetrics, QImage, QPainterPath, QPen, QPixmap
+from PySide6.QtCore import QRect, QRectF, QSize, Qt, Signal
+from PySide6.QtGui import QFontMetrics, QIcon, QImage, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
     QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton, QSizePolicy,
     QVBoxLayout, QWidget,
 )
 
+from desktop.widgets.icon_registry import get_icon
 from services.export_service import EXPORT_PRESETS, PRESET_SWATCH_KEYS
 
 log = logging.getLogger(__name__)
@@ -71,7 +72,13 @@ class CollapsibleSection(QFrame):
 
     toggled_open = Signal(bool)
 
-    def __init__(self, title: str, parent=None, expanded: bool = True) -> None:
+    def __init__(
+        self,
+        title: str,
+        parent=None,
+        expanded: bool = True,
+        icon: QIcon | str | None = None,
+    ) -> None:
         super().__init__(parent)
         self.setObjectName("format_section")
         self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
@@ -90,6 +97,11 @@ class CollapsibleSection(QFrame):
         self.btn_head.setCursor(Qt.PointingHandCursor)
         self.btn_head.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.btn_head.setToolTip("Click to fold this section away")
+        if icon is not None:
+            qicon = icon if isinstance(icon, QIcon) else get_icon(str(icon))
+            if not qicon.isNull():
+                self.btn_head.setIcon(qicon)
+                self.btn_head.setIconSize(QSize(22, 22))
         self._title = title
         head.addWidget(self.btn_head, 1)
         outer.addLayout(head)
@@ -105,7 +117,9 @@ class CollapsibleSection(QFrame):
 
     @staticmethod
     def _caption(title: str, expanded: bool) -> str:
-        return ("▾  " if expanded else "▸  ") + title
+        # Escape '&' so Qt does not render mnemonic underscores (e.g. 'Text _Accent').
+        safe = str(title).replace("&", "&&")
+        return ("▾  " if expanded else "▸  ") + safe
 
     def _on_toggled(self, on: bool) -> None:
         self.body.setVisible(bool(on))
@@ -146,26 +160,10 @@ class FieldRow(QWidget):
         cap.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         cap.setStyleSheet("font-size: 12px;")
         lay.addWidget(cap)
-        # Whether the control may soak up the row's spare width has to be read
-        # BEFORE the policy is overwritten below, because the caller's intent
-        # is the only signal: a colour swatch arrives already setFixedSize()
-        # (so Qt reports Fixed), while a combo/line edit arrives Expanding.
         was_expanding = control.sizePolicy().horizontalPolicy() in (
             QSizePolicy.Expanding, QSizePolicy.MinimumExpanding)
-        # setFixedSize() pins min == max. Capture that BEFORE the policies are
-        # touched below, because it decides both whether the minimum may be
-        # released and whether the control is allowed to take the stretch.
         was_fixed = (control.minimumWidth() == control.maximumWidth()
                      and control.minimumWidth() > 0)
-        # A combo/line edit advertises a large minimumSizeHint (a
-        # QFontComboBox alone asks for ~327px). Because FieldRow is inside a
-        # widgetResizable QScrollArea, that hint became the pane's minimum
-        # width, which is wider than the pane is ever allowed to be -- so the
-        # content was clipped with no way to reach the right-hand control.
-        # Releasing the minimum lets the row shrink to the pane instead of the
-        # other way round. A control pinned with setFixedSize() (the colour
-        # swatches) is left completely alone: its min == max, and clearing
-        # that would let the layout squash the swatch to nothing.
         if not was_fixed:
             control.setMinimumWidth(0)
         if not was_fixed and hasattr(control, "setMinimumContentsLength"):
@@ -184,12 +182,6 @@ class FieldRow(QWidget):
             control.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
             lay.addWidget(control, 1)
         else:
-            # A fixed-width control must NOT be given the stretch. A
-            # QHBoxLayout with nothing able to expand splits the surplus
-            # evenly around the non-expanding items, so the label ended up
-            # stranded in the middle of the row with a ~50px dead gutter to its
-            # left -- the "empty space beside the colour swatches" report. A
-            # trailing stretch pins the pair to the left edge instead.
             control.setSizePolicy(QSizePolicy.Fixed,
                                   control.sizePolicy().verticalPolicy())
             lay.addWidget(control, 0)
@@ -259,7 +251,6 @@ def _load_theme_artwork(label: str) -> QPixmap | None:
 
     left_x = next((x for x in range(w) if _px_ink(x, mid_y)), 0)
     right_x = next((x for x in range(w - 1, -1, -1) if _px_ink(x, mid_y)), w - 1)
-    # Inset by 2px so pre-rounded PNG corners never bring white corner triangles.
     cw = max(8, (right_x - left_x + 1) - 4)
     ch = max(8, (bot_y - top_y + 1) - 4)
     cropped = rgba.copy(min(w - cw, left_x + 2), min(h - ch, top_y + 2), cw, ch)
@@ -269,26 +260,13 @@ def _load_theme_artwork(label: str) -> QPixmap | None:
 
 
 class PresetButton(QPushButton):
-    """One quick-theme cell: stretched theme artwork preview plus its NAME.
-
-    The card image/bands are painted in ``paintEvent`` rather than declared in a
-    Qt style sheet, because Qt Style Sheets implement a subset of CSS and
-    ``qlinear-gradient`` is not in it -- the declaration parses, is silently
-    dropped, and every button renders as an unstyled grey box.
-
-    The name is drawn over a contrasting bottom strip rather than left to a
-    tooltip, so a screenshot is enough to tell the themes apart, and so there
-    is a visible label for anyone who does not hover.
-    """
+    """One quick-theme cell: stretched theme artwork preview plus its NAME."""
 
     def __init__(self, name: str, colors: dict, parent=None) -> None:
         super().__init__(parent)
         self._name = name
         self._bands = [str(colors.get(key, "#121a2e"))
                        for key in PRESET_SWATCH_KEYS]
-        # The readable half of the card uses the theme's PAGE colour, so the ink
-        # has to contrast with THAT: a dark theme needs light text and a light
-        # theme needs dark text.
         self._label = _strip_emoji(name)
         page_lum = luminance(colors.get("ex_bg", "#121a2e"))
         self._fg = "#f8fbff" if page_lum < 0.5 else "#0f172a"
@@ -321,7 +299,6 @@ class PresetButton(QPushButton):
         p.fillRect(rect, page)
         foot_h = max(18, int(rect.height() * 0.36))
         if self._artwork is not None and not self._artwork.isNull():
-            # Stretch-fit the dedicated artwork edge-to-edge inside the card.
             p.drawPixmap(rect, self._artwork)
             strip_color = QColor(page.red(), page.green(), page.blue(), 218)
             p.fillRect(
@@ -329,14 +306,12 @@ class PresetButton(QPushButton):
                 strip_color,
             )
         else:
-            # Fallback: four equal colour bands across the top half of the card.
             band_h = max(10, rect.height() - foot_h)
             band_w = rect.width() / max(1, len(self._bands))
             for i, colour in enumerate(self._bands):
                 p.fillRect(QRect(int(i * band_w), rect.top(),
                                  int(band_w) + 1, band_h), QColor(colour))
 
-        # Label across the contrasting bottom footer.
         p.setPen(QColor(self._fg))
         font = p.font()
         font.setPointSizeF(max(7.0, font.pointSizeF() - 1.3))
@@ -350,7 +325,6 @@ class PresetButton(QPushButton):
                        text_rect.width()))
         p.setClipping(False)
 
-        # Selection / hover border, in the theme's own accent or subtle outline.
         p.setBrush(Qt.BrushStyle.NoBrush)
         if self.isChecked():
             p.setPen(QPen(QColor(self._accent), 2))
@@ -362,11 +336,7 @@ class PresetButton(QPushButton):
 
 
 def _strip_emoji(name: str) -> str:
-    """The preset's readable name, without its leading emoji.
-
-    ``⚡ Midnight Pulse`` is a fine tooltip and a bad 46px-tall button label:
-    the glyph eats a third of the width and pushes the words into an ellipsis.
-    """
+    """The preset's readable name, without its leading emoji."""
     out = "".join(ch for ch in str(name)
                   if not (0x1F000 <= ord(ch) <= 0x1FAFF
                           or 0x2600 <= ord(ch) <= 0x27BF
@@ -375,14 +345,7 @@ def _strip_emoji(name: str) -> str:
 
 
 class PresetGallery(QWidget):
-    """The one-click dashboard themes.
-
-    Each button paints the preset's own page / card / accent / KPI colours as
-    four bands and shows the theme's name, so the button IS the preview -- there
-    is no separate preview step, and applying one repaints the live board
-    immediately. See ``PresetButton`` for why this is painted rather than
-    style-sheeted.
-    """
+    """The one-click dashboard themes."""
 
     preset_selected = Signal(str)
 
@@ -403,12 +366,6 @@ class PresetGallery(QWidget):
 
     @staticmethod
     def _swatch_css(colors: dict) -> str:
-        """Ring colours for a preset, kept for callers that set a sheet.
-
-        No gradient here on purpose: Qt Style Sheets do not implement
-        ``qlinear-gradient``, so a stylesheet declaring one produces an
-        unstyled button rather than a gradient.
-        """
         accent = colors.get("ex_accent", "#6163df")
         page = colors.get("ex_bg", "#121a2e")
         fg = "#0f172a" if luminance(page) < 0.5 else "#f8fbff"
@@ -421,21 +378,13 @@ class PresetGallery(QWidget):
         )
 
     def select(self, name: str) -> None:
-        """Mark a preset as the active one (e.g. when a session is loaded)."""
         btn = self._buttons.get(str(name or ""))
         if btn is not None:
             btn.setChecked(True)
 
     def clear(self) -> None:
-        """Un-mark every preset, i.e. "the colours are hand-picked".
-
-        The buttons are auto-exclusive, and Qt refuses to un-check the checked
-        member of an exclusive group through ``setChecked(False)`` -- so the
-        exclusivity is lifted for the sweep and put back afterwards.
-        """
         for btn in self._buttons.values():
             btn.setAutoExclusive(False)
             btn.setChecked(False)
         for btn in self._buttons.values():
             btn.setAutoExclusive(True)
-

@@ -9,6 +9,7 @@ from .correlation import CorrelationSettings
 from .categorical import CategoricalSettings
 from .pie_chart import PieChartSettings
 from .time_series import TimeSeriesSettings
+from .line_area import LineAreaSettings
 from .scatter_plot import ScatterPlotSettings
 from .matrix_heatmap import MatrixHeatmapSettings
 from .matrix_table import MatrixTableSettings
@@ -28,6 +29,7 @@ _REGISTRY['correlation'] = CorrelationSettings
 _REGISTRY['categorical'] = CategoricalSettings
 _REGISTRY['pie_chart'] = PieChartSettings
 _REGISTRY['time_series'] = TimeSeriesSettings
+_REGISTRY['line_area'] = LineAreaSettings
 _REGISTRY['scatter_plot'] = ScatterPlotSettings
 _REGISTRY['matrix_heatmap'] = MatrixHeatmapSettings
 _REGISTRY['matrix_table'] = MatrixTableSettings

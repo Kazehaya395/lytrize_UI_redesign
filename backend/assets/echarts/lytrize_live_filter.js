@@ -156,7 +156,7 @@ function getSpec(s) {
   if (!s || typeof s !== "object") return {};
   if (s.spec && typeof s.spec === "object") return s.spec;
   var o = {};
-  ["kind","column","values","value","low","high","n","mode","target","scope"].forEach(function (k) {
+  ["kind","column","values","value","low","high","n","mode","target","targets","scope"].forEach(function (k) {
     if (s[k] !== undefined) o[k] = s[k];
   });
   return o;
@@ -206,10 +206,24 @@ function isActive(s, sel) {
   if (kind === "top_n") return true;
   return false;
 }
+function slicerTargets(s) {
+  var out = [];
+  var spec = getSpec(s);
+  var raw = (s && Array.isArray(s.targets)) ? s.targets : (Array.isArray(spec.targets) ? spec.targets : []);
+  raw.forEach(function (t) {
+    var ts = String(t || "").trim();
+    if (ts && out.indexOf(ts) < 0) out.push(ts);
+  });
+  var single = String((s && s.target) || spec.target || "").trim();
+  if (single && out.indexOf(single) < 0) out.push(single);
+  return out;
+}
 function appliesTo(s, uid) {
   if (String(uid) === "__kpi__" && s && s.affect_kpis === false) return false;
-  if (String(s.scope || "report").toLowerCase() !== "chart") return true;
-  return String(s.target || getSpec(s).target || "") === String(uid);
+  var scope = String((s && s.scope) || "report").toLowerCase();
+  if (scope !== "chart" && scope !== "charts") return true;
+  if (String(uid) === "__kpi__") return false;
+  return slicerTargets(s).indexOf(String(uid)) >= 0;
 }
 /* A slicer may carry page: "<page-id>". A page-scoped slicer filters only
  * charts and KPIs living on that page; report-wide (scope=report, no page)
@@ -467,9 +481,10 @@ function cascadingSlicerOptions(payload, slicers, selection, limit, cache) {
       return x && x.uid !== s.uid;
     });
     var page = slicerPage(s);
-    var targetUid = String(s.scope || "report").toLowerCase() === "chart"
+    var scope = String(s.scope || "report").toLowerCase();
+    var targetUid = scope === "chart"
       ? String(s.target || getSpec(s).target || "__any__")
-      : "__any__";
+      : (scope === "charts" ? (slicerTargets(s)[0] || "__any__") : "__any__");
     var otherActive = activeFor(others, sel, targetUid, page);
     var curSel = sel[s.uid];
     var preserve = Array.isArray(curSel) ? curSel : (curSel ? [curSel] : []);
@@ -687,6 +702,93 @@ function rebuild(model, payload, idx) {
         return {id: grp, name: grp === "__all__" ? distMet : grp, type: "bar",
           values: labels.map(function (lbl, bi2) { return [lbl, counts[grp + "\u0000" + bi2] || 0]; })};
       });
+      return out;
+    }
+    if (ct === "line_area") {
+      dim = firstCol(cfg, ["x", "x_cols"]) || ((model.data.dimensions || [])[0]);
+      var laXidx = dim ? payload.columns.indexOf(dim) : -1;
+      if (laXidx < 0) return null;
+      var laMets = allCols(cfg, ["y", "y_cols"]).filter(function (c) { return payload.columns.indexOf(c) >= 0; });
+      if (!laMets.length) return null;
+      var laColorCol = firstCol(cfg, ["color_col"]);
+      var laCidx = (laColorCol && laColorCol !== "None") ? payload.columns.indexOf(laColorCol) : -1;
+      var laSer = [];
+      var laCats = [], laCatMap = Object.create(null);
+      if (laCidx >= 0) {
+        var laGroups = Object.create(null), laGrpList = [];
+        var laMidx0 = payload.columns.indexOf(laMets[0]);
+        idx.forEach(function (r) {
+          var xv = payload.rows[laXidx][r];
+          if (xv === null || xv === undefined || String(xv) === "") return;
+          var xk = String(xv);
+          if (!laCatMap[xk]) { laCatMap[xk] = true; laCats.push(xk); }
+          var gv = payload.rows[laCidx][r];
+          var gk = (gv === null || gv === undefined || String(gv) === "") ? "(Missing)" : String(gv);
+          if (!laGroups[gk]) { laGroups[gk] = Object.create(null); laGrpList.push(gk); }
+          if (!laGroups[gk][xk]) laGroups[gk][xk] = [];
+          laGroups[gk][xk].push(numVal(payload.rows[laMidx0][r]));
+        });
+        laCats.sort();
+        if (topN > 0 && laCats.length > topN) laCats = laCats.slice(0, topN);
+        laGrpList.slice(0, 12).forEach(function (gk, gi) {
+          var og = (model.data.series || [])[gi] || {};
+          laSer.push({
+            id: og.id || (laMets[0] + "__" + gk),
+            name: gk,
+            type: "line",
+            values: laCats.map(function (c) {
+              var arr = laGroups[gk][c];
+              return [c, arr && arr.length ? calcList(arr, op) : null];
+            })
+          });
+        });
+      } else {
+        var laBuckets = Object.create(null);
+        idx.forEach(function (r) {
+          var xv = payload.rows[laXidx][r];
+          if (xv === null || xv === undefined || String(xv) === "") return;
+          var xk = String(xv);
+          if (!laBuckets[xk]) { laBuckets[xk] = laMets.map(function () { return []; }); laCats.push(xk); }
+          laMets.forEach(function (m, mi) {
+            var mc = payload.columns.indexOf(m);
+            laBuckets[xk][mi].push(numVal(payload.rows[mc][r]));
+          });
+        });
+        laCats.sort();
+        if (topN > 0 && laCats.length > topN) laCats = laCats.slice(0, topN);
+        laMets.forEach(function (m, mi) {
+          var og = (model.data.series || [])[mi] || {};
+          laSer.push({
+            id: og.id || m,
+            name: og.name || m,
+            type: "line",
+            values: laCats.map(function (c) { return [c, calcList(laBuckets[c][mi], op)]; })
+          });
+        });
+      }
+      var laSec = firstCol(cfg, ["dual_y", "dual_y_col"]);
+      if (laSec && laSec !== "None" && payload.columns.indexOf(laSec) >= 0) {
+        var laSecIdx = payload.columns.indexOf(laSec);
+        var laSecOp = OPMAP[String(cfg.dual_y_agg || "mean").toLowerCase()] || "mean";
+        var laSecBk = Object.create(null);
+        idx.forEach(function (r) {
+          var xv = payload.rows[laXidx][r];
+          if (xv === null || xv === undefined || String(xv) === "") return;
+          var xk = String(xv);
+          if (!laSecBk[xk]) laSecBk[xk] = [];
+          laSecBk[xk].push(numVal(payload.rows[laSecIdx][r]));
+        });
+        var ogSec = (model.data.series || []).find(function (sr) { return Number(sr.axis) === 1; }) || {};
+        laSer.push({
+          id: ogSec.id || (laSec + "-secondary"),
+          name: ogSec.name || laSec,
+          type: "line",
+          axis: 1,
+          style: {dash: "dashed"},
+          values: laCats.map(function (c) { return [c, laSecBk[c] ? calcList(laSecBk[c], laSecOp) : null]; })
+        });
+      }
+      out.data.series = laSer;
       return out;
     }
     if (ct === "time_series") {

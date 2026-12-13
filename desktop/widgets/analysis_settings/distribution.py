@@ -81,9 +81,12 @@ class DistributionSettings(StatisticalSettings):
             pass
         try:
             if getattr(self, '_combo_palette', None) is not None and self._pending.get('palette'):
+                self._combo_palette.blockSignals(True)
                 self._combo_palette.setCurrentText(str(self._pending['palette']))
+                self._combo_palette.blockSignals(False)
         except Exception:
             pass
+        self._sync_layout_palette_widget(self._pending.get('palette'))
 
     def _on_numeric(self, sel):
         self._pending['x'] = list(sel or [])
@@ -95,6 +98,8 @@ class DistributionSettings(StatisticalSettings):
 
     def _on_palette(self, text):
         self._pending['palette'] = text
+        self._layout_opts['palette'] = text
+        self._sync_layout_palette_widget(text)
         self._mark_dirty(emit=True)
 
     def collect_values(self):
@@ -212,6 +217,7 @@ class DistributionSettings(StatisticalSettings):
         ll_.addWidget(_leg_row)
         ll_.addWidget(_lo_row)
         ll_.addWidget(_click_row)
+        ll_.addWidget(self._build_palette_row())
         ll_.addStretch()
 
         # -- Right column: display rows, in design order --------------------
@@ -257,6 +263,9 @@ class DistributionSettings(StatisticalSettings):
         except Exception:
             pass
         rr.addWidget(grid_row('Opacity', op))
+        _u_row, _d_row = self._build_number_format_rows()
+        rr.addWidget(_u_row)
+        rr.addWidget(_d_row)
         self._ck_grid = QCheckBox('Show grid')
         self._ck_grid.setChecked(bool(self._layout_opts.get('show_grid', True)))
         self._ck_grid.toggled.connect(lambda v: self._set_layout(show_grid=bool(v)))

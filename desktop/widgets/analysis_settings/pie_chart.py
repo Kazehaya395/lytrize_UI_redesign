@@ -181,6 +181,8 @@ class PieChartSettings(StatisticalSettings):
 
     def _on_palette(self, text):
         self._pending['palette'] = str(text)
+        self._layout_opts['palette'] = str(text)
+        self._sync_layout_palette_widget(str(text))
         self._mark_dirty(emit=True)
 
     def _on_topn(self, value):
@@ -206,7 +208,7 @@ class PieChartSettings(StatisticalSettings):
         p = self._pending
         for key, dflt in (('x', ''), ('y', ''), ('agg', AGGS[0]),
                           ('sort', PIE_SORTS[0]), ('palette', '')):
-            raw_v = v.get(key, p.get(key, dflt))
+            raw_v = v.get(key, dflt)
             if key == 'palette' and isinstance(raw_v, (list, tuple)):
                 try:
                     from modules.charts import PALETTES
@@ -214,8 +216,8 @@ class PieChartSettings(StatisticalSettings):
                     raw_v = next((k for k, pv in PALETTES.items() if list(pv) == rl), dflt)
                 except Exception:
                     raw_v = dflt
-            p[key] = raw_v
-        p['top_n'] = int(v.get('top_n', p.get('top_n') or 0) or 0)
+            p[key] = raw_v if raw_v is not None else dflt
+        p['top_n'] = int(v.get('top_n') or 0)
         for attr, key, dflt in (('_combo_dim', 'x', ''), ('_combo_metric', 'y', ''),
                                 ('_combo_agg', 'agg', AGGS[0]),
                                 ('_combo_sort', 'sort', PIE_SORTS[0]),
@@ -225,12 +227,16 @@ class PieChartSettings(StatisticalSettings):
                 continue
             try:
                 w.blockSignals(True)
-                want = str(p.get(key) or dflt)
-                if want and want in [w.itemText(i) for i in range(w.count())]:
+                want = str(p.get(key) if p.get(key) is not None else dflt)
+                items = [w.itemText(i) for i in range(w.count())]
+                if want in items:
                     w.setCurrentText(want)
+                elif items:
+                    w.setCurrentIndex(0)
                 w.blockSignals(False)
             except Exception:
                 pass
+        self._sync_layout_palette_widget(p.get('palette'))
         w = getattr(self, '_spin_topn', None)
         if w is not None:
             try:

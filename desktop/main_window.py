@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
 )
 
 from desktop.session_bridge import SessionBridge
+from desktop.widgets.icon_registry import get_icon
 from desktop.pages.home_page import HomePage
 from desktop.pages.upload_page import UploadPage
 from desktop.pages.analysis_page import AnalysisPage
@@ -176,15 +177,19 @@ class MainWindow(QMainWindow):
         # Navigation list
         self.nav_list = QListWidget()
         self.nav_list.setObjectName("nav_list")
+        self.nav_list.setIconSize(QSize(26, 26))
         self.nav_items = [
-            ("home",      "🏠  Lytrize Hub"),
-            ("upload",    "📂  Data Studio"),
-            ("analysis",  "📊  Visual Lab"),
-            ("dashboard", "📈  Board Canvas"),
-            ("profile",   "💾  Vault & Sync"),
+            ("home",      "Lytrize Hub",  "nav.home"),
+            ("upload",    "Data Studio",  "nav.upload"),
+            ("analysis",  "Visual Lab",   "nav.analysis"),
+            ("dashboard", "Board Canvas", "nav.dashboard"),
+            ("profile",   "Vault & Sync", "nav.profile"),
         ]
-        for key, label in self.nav_items:
+        for key, label, icon_key in self.nav_items:
             item = QListWidgetItem(label)
+            ico = get_icon(icon_key)
+            if not ico.isNull():
+                item.setIcon(ico)
             item.setData(Qt.UserRole, key)
             self.nav_list.addItem(item)
         side_layout.addWidget(self.nav_list, stretch=1)
@@ -546,8 +551,8 @@ class MainWindow(QMainWindow):
 
     def navigate_to(self, page_key: str) -> None:
         """Programmatically switch to a page by key."""
-        for i, (key, _label) in enumerate(self.nav_items):
-            if key == page_key:
+        for i, entry in enumerate(self.nav_items):
+            if entry[0] == page_key:
                 self.nav_list.setCurrentRow(i)
                 return
 

@@ -329,24 +329,29 @@ def _statusbar_qss():
 
 def _buttons_qss():
     return f"""
-QPushButton {{ background: palette(button); color: palette(button-text); border: 1px solid palette(mid); border-radius: 8px; padding: 8px 16px; font-weight: 600; font-size: {BASE_FONT_PT}dpt; }}
-QPushButton:hover {{ background: palette(light); color: palette(window-text); }}
-QPushButton:pressed {{ background: {ACCENT_RGBA_HOVER}; }}
-QPushButton:disabled {{ background: palette(button); color: palette(mid); border-color: palette(midlight); }}
-QPushButton[kind="primary"] {{ background: {ACCENT}; color: #ffffff; border: none; }}
-QPushButton[kind="primary"]:hover {{ background: {ACCENT_HOVER}; }}
-QPushButton[kind="primary"]:pressed {{ background: #4338ca; }}
-QPushButton[kind="success"] {{ background: #10b981; color: #ffffff; border: none; }}
-QPushButton[kind="success"]:hover {{ background: #34d399; }}
-QPushButton[kind="danger"] {{ background: {DANGER_RGBA}; color: #f87171; border: 1px solid {DANGER_RGBA_BORDER}; }}
-QPushButton[kind="danger"]:hover {{ background: {DANGER_RGBA_HOVER}; }}
-QPushButton[kind="ghost"] {{ background: transparent; color: palette(window-text); border: none; padding: 6px; border-radius: 6px; }}
-QPushButton[kind="ghost"]:hover {{ background: {ACCENT_RGBA_HOVER}; color: palette(window-text); }}
-QPushButton[kind="secondary"] {{ background: {ACCENT_RGBA_FILL}; color: palette(window-text); border: 1px solid rgba(99,102,241,0.35); border-radius: 8px; padding: 8px 14px; font-weight: 600; }}
-QPushButton[kind="secondary"]:hover {{ background: rgba(99,102,241,0.22); border-color: {ACCENT_LIGHT}; color: palette(window-text); }}
-QPushButton[kind="secondary"]:pressed {{ background: {ACCENT_RGBA_SELECTED}; }}
-QPushButton[kind="secondary"]:checked {{ background: {ACCENT}; color: #ffffff; border-color: {ACCENT}; }}
-QPushButton[kind="secondary"]:disabled {{ background: palette(button); color: palette(mid); border-color: palette(midlight); }}
+QPushButton {{ background: transparent; color: palette(window-text); border: 1.5px solid palette(mid); border-radius: 8px; padding: 7px 14px; font-weight: 600; font-size: {BASE_FONT_PT}dpt; }}
+QPushButton:hover {{ background: {ACCENT_RGBA_HOVER}; border-color: {ACCENT_LIGHT}; color: palette(window-text); }}
+QPushButton:pressed {{ background: {ACCENT_RGBA_SELECTED}; border-color: {ACCENT}; }}
+QPushButton:disabled {{ background: transparent; color: palette(mid); border: 1.5px solid palette(midlight); }}
+QPushButton[kind="primary"] {{ background: transparent; color: palette(window-text); border: 1.5px solid {ACCENT}; }}
+QPushButton[kind="primary"]:hover {{ background: rgba(99,102,241,0.12); border: 2px solid {ACCENT_LIGHT}; color: palette(window-text); }}
+QPushButton[kind="primary"]:pressed {{ background: rgba(99,102,241,0.20); border: 2px solid {ACCENT}; }}
+QPushButton[kind="primary"]:disabled {{ background: transparent; color: palette(mid); border: 1.5px solid palette(midlight); }}
+QPushButton[kind="success"] {{ background: transparent; color: palette(window-text); border: 1.5px solid #10b981; }}
+QPushButton[kind="success"]:hover {{ background: rgba(16,185,129,0.12); border: 2px solid #34d399; color: palette(window-text); }}
+QPushButton[kind="success"]:pressed {{ background: rgba(16,185,129,0.20); border: 2px solid #10b981; }}
+QPushButton[kind="success"]:disabled {{ background: transparent; color: palette(mid); border: 1.5px solid palette(midlight); }}
+QPushButton[kind="danger"] {{ background: transparent; color: palette(window-text); border: 1.5px solid #ef4444; }}
+QPushButton[kind="danger"]:hover {{ background: rgba(239,68,68,0.12); border: 2px solid #f87171; color: palette(window-text); }}
+QPushButton[kind="danger"]:pressed {{ background: rgba(239,68,68,0.20); border: 2px solid #ef4444; }}
+QPushButton[kind="danger"]:disabled {{ background: transparent; color: palette(mid); border: 1.5px solid palette(midlight); }}
+QPushButton[kind="ghost"] {{ background: transparent; color: palette(window-text); border: 1px solid transparent; padding: 6px 10px; border-radius: 8px; }}
+QPushButton[kind="ghost"]:hover {{ background: {ACCENT_RGBA_HOVER}; border-color: rgba(99,102,241,0.45); color: palette(window-text); }}
+QPushButton[kind="secondary"] {{ background: transparent; color: palette(window-text); border: 1.5px solid rgba(99,102,241,0.48); border-radius: 8px; padding: 7px 14px; font-weight: 600; }}
+QPushButton[kind="secondary"]:hover {{ background: rgba(99,102,241,0.10); border: 2px solid {ACCENT_LIGHT}; color: palette(window-text); }}
+QPushButton[kind="secondary"]:pressed {{ background: {ACCENT_RGBA_SELECTED}; border-color: {ACCENT}; }}
+QPushButton[kind="secondary"]:checked {{ background: rgba(99,102,241,0.24); color: palette(window-text); border: 2px solid {ACCENT_LIGHT}; }}
+QPushButton[kind="secondary"]:disabled {{ background: transparent; color: palette(mid); border: 1.5px solid palette(midlight); }}
 QPushButton[kind="icon"] {{ background: transparent; color: palette(window-text); border: none; border-radius: 4px; font-size: 13px; padding: 2px; }}
 QPushButton[kind="icon"]:hover {{ background: {ACCENT_RGBA_HOVER}; color: palette(window-text); }}
 QPushButton[kind="icon"]:checked {{ background: {ACCENT_RGBA_SELECTED}; color: palette(text); }}

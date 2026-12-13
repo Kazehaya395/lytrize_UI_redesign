@@ -208,9 +208,12 @@ class MatrixHeatmapSettings(CorrelationSettings):
                 continue
             try:
                 w.blockSignals(True)
-                want = str(self._pending.get(key) or dflt)
-                if want and want in [w.itemText(i) for i in range(w.count())]:
+                want = str(self._pending.get(key) if self._pending.get(key) is not None else dflt)
+                items = [w.itemText(i) for i in range(w.count())]
+                if want in items:
                     w.setCurrentText(want)
+                elif items:
+                    w.setCurrentIndex(0)
                 w.blockSignals(False)
             except Exception:
                 pass

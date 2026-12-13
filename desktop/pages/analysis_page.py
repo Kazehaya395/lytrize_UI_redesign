@@ -13,7 +13,7 @@ import logging
 from typing import Any, Optional
 
 import polars as pl
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import QSize, Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QScrollArea, QGridLayout, QComboBox, QListWidget, QListWidgetItem,
@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
 )
 
 from desktop.theme import PAGE_MARGINS
+from desktop.widgets.icon_registry import get_analysis_icon, get_icon, make_icon_title
 from desktop.session_bridge import SessionBridge
 from desktop.widgets.analysis_config_panel import AnalysisConfigPanel
 from desktop.widgets.chart_card import ChartCard
@@ -105,6 +106,8 @@ class AnalysisPage(QWidget):
         self._gen_target: Optional[str] = None         # uid to replace when _gen_mode == "regen"
         self._settings_target_uid: Optional[str] = None  # chart the settings form is bound to
         self._refreshing_charts = False                # suppress tab-change binding during rebuilds
+        self._needs_refresh = False                    # defer chart rebuilds while page is hidden
+        self._needs_df_refresh = False                 # defer df context rebuilds while page is hidden
         self._bridge_write_guard = False               # suppress charts_changed rebuild during live preview
         self._bulk_bridge_write = False                # suppress charts_changed rebuild during Generate/Re-Generate (one refresh at the end)
         self._pending_select_uid: str | None = None      # chart to select on the next refresh (Generate/Re-Generate target)
@@ -142,16 +145,25 @@ class AnalysisPage(QWidget):
 
         # -- Header --
         header = QHBoxLayout()
-        title = QLabel("📊 Visual Lab")
-        title.setProperty("class", "pageTitle")
-        header.addWidget(title)
+        title_wrap, _title_lbl = make_icon_title(
+            "nav.analysis", "Visual Lab", icon_size=30, title_class="pageTitle"
+        )
+        header.addWidget(title_wrap)
         header.addStretch()
 
-        self.btn_clear = QPushButton("🗑 Clear All")
+        self.btn_clear = QPushButton("Clear All")
+        _ico_clear = get_icon("hub.session_delete")
+        if not _ico_clear.isNull():
+            self.btn_clear.setIcon(_ico_clear)
+            self.btn_clear.setIconSize(QSize(20, 20))
         self.btn_clear.setProperty("kind", "danger")
         header.addWidget(self.btn_clear)
 
-        self.btn_dashboard = QPushButton("🎯 Proceed to Dashboard →")
+        self.btn_dashboard = QPushButton("Proceed to Dashboard →")
+        _ico_dash = get_icon("nav.dashboard")
+        if not _ico_dash.isNull():
+            self.btn_dashboard.setIcon(_ico_dash)
+            self.btn_dashboard.setIconSize(QSize(20, 20))
         self.btn_dashboard.setProperty("kind", "success")
         header.addWidget(self.btn_dashboard)
         root.addLayout(header)
@@ -205,14 +217,20 @@ class AnalysisPage(QWidget):
         left_layout.setContentsMargins(0, 0, 8, 0)
         left_layout.setSpacing(4)
 
-        left_title = QLabel("🔬 Select Analysis Type")
-        left_title.setProperty("class", "muted"); left_title.setStyleSheet("font-size: 13px; font-weight: 600;")
-        left_layout.addWidget(left_title)
+        left_title_wrap, left_title = make_icon_title(
+            "nav.analysis", "Select Analysis Type", icon_size=20, title_class="muted", spacing=8
+        )
+        left_title.setStyleSheet("font-size: 13px; font-weight: 600;")
+        left_layout.addWidget(left_title_wrap)
 
         self.analysis_list = QListWidget()
+        self.analysis_list.setIconSize(QSize(26, 26))
         self.analysis_list.setStyleSheet("font-size: 12px;")
         for opt in ANALYSIS_OPTIONS:
-            item = QListWidgetItem(f"{opt['icon']}  {opt['name']}")
+            item = QListWidgetItem(opt["name"])
+            ico = get_analysis_icon(opt["id"], opt["name"])
+            if not ico.isNull():
+                item.setIcon(ico)
             item.setData(Qt.UserRole, opt["id"])
             item.setToolTip(opt["desc"])
             self.analysis_list.addItem(item)
@@ -963,6 +981,9 @@ class AnalysisPage(QWidget):
                     if new_model is None:
                         raise ValueError("The selected distribution chart has no valid values to bin")
                     new_model["uid"] = uid
+                    old_tm = (old_model.get("display") or {}).get("theme_mode")
+                    if old_tm:
+                        new_model.setdefault("display", {})["theme_mode"] = old_tm
                 else:
                     new_model = apply_chart_model_display_options(old_model, layout, typo)
             except Exception:
@@ -1341,7 +1362,7 @@ class AnalysisPage(QWidget):
 
             if card is None:
                 card = ChartCard(uid, title, fig, chart_type, meta,
-                                 chart_model=chart_model)
+                                 chart_model=chart_model, lazy_view=True)
                 card.set_note(note)
                 card.delete_requested.connect(self._on_delete_chart)
                 card.edit_requested.connect(self._on_edit_chart)
@@ -1395,7 +1416,7 @@ class AnalysisPage(QWidget):
                 # built while another analysis type was selected). Re-attach
                 # the existing widget -- do NOT build a new one, or its
                 # web view would have to reload plotly.js from scratch.
-                self.charts_tabs.addTab(card, label)
+                self.charts_tabs.addTab(card, label.replace("&", "&&"))
                 tab_idx = self.charts_tabs.indexOf(card)
 
             tab_idx = self.charts_tabs.indexOf(card)
@@ -1439,6 +1460,14 @@ class AnalysisPage(QWidget):
                 self._chart_stack.layout().activate()
             except Exception:
                 log.debug("chart stack layout activation failed", exc_info=True)
+            if not descriptive and 0 <= restore_idx < len(self._tab_order):
+                active_uid = self._tab_order[restore_idx]
+                active_card = self._chart_cards.get(active_uid)
+                if active_card is not None:
+                    self._touch_webview_mru(active_uid)
+                    active_card.refresh_view()
+                    self._prune_hidden_webviews(keep_uid=active_uid,
+                                                visible_uids=visible_uids)
 
     def _on_charts_changed(self, charts) -> None:
         """Handle charts_changed signal from the bridge."""
@@ -1449,7 +1478,19 @@ class AnalysisPage(QWidget):
             # rebind the settings form mid-flight (the Generate 'reopen'
             # flicker / Re-Generate blank-chart bugs).
             return
+        if not self.isVisible():
+            self._needs_refresh = True
+            return
         self._refresh_charts()
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        if getattr(self, "_needs_df_refresh", False):
+            self._needs_df_refresh = False
+            self._on_df_changed(self.bridge.df)
+        if getattr(self, "_needs_refresh", False):
+            self._needs_refresh = False
+            self._refresh_charts()
 
     def _on_tab_changed(self, *args) -> None:
         """Bind the settings form to the newly selected chart (per-chart
@@ -1725,6 +1766,10 @@ class AnalysisPage(QWidget):
             if hasattr(self.config_panel, "clear_active"):
                 self.config_panel.clear_active()
             self.config_panel.setVisible(False)
+            return
+
+        if not self.isVisible():
+            self._needs_df_refresh = True
             return
 
         cur_sig = self._current_df_context_sig(df)

@@ -57,10 +57,17 @@ _TYPE_NAME = {
     "categorical": "Categorical Bar",
     "pie_chart": "Pie & Donut",
     "time_series": "Time Series",
+    "line_area": "Line & Area Chart",
     "scatter_plot": "Scatter Plot",
     "matrix_heatmap": "Matrix Heatmap",
     "matrix_table": "Pivot Table",
     "map_plot": "Map Plot",
+    "nightingale_rose": "Nightingale Rose",
+    "sankey": "Sankey Diagram",
+    "sunburst": "Sunburst Chart",
+    "calendar_heatmap": "Calendar Heatmap",
+    "waterfall": "Waterfall",
+    "funnel": "Funnel",
 }
 
 
@@ -105,7 +112,8 @@ class ChartCard(QFrame):
 
     def __init__(self, uid: str, title: str, fig: Any = None, chart_type: str = "",
                  meta: Optional[dict] = None, parent=None,
-                 chart_model: Optional[dict] = None) -> None:
+                 chart_model: Optional[dict] = None,
+                 lazy_view: bool = False) -> None:
         super().__init__(parent)
         self.uid = uid
         self._title = title
@@ -152,6 +160,8 @@ class ChartCard(QFrame):
         self.setObjectName("chart_card")
         # No title label on the card, so the full (often long, elided in
         # the tab) chart title lives on the tile's tooltip.
+        self._lazy_view = bool(lazy_view)
+        self._rendered_once = False
         self.setToolTip(title)
 
         self._build_ui()
@@ -245,10 +255,13 @@ class ChartCard(QFrame):
         header.addWidget(self.btn_fullwidth)
 
         # All charts use the bundled, offline ECharts renderer.
-        self.plot_view = self._make_model_view(self._chart_model)
-        self._install_tooltip_guard(self.plot_view)
         self.btn_style.setVisible(False)
-        self.plot_view.set_chart_model(self._chart_model)
+        if getattr(self, "_lazy_view", False):
+            self.plot_view = None
+        else:
+            self.plot_view = self._make_model_view(self._chart_model)
+            self._install_tooltip_guard(self.plot_view)
+            self.plot_view.set_chart_model(self._chart_model)
         # The plot owns grid cell (0,0); the action row is pinned into the SAME
         # cell, top-right, so it floats over the canvas instead of reserving a
         # row above it (which is what opened the gap under the header).
@@ -273,7 +286,8 @@ class ChartCard(QFrame):
         self.grip.setObjectName("card_grip")
         hb.addWidget(self.grip)
         self._reparent_buttons(bar, hb)
-        layout.addWidget(self.plot_view, 0, 0)
+        if self.plot_view is not None:
+            layout.addWidget(self.plot_view, 0, 0)
         layout.addWidget(bar, 0, 0, Qt.AlignTop | Qt.AlignRight)
 
         # -- Resize handles -------------------------------------------------
@@ -424,6 +438,7 @@ class ChartCard(QFrame):
             self.plot_view = self._make_model_view(normalized)
             self._install_tooltip_guard(self.plot_view)
             self._content_grid.addWidget(self.plot_view, 0, 0)
+            self._raise_overlay_chrome()
         self._chart_model = normalized
         self._fig = None
         self._base_fig = None
@@ -498,6 +513,14 @@ class ChartCard(QFrame):
         except Exception:
             pass
 
+    def _raise_overlay_chrome(self) -> None:
+        """Keep the floating action bar and resize handles above plot_view."""
+        bar = getattr(self, "_action_bar", None)
+        if bar is not None:
+            bar.raise_()
+        for handle in (getattr(self, "resize_handles", None) or {}).values():
+            handle.raise_()
+
     def refresh_view(self) -> None:
         """Re-push the current figure into the web view, recreating it if evicted."""
         try:
@@ -506,8 +529,11 @@ class ChartCard(QFrame):
                 self.plot_view = self._make_model_view(spec)
                 self._install_tooltip_guard(self.plot_view)
                 self._content_grid.addWidget(self.plot_view, 0, 0)
+                self._raise_overlay_chrome()
                 self._rendered_once = False
             if getattr(self, "_rendered_once", False):
+                if hasattr(self.plot_view, "ensure_painted"):
+                    self.plot_view.ensure_painted()
                 return
             if self._chart_model is not None:
                 self.plot_view.set_chart_model(self._chart_model)

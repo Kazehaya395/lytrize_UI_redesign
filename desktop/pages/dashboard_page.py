@@ -18,7 +18,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Optional
 
-from PySide6.QtCore import Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QSize, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QColor, QCursor, QFont
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
@@ -36,6 +36,7 @@ from desktop.widgets.kpi_dialog import KpiDialog
 from desktop.widgets.formatting_pane import (
     CollapsibleSection, FieldRow, PresetGallery,
 )
+from desktop.widgets.icon_registry import get_icon, make_icon_title
 from desktop.widgets.report_canvas import ReportCanvas
 from desktop.widgets import tile_geometry
 from modules.canvas_geometry import TITLE_UID as _TITLE_UID
@@ -439,26 +440,28 @@ class _PageTabBar(QFrame):
     @classmethod
     def _qss(cls, accent: str) -> str:
         accent = str(accent or cls._DEFAULT_ACCENT).strip() or cls._DEFAULT_ACCENT
-        soft = cls._accent_rgba(accent, 0.30)
-        softer = cls._accent_rgba(accent, 0.22)
+        glow = cls._accent_rgba(accent, 0.12)
+        softer = cls._accent_rgba(accent, 0.10)
         return f"""
     QFrame#pageTabBar {{ background: transparent; border: none; }}
     QToolButton[class="lyTab"] {{
         padding: 6px 16px 7px; margin: 0;
-        border: 1px solid rgba(128,128,128,.35);
+        border: 1.5px solid rgba(128,128,128,.38);
         border-radius: 8px;
-        background: rgba(128,128,128,.12); font-size: 12px;
+        background: transparent; color: palette(window-text); font-size: 12px;
     }}
-    QToolButton[class="lyTab"]:hover {{ background: rgba(128,128,128,.22); }}
+    QToolButton[class="lyTab"]:hover {{ background: {softer}; border-color: {accent}; }}
     QToolButton[class="lyTab"]:checked {{
-        background: {soft}; border-color: {accent};
-        font-weight: 700;
+        background: transparent; border: 2px solid {accent};
+        color: palette(window-text); font-weight: 700;
     }}
+    QToolButton[class="lyTab"]:checked:hover {{ background: {glow}; }}
     QToolButton#pageTabAdd {{
-        padding: 4px 12px; border: 1px dashed rgba(128,128,128,.5);
-        border-radius: 8px; font-size: 13px; font-weight: 700;
+        padding: 4px 12px; border: 1.5px dashed rgba(128,128,128,.5);
+        border-radius: 8px; background: transparent; color: palette(window-text);
+        font-size: 13px; font-weight: 700;
     }}
-    QToolButton#pageTabAdd:hover {{ background: {softer}; }}
+    QToolButton#pageTabAdd:hover {{ background: {softer}; border-color: {accent}; }}
     """
 
     def __init__(self, parent=None) -> None:
@@ -683,9 +686,10 @@ class DashboardPage(QWidget):
 
         # -- Header --
         header = QHBoxLayout()
-        title = QLabel("📈 Board Canvas")
-        title.setProperty("class", "pageTitle")
-        header.addWidget(title)
+        title_wrap, _title_lbl = make_icon_title(
+            "nav.dashboard", "Board Canvas", icon_size=30, title_class="pageTitle"
+        )
+        header.addWidget(title_wrap)
         header.addStretch()
 
         self.btn_tidy = QPushButton("\U0001F9F9 Tidy Layout")
@@ -720,7 +724,11 @@ class DashboardPage(QWidget):
         self.btn_export_png.setProperty("kind", "secondary")
         header.addWidget(self.btn_export_png)
 
-        self.btn_update_data = QPushButton("🔄 Update Data")
+        self.btn_update_data = QPushButton("Update Data")
+        _ico_upd = get_icon("vault.sync")
+        if not _ico_upd.isNull():
+            self.btn_update_data.setIcon(_ico_upd)
+            self.btn_update_data.setIconSize(QSize(20, 20))
         self.btn_update_data.setProperty("kind", "secondary")
         self.btn_update_data.setToolTip(
             "Replace this saved session's dataset with a newer CSV, Parquet, "
@@ -729,7 +737,11 @@ class DashboardPage(QWidget):
         self.btn_update_data.clicked.connect(self._on_open_dataset_refresh)
         header.addWidget(self.btn_update_data)
 
-        self.btn_save = QPushButton("💾 Save Session")
+        self.btn_save = QPushButton("Save Session")
+        _ico_sv = get_icon("vault.save")
+        if not _ico_sv.isNull():
+            self.btn_save.setIcon(_ico_sv)
+            self.btn_save.setIconSize(QSize(20, 20))
         self.btn_save.setProperty("kind", "success")
         header.addWidget(self.btn_save)
         root.addLayout(header)
@@ -888,9 +900,10 @@ class DashboardPage(QWidget):
         layout.setContentsMargins(6, 6, 10, 6)
         layout.setSpacing(8)
 
-        # -- Session / title / layout (open by default: the two things almost
-        #    every user changes first) -----------------------------------
-        info = CollapsibleSection("\U0001F4DD Dashboard Info", expanded=True)
+        # 1. Dashboard Info -------------------------------------------------
+        info = CollapsibleSection(
+            "Dashboard Info", expanded=True, icon="canvas.dashboard_info"
+        )
         self.session_name = QLineEdit()
         self.session_name.setPlaceholderText("Session name")
         info.add(FieldRow("Session", self.session_name,
@@ -906,30 +919,19 @@ class DashboardPage(QWidget):
         self.layout_mode.addItems(["Portrait", "Landscape"])
         info.add(FieldRow("Orientation", self.layout_mode,
                           "Page shape of the exported report."))
-        # Timestamp card is toggled from the report properties, not this toolbar.
-        #
-        # The user asked twice for the timestamp to be gone, and it stayed on
-        # screen as a ticked box under Dashboard Info. It was already default-off
-        # and no longer rebuilt the canvas, but the CONTROL itself was still
-        # there asking to be noticed.
-        #
-        # `ex_timestamp` remains a real setting: it still defaults to False, it
-        # is still carried in the style dict, a saved session that had it on
-        # keeps its card, and the timestamp card is still a first-class board
-        # object. It is simply no longer offered as a widget. A card you do not
-        # want should not need a checkbox to keep it away.
         self.chk_timestamp = None
-        # The section has to go into the layout like every other one. Without
-        # this line ``info`` was a local with no parent and no reference, so it
-        # was garbage-collected the moment _build_left_panel returned -- taking
-        # self.session_name, self.dash_title and self.layout_mode with it. The
-        # panel then rendered without its first section, and every later read of
-        # those widgets raised "Internal C++ object already deleted", which
-        # _regen_preview swallowed: the canvas stayed permanently blank no
-        # matter how many charts were generated.
         layout.addWidget(info)
 
-        kpi_group = CollapsibleSection("\U0001F4CA KPI Cards", expanded=True)
+        # 2. Title Typography -----------------------------------------------
+        layout.addWidget(self._build_typography_group(
+            "Title Typography", prefix="ex_title", expanded=False,
+            icon="canvas.title_typography",
+        ))
+
+        # 3. KPI Cards ------------------------------------------------------
+        kpi_group = CollapsibleSection(
+            "KPI Cards", expanded=True, icon="canvas.kpi_cards"
+        )
         self.btn_add_kpi = QPushButton("+ Add KPI")
         self.btn_add_kpi.setProperty("kind", "primary")
         self.btn_add_kpi.clicked.connect(self._on_add_kpi)
@@ -945,8 +947,10 @@ class DashboardPage(QWidget):
         kpi_group.add(kpi_hint)
         layout.addWidget(kpi_group)
 
-        # -- Slicers --------------------------------------------------------
-        slicer_group = CollapsibleSection("\U0001F501 Slicers", expanded=True)
+        # 4. Slicers --------------------------------------------------------
+        slicer_group = CollapsibleSection(
+            "Slicers", expanded=True, icon="canvas.slicers"
+        )
         self.btn_add_slicer = QPushButton("+ Add Slicer")
         self.btn_add_slicer.setProperty("kind", "primary")
         self.btn_add_slicer.clicked.connect(self._on_add_slicer)
@@ -966,8 +970,33 @@ class DashboardPage(QWidget):
         slicer_group.add(slicer_hint)
         layout.addWidget(slicer_group)
 
-        # -- Standalone Story & Visual Cards --------------------------------
-        story_group = CollapsibleSection("\U0001F5BC\ufe0f Story & Visual Cards", expanded=False)
+        # 5. Notes Styling --------------------------------------------------
+        notes_group = CollapsibleSection(
+            "Notes Styling", expanded=False, icon="canvas.notes_styling"
+        )
+        for key, label in (("ex_not_bg", "Background"),
+                           ("ex_not_bd", "Border")):
+            notes_group.add(FieldRow(label, self._make_color_field(key)))
+        layout.addWidget(notes_group)
+
+        # 6. Notes Typography -----------------------------------------------
+        layout.addWidget(self._build_typography_group(
+            "Notes Typography", prefix="ex_notes", expanded=False,
+            icon="canvas.notes_typography",
+        ))
+
+        # 7. Text & Accent --------------------------------------------------
+        text_group = CollapsibleSection(
+            "Text & Accent", expanded=False, icon="canvas.text_accent"
+        )
+        for key, label in (("ex_text", "Text"), ("ex_accent", "Accent")):
+            text_group.add(FieldRow(label, self._make_color_field(key)))
+        layout.addWidget(text_group)
+
+        # 8. Story & Visual Cards -------------------------------------------
+        story_group = CollapsibleSection(
+            "Story & Visual Cards", expanded=False, icon="canvas.story_visual_cards"
+        )
         self.btn_add_story = QPushButton("＋ Add Text / Image Card")
         self.btn_add_story.setProperty("kind", "primary")
         self.btn_add_story.setToolTip(
@@ -1008,8 +1037,10 @@ class DashboardPage(QWidget):
         story_group.add(story_hint)
         layout.addWidget(story_group)
 
-        # -- Quick themes --------------------------------------------------
-        themes = CollapsibleSection("\U0001F3A8 Quick Themes", expanded=True)
+        # 9. Quick Themes ---------------------------------------------------
+        themes = CollapsibleSection(
+            "Quick Themes", expanded=True, icon="canvas.quick_themes"
+        )
         self.preset_gallery = PresetGallery(columns=3)
         self.preset_gallery.preset_selected.connect(self._on_preset_selected)
         themes.add(self.preset_gallery)
@@ -1019,35 +1050,18 @@ class DashboardPage(QWidget):
         themes.add(self.btn_reset_style)
         layout.addWidget(themes)
 
-        # -- Canvas colours (collapsed: the presets cover the common case) ----
-        canvas = CollapsibleSection("\U0001F58C️ Canvas Colours", expanded=False)
+        # 10. Canvas Colours ------------------------------------------------
+        canvas = CollapsibleSection(
+            "Canvas Colours", expanded=False, icon="canvas.canvas_colours"
+        )
         for key, label in (("ex_bg", "Background"), ("ex_card", "Card"),
                            ("ex_kpi", "KPI card"), ("ex_border", "Border")):
             canvas.add(FieldRow(label, self._make_color_field(key)))
         layout.addWidget(canvas)
 
-        # -- Text & accent --------------------------------------------------
-        text_group = CollapsibleSection("\U0001F524 Text & Accent", expanded=False)
-        for key, label in (("ex_text", "Text"), ("ex_accent", "Accent")):
-            text_group.add(FieldRow(label, self._make_color_field(key)))
-        layout.addWidget(text_group)
-
-        # -- Notes styling --------------------------------------------------
-        notes_group = CollapsibleSection("\U0001F5D2️ Notes Styling", expanded=False)
-        for key, label in (("ex_not_bg", "Background"),
-                           ("ex_not_bd", "Border")):
-            notes_group.add(FieldRow(label, self._make_color_field(key)))
-        layout.addWidget(notes_group)
-
-        # -- Background image ------------------------------------------------
+        # 11. Background Image & 12. Card Backgrounds -----------------------
         self._build_background_section(layout)
         self._build_card_image_section(layout)
-
-        # -- Title / notes typography ----------------------------------------
-        layout.addWidget(self._build_typography_group(
-            "\U0001F170 Title Typography", prefix="ex_title", expanded=False))
-        layout.addWidget(self._build_typography_group(
-            "\U0001F170 Notes Typography", prefix="ex_notes", expanded=False))
 
         # The old "Layout" section (density, corner radius, chart height, page
         # width, metadata) is gone from here by request: with a free canvas the
@@ -1278,8 +1292,9 @@ class DashboardPage(QWidget):
         the base layer, so the report's own text colour is always sitting on a
         colour from its own palette.
         """
-        section = CollapsibleSection("\U0001F5BC️ Background Image",
-                                     expanded=False)
+        section = CollapsibleSection(
+            "Background Image", expanded=False, icon="canvas.background_image"
+        )
         pick = QWidget()
         pick_row = QHBoxLayout(pick)
         pick_row.setContentsMargins(0, 0, 0, 0)
@@ -1353,8 +1368,9 @@ class DashboardPage(QWidget):
         title cards. The old shared-image fields are retained only for loading
         sessions saved before this per-kind model existed.
         """
-        section = CollapsibleSection("\U0001F4E6 Card Backgrounds",
-                                     expanded=False)
+        section = CollapsibleSection(
+            "Card Backgrounds", expanded=False, icon="canvas.card_backgrounds"
+        )
         pick = QWidget()
         pick_row = QHBoxLayout(pick)
         pick_row.setContentsMargins(0, 0, 0, 0)
@@ -1714,12 +1730,13 @@ class DashboardPage(QWidget):
         self._schedule_regen()
 
     def _build_typography_group(self, title: str, prefix: str,
-                                expanded: bool = True) -> CollapsibleSection:
+                                expanded: bool = True,
+                                icon: str | None = None) -> CollapsibleSection:
         """Shared (font, style, size, color) typography block.
 
         The title group additionally gets alignment / line gap / padding --
         the same layout model as the KPI Text section. Notes stays as-is."""
-        group = CollapsibleSection(title, expanded=expanded)
+        group = CollapsibleSection(title, expanded=expanded, icon=icon)
 
         font_key = f"{prefix}_font"
         font_combo = QFontComboBox()
@@ -4259,6 +4276,7 @@ class DashboardPage(QWidget):
         """
         self.report_canvas.set_editing(not preview)
         self.btn_tidy.setEnabled(not preview)
+        self.btn_mode.setText("\U0001F441\ufe0f Exit Preview" if preview else "\U0001F441\ufe0f Preview")
 
     def _on_add_kpi(self) -> None:
         """Open the type-driven KPI form and append the card it produces.

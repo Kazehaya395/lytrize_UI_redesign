@@ -455,6 +455,18 @@ class ChartGenerationWorker(QThread):
                      for item in self._with_display_options([model])])
                 return
 
+            if self._aid == "line_area":
+                from services.polars_chart_service import build_line_area_chart
+                dataset = self._get_dataset()
+                model = build_line_area_chart(
+                    dataset, self._widget_values, roles=self._roles,
+                    layout=self._layout_opts, typography=self._typo_opts,
+                )
+                self.finished_ok.emit(
+                    [(item["uid"], item["title"], item)
+                     for item in self._with_display_options([model])])
+                return
+
             if self._aid == "distribution":
                 from services.polars_chart_service import build_distribution_charts
                 dataset = self._get_dataset()

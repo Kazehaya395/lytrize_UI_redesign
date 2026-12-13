@@ -1,7 +1,7 @@
 """Statistical chart settings -- the reference template for every other analysis type."""
 from __future__ import annotations
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QComboBox, QLineEdit, QCheckBox, QPushButton, QLabel, QSizePolicy
+from PySide6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QComboBox, QLineEdit, QCheckBox, QPushButton, QLabel, QSizePolicy, QSpinBox
 from .base import (AnalysisSettingsBase, section_label, hint_label, cap_widget, multi_select_combo, slider_with_readout, exp_slider_with_readout, color_swatch, live_preview_label, apply_preview_font, legend_position_row, legend_orientation_row, colorbar_position_row, COMPACT_W, GEN_W, PAGE_MARGINS, PAGE_SPACING, ROW_SPACING, HINT_GAP, SECTION_GAP, page_root, section_box, grid_row, FlowGrid)
 from desktop.theme import group_label_style
 NONE_SENTINEL = ''
@@ -46,6 +46,22 @@ BMODES = ['group', 'stack', 'relative', 'overlay']
 # other option lists above.
 HALIGNS = ['left', 'center', 'right']
 HALIGN_LABELS = {'left': 'Left', 'center': 'Center', 'right': 'Right'}
+NUMBER_UNITS = ['Auto', 'Plain', 'Thousands (K)', 'Millions (M)', 'Billions (B)']
+NUMBER_UNIT_KEYS = {'auto': 'auto', 'plain': 'none', 'thousands (k)': 'thousands',
+                    'millions (m)': 'millions', 'billions (b)': 'billions'}
+NUMBER_UNIT_LABELS = {NUMBER_UNIT_KEYS[lbl.lower()]: lbl for lbl in NUMBER_UNITS}
+NUMBER_DECIMALS = (-1, 6)
+NUMBER_DECIMALS_AUTO = -1
+
+def _number_unit_label(stored) -> str:
+    key = str(stored or 'auto').strip().lower()
+    if key in NUMBER_UNIT_LABELS:
+        return NUMBER_UNIT_LABELS[key]
+    for label in NUMBER_UNITS:
+        if label.strip().lower() == key:
+            return label
+    return NUMBER_UNITS[0]
+
 class StatisticalSettings(AnalysisSettingsBase):
     """Generate + Layout + Typography settings for the statistical type."""
     def _build(self):
@@ -57,7 +73,7 @@ class StatisticalSettings(AnalysisSettingsBase):
             self._layout_opts = {}
             self._typo_opts = {}
         self._pending = {'x': None, 'y': [], 'palette': None}
-        for attr in ('_as_slider', '_as_spin', '_axs_slider', '_axs_spin', '_cb_bmode', '_cb_fam', '_cb_fstyle', '_cb_halign', '_cb_hfont', '_cb_hfstyle', '_cb_legclick', '_cb_legorder', '_cb_legorient', '_cb_legpos', '_cb_lpos', '_ck_border', '_ck_grid', '_ck_vals', '_combo_groupby', '_combo_metrics', '_combo_palette', '_gap_slider', '_gap_spin', '_hs_slider', '_hs_spin', '_le_leg', '_le_title', '_le_x', '_le_y', '_ls_slider', '_ls_spin', '_prev1', '_prev2', '_sw_acol', '_sw_hcol', '_sw_lcol', '_sw_tcol', '_ts_slider', '_ts_spin', '_tips_spin', '_sw_tipcol', '_ck_tipauto'):
+        for attr in ('_as_slider', '_as_spin', '_axs_slider', '_axs_spin', '_cb_bmode', '_cb_fam', '_cb_fstyle', '_cb_halign', '_cb_hfont', '_cb_hfstyle', '_cb_legclick', '_cb_legorder', '_cb_legorient', '_cb_legpos', '_cb_lpos', '_ck_border', '_ck_grid', '_ck_vals', '_combo_groupby', '_combo_metrics', '_combo_palette', '_gap_slider', '_gap_spin', '_hs_slider', '_hs_spin', '_le_leg', '_le_title', '_le_x', '_le_y', '_ls_slider', '_ls_spin', '_prev1', '_prev2', '_sw_acol', '_sw_hcol', '_sw_lcol', '_sw_tcol', '_ts_slider', '_ts_spin', '_tips_spin', '_sw_tipcol', '_ck_tipauto', '_cb_layout_palette', '_cb_num_units', '_sb_decimals'):
             if not hasattr(self, attr):
                 setattr(self, attr, None)
     def prefill(self, values):
@@ -84,10 +100,17 @@ class StatisticalSettings(AnalysisSettingsBase):
             except Exception:
                 pass
             try:
-                if getattr(self, '_combo_palette', None) is not None and self._pending.get('palette'):
-                    self._combo_palette.setCurrentText(str(self._pending['palette']))
+                if getattr(self, '_combo_palette', None) is not None:
+                    self._combo_palette.blockSignals(True)
+                    pal = str(self._pending.get('palette') or '')
+                    if pal and pal in [self._combo_palette.itemText(i) for i in range(self._combo_palette.count())]:
+                        self._combo_palette.setCurrentText(pal)
+                    elif self._combo_palette.count() > 0:
+                        self._combo_palette.setCurrentIndex(0)
+                    self._combo_palette.blockSignals(False)
             except Exception:
                 pass
+            self._sync_layout_palette_widget(self._pending.get('palette'))
         finally:
             self._suppress = False
     def prefill_layout(self, values):
@@ -159,9 +182,12 @@ class StatisticalSettings(AnalysisSettingsBase):
                         if want not in [w.itemText(i) for i in range(w.count())]:
                             want = friendly[dflt]
                             self._layout_opts[key] = dflt
-                    elif want not in [w.itemText(i) for i in range(w.count())]:
-                        want = dflt
-                        self._layout_opts[key] = want
+                    else:
+                        items = [w.itemText(i) for i in range(w.count())]
+                        if want not in items:
+                            ci = next((t for t in items if t.lower() == want.lower()), None)
+                            want = ci if ci is not None else dflt
+                            self._layout_opts[key] = want
                     w.setCurrentText(want)
                     w.blockSignals(False)
                 except Exception:
@@ -216,6 +242,8 @@ class StatisticalSettings(AnalysisSettingsBase):
                         w._retint(val)
                 except Exception:
                     pass
+            self._sync_layout_palette_widget(self._layout_opts.get("palette") or self._pending.get("palette"))
+            self._prefill_number_format(self._layout_opts.get("number_format"))
         finally:
             self._suppress = False
     def _halign_key(self, label):
@@ -304,7 +332,104 @@ class StatisticalSettings(AnalysisSettingsBase):
         self._mark_dirty(emit=True)
     def _on_palette(self, text):
         self._pending['palette'] = text
+        self._layout_opts['palette'] = text
+        self._sync_layout_palette_widget(text)
         self._mark_dirty(emit=True)
+    def _sync_layout_palette_widget(self, pal):
+        w = getattr(self, '_cb_layout_palette', None)
+        if w is None:
+            return
+        try:
+            w.blockSignals(True)
+            want = str(pal or '').strip()
+            items = [w.itemText(i) for i in range(w.count())]
+            if want and want in items:
+                w.setCurrentText(want)
+            elif items:
+                w.setCurrentIndex(0)
+            w.blockSignals(False)
+        except Exception:
+            pass
+    def _on_layout_palette(self, text):
+        self._pending['palette'] = text
+        gc = getattr(self, '_combo_palette', None)
+        if gc is not None:
+            try:
+                gc.blockSignals(True)
+                if str(text) in [gc.itemText(i) for i in range(gc.count())]:
+                    gc.setCurrentText(str(text))
+                gc.blockSignals(False)
+            except Exception:
+                pass
+        self._set_layout(discrete=True, palette=str(text))
+    def _build_palette_row(self):
+        pals = [str(p) for p in (getattr(self, '_palette_names', None) or []) if str(p).strip()] or ['Default Blue-Purple']
+        self._cb_layout_palette = QComboBox()
+        cap_widget(self._cb_layout_palette, 200)
+        self._cb_layout_palette.addItems(pals)
+        cur = str(self._layout_opts.get('palette') or self._pending.get('palette') or pals[0])
+        if cur in pals:
+            self._cb_layout_palette.setCurrentText(cur)
+        self._cb_layout_palette.setToolTip('Switch chart colour palette instantly without regenerating')
+        self._cb_layout_palette.currentTextChanged.connect(self._on_layout_palette)
+        return grid_row('Colour palette', self._cb_layout_palette)
+    def _build_number_format_rows(self):
+        fmt = dict(self._layout_opts.get('number_format') or {})
+        self._cb_num_units = QComboBox()
+        cap_widget(self._cb_num_units, 160)
+        self._cb_num_units.addItems(NUMBER_UNITS)
+        self._cb_num_units.setCurrentText(_number_unit_label(fmt.get('units')))
+        self._cb_num_units.setToolTip('K/M/B scaling for axis ticks, value labels, and hover tooltips')
+        self._cb_num_units.currentTextChanged.connect(lambda t: self._set_number_format(units=t))
+        self._sb_decimals = QSpinBox()
+        cap_widget(self._sb_decimals, 160)
+        self._sb_decimals.setRange(NUMBER_DECIMALS[0], NUMBER_DECIMALS[1])
+        raw_dec = fmt.get('decimals')
+        self._sb_decimals.setValue(NUMBER_DECIMALS_AUTO if raw_dec in (None, '', 'auto') else int(raw_dec))
+        self._sb_decimals.setSpecialValueText('Auto')
+        self._sb_decimals.setToolTip('Decimal places shown on value labels and hover tooltips (Auto keeps short form)')
+        self._sb_decimals.valueChanged.connect(lambda v: self._set_number_format(decimals=v))
+        return grid_row('Units', self._cb_num_units), grid_row('Decimals', self._sb_decimals)
+    def _prefill_number_format(self, raw_fmt):
+        fmt = dict(raw_fmt or {}) if isinstance(raw_fmt, dict) else {}
+        try:
+            u = getattr(self, '_cb_num_units', None)
+            if u is not None:
+                u.blockSignals(True)
+                u.setCurrentText(_number_unit_label(fmt.get('units')))
+                u.blockSignals(False)
+        except Exception:
+            pass
+        try:
+            d = getattr(self, '_sb_decimals', None)
+            if d is not None:
+                raw = fmt.get('decimals')
+                d.blockSignals(True)
+                d.setValue(NUMBER_DECIMALS_AUTO if raw in (None, '', 'auto') else int(raw))
+                d.blockSignals(False)
+        except Exception:
+            pass
+    def _collect_number_format(self):
+        units = getattr(self, '_cb_num_units', None)
+        decimals = getattr(self, '_sb_decimals', None)
+        try:
+            if units is None or decimals is None:
+                return None
+            place = int(decimals.value())
+            label = str(units.currentText() or NUMBER_UNITS[0])
+            return {'units': NUMBER_UNIT_KEYS.get(label.strip().lower(), 'auto'),
+                    'decimals': 'auto' if place == NUMBER_DECIMALS_AUTO else place}
+        except Exception:
+            return None
+    def _set_number_format(self, **kw):
+        current = dict(self._layout_opts.get('number_format') or {})
+        if 'units' in kw and kw['units'] is not None:
+            u = str(kw['units']).strip().lower()
+            current['units'] = NUMBER_UNIT_KEYS.get(u, u if u in {'auto', 'none', 'thousands', 'millions', 'billions'} else 'auto')
+        if 'decimals' in kw and kw['decimals'] is not None:
+            d = kw['decimals']
+            current['decimals'] = 'auto' if (d in ('', 'auto') or int(d) == NUMBER_DECIMALS_AUTO) else int(d)
+        self._set_layout(discrete=True, number_format=current)
     def collect_values(self):
         try:
             x = self._pending.get('x')
@@ -443,6 +568,7 @@ class StatisticalSettings(AnalysisSettingsBase):
         ll_.addWidget(_leg_row)
         ll_.addWidget(_lo_row)
         ll_.addWidget(_click_row)
+        ll_.addWidget(self._build_palette_row())
         ll_.addStretch()
         # -- Right column: the design's display rows, in design order --------
         self._ck_vals = QCheckBox('Show value labels')
@@ -469,6 +595,9 @@ class StatisticalSettings(AnalysisSettingsBase):
         except Exception:
             pass
         rr.addWidget(grid_row('Bar gap', gap))
+        _u_row, _d_row = self._build_number_format_rows()
+        rr.addWidget(_u_row)
+        rr.addWidget(_d_row)
         self._ck_grid = QCheckBox('Show grid')
         self._ck_grid.setChecked(bool(self._layout_opts.get('show_grid', True)))
         self._ck_grid.toggled.connect(lambda v: self._set_layout(show_grid=bool(v)))
@@ -490,17 +619,18 @@ class StatisticalSettings(AnalysisSettingsBase):
         rl.addWidget(cols)
         rl.addStretch()
         return root
-    def _set_layout(self, emit=True, **kw):
+    def _set_layout(self, emit=True, discrete=False, **kw):
         try:
             self._layout_opts.update(kw)
         except Exception:
             pass
-        # Layout edits count as changes too: they dirty the form (gates
-        # Re-Generate) even though they also live-apply to the chart.
         self._dirty = True
         if emit and not getattr(self, "_suppress", False):
             try:
-                self.values_changed.emit({'layout': dict(self._layout_opts)})
+                payload = {'layout': dict(self._layout_opts)}
+                if discrete:
+                    payload['discrete'] = True
+                self.values_changed.emit(payload)
             except Exception:
                 pass
     def build_typography(self):
@@ -778,6 +908,17 @@ class StatisticalSettings(AnalysisSettingsBase):
                     opts[key] = "auto" if val.lower() in ("", "auto", "none") else val
                 except Exception:
                     pass
+        pw = getattr(self, "_cb_layout_palette", None)
+        if pw is not None:
+            try:
+                pv = str(pw.currentText() or "").strip()
+                if pv:
+                    opts["palette"] = pv
+            except Exception:
+                pass
+        nfmt = self._collect_number_format()
+        if nfmt:
+            opts["number_format"] = nfmt
         self._layout_opts.update(opts)
         return dict(self._layout_opts)
 

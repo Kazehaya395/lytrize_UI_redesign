@@ -5,6 +5,7 @@ with immediate conditional row visibility and isolated per-slicer styling.
 
 Design invariants:
 * ``Chart`` row is shown ONLY when ``Affects`` is ``One chart`` (and charts exist).
+* ``Charts`` multi-select list is shown ONLY when ``Affects`` is ``Multiple charts`` (and charts exist).
 * ``Top N`` and ``Keep`` rows are shown ONLY when ``Control`` is ``top_n``.
 * Per-card ``style`` overrides apply exclusively to this slicer card; untouched
   settings stay omitted so the card inherits the board theme cleanly.
@@ -20,8 +21,8 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QColorDialog, QDialog, QDialogButtonBox, QFrame,
-    QHBoxLayout, QLabel, QLineEdit, QPushButton, QSpinBox, QTabWidget,
-    QVBoxLayout, QWidget,
+    QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox,
+    QPushButton, QSpinBox, QTabWidget, QVBoxLayout, QWidget,
 )
 
 from services import slicer_service as slicer_svc
@@ -131,12 +132,13 @@ class SlicerDialog(QDialog):
 
         self.cb_scope = QComboBox()
         scope_items = ["Whole report"]
-        if self._charts or str(self._existing.get("scope")) == "chart":
-            scope_items.append("One chart")
+        if self._charts or str(self._existing.get("scope")) in ("chart", "charts"):
+            scope_items.extend(["One chart", "Multiple charts"])
         self.cb_scope.addItems(scope_items)
         self.cb_scope.setToolTip(
             "\"Whole report\" filters every chart, KPI, and cascading slicer.\n"
-            "\"One chart\" filters only the single chart chosen below.")
+            "\"One chart\" filters only the single chart chosen below.\n"
+            "\"Multiple charts\" filters only the checked charts below.")
         lay.addWidget(_field_row("Affects", self.cb_scope))
 
         self.cb_target = QComboBox()
@@ -147,6 +149,43 @@ class SlicerDialog(QDialog):
             "Chart", self.cb_target,
             "Only this chart is filtered; the rest of the board is untouched.")
         lay.addWidget(self._row_target)
+
+        targets_wrap = QWidget()
+        targets_lay = QVBoxLayout(targets_wrap)
+        targets_lay.setContentsMargins(0, 0, 0, 0)
+        targets_lay.setSpacing(4)
+        targets_bar = QHBoxLayout()
+        targets_bar.setContentsMargins(0, 0, 0, 0)
+        targets_bar.setSpacing(6)
+        self.lbl_targets_count = QLabel("0 selected")
+        self.lbl_targets_count.setStyleSheet("font-size: 11px; opacity: 0.75;")
+        self.btn_targets_all = QPushButton("Select all")
+        self.btn_targets_all.setCursor(Qt.PointingHandCursor)
+        self.btn_targets_all.setStyleSheet("padding: 2px 8px; font-size: 11px;")
+        self.btn_targets_clear = QPushButton("Clear")
+        self.btn_targets_clear.setCursor(Qt.PointingHandCursor)
+        self.btn_targets_clear.setStyleSheet("padding: 2px 8px; font-size: 11px;")
+        targets_bar.addWidget(self.lbl_targets_count)
+        targets_bar.addStretch(1)
+        targets_bar.addWidget(self.btn_targets_all)
+        targets_bar.addWidget(self.btn_targets_clear)
+        targets_lay.addLayout(targets_bar)
+
+        self.lw_targets = QListWidget()
+        self.lw_targets.setSelectionMode(QListWidget.NoSelection)
+        self.lw_targets.setMinimumHeight(110)
+        self.lw_targets.setMaximumHeight(165)
+        for uid, title, _fig in self._charts:
+            item = QListWidgetItem(str(title or uid))
+            item.setData(Qt.UserRole, str(uid))
+            item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsUserCheckable)
+            item.setCheckState(Qt.Unchecked)
+            self.lw_targets.addItem(item)
+        targets_lay.addWidget(self.lw_targets)
+        self._row_targets = _field_row(
+            "Charts", targets_wrap,
+            "Only the checked charts are filtered; the rest of the board is untouched.")
+        lay.addWidget(self._row_targets)
 
         self.cb_topn = QSpinBox()
         self.cb_topn.setRange(1, 1000)
@@ -366,6 +405,10 @@ class SlicerDialog(QDialog):
         self.cb_scope.currentTextChanged.connect(self._on_scope_changed)
         self.cb_target.currentIndexChanged.connect(
             lambda _i: self._update_affected())
+        self.lw_targets.itemChanged.connect(
+            lambda _item: self._on_targets_changed())
+        self.btn_targets_all.clicked.connect(lambda: self._set_all_targets(True))
+        self.btn_targets_clear.clicked.connect(lambda: self._set_all_targets(False))
         self.cb_topn.valueChanged.connect(lambda _v: self._refresh())
         self.cb_least.currentTextChanged.connect(lambda _t: self._refresh())
         self.le_label.textChanged.connect(lambda _t: self._refresh())
@@ -386,12 +429,72 @@ class SlicerDialog(QDialog):
 
     # -- Behaviour ---------------------------------------------------------
 
+    def _checked_targets(self) -> list[str]:
+        out: list[str] = []
+        lw = getattr(self, "lw_targets", None)
+        if lw is None:
+            return out
+        for i in range(lw.count()):
+            it = lw.item(i)
+            if it is not None and it.checkState() == Qt.Checked:
+                uid = str(it.data(Qt.UserRole) or "").strip()
+                if uid:
+                    out.append(uid)
+        return out
+
+    def _set_checked_targets(self, uids) -> None:
+        want = {str(u or "").strip() for u in (uids or []) if str(u or "").strip()}
+        lw = getattr(self, "lw_targets", None)
+        if lw is None:
+            return
+        lw.blockSignals(True)
+        try:
+            for i in range(lw.count()):
+                it = lw.item(i)
+                if it is None:
+                    continue
+                uid = str(it.data(Qt.UserRole) or "").strip()
+                it.setCheckState(Qt.Checked if uid in want else Qt.Unchecked)
+        finally:
+            lw.blockSignals(False)
+        self._refresh_targets_count()
+
+    def _set_all_targets(self, checked: bool) -> None:
+        lw = getattr(self, "lw_targets", None)
+        if lw is None:
+            return
+        state = Qt.Checked if checked else Qt.Unchecked
+        lw.blockSignals(True)
+        try:
+            for i in range(lw.count()):
+                it = lw.item(i)
+                if it is not None:
+                    it.setCheckState(state)
+        finally:
+            lw.blockSignals(False)
+        self._on_targets_changed()
+
+    def _refresh_targets_count(self) -> None:
+        lbl = getattr(self, "lbl_targets_count", None)
+        if lbl is not None:
+            n = len(self._checked_targets())
+            total = len(self._charts)
+            lbl.setText(f"{n} of {total} selected" if total else "0 selected")
+
+    def _on_targets_changed(self) -> None:
+        self._refresh_targets_count()
+        self._update_affected()
+
     def _sync_row_visibility(self) -> None:
         """Show ONLY rows relevant to the active Control and Affects scope."""
-        one_chart = str(self.cb_scope.currentText()).strip().lower() == "one chart"
-        self._row_target.setVisible(one_chart and bool(self._charts))
+        scope_txt = str(self.cb_scope.currentText()).strip().lower()
+        one_chart = scope_txt == "one chart"
+        multi_chart = scope_txt == "multiple charts"
+        has_charts = bool(self._charts)
+        self._row_target.setVisible(one_chart and has_charts)
+        self._row_targets.setVisible(multi_chart and has_charts)
         if hasattr(self, "_row_exclude_kpis"):
-            self._row_exclude_kpis.setVisible(not one_chart)
+            self._row_exclude_kpis.setVisible(not one_chart and not multi_chart)
         is_topn = str(self.cb_widget.currentText()).strip().lower() == "top_n"
         self._row_topn.setVisible(is_topn)
         self._row_least.setVisible(is_topn)
@@ -422,6 +525,10 @@ class SlicerDialog(QDialog):
         self._update_affected()
 
     def _on_scope_changed(self, _scope: str) -> None:
+        if self.cb_scope.currentText() == "Multiple charts" and not self._checked_targets():
+            cur_single = str(self.cb_target.currentData() or "").strip()
+            if cur_single:
+                self._set_checked_targets([cur_single])
         self._sync_row_visibility()
         self._update_affected()
 
@@ -433,6 +540,9 @@ class SlicerDialog(QDialog):
                 idx = self.cb_target.findData(str(self._preset_target))
                 if idx >= 0:
                     self.cb_target.setCurrentIndex(idx)
+                if self.cb_scope.currentText() == "Multiple charts":
+                    self._set_checked_targets([str(self._preset_target)])
+        self._refresh_targets_count()
         self._sync_row_visibility()
         self._update_affected()
 
@@ -441,7 +551,10 @@ class SlicerDialog(QDialog):
         if lbl is None:
             return
         column = self.cb_column.currentText().strip()
-        one_chart = self.cb_scope.currentText() == "One chart"
+        scope_txt = self.cb_scope.currentText()
+        one_chart = scope_txt == "One chart"
+        multi_chart = scope_txt == "Multiple charts"
+        selected_targets = self._checked_targets()
         if not column or not self._recipes:
             lbl.setVisible(False)
             return
@@ -450,8 +563,9 @@ class SlicerDialog(QDialog):
             "column": column,
             "values": ["__draft__"], "low": 0, "high": 1,
             "value": "__draft__", "n": 1,
-            "scope": "chart" if one_chart else "report",
-            "target": str(self.cb_target.currentData() or ""),
+            "scope": "chart" if one_chart else ("charts" if multi_chart else "report"),
+            "target": str(self.cb_target.currentData() or "") if one_chart else "",
+            "targets": selected_targets if multi_chart else [],
         }
         try:
             hits = slicer_svc.affected_charts(self._recipes, [draft])
@@ -466,6 +580,16 @@ class SlicerDialog(QDialog):
                 title = next((str(t or u) for u, t, _f in self._charts
                               if u == draft["target"]), draft["target"])
                 text = f"Filters 1 chart: {title}"
+        elif multi_chart:
+            if not selected_targets:
+                text = "Pick at least one chart this slicer will filter."
+            else:
+                title_map = {str(u): str(t or u) for u, t, _f in self._charts}
+                names = [title_map.get(u, u) for u in selected_targets]
+                shown = ", ".join(names[:3])
+                extra = f" +{len(names) - 3} more" if len(names) > 3 else ""
+                noun = "chart" if len(names) == 1 else "charts"
+                text = f"Filters {len(names)} {noun}: {shown}{extra}"
         else:
             kpi_note = ("KPI cards excluded"
                         if self.chk_exclude_kpis.isChecked()
@@ -485,13 +609,23 @@ class SlicerDialog(QDialog):
         widget = str(s.get("widget") or "")
         if widget:
             self.cb_widget.setCurrentText(widget)
-        self.cb_scope.setCurrentText(
-            "One chart" if str(s.get("scope")) == "chart" else "Whole report")
+        existing_scope = str(s.get("scope") or "report").lower()
+        if existing_scope == "charts":
+            self.cb_scope.setCurrentText("Multiple charts")
+        elif existing_scope == "chart":
+            self.cb_scope.setCurrentText("One chart")
+        else:
+            self.cb_scope.setCurrentText("Whole report")
         target = str(s.get("target") or "")
         if target:
             idx = self.cb_target.findData(target)
             if idx >= 0:
                 self.cb_target.setCurrentIndex(idx)
+        raw_targets = s.get("targets") if isinstance(s.get("targets"), (list, tuple, set)) else []
+        target_set = [str(t) for t in raw_targets if str(t or "").strip()]
+        if not target_set and target and existing_scope == "charts":
+            target_set = [target]
+        self._set_checked_targets(target_set)
         spec = s.get("spec") or {}
         if spec.get("n"):
             self.cb_topn.setValue(int(spec["n"]))
@@ -501,13 +635,38 @@ class SlicerDialog(QDialog):
             self.le_label.setText(str(s["label"]))
         self.chk_exclude_kpis.setChecked(s.get("affect_kpis", True) is False)
 
+    def accept(self) -> None:
+        scope_txt = self.cb_scope.currentText()
+        if scope_txt == "One chart" and self._charts:
+            if not str(self.cb_target.currentData() or "").strip():
+                QMessageBox.warning(self, "Slicer", "Pick the chart this slicer should filter.")
+                return
+        elif scope_txt == "Multiple charts" and self._charts:
+            if not self._checked_targets():
+                QMessageBox.warning(self, "Slicer", "Select at least one chart for this slicer to filter.")
+                return
+        super().accept()
+
     def _current_args(self) -> dict:
-        one_chart = self.cb_scope.currentText() == "One chart"
+        scope_txt = self.cb_scope.currentText()
+        if scope_txt == "One chart":
+            scope = "chart"
+            target = self.cb_target.currentData() or ""
+            targets = [target] if target else []
+        elif scope_txt == "Multiple charts":
+            scope = "charts"
+            targets = self._checked_targets()
+            target = targets[0] if len(targets) == 1 else ""
+        else:
+            scope = "report"
+            target = ""
+            targets = []
         return {
             "column": self.cb_column.currentText().strip(),
             "widget_kind": self.cb_widget.currentText().strip() or "list",
-            "scope": "chart" if one_chart else "report",
-            "target": (self.cb_target.currentData() or "") if one_chart else "",
+            "scope": scope,
+            "target": target,
+            "targets": targets,
             "label": self.le_label.text().strip(),
             "n": int(self.cb_topn.value()),
             "least": self.cb_least.currentText() == "Smallest",

@@ -1,9 +1,9 @@
 """Generate and display controls for the new ECharts visual families."""
 from __future__ import annotations
 
-from PySide6.QtWidgets import QCheckBox, QComboBox, QSpinBox, QWidget, QVBoxLayout
+from PySide6.QtWidgets import QCheckBox, QComboBox, QHBoxLayout, QLineEdit, QSpinBox, QWidget, QVBoxLayout
 
-from .base import FlowGrid, GEN_W, HINT_GAP, cap_widget, color_swatch, hint_label, multi_select_combo, section_box
+from .base import FlowGrid, GEN_W, HINT_GAP, SECTION_GAP, cap_widget, color_swatch, grid_row, hint_label, multi_select_combo, page_root, section_box
 from .categorical import CategoricalSettings
 from .correlation import COLORSCALES_ALL
 from .pie_chart import PieChartSettings
@@ -19,6 +19,7 @@ class AdvancedChartSettings(CategoricalSettings):
         super().__init__(parent)
         self._extra_fields = {}
         self._extra_layout_fields = {}
+        self._extra_layout_defaults = {}
 
     def _palette_choices(self):
         pals = [str(p) for p in (getattr(self, "_palette_names", None) or []) if str(p).strip()]
@@ -234,16 +235,19 @@ class AdvancedChartSettings(CategoricalSettings):
                     continue
                 widget.blockSignals(True)
                 if key == "path_cols":
-                    if selected:
-                        widget.set_selection(selected)
+                    widget.set_selection(list(selected or []))
                     self._pending[key] = widget.current_selected()
                 else:
+                    items = [widget.itemText(i) for i in range(widget.count())]
                     if selected is not None and str(selected).strip():
                         want = str(selected).strip().lower()
-                        items = [widget.itemText(i) for i in range(widget.count())]
                         match = next((t for t in items if t.lower() == want), None)
                         if match is not None:
                             widget.setCurrentText(match)
+                        elif items:
+                            widget.setCurrentIndex(0)
+                    elif items:
+                        widget.setCurrentIndex(0)
                     self._pending[key] = widget.currentText()
                     if key in {"palette", "heatmap_colorscale"} and key not in self._layout_opts:
                         self._layout_opts[key] = self._pending[key]
@@ -269,21 +273,37 @@ class AdvancedChartSettings(CategoricalSettings):
     def prefill_layout(self, values):
         super().prefill_layout(values)
         values = dict(values or {})
+        defaults = getattr(self, "_extra_layout_defaults", {})
         for key, widget in self._extra_layout_fields.items():
-            if key not in values:
+            if key in values and values[key] is not None:
+                val = values[key]
+            elif key in {"palette", "heatmap_colorscale"} and self._pending.get(key):
+                val = self._pending.get(key)
+            else:
+                val = defaults.get(key)
+            if val is None:
                 continue
             try:
                 widget.blockSignals(True)
                 if hasattr(widget, "_retint"):
-                    widget._retint(str(values[key] or ""))
+                    widget._retint(str(val or ""))
                 elif isinstance(widget, QCheckBox):
-                    widget.setChecked(bool(values[key]))
+                    widget.setChecked(bool(val))
                 elif isinstance(widget, QSpinBox):
-                    widget.setValue(int(values[key]))
+                    widget.setValue(int(val))
                 else:
-                    widget.setCurrentText(str(values[key]))
+                    items = [widget.itemText(i) for i in range(widget.count())]
+                    sval = str(val)
+                    if sval in items:
+                        widget.setCurrentText(sval)
+                    else:
+                        ci = next((t for t in items if t.lower() == sval.lower()), None)
+                        if ci is not None:
+                            widget.setCurrentText(ci)
+                        elif items:
+                            widget.setCurrentIndex(0)
                 widget.blockSignals(False)
-                self._layout_opts[key] = values[key]
+                self._layout_opts[key] = val
             except Exception:
                 try:
                     widget.blockSignals(False)
@@ -291,46 +311,36 @@ class AdvancedChartSettings(CategoricalSettings):
                     pass
 
     def build_layout(self):
-        root = super().build_layout()
-        from .base import page_root, grid_row
-        # The categorical template is reused only for its shared shell. These
-        # renderer-independent rows do not make sense for flow, hierarchy,
-        # calendar, funnel, or map visuals, so remove them from the form rather
-        # than leaving controls that appear to work but cannot affect options.
-        # The categorical template's axis / value-label rows were split once
-        # the dual-axis work landed: the single "Show value labels" checkbox
-        # became the "Value labels" + "Secondary labels" rows, and the axis
-        # rows became "Y-axis (left)" + "Y-axis (right)". Masks naming the old
-        # strings silently stopped matching, leaking axis, label and line
-        # controls into chart types that cannot render any of them. The names
-        # below are the CURRENT row labels.
-        _AXIS_FAMILY = {"Y-axis (left)", "Y-axis (right)",
-                        "Value labels", "Secondary labels",
-                        "Primary Y-axis labels", "Secondary Y-axis labels"}
-        irrelevant = {
-            "sankey": {"X-axis", "Legend title", "Legend position",
-                       "Legend layout", "Click", "Label pos",
-                       "Bar mode", "Bar gap", "Show grid", "Show border",
-                       "Line width"} | _AXIS_FAMILY,
-            "sunburst": {"X-axis", "Legend title", "Legend position",
-                         "Legend layout", "Click", "Label pos",
-                         "Bar mode", "Bar gap", "Show grid", "Show border",
-                         "Line width"} | _AXIS_FAMILY,
-            "calendar_heatmap": {"X-axis", "Legend title", "Legend position",
-                                 "Legend layout", "Click", "Label pos",
-                                 "Bar mode", "Bar gap", "Show grid", "Show border",
-                                 "Line width"} | _AXIS_FAMILY,
-            "waterfall": {"Legend title", "Legend position", "Legend layout",
-                          "Click", "Label pos", "Bar mode", "Bar gap",
-                          "Show border", "Line width",
-                          "Y-axis (right)", "Secondary labels",
-                          "Secondary Y-axis labels",
-                          "Value labels", "Primary Y-axis labels"},
-            "funnel": {"X-axis", "Legend title", "Legend position",
-                       "Legend layout", "Click", "Label pos", "Bar mode", "Bar gap",
-                       "Show grid", "Show border", "Line width"} | _AXIS_FAMILY,
-        }
-        self._mask_rows(root, irrelevant.get(self.family, set()))
+        """Clean, symmetrical 2-column Layout Options matching every other analysis chart."""
+        root, rl = page_root()
+        rl.addWidget(hint_label('\u2728 Live Preview \u2014 changes appear instantly on the chart \u2192'))
+        cols = QWidget()
+        cl = QHBoxLayout(cols)
+        cl.setContentsMargins(0, 0, 0, 0)
+        cl.setSpacing(SECTION_GAP)
+        left, ll_ = self._option_column()
+        right, rr = self._option_column()
+
+        # Shared Chart title (left column top)
+        self._le_title = QLineEdit(str(self._layout_opts.get('title', '') or ''))
+        self._le_title.setPlaceholderText('Chart title')
+        self._le_title.textChanged.connect(lambda t: self._set_layout(title=t))
+        ll_.addWidget(grid_row('Chart title', self._le_title))
+
+        # Waterfall also has X-axis, Y-axis, and Show grid
+        if self.family == "waterfall":
+            self._le_x = QLineEdit(str(self._layout_opts.get('x_label', '') or ''))
+            self._le_x.textChanged.connect(lambda t: self._set_layout(x_label=t))
+            ll_.addWidget(grid_row('X-axis', self._le_x))
+            self._le_y = QLineEdit(str(self._layout_opts.get('y_label', '') or ''))
+            self._le_y.textChanged.connect(lambda t: self._set_layout(y_label=t))
+            ll_.addWidget(grid_row('Y-axis', self._le_y))
+
+        # Shared Units & Decimals (right column top)
+        _u_row, _d_row = self._build_number_format_rows()
+        rr.addWidget(_u_row)
+        rr.addWidget(_d_row)
+
         pals = self._palette_choices()
         extras = {
             "sankey": [("palette", "Colour palette", pals, "Node & gradient colour palette"),
@@ -365,12 +375,10 @@ class AdvancedChartSettings(CategoricalSettings):
                        ("funnel_gap", "Stage gap (px)", [], "Gap between stages"),
                        ("funnel_min_size", "Minimum width (%)", [], "Narrowest stage percentage"),
                        ("funnel_max_size", "Maximum width (%)", [], "Widest stage percentage")],
-            "nightingale_rose": [("rose_type", "Rose mode", ["area", "radius"], "Area = equal angle; Radius = scaled radius")],
         }.get(self.family, [])
-        if not extras:
-            return root
-        flow = FlowGrid()
+
         self._extra_layout_fields = {}
+        self._extra_layout_defaults = {}
         bool_defaults = {"show_colorbar": True, "waterfall_connectors": True, "waterfall_labels": True}
         color_defaults = {"increase_color": "#10b981", "decrease_color": "#ef4444",
                           "total_color": "#6366f1", "funnel_border_color": "#ffffff"}
@@ -379,27 +387,42 @@ class AdvancedChartSettings(CategoricalSettings):
                             "sunburst_inner_radius": 0, "waterfall_start": 0,
                             "calendar_cell_height": 18, "funnel_gap": 2,
                             "funnel_min_size": 0, "funnel_max_size": 100}
+
+        built_rows = []
         for key, label, spec, hint_txt in extras:
             if spec == "color":
-                default = str(self._layout_opts.get(key, color_defaults.get(key, "#6366f1")))
+                dflt = color_defaults.get(key, "#6366f1")
+                default = str(self._layout_opts.get(key, dflt))
                 widget = color_swatch(default, lambda c, k=key: self._set_extra_layout(k, c))
+                self._extra_layout_defaults[key] = dflt
+                widget.setToolTip(hint_txt)
+                row_w = grid_row(label, widget)
             elif spec == "bool":
+                dflt = bool_defaults.get(key, True)
                 widget = QCheckBox(label)
-                default = bool(self._layout_opts.get(key, bool_defaults.get(key, True)))
-                widget.setChecked(default)
+                widget.setChecked(bool(self._layout_opts.get(key, dflt)))
+                widget.setToolTip(hint_txt)
                 widget.toggled.connect(lambda v, k=key: self._set_extra_layout(k, bool(v)))
+                self._extra_layout_defaults[key] = dflt
+                row_w = self._check_row(widget)
             elif isinstance(spec, list) and spec:
                 widget = QComboBox()
+                cap_widget(widget, 200)
                 widget.addItems(spec)
                 fb_val = self._pending.get(key, spec[0]) if key in {"palette", "heatmap_colorscale"} else spec[0]
                 if key == "heatmap_colorscale" and not fb_val:
                     fb_val = "Blues"
-                default = self._layout_opts.get(key, fb_val)
+                dflt = fb_val or spec[0]
+                default = self._layout_opts.get(key, dflt)
                 if str(default) in spec:
                     widget.setCurrentText(str(default))
+                widget.setToolTip(hint_txt)
                 widget.currentTextChanged.connect(lambda v, k=key: self._set_extra_layout(k, v))
+                self._extra_layout_defaults[key] = dflt
+                row_w = grid_row(label, widget)
             else:
                 widget = QSpinBox()
+                cap_widget(widget, 200)
                 if key == "sunburst_inner_radius":
                     widget.setRange(0, 70)
                 elif key.startswith("sankey_"):
@@ -413,18 +436,39 @@ class AdvancedChartSettings(CategoricalSettings):
                     widget.setRange(0, 40)
                 else:
                     widget.setRange(-1000000000, 1000000000)
-                default = self._layout_opts.get(key, numeric_defaults.get(key, 0))
+                dflt = numeric_defaults.get(key, 0)
+                default = self._layout_opts.get(key, dflt)
                 widget.setValue(int(default))
+                widget.setToolTip(hint_txt)
                 widget.valueChanged.connect(lambda v, k=key: self._set_extra_layout(k, v))
-            if spec != "color":
-                cap_widget(widget, GEN_W)
+                self._extra_layout_defaults[key] = dflt
+                row_w = grid_row(label, widget)
             self._extra_layout_fields[key] = widget
-            body = QWidget()
-            lay = QVBoxLayout(body)
-            lay.setContentsMargins(0, 0, 0, 0)
-            lay.addWidget(widget)
-            flow.add_section(section_box(label, body, hint_txt))
-        root.layout().insertWidget(max(0, root.layout().count() - 1), flow)
+            built_rows.append(row_w)
+
+        # Balance rows symmetrically across left & right columns
+        left_existing = ll_.count()
+        right_existing = rr.count()
+        total = left_existing + right_existing + len(built_rows)
+        left_target = (total + 1) // 2
+        left_take = max(0, min(len(built_rows), left_target - left_existing))
+        for rw in built_rows[:left_take]:
+            ll_.addWidget(rw)
+        for rw in built_rows[left_take:]:
+            rr.addWidget(rw)
+
+        if self.family == "waterfall":
+            self._ck_grid = QCheckBox('Show grid')
+            self._ck_grid.setChecked(bool(self._layout_opts.get('show_grid', True)))
+            self._ck_grid.toggled.connect(lambda v: self._set_layout(show_grid=bool(v)))
+            rr.addWidget(self._check_row(self._ck_grid))
+
+        ll_.addStretch()
+        rr.addStretch()
+        cl.addWidget(left, stretch=1)
+        cl.addWidget(right, stretch=1)
+        rl.addWidget(cols)
+        rl.addStretch()
         return root
 
     def build_typography(self):
@@ -483,59 +527,16 @@ class RoseSettings(PieChartSettings):
         self._mask_rows(root, {"Donut", "Centre total"})
         self._layout_opts["donut_hole"] = 0.0
         self._layout_opts["donut_center_total"] = False
-        flow = FlowGrid()
         choices = ["area", "radius"]
         widget = QComboBox()
+        cap_widget(widget, 200)
         widget.addItems(choices)
         widget.setCurrentText(str(self._layout_opts.get("rose_type", "area")))
-        widget.currentTextChanged.connect(lambda value: self._set_layout(rose_type=value))
-        cap_widget(widget, GEN_W)
-        body = QWidget()
-        lay = QVBoxLayout(body)
-        lay.setContentsMargins(0, 0, 0, 0)
-        lay.addWidget(widget)
-        flow.add_section(section_box("Rose mode", body, "Area = slice area (recommended); Radius = linear radius"))
-
-        pals = [str(p) for p in (getattr(self, "_palette_names", None) or []) if str(p).strip()] or list(_DFLT_PALS)
-        pal_combo = QComboBox()
-        pal_combo.addItems(pals)
-        pal_cur = self._layout_opts.get("palette") or self._pending.get("palette") or pals[0]
-        if str(pal_cur) in pals:
-            pal_combo.setCurrentText(str(pal_cur))
-        def _on_rose_layout_palette(val):
-            self._pending["palette"] = val
-            gc = getattr(self, "_combo_palette", None)
-            if gc is not None:
-                try:
-                    gc.blockSignals(True)
-                    gc.setCurrentText(str(val))
-                    gc.blockSignals(False)
-                except Exception:
-                    pass
-            self._set_layout(discrete=True, palette=val)
-        pal_combo.currentTextChanged.connect(_on_rose_layout_palette)
-        cap_widget(pal_combo, GEN_W)
-        pbody = QWidget()
-        play = QVBoxLayout(pbody)
-        play.setContentsMargins(0, 0, 0, 0)
-        play.addWidget(pal_combo)
-        flow.add_section(section_box("Colour palette", pbody, "Palette used across rose petals"))
-        root.layout().insertWidget(max(0, root.layout().count() - 1), flow)
+        widget.setToolTip("Area = slice area (recommended); Radius = linear radius")
+        widget.currentTextChanged.connect(lambda value: self._set_layout(discrete=True, rose_type=value))
         self._rose_mode = widget
-        self._rose_palette = pal_combo
+        self._add_option_row(root, grid_row("Rose mode", widget))
         return root
-
-    def _on_palette(self, text):
-        super()._on_palette(text)
-        self._layout_opts["palette"] = str(text)
-        rp = getattr(self, "_rose_palette", None)
-        if rp is not None:
-            try:
-                rp.blockSignals(True)
-                rp.setCurrentText(str(text))
-                rp.blockSignals(False)
-            except Exception:
-                pass
 
     def build_typography(self):
         root = super().build_typography()
@@ -550,20 +551,13 @@ class RoseSettings(PieChartSettings):
         if w is not None:
             try:
                 w.blockSignals(True)
-                w.setCurrentText(mode)
+                if mode in [w.itemText(i) for i in range(w.count())]:
+                    w.setCurrentText(mode)
+                else:
+                    w.setCurrentIndex(0)
                 w.blockSignals(False)
             except Exception:
                 pass
-        pal = sanitized.get("palette") or self._pending.get("palette")
-        rp = getattr(self, "_rose_palette", None)
-        if rp is not None and pal:
-            try:
-                rp.blockSignals(True)
-                rp.setCurrentText(str(pal))
-                rp.blockSignals(False)
-            except Exception:
-                pass
-            self._layout_opts["palette"] = str(pal)
         self._layout_opts["rose_type"] = mode
         self._layout_opts["donut_hole"] = 0.0
         self._layout_opts["donut_center_total"] = False
@@ -575,11 +569,6 @@ class RoseSettings(PieChartSettings):
         if getattr(self, "_rose_mode", None) is not None:
             try:
                 opts["rose_type"] = str(self._rose_mode.currentText() or "").strip()
-            except Exception:
-                pass
-        if getattr(self, "_rose_palette", None) is not None:
-            try:
-                opts["palette"] = str(self._rose_palette.currentText() or "").strip()
             except Exception:
                 pass
         self._layout_opts.update(opts)

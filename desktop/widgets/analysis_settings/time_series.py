@@ -186,6 +186,8 @@ class TimeSeriesSettings(StatisticalSettings):
 
     def _on_palette(self, text):
         self._pending['palette'] = str(text)
+        self._layout_opts['palette'] = str(text)
+        self._sync_layout_palette_widget(str(text))
         self._mark_dirty(emit=True)
 
     def collect_values(self):
@@ -210,10 +212,10 @@ class TimeSeriesSettings(StatisticalSettings):
         for key, dflt in (('x', ''), ('y', ''), ('date_part', DATE_PARTS[0]),
                           ('agg', AGGS[0]), ('dual_y_ts', NONE_SENTINEL),
                           ('dual_y_agg', AGGS[0]), ('palette', '')):
-            raw = v.get(key, p.get(key, dflt))
+            raw = v.get(key, dflt)
             if key in ('x', 'y') and isinstance(raw, (list, tuple)):
                 raw = raw[0] if raw else dflt
-            p[key] = raw
+            p[key] = raw if raw is not None else dflt
         for attr, key, dflt in (('_combo_x', 'x', ''), ('_combo_y', 'y', ''),
                                 ('_combo_dpart', 'date_part', DATE_PARTS[0]),
                                 ('_combo_agg', 'agg', AGGS[0]),
@@ -225,12 +227,16 @@ class TimeSeriesSettings(StatisticalSettings):
                 continue
             try:
                 w.blockSignals(True)
-                want = str(p.get(key) or dflt)
-                if want and want in [w.itemText(i) for i in range(w.count())]:
+                want = str(p.get(key) if p.get(key) is not None else dflt)
+                items = [w.itemText(i) for i in range(w.count())]
+                if want in items:
                     w.setCurrentText(want)
+                elif items:
+                    w.setCurrentIndex(0)
                 w.blockSignals(False)
             except Exception:
                 pass
+        self._sync_layout_palette_widget(p.get('palette'))
 
 
     def _add_line_rows(self, root):

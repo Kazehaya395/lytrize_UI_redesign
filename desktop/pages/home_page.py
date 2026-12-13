@@ -43,6 +43,7 @@ from desktop.widgets.responsive_layout import (
     ResponsiveController,
     ResponsiveMode,
 )
+from desktop.widgets.icon_registry import get_icon, make_icon_title
 from desktop.widgets.stat_card import StatCard
 from services.analysis_service import ANALYSIS_OPTIONS
 from services.database_service import (
@@ -130,21 +131,26 @@ class _SessionRowWidget(QWidget):
         actions_lay.setContentsMargins(0, 0, 0, 0)
         actions_lay.setSpacing(4)
 
-        def _btn(glyph: str, tip: str, slot) -> QToolButton:
+        def _btn(icon_key: str, fallback_glyph: str, tip: str, slot) -> QToolButton:
             b = QToolButton()
-            b.setText(glyph)
+            ico = get_icon(icon_key)
+            if not ico.isNull():
+                b.setIcon(ico)
+                b.setIconSize(QSize(22, 22))
+            else:
+                b.setText(fallback_glyph)
+                b.setStyleSheet("font-size: 14px;")
             b.setToolTip(tip)
             b.setAccessibleName(tip)
             b.setAutoRaise(True)
             b.setCursor(Qt.PointingHandCursor)
-            b.setFixedSize(30, 30)
-            b.setStyleSheet("font-size: 14px;")
+            b.setFixedSize(34, 34)
             b.clicked.connect(lambda _checked=False, fn=slot: fn())
             return b
 
-        self.btn_open = _btn("📂", "Open session", on_open)
-        self.btn_rename = _btn("✏️", "Rename session", on_rename)
-        self.btn_delete = _btn("🗑", "Delete session", on_delete)
+        self.btn_open = _btn("hub.session_open", "📂", "Open session", on_open)
+        self.btn_rename = _btn("hub.session_rename", "✏️", "Rename session", on_rename)
+        self.btn_delete = _btn("hub.session_delete", "🗑", "Delete session", on_delete)
         self.btn_more = QToolButton()
         self.btn_more.setText("⋯")
         self.btn_more.setToolTip("Session actions")
@@ -250,11 +256,16 @@ class HomePage(QWidget):
         # -- 1. Top Heading & Action Row ------------------------------------
         top_row = QHBoxLayout()
         top_row.setSpacing(12)
-        self.lbl_page_title = QLabel("🏠 Lytrize Hub")
-        self.lbl_page_title.setProperty("class", "pageTitle")
-        top_row.addWidget(self.lbl_page_title, 1, Qt.AlignVCenter | Qt.AlignLeft)
+        title_wrap, self.lbl_page_title = make_icon_title(
+            "nav.home", "Lytrize Hub", icon_size=30, title_class="pageTitle"
+        )
+        top_row.addWidget(title_wrap, 1, Qt.AlignVCenter | Qt.AlignLeft)
 
-        self.btn_new = QPushButton("🚀 Start New Analysis")
+        self.btn_new = QPushButton("Start New Analysis")
+        _ico_new = get_icon("nav.analysis")
+        if not _ico_new.isNull():
+            self.btn_new.setIcon(_ico_new)
+            self.btn_new.setIconSize(QSize(20, 20))
         self.btn_new.setProperty("kind", "primary")
         self.btn_new.setToolTip("Clear the active dataset and start a new analysis workflow")
         top_row.addWidget(self.btn_new, 0, Qt.AlignVCenter | Qt.AlignRight)
@@ -300,19 +311,19 @@ class HomePage(QWidget):
         self._kpi_grid.setVerticalSpacing(12)
 
         self.stat_sessions = StatCard(
-            "💾", 0, "Sessions Saved",
+            "hub.kpi_sessions", 0, "Sessions Saved",
             tooltip="Saved reusable dashboard sessions for the active user account.",
         )
         self.stat_datasets = StatCard(
-            "📂", 0, "Datasets Analyzed",
+            "hub.kpi_datasets", 0, "Datasets Analyzed",
             tooltip="Datasets recorded as analyzed in the local application database.",
         )
         self.stat_reports = StatCard(
-            "📄", 0, "Reports Built",
+            "hub.kpi_reports", 0, "Reports Built",
             tooltip="HTML/PNG analytics reports exported from dashboards.",
         )
         self.stat_analyses = StatCard(
-            "📊", 0, "Analyses Available",
+            "hub.kpi_analyses", 0, "Analyses Available",
             tooltip="Total registered chart and statistical analysis modules in this build.",
         )
         self._stat_cards = [
@@ -334,10 +345,11 @@ class HomePage(QWidget):
 
         section_row = QHBoxLayout()
         section_row.setSpacing(10)
-        section = QLabel("💾 Saved Sessions")
-        section.setProperty("class", "sectionTitle")
-        section.setStyleSheet("margin-top: 0px;")
-        section_row.addWidget(section)
+        section_wrap, section_lbl = make_icon_title(
+            "vault.save", "Saved Sessions", icon_size=22, title_class="sectionTitle", spacing=8
+        )
+        section_lbl.setStyleSheet("margin-top: 0px;")
+        section_row.addWidget(section_wrap)
 
         self.lbl_sessions_count = QLabel("")
         self.lbl_sessions_count.setProperty("class", "faint")
@@ -374,7 +386,10 @@ class HomePage(QWidget):
         empty_lay.addWidget(lbl_empty_sub)
 
         empty_lay.addSpacing(4)
-        self.btn_empty_start = QPushButton("🚀 Start New Analysis")
+        self.btn_empty_start = QPushButton("Start New Analysis")
+        if not _ico_new.isNull():
+            self.btn_empty_start.setIcon(_ico_new)
+            self.btn_empty_start.setIconSize(QSize(20, 20))
         self.btn_empty_start.setProperty("kind", "ghost")
         self.btn_empty_start.setMinimumHeight(34)
         self.btn_empty_start.clicked.connect(self._start_new_analysis)

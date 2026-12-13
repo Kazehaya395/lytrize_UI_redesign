@@ -292,6 +292,8 @@ def _heatmap_display_options(layout: Optional[dict], typography: Optional[dict],
                                                       "auto"))).lower(),
         "colorbar_border": bool(pick("show_border",
                                      previous.get("colorbar_border", False))),
+        "show_border": bool(pick("show_border",
+                                 previous.get("show_border", False))),
         "labels": {
             "show": bool(pick("heatmap_show_text", prev_labels.get("show", True))),
             "font_size": int(annotation_size),
@@ -338,8 +340,11 @@ def _display(layout: Optional[dict], typography: Optional[dict], palette) -> dic
             "title": layout.get("legend_title", ""),
             "font_size": typography.get("legend_item_size", 11),
             "title_font_size": typography.get("legend_title_size", 12),
-            "click": layout.get("legend_itemclick", "toggle") != "none",
+            "click": (False if str(layout.get("legend_itemclick", "toggle")).lower() in ("false", "none")
+                      else ("single" if str(layout.get("legend_itemclick", "toggle")).lower() in ("toggleothers", "single")
+                            else True)),
         },
+        "number_format": _number_format(layout),
         "labels": {
             "show": bool(layout.get("show_value_labels", True)),
             "position": label_position,
@@ -403,7 +408,7 @@ def build_pie_chart(dataset: PolarsDataset, config: dict, *,
     # label that needs reading, and the bucket is drawn with its own count
     # ("Other (221)") so the reader is told exactly what it stands for.
     top_n = _resolve_top_n(config.get("top_n", 0))
-    palette = _palette(config.get("palette"))
+    palette = _palette((layout or {}).get("palette") or config.get("palette"))
     result = dataset.aggregate(
         dimension, metric, operation, sort=sort, top_n=top_n,
         include_other=True, uid=uid or str(uuid.uuid4()),
@@ -550,8 +555,7 @@ def build_categorical_charts(dataset: PolarsDataset, config: dict, *,
                     "type": "line", "axis": 1,
                     "values": [[category, secondary_values.get(str(category))]
                                for category, _value in values],
-                    "style": {"color": palette[1 % len(palette)] if palette else "#ef4444",
-                              "dash": "dashed"},
+                    "style": {"dash": "dashed"},
                 }
                 series.append(secondary_series)
             model["chart_type"] = "categorical"
@@ -3737,7 +3741,9 @@ def _categorical_display(layout: Optional[dict], typography: Optional[dict],
                    "title_font_size": typography.get("legend_title_size", 12),
                    "item_color": typography.get("legend_item_color", ""),
                    "title_color": typography.get("legend_title_color", ""),
-                   "click": layout.get("legend_itemclick", "toggle") != "none"},
+                   "click": (False if str(layout.get("legend_itemclick", "toggle")).lower() in ("false", "none")
+                             else ("single" if str(layout.get("legend_itemclick", "toggle")).lower() in ("toggleothers", "single")
+                                   else True))},
         "labels": {"show": bool(layout.get("show_value_labels", False)),
                    "position": str(layout.get("label_position", "outside")).lower(),
                    "font_size": typography.get("value_label_size", 11),
@@ -4647,8 +4653,26 @@ def apply_chart_model_display_options(model: dict, layout: dict,
     if model.get("chart_type") == "categorical":
         result = dict(model)
         previous = model.get("display") or {}
+        pal = _palette(layout["palette"]) if layout.get("palette") else list(previous.get("palette") or _palette(None))
+        if layout.get("palette") and isinstance(prevalidated_data, dict):
+            raw_series = prevalidated_data.get("series")
+            if isinstance(raw_series, list) and any(
+                isinstance(sr, dict) and (sr.get("axis") == 1 or str(sr.get("id", "")).endswith("-secondary"))
+                and isinstance(sr.get("style"), dict) and "color" in sr["style"]
+                for sr in raw_series
+            ):
+                new_series = []
+                for sr in raw_series:
+                    if (isinstance(sr, dict)
+                            and (sr.get("axis") == 1 or str(sr.get("id", "")).endswith("-secondary"))
+                            and isinstance(sr.get("style"), dict) and "color" in sr["style"]):
+                        st = dict(sr["style"])
+                        st.pop("color", None)
+                        sr = {**sr, "style": st}
+                    new_series.append(sr)
+                prevalidated_data = {**prevalidated_data, "series": new_series}
         result["display"] = _categorical_display(
-            layout, typography, list(previous.get("palette") or _palette(None)), theme_mode=theme_mode)
+            layout, typography, pal, theme_mode=theme_mode)
         result["display"].update({
             "legend": {
                 **result["display"]["legend"],
@@ -4744,8 +4768,9 @@ def apply_chart_model_display_options(model: dict, layout: dict,
     if model.get("chart_type") == "time_series":
         result = dict(model)
         previous = model.get("display") or {}
+        pal = _palette(layout["palette"]) if layout.get("palette") else list(previous.get("palette") or _palette(None))
         result["display"] = _categorical_display(
-            layout, typography, list(previous.get("palette") or _palette(None)), theme_mode=theme_mode)
+            layout, typography, pal, theme_mode=theme_mode)
         result["display"].update({
             # A single time-series line has no legend; only the dual-axis
             # overlay showed one at build time, so live edits keep whatever
@@ -4777,18 +4802,80 @@ def apply_chart_model_display_options(model: dict, layout: dict,
                             "typography": dict(typography or {})}
         result["display"]["theme_mode"] = theme_mode
         return _finish_display(result)
+    if model.get("chart_type") == "line_area":
+        result = dict(model)
+        previous = model.get("display") or {}
+        pal = _palette(layout["palette"]) if layout.get("palette") else list(previous.get("palette") or _palette(None))
+        raw_mode = str(layout.get("area_mode", previous.get("area_mode", "line")) or "line").strip().lower()
+        mode_map = {
+            "line": "line",
+            "area": "area",
+            "stacked area": "stacked_area",
+            "stacked_area": "stacked_area",
+            "100% stacked area": "stacked_area_100",
+            "stacked_area_100": "stacked_area_100",
+        }
+        area_mode = mode_map.get(raw_mode, "line")
+        try:
+            area_opacity = max(0.05, min(1.0, float(layout.get("area_opacity", previous.get("area_opacity", 0.30)))))
+        except (TypeError, ValueError):
+            area_opacity = float(previous.get("area_opacity", 0.30))
+        line_shape = str(layout.get("line_shape", previous.get("line_shape", "linear")) or "linear")
+        line_style = str(layout.get("line_style", previous.get("line_style", "solid")) or "solid").lower()
+        if line_style not in {"solid", "dashed", "dotted"}:
+            line_style = "solid"
+        result["display"] = _categorical_display(
+            layout, typography, pal, theme_mode=theme_mode)
+        result["display"].update({
+            "legend": {
+                **(result["display"].get("legend") or {}),
+                "show": bool(layout.get("show_legend", (previous.get("legend") or {}).get("show", True))),
+            },
+            "orientation": "vertical",
+            "x_title": layout["x_label"] if "x_label" in layout else previous.get("x_title", ""),
+            "y_title": layout["y_label"] if "y_label" in layout else previous.get("y_title", ""),
+            "dual_axis": bool(previous.get("dual_axis", False)),
+            "y2_title": layout["y2_label"] if "y2_label" in layout else previous.get("y2_title", ""),
+            "show_grid": bool(layout.get("show_grid", previous.get("show_grid", True))),
+            "show_border": bool(layout.get("show_border", previous.get("show_border", False))),
+            "line_width": int(layout.get("line_width", previous.get("line_width", 2))),
+            "line_style": line_style,
+            "markers": bool(layout.get("show_markers", previous.get("markers", True))),
+            "marker_size": int(layout.get("marker_size", previous.get("marker_size", 6))),
+            "line_shape": line_shape,
+            "smooth": line_shape == "spline",
+            "area_mode": area_mode,
+            "area_opacity": area_opacity,
+            "area_gradient": bool(layout.get("area_gradient", previous.get("area_gradient", True))),
+            "connect_nulls": bool(layout.get("connect_nulls", previous.get("connect_nulls", False))),
+            "line_fill": ("tonexty" if area_mode in {"stacked_area", "stacked_area_100"}
+                          else ("tozeroy" if area_mode == "area" else "none")),
+            "theme_mode": theme_mode,
+        })
+        title = str((layout or {}).get("title") or "").strip()
+        if title:
+            result["title"] = title
+        result["recipe"] = {**dict(model.get("recipe") or {}),
+                            "layout": dict(layout or {}),
+                            "typography": dict(typography or {})}
+        result["display"]["theme_mode"] = theme_mode
+        return _finish_display(result)
     if model.get("chart_type") == "distribution":
         result = dict(model)
         previous = model.get("display") or {}
+        pal = _palette(layout["palette"]) if layout.get("palette") else list(previous.get("palette") or _palette(None))
         display = _categorical_display(
-            layout, typography, list(previous.get("palette") or _palette(None)), theme_mode=theme_mode)
+            layout, typography, pal, theme_mode=theme_mode)
         display["legend"]["show"] = bool(
             (previous.get("legend") or {}).get("show", False))
         display["orientation"] = "vertical"
-        display["x_title"] = layout["x_label"] if "x_label" in layout else previous.get("x_title", "")
-        display["y_title"] = layout["y_label"] if "y_label" in layout else previous.get("y_title", "Count")
+        dims = list((model.get("data") or {}).get("dimensions") or [])
+        default_x = str(dims[0]) if dims else str(previous.get("x_title", ""))
+        display["x_title"] = str(layout.get("x_label") or "").strip() or default_x
+        display["y_title"] = str(layout.get("y_label") or "").strip() or "Count"
         display["show_grid"] = bool(layout.get("show_grid", previous.get("show_grid", True)))
         display["show_border"] = bool(layout.get("show_border", previous.get("show_border", False)))
+        display["histogram_overlay"] = display.get("bar_mode") == "overlay"
         try:
             bins_raw = (layout or {}).get(
                 "histogram_bins", previous.get("histogram_bins", 35))
@@ -4820,8 +4907,9 @@ def apply_chart_model_display_options(model: dict, layout: dict,
     if model.get("chart_type") == "scatter_plot":
         result = dict(model)
         previous = model.get("display") or {}
+        pal = _palette(layout["palette"]) if layout.get("palette") else list(previous.get("palette") or _palette(None))
         display = _categorical_display(
-            layout, typography, list(previous.get("palette") or _palette(None)), theme_mode=theme_mode)
+            layout, typography, pal, theme_mode=theme_mode)
         display.update({
             "orientation": "vertical",
             "x_title": layout["x_label"] if "x_label" in layout else previous.get("x_title", ""),
@@ -5132,6 +5220,273 @@ def build_time_series_chart(dataset: PolarsDataset, config: dict, *,
     )
 
 
+def build_line_area_chart(dataset: PolarsDataset, config: dict, *,
+                          roles: Optional[dict] = None,
+                          layout: Optional[dict] = None,
+                          typography: Optional[dict] = None) -> Optional[dict]:
+    """Build a multi-series Line & Area chart with optional Split-By and Secondary Y-Axis."""
+    if not isinstance(dataset, PolarsDataset):
+        raise TypeError("build_line_area_chart requires a PolarsDataset")
+    config = dict(config or {})
+    layout = dict(layout or {})
+    typography = dict(typography or {})
+    schema = dataset.schema
+
+    def _first(val):
+        if isinstance(val, (list, tuple)):
+            return val[0] if val else None
+        return val
+
+    x_col = _first(config.get("x"))
+    if x_col in (None, "", "None"):
+        x_col = _first(config.get("x_cols"))
+    if x_col in (None, "", "None"):
+        pool = (list((roles or {}).get("datetime") or [])
+                + list((roles or {}).get("categorical") or [])
+                + list((roles or {}).get("numeric") or []))
+        x_col = next((c for c in pool if c in schema and c != dataset.row_id), None)
+    if x_col not in schema or x_col == dataset.row_id:
+        return None
+
+    raw_y = config.get("y")
+    if raw_y in (None, "", "None", []):
+        raw_y = config.get("y_cols")
+    if isinstance(raw_y, str):
+        metrics = [raw_y] if raw_y not in ("", "None") else []
+    elif isinstance(raw_y, (list, tuple)):
+        metrics = [str(c) for c in raw_y if c not in (None, "", "None")]
+    else:
+        metrics = []
+    metrics = [m for m in metrics if m in schema and m != dataset.row_id]
+    if not metrics:
+        num_pool = list((roles or {}).get("numeric") or [])
+        first_num = next((c for c in num_pool if c in schema and c != x_col and c != dataset.row_id), None)
+        if first_num:
+            metrics = [first_num]
+    if not metrics:
+        return None
+
+    color_col = _first(config.get("color_col"))
+    if color_col in (None, "", "None") or color_col not in schema or color_col == x_col or color_col == dataset.row_id:
+        color_col = None
+
+    operation = _AGGREGATIONS.get(str(config.get("agg", "Avg")).strip().lower(), "mean")
+    agg_label = {"mean": "Mean", "sum": "Sum", "median": "Median",
+                 "count": "Count", "min": "Min", "max": "Max"}.get(operation, operation.title())
+
+    sort_raw = str(config.get("sort_by", config.get("sort", "Category (A-Z)")) or "Category (A-Z)").strip().lower()
+    sort_map = {
+        "category (a-z)": "category_asc", "category_asc": "category_asc", "x-axis (a-z)": "category_asc",
+        "category (z-a)": "category_desc", "category_desc": "category_desc", "x-axis (z-a)": "category_desc",
+        "value (desc)": "value_desc", "value_desc": "value_desc",
+        "value (asc)": "value_asc", "value_asc": "value_asc",
+    }
+    sort_mode = sort_map.get(sort_raw, "category_asc")
+    try:
+        top_n = max(0, int(config.get("top_n", 0) or 0))
+    except (TypeError, ValueError):
+        top_n = 0
+
+    dual_col = _first(config.get("dual_y", config.get("dual_y_col")))
+    if dual_col in (None, "", "None") or dual_col not in schema or dual_col in metrics or dual_col == dataset.row_id:
+        dual_col = None
+    dual_agg = _AGGREGATIONS.get(str(config.get("dual_y_agg", "Avg")).strip().lower(), "mean")
+
+    def _agg_expr(col_name: str, op: str) -> pl.Expr:
+        expr = _numeric_values_expr(col_name, schema)
+        if op == "sum":
+            return expr.sum()
+        if op == "median":
+            return expr.median()
+        if op == "min":
+            return expr.min()
+        if op == "max":
+            return expr.max()
+        if op == "count":
+            return expr.count()
+        return expr.mean()
+
+    x_expr = pl.col(x_col).cast(pl.String, strict=False).alias("__x")
+    series_list: list[dict] = []
+    categories: list[str] = []
+
+    if color_col is not None:
+        # Pivot single primary metric by color_col groups (Top 12 groups by count/magnitude)
+        primary_metric = metrics[0]
+        g_expr = pl.col(color_col).cast(pl.String, strict=False).fill_null("(Missing)").alias("__g")
+        grouped = (
+            dataset.frame
+            .select(x_expr, g_expr, pl.col(primary_metric))
+            .filter(pl.col("__x").is_not_null())
+            .group_by(["__x", "__g"])
+            .agg(_agg_expr(primary_metric, operation).alias("__val"))
+            .collect()
+        )
+        if grouped.is_empty():
+            return None
+        # Determine X order
+        x_totals = (
+            grouped.group_by("__x")
+            .agg(pl.col("__val").sum().alias("__tot"))
+        )
+        if sort_mode == "value_desc":
+            x_totals = x_totals.sort(["__tot", "__x"], descending=[True, False], nulls_last=True)
+        elif sort_mode == "value_asc":
+            x_totals = x_totals.sort(["__tot", "__x"], descending=[False, False], nulls_last=True)
+        elif sort_mode == "category_desc":
+            x_totals = x_totals.sort("__x", descending=True, nulls_last=True)
+        else:
+            x_totals = x_totals.sort("__x", descending=False, nulls_last=True)
+        if top_n > 0:
+            x_totals = x_totals.head(top_n)
+        categories = [str(v) for v in x_totals["__x"].to_list()]
+        cat_set = set(categories)
+        grouped = grouped.filter(pl.col("__x").is_in(list(cat_set)))
+        # Top 12 series groups
+        top_groups = (
+            grouped.group_by("__g")
+            .agg(pl.col("__val").abs().sum().alias("__gtot"))
+            .sort(["__gtot", "__g"], descending=[True, False], nulls_last=True)
+            .head(12)["__g"].to_list()
+        )
+        lookup: dict[tuple[str, str], Any] = {}
+        for rx, rg, rv in grouped.iter_rows():
+            lookup[(str(rx), str(rg))] = _json_scalar(rv)
+        for grp in top_groups:
+            gname = str(grp)
+            series_list.append({
+                "id": f"{primary_metric}__{gname}",
+                "name": gname,
+                "type": "line",
+                "values": [[cat, lookup.get((cat, gname))] for cat in categories],
+            })
+        default_title = f"{agg_label} {primary_metric} by {x_col} (split by {color_col})"
+        y_title = f"{agg_label} {primary_metric}"
+    else:
+        agg_exprs = [_agg_expr(m, operation).alias(f"__m_{i}") for i, m in enumerate(metrics)]
+        grouped = (
+            dataset.frame
+            .select([x_expr] + [pl.col(m) for m in metrics])
+            .filter(pl.col("__x").is_not_null())
+            .group_by("__x")
+            .agg(agg_exprs)
+            .collect()
+        )
+        if grouped.is_empty():
+            return None
+        if sort_mode == "value_desc":
+            grouped = grouped.sort(["__m_0", "__x"], descending=[True, False], nulls_last=True)
+        elif sort_mode == "value_asc":
+            grouped = grouped.sort(["__m_0", "__x"], descending=[False, False], nulls_last=True)
+        elif sort_mode == "category_desc":
+            grouped = grouped.sort("__x", descending=True, nulls_last=True)
+        else:
+            grouped = grouped.sort("__x", descending=False, nulls_last=True)
+        if top_n > 0:
+            grouped = grouped.head(top_n)
+        categories = [str(v) for v in grouped["__x"].to_list()]
+        for i, m in enumerate(metrics):
+            col_vals = grouped[f"__m_{i}"].to_list()
+            series_list.append({
+                "id": m,
+                "name": f"{agg_label} {m}" if len(metrics) > 1 else m,
+                "type": "line",
+                "values": [[categories[idx], _json_scalar(col_vals[idx])]
+                           for idx in range(len(categories))],
+            })
+        if len(metrics) == 1:
+            default_title = f"{agg_label} {metrics[0]} by {x_col}"
+            y_title = f"{agg_label} {metrics[0]}"
+        else:
+            joined = ", ".join(metrics[:3]) + (f" (+{len(metrics) - 3})" if len(metrics) > 3 else "")
+            default_title = f"{agg_label} {joined} by {x_col}"
+            y_title = agg_label
+
+    if not series_list or not categories:
+        return None
+
+    has_dual = False
+    if dual_col is not None:
+        sec_df = (
+            dataset.frame
+            .select(x_expr, pl.col(dual_col))
+            .filter(pl.col("__x").is_in(categories))
+            .group_by("__x")
+            .agg(_agg_expr(dual_col, dual_agg).alias("__sec"))
+            .collect()
+        )
+        sec_map = {str(rx): _json_scalar(rv) for rx, rv in sec_df.iter_rows()}
+        dual_agg_lbl = {"mean": "Mean", "sum": "Sum", "median": "Median",
+                        "count": "Count", "min": "Min", "max": "Max"}.get(dual_agg, dual_agg.title())
+        series_list.append({
+            "id": f"{dual_col}-secondary",
+            "name": f"{dual_agg_lbl} {dual_col}",
+            "type": "line",
+            "axis": 1,
+            "values": [[cat, sec_map.get(cat)] for cat in categories],
+            "style": {"dash": "dashed"},
+        })
+        has_dual = True
+        default_title += f" & {dual_agg_lbl} {dual_col}"
+
+    raw_mode = str(layout.get("area_mode") or config.get("area_mode") or "Line").strip().lower()
+    mode_map = {
+        "line": "line",
+        "area": "area",
+        "stacked area": "stacked_area",
+        "stacked_area": "stacked_area",
+        "100% stacked area": "stacked_area_100",
+        "stacked_area_100": "stacked_area_100",
+    }
+    area_mode = mode_map.get(raw_mode, "line")
+    try:
+        area_opacity = max(0.05, min(1.0, float(layout.get("area_opacity", 0.30))))
+    except (TypeError, ValueError):
+        area_opacity = 0.30
+    line_shape = str(layout.get("line_shape", "linear") or "linear")
+    line_style = str(layout.get("line_style", "solid") or "solid").lower()
+    if line_style not in {"solid", "dashed", "dotted"}:
+        line_style = "solid"
+
+    palette = _palette(layout.get("palette") or config.get("palette"))
+    display = _categorical_display(layout, typography, palette)
+    display.update({
+        "orientation": "vertical",
+        "x_title": layout.get("x_label") or x_col,
+        "y_title": layout.get("y_label") or y_title,
+        "dual_axis": has_dual,
+        "y2_title": (layout.get("y2_label") or dual_col) if has_dual else "",
+        "line_width": int(layout.get("line_width", 2)),
+        "line_style": line_style,
+        "markers": bool(layout.get("show_markers", True)),
+        "marker_size": int(layout.get("marker_size", 6)),
+        "line_shape": line_shape,
+        "smooth": line_shape == "spline",
+        "area_mode": area_mode,
+        "area_opacity": area_opacity,
+        "area_gradient": bool(layout.get("area_gradient", True)),
+        "connect_nulls": bool(layout.get("connect_nulls", False)),
+        "line_fill": ("tonexty" if area_mode in {"stacked_area", "stacked_area_100"}
+                      else ("tozeroy" if area_mode == "area" else "none")),
+        "legend": {
+            **display["legend"],
+            "show": bool(layout.get("show_legend", len(series_list) > 1)),
+        },
+    })
+    dims = [x_col] + ([color_col] if color_col else []) + metrics + ([dual_col] if dual_col else [])
+    title = str(layout.get("title") or default_title)
+    from modules.chart_model import make_chart_model
+    return make_chart_model(
+        uid=str(uuid.uuid4()), chart_type="line_area", title=title,
+        data={"dimensions": list(dict.fromkeys(dims)), "series": series_list},
+        recipe={"version": 1, "chart_type": "line_area", "config": config,
+                "layout": layout, "typography": typography},
+        display=display,
+        source={"engine": "polars", "revision": dataset.revision,
+                "row_id": dataset.row_id},
+    )
+
+
 def build_distribution_charts(dataset: PolarsDataset, config: dict, *,
                               roles: Optional[dict] = None,
                               layout: Optional[dict] = None,
@@ -5167,7 +5522,7 @@ def build_distribution_charts(dataset: PolarsDataset, config: dict, *,
     except (TypeError, ValueError):
         opacity = 0.75
 
-    palette = _palette(config.get("palette"))
+    palette = _palette((layout or {}).get("palette") or config.get("palette"))
     models = []
     # Pass 1: prepare bases and batch ALL min/max queries into ONE collect_all pass.
     metric_bases = []
@@ -5245,12 +5600,13 @@ def build_distribution_charts(dataset: PolarsDataset, config: dict, *,
                  (f" by {color_col}" if color_col else ""))
         display = _categorical_display(layout, typography, palette)
         display.update({"orientation": "vertical",
-                        "x_title": (layout or {}).get("x_label") or metric,
-                        "y_title": (layout or {}).get("y_label") or "Count",
+                        "x_title": str((layout or {}).get("x_label") or "").strip() or metric,
+                        "y_title": str((layout or {}).get("y_label") or "").strip() or "Count",
+                        "show_border": bool((layout or {}).get("show_border", False)),
                         "histogram_bins": bins, "histogram_opacity": opacity,
-                        "histogram_overlay": bool(color_col)})
+                        "histogram_overlay": display.get("bar_mode") == "overlay"})
         display["legend"]["show"] = bool(color_col)
-        display["labels"]["show"] = False
+        display["labels"]["show"] = bool((layout or {}).get("show_value_labels", True))
         models.append(make_chart_model(
             uid=str(uuid.uuid4()), chart_type="distribution",
             title=str((layout or {}).get("title") or title),

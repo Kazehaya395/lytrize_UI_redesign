@@ -35,6 +35,7 @@ ANALYSIS_OPTIONS = [
     {"id": "categorical",  "icon": "🏷️", "name": "Categorical Bar",   "desc": "Bar charts"},
     {"id": "pie_chart",    "icon": "🍩", "name": "Pie & Donut",       "desc": "Share of total"},
     {"id": "time_series",  "icon": "⏱️", "name": "Time Series",       "desc": "Trends over time"},
+    {"id": "line_area",    "icon": "📈", "name": "Line & Area Chart", "desc": "Multi-series lines & filled areas"},
     {"id": "scatter_plot", "icon": "📉",  "name": "Scatter Plot",      "desc": "Variable relationships"},
     {"id": "matrix_heatmap", "icon": "🔲", "name": "Matrix Heatmap",   "desc": "Cross-tab heatmap"},
     {"id": "matrix_table",   "icon": "📋", "name": "Pivot Table",      "desc": "Cross-tab table"},
@@ -54,6 +55,7 @@ _NATIVE_BUILDERS = {
     "categorical": "build_categorical_charts",
     "pie_chart": "build_pie_chart",
     "time_series": "build_time_series_chart",
+    "line_area": "build_line_area_chart",
     "outlier": "build_outlier_charts",
     "scatter_plot": "build_scatter_chart",
     "matrix_heatmap": "build_matrix_heatmap_chart",
@@ -68,7 +70,7 @@ _NATIVE_BUILDERS = {
 }
 
 _NEEDS_AXES = {"statistical", "distribution", "correlation", "categorical",
-               "pie_chart", "time_series", "scatter_plot", "matrix_heatmap",
+               "pie_chart", "time_series", "line_area", "scatter_plot", "matrix_heatmap",
                "matrix_table"}
 
 AGG_FUNCS = {
@@ -148,6 +150,18 @@ WIDGET_SPEC = {
         ("date_part", "date_part", "scalar"),
         ("agg", "agg", "scalar"),
         ("dual_y_ts", "dual_y_col", "scalar"),
+        ("dual_y_agg", "dual_y_agg", "scalar"),
+        ("palette", "palette", "palette"),
+    ],
+    "line_area": [
+        ("x", "x_cols", "scalar"),
+        ("y", "y_cols", "list"),
+        ("color_col", "color_col", "scalar"),
+        ("area_mode", "area_mode", "scalar"),
+        ("agg", "agg", "scalar"),
+        ("sort", "sort_by", "scalar_map"),
+        ("top_n", "top_n", "number"),
+        ("dual_y", "dual_y_col", "scalar"),
         ("dual_y_agg", "dual_y_agg", "scalar"),
         ("palette", "palette", "palette"),
     ],
@@ -661,6 +675,38 @@ def build_analysis_config(aid: str, df: pd.DataFrame,
         dual_y_agg = AGG_FUNCS.get(g("dual_y_agg", "Avg"), "mean") if dual_y else None
         kwargs.update(x_cols=None if x in (NONE, None, "") else [x], y_cols=[y] if y else [],
                       agg=agg, date_part=date_part, dual_y_col=dual_y, dual_y_agg=dual_y_agg)
+    elif aid == "line_area":
+        x = _single_choice_value(g("x", NONE), NONE)
+        raw_y = g("y", num[:1] if num else [])
+        if isinstance(raw_y, str):
+            y_list = [raw_y] if raw_y not in ("", NONE) else []
+        elif isinstance(raw_y, (list, tuple)):
+            y_list = [str(c) for c in raw_y if c not in (None, "", NONE)]
+        else:
+            y_list = []
+        if not y_list and num:
+            y_list = [num[0]]
+        color_col = _single_choice_value(g("color_col", NONE), None)
+        agg = _resolve_agg(g("agg", "Avg"), "mean")
+        sort_raw = g("sort_by", g("sort", "Category (A-Z)"))
+        top_n = int(g("top_n", 0) or 0)
+        area_mode = str(g("area_mode", "Line") or "Line")
+        raw_dual = g("dual_y", NONE)
+        dual_y = None if (not raw_dual or raw_dual == NONE) else raw_dual
+        if dual_y and dual_y in y_list:
+            dual_y = None
+        dual_y_agg = _resolve_agg(g("dual_y_agg", "Avg"), "mean") if dual_y else None
+        kwargs.update(
+            x_cols=None if x in (NONE, None, "") else [x],
+            y_cols=y_list,
+            color_col=color_col,
+            agg=agg,
+            sort_by=sort_raw,
+            top_n=top_n,
+            area_mode=area_mode,
+            dual_y_col=dual_y,
+            dual_y_agg=dual_y_agg,
+        )
 
     return kwargs
 

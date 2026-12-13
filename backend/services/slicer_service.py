@@ -224,8 +224,26 @@ def available_widgets(df, column: str, roles: Optional[dict] = None) -> list:
     return kinds
 
 
+def _slicer_targets(slicer: dict) -> set[str]:
+    """Return all explicit chart UIDs targeted by a chart/charts-scoped slicer."""
+    out: set[str] = set()
+    if not isinstance(slicer, dict):
+        return out
+    raw_targets = slicer.get("targets")
+    if isinstance(raw_targets, (list, tuple, set)):
+        for t in raw_targets:
+            ts = str(t or "").strip()
+            if ts:
+                out.add(ts)
+    t = str(slicer.get("target") or "").strip()
+    if t:
+        out.add(t)
+    return out
+
+
 def make_slicer(column: str, *, widget_kind: str = "list",
                 scope: str = "report", target: str = "",
+                targets: Optional[list] = None,
                 label: str = "", values: Optional[list] = None,
                 low: Any = None, high: Any = None,
                 n: int = 10, least: bool = False,
@@ -241,9 +259,32 @@ def make_slicer(column: str, *, widget_kind: str = "list",
         raise ValueError(f"unknown slicer widget kind: {widget_kind!r}")
 
     scope_l = str(scope).lower()
-    scope = scope_l if scope_l in ("chart", "column") else "report"
-    if scope == "chart" and not target:
-        raise ValueError("a chart-scoped slicer needs a target chart uid")
+    scope = scope_l if scope_l in ("chart", "charts", "column") else "report"
+
+    clean_targets: list[str] = []
+    seen_targets: set[str] = set()
+    for t in (targets or []):
+        ts = str(t or "").strip()
+        if ts and ts not in seen_targets:
+            seen_targets.add(ts)
+            clean_targets.append(ts)
+
+    target_str = str(target or "").strip()
+    if scope == "chart":
+        if not target_str and len(clean_targets) == 1:
+            target_str = clean_targets[0]
+        if not target_str:
+            raise ValueError("a chart-scoped slicer needs a target chart uid")
+        clean_targets = [target_str]
+    elif scope == "charts":
+        if not clean_targets and target_str:
+            clean_targets = [target_str]
+        if not clean_targets:
+            raise ValueError("a multi-chart slicer needs at least one target chart uid")
+        target_str = clean_targets[0] if len(clean_targets) == 1 else ""
+    else:
+        target_str = ""
+        clean_targets = []
 
     spec: dict = {"kind": kind, "column": column}
     if kind in ("in", "not_in"):
@@ -263,7 +304,8 @@ def make_slicer(column: str, *, widget_kind: str = "list",
         "kind":   kind,
         "widget": str(widget_kind).strip().lower(),
         "scope":  scope,
-        "target": str(target or ""),
+        "target": target_str,
+        "targets": clean_targets,
         "label":  label or str(column),
         "affect_kpis": bool(affect_kpis),
         "spec":   spec,
@@ -366,11 +408,10 @@ def affected_charts(recipes: dict, slicers: Optional[list],
             if slicer.get("column"):
                 col_slicers.append(str(slicer["column"]))
             continue
-        # chart scope: the target IS the whole of its reach. A malformed
-        # definition (no target) adds nothing -- "some chart, unspecified" is
-        # not a filter anyone can reason about.
-        if slicer.get("target"):
-            targets.add(str(slicer["target"]))
+        # chart / charts scope: the target(s) ARE the whole of its reach. A
+        # malformed definition (no targets) adds nothing.
+        if scope in ("chart", "charts"):
+            targets.update(_slicer_targets(slicer))
 
     from services.chart_service import recipe_columns
     out = []
@@ -410,7 +451,9 @@ def slicers_for_chart(slicers: Optional[list], uid: str) -> list:
         if s.get("exclude_target") and str(s.get("exclude_target")) == str(uid):
             continue
         scope = str(s.get("scope") or "report").lower()
-        if scope == "report" or str(s.get("target") or "") == str(uid):
+        if scope == "report":
+            out.append(s)
+        elif scope in ("chart", "charts") and str(uid) in _slicer_targets(s):
             out.append(s)
     return out
 

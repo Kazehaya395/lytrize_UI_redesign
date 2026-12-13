@@ -297,6 +297,7 @@ class CategoricalSettings(StatisticalSettings):
         except Exception:
             pass
         self._push_prefill()
+        self._sync_layout_palette_widget(self._pending.get('palette'))
 
     def _push_prefill(self):
         """Snap the widgets to ``_pending`` (if the Generate page exists)."""
@@ -384,39 +385,7 @@ class CategoricalSettings(StatisticalSettings):
             secondary_show_value_labels=bool(value)))
         lay_r.addWidget(grid_row('Value labels', self._ck_primary_values))
 
-        # -- Number format ------------------------------------------------
-        # Units (K/M/B) and decimal places for the printed numbers. These are
-        # DISPLAY settings only: the underlying values are untouched. One pair
-        # of controls governs every surface that prints a number on this
-        # chart -- the hover annotation and the data-point labels -- because
-        # letting the two drift apart is what produced "59.29274509803921"
-        # in the tooltip beside a rounded bar label. Both are emitted as the
-        # shared `number_format` layout key the adapter resolves first.
-        _fmt = dict(self._layout_opts.get('number_format') or {})
-        self._cb_num_units = QComboBox()
-        cap_widget(self._cb_num_units, 160)
-        self._cb_num_units.addItems(NUMBER_UNITS)
-        self._cb_num_units.setCurrentText(_number_unit_label(_fmt.get('units')))
-        self._cb_num_units.setToolTip(
-            'K/M/B scaling for the hover annotation and the data-point values')
-        self._cb_num_units.currentTextChanged.connect(
-            lambda t: self._set_number_format(units=t))
-        lay_r.addWidget(grid_row('Units', self._cb_num_units))
-        self._sb_decimals = QSpinBox()
-        cap_widget(self._sb_decimals, 160)
-        self._sb_decimals.setRange(NUMBER_DECIMALS[0], NUMBER_DECIMALS[1])
-        raw_decimals = _fmt.get('decimals')
-        self._sb_decimals.setValue(
-            NUMBER_DECIMALS_AUTO if raw_decimals in (None, '', 'auto')
-            else int(raw_decimals))
-        self._sb_decimals.setSpecialValueText('Auto')
-        self._sb_decimals.setToolTip(
-            'Decimal places shown on the hover annotation and data-point '
-            'values. Auto keeps the short form. A non-zero value is never '
-            'rounded down to 0.')
-        self._sb_decimals.valueChanged.connect(
-            lambda v: self._set_number_format(decimals=v))
-        lay_r.addWidget(grid_row('Decimals', self._sb_decimals))
+        # Units & Decimals are inherited from StatisticalSettings.build_layout().
         self._row_secondary_labels = grid_row('Secondary labels', self._ck_secondary_values)
         self._row_secondary_labels.setVisible(bool(self._pending.get('dual_y')))
         lay_r.addWidget(self._row_secondary_labels)
@@ -512,9 +481,7 @@ class CategoricalSettings(StatisticalSettings):
 
     def _set_number_format(self, **kw):
         """Merge one field into ``number_format`` and live-apply it."""
-        current = dict(self._layout_opts.get('number_format') or {})
-        current.update({k: v for k, v in kw.items() if v is not None})
-        self._set_layout(number_format=current)
+        super()._set_number_format(**kw)
 
 # Number format (K/M/B units + decimal places) for printed chart numbers.
 # "Auto" is the old short form; the explicit units force one scale. The
@@ -526,7 +493,7 @@ NUMBER_UNIT_KEYS = {'auto': 'auto', 'plain': 'none', 'thousands (k)': 'thousands
 # label <-> stored key, so a saved chart reopens on the option it was saved
 # with. Without the inverse map a chart saved as "millions" reopened showing
 # "Plain", because setCurrentText() was handed the stored key, not the label.
-NUMBER_UNIT_LABELS = {key: label for label, key in NUMBER_UNIT_KEYS.items()}
+NUMBER_UNIT_LABELS = {NUMBER_UNIT_KEYS[lbl.lower()]: lbl for lbl in NUMBER_UNITS}
 
 
 def _number_unit_label(stored) -> str:

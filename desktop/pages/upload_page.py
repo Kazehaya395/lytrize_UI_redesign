@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Optional
 
 import polars as pl
-from PySide6.QtCore import Qt, Signal, QTimer
+from PySide6.QtCore import QSize, Qt, Signal, QTimer
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
 )
 
 from desktop.theme import PAGE_MARGINS
+from desktop.widgets.icon_registry import get_icon, make_icon_title
 from desktop.session_bridge import SessionBridge
 from desktop.widgets.dataframe_model import DataFrameModel
 from desktop.widgets.table_index_header import auto_fit_index_header
@@ -108,12 +109,17 @@ class UploadPage(QWidget):
 
         # -- Header --
         header = QHBoxLayout()
-        title = QLabel("📂 Data Studio")
-        title.setProperty("class", "pageTitle")
-        header.addWidget(title)
+        title_wrap, _title_lbl = make_icon_title(
+            "nav.upload", "Data Studio", icon_size=30, title_class="pageTitle"
+        )
+        header.addWidget(title_wrap)
         header.addStretch()
 
-        self.btn_import = QPushButton("📁 Import")
+        self.btn_import = QPushButton("Import")
+        _ico_imp = get_icon("nav.upload")
+        if not _ico_imp.isNull():
+            self.btn_import.setIcon(_ico_imp)
+            self.btn_import.setIconSize(QSize(20, 20))
         self.btn_import.setProperty("kind", "primary")
         self.btn_import.setToolTip(
             "Import a dataset from your local computer or a connected cloud drive "
@@ -169,7 +175,11 @@ class UploadPage(QWidget):
         self.cmb_auto_sync.currentIndexChanged.connect(self._on_auto_sync_changed)
         file_info_row.addWidget(self.cmb_auto_sync)
 
-        self.btn_sync_now = QPushButton("🔄 Sync Now")
+        self.btn_sync_now = QPushButton("Sync Now")
+        _ico_sync = get_icon("vault.sync")
+        if not _ico_sync.isNull():
+            self.btn_sync_now.setIcon(_ico_sync)
+            self.btn_sync_now.setIconSize(QSize(20, 20))
         self.btn_sync_now.setProperty("kind", "secondary")
         self.btn_sync_now.setToolTip("Check the connected cloud file for updates and re-sync if changed")
         self.btn_sync_now.setVisible(False)
@@ -212,18 +222,30 @@ class UploadPage(QWidget):
 
         controls.addWidget(self.preview_mode)
 
-        self.btn_go_analysis = QPushButton("📊 Go to Analysis →")
+        self.btn_go_analysis = QPushButton("Go to Analysis →")
+        _ico_ana = get_icon("nav.analysis")
+        if not _ico_ana.isNull():
+            self.btn_go_analysis.setIcon(_ico_ana)
+            self.btn_go_analysis.setIconSize(QSize(20, 20))
         self.btn_go_analysis.setProperty("kind", "success")
         self.btn_go_analysis.setEnabled(False)
         controls.addWidget(self.btn_go_analysis)
 
-        self.btn_save_csv = QPushButton("💾 Save CSV")
+        self.btn_save_csv = QPushButton("Save CSV")
+        _ico_save = get_icon("vault.save")
+        if not _ico_save.isNull():
+            self.btn_save_csv.setIcon(_ico_save)
+            self.btn_save_csv.setIconSize(QSize(20, 20))
         self.btn_save_csv.setProperty("kind", "primary")
         self.btn_save_csv.setEnabled(False)
         self.btn_save_csv.clicked.connect(self._on_save_csv)
         controls.addWidget(self.btn_save_csv)
 
-        self.btn_clear_data = QPushButton("🗑 Clear Data")
+        self.btn_clear_data = QPushButton("Clear Data")
+        _ico_clr = get_icon("hub.session_delete")
+        if not _ico_clr.isNull():
+            self.btn_clear_data.setIcon(_ico_clr)
+            self.btn_clear_data.setIconSize(QSize(20, 20))
         self.btn_clear_data.setProperty("kind", "danger")
         self.btn_clear_data.setEnabled(False)
         self.btn_clear_data.setToolTip("Remove the currently loaded dataset and reset to a fresh state")

@@ -488,8 +488,7 @@
         textStyle: fontStyle(typography, "body",
           typography.legend_item_size || legend.font_size,
           legendItemColor),
-        selectedMode: (legend.click === false || layout.legend_itemclick === "false" || layout.legend_itemclick === "none") ? false :
-          (layout.legend_itemclick === "toggleothers" || legend.click === "single") ? "single" : true,
+        selectedMode: (legend.click === false || layout.legend_itemclick === "false" || layout.legend_itemclick === "none") ? false : true,
         borderColor: layout.show_border ? (display.text_color || "#64748b") : "transparent",
         borderWidth: layout.show_border ? 1 : 0,
         padding: layout.show_border ? 6 : 2
@@ -1457,10 +1456,17 @@
         label: Object.assign(fontStyle(typography, "body", labels.font_size || typography.value_label_size ||
           typography.axis_tick_size || 11, valueLabelColor), {
           show: labels.show !== false, position: pieLabelPosition,
-          formatter: labels.formatter === "label+percent" ? "{b}\n{d}%" :
-            labels.formatter === "label+value" ? "{b}\n{c}" :
-            labels.formatter === "percent" ? "{d}%" :
-            labels.formatter === "value" ? "{c}" : "{b}"}),
+          formatter: function (params) {
+            var nm = String(params && params.name != null ? params.name : "");
+            var pct = params && params.percent != null ? (params.percent + "%") : "";
+            var rawVal = params && params.value != null ? Number(params.value) : null;
+            var valTxt = (rawVal !== null && isFinite(rawVal)) ? formatLyValue(rawVal, labelNumberFormat) : String(params && params.value != null ? params.value : "");
+            if (labels.formatter === "label+percent") return nm + "\n" + pct;
+            if (labels.formatter === "label+value") return nm + "\n" + valTxt;
+            if (labels.formatter === "percent") return pct;
+            if (labels.formatter === "value") return valTxt;
+            return nm;
+          }}),
         labelLine: {show: labels.show !== false && pieLabelPosition === "outside",
           length: compactPie ? 6 : 10, length2: compactPie ? 5 : 8, smooth: 0.15}
       }];
@@ -1468,16 +1474,7 @@
         var centerTotal = pieData.reduce(function (sum, point) {
           return sum + (Number.isFinite(point.value) ? point.value : 0);
         }, 0);
-        var totalText;
-        var absTotal = Math.abs(centerTotal), compactSuffix = "", compactValue = centerTotal;
-        if (absTotal >= 1e9) { compactValue = centerTotal / 1e9; compactSuffix = "B"; }
-        else if (absTotal >= 1e6) { compactValue = centerTotal / 1e6; compactSuffix = "M"; }
-        else if (absTotal >= 1e3) { compactValue = centerTotal / 1e3; compactSuffix = "K"; }
-        try {
-          totalText = new Intl.NumberFormat(undefined, {
-            maximumFractionDigits: compactSuffix ? 2 : Number(display.center_total_precision == null ? 2 : display.center_total_precision)
-          }).format(compactValue) + compactSuffix;
-        } catch (e) { totalText = String(Math.round(compactValue * 100) / 100) + compactSuffix; }
+        var totalText = formatLyValue(centerTotal, labelNumberFormat);
         // ECharts graphic text honours textAlign/textVerticalAlign only
         // through style.x/style.y; style.align with left/top is silently
         // ignored and left-anchored the total beside the donut. Placing
@@ -1688,6 +1685,10 @@
               Math.max(0, Math.min(10, Number(labels.precision))) : 2;
             return value == null ? "" : Number(value).toFixed(precision);
           }}),
+        itemStyle: (display.show_border || display.colorbar_border) ? {
+          borderColor: autoValueColor === "#111827" ? "rgba(15,23,42,0.34)" : "rgba(248,250,252,0.38)",
+          borderWidth: 1
+        } : undefined,
         emphasis: {itemStyle: {shadowBlur: 10, shadowColor: "rgba(0,0,0,.35)"}}}];
     } else {
       var categories = [], catIndexMap = Object.create(null);
@@ -1780,16 +1781,65 @@
       var barSeriesCount = 0;
       series.forEach(function (s) { if (s.type !== "line") barSeriesCount += 1; });
       var categoryLegend = isCategorical && barSeriesCount === 1 && categories.length > 0;
+      var areaMode = String(display.area_mode || "").toLowerCase();
+      var isStacked100 = areaMode === "stacked_area_100";
+      var isStackedArea = areaMode === "stacked_area" || isStacked100 ||
+        display.line_fill === "tonexty" || display.line_fill === "tonextx";
+      var isAreaFill = areaMode === "area" || isStackedArea ||
+        (display.line_fill && display.line_fill !== "none");
+      var areaOpacity = Math.max(0.05, Math.min(1.0,
+        Number(display.area_opacity == null ? 0.30 : display.area_opacity)));
+      var areaGradient = display.area_gradient !== false;
+      function hexToRgba(hex, alpha) {
+        if (!hex || typeof hex !== "string") return "rgba(99,102,241," + alpha + ")";
+        var c = hex.trim();
+        if (c.indexOf("rgba") === 0 || c.indexOf("rgb") === 0) return c;
+        if (c[0] === "#") c = c.slice(1);
+        if (c.length === 3) c = c[0] + c[0] + c[1] + c[1] + c[2] + c[2];
+        if (c.length !== 6) return hex;
+        var r = parseInt(c.slice(0, 2), 16), g = parseInt(c.slice(2, 4), 16), b = parseInt(c.slice(4, 6), 16);
+        if (!isFinite(r) || !isFinite(g) || !isFinite(b)) return hex;
+        return "rgba(" + r + "," + g + "," + b + "," + alpha + ")";
+      }
+      var pctTotals = null;
+      if (isStacked100 && categories.length) {
+        pctTotals = Object.create(null);
+        categories.forEach(function (c) { pctTotals[c] = 0; });
+        series.forEach(function (s) {
+          if (s.type !== "line" || Number(s.axis) === 1) return;
+          (s.values || []).forEach(function (pair) {
+            var v = cleanNumber(pair[1]);
+            if (v !== null && isFinite(v)) {
+              var k = String(pair[0] == null ? "" : pair[0]);
+              pctTotals[k] = (pctTotals[k] || 0) + Math.abs(v);
+            }
+          });
+        });
+        var pY = Array.isArray(option.yAxis) ? option.yAxis[0] : option.yAxis;
+        if (pY && pY.type === "value") {
+          pY.min = 0;
+          pY.max = 100;
+          pY.axisLabel = Object.assign({}, pY.axisLabel, {
+            formatter: function (v) { return Math.round(v) + "%"; }
+          });
+        }
+      }
       option.series = series.map(function (s, i) {
         var lookup = Object.create(null);
         var seriesStyle = s.style || {};
         (s.values || []).forEach(function (pair) { lookup[String(pair[0])] = cleanNumber(pair[1]); });
         var isLine = s.type === "line";
-        var axisLabelsVisible = Number(s.axis) === 1 ?
+        var isSecondaryAxis = Number(s.axis) === 1;
+        var lineColor = seriesStyle.color || swatchColor(i);
+        var axisLabelsVisible = isSecondaryAxis ?
           (display.secondary_show_value_labels !== undefined ? !!display.secondary_show_value_labels : labels.show !== false) :
           (display.primary_show_value_labels !== undefined ? !!display.primary_show_value_labels : labels.show !== false);
         var data = categories.map(function (category, pointIndex) {
           var value = lookup[category];
+          if (isLine && isStacked100 && !isSecondaryAxis && value !== null && isFinite(value)) {
+            var tot = pctTotals ? (pctTotals[category] || 0) : 0;
+            value = tot > 0 ? Math.round((Math.abs(value) / tot) * 10000) / 100 : 0;
+          }
           if (isLine && horizontal && dualXAxis) {
             return [cleanNumber(value), category];
           }
@@ -1803,32 +1853,48 @@
           if (datumColor) datum.itemStyle = {color: datumColor};
           return datum;
         });
+        var lineAreaStyle = undefined;
+        if (isLine && isAreaFill && !isSecondaryAxis) {
+          if (areaGradient && lineColor) {
+            lineAreaStyle = {
+              color: {
+                type: "linear", x: 0, y: 0, x2: 0, y2: 1,
+                colorStops: [
+                  {offset: 0, color: hexToRgba(lineColor, areaOpacity)},
+                  {offset: 1, color: hexToRgba(lineColor, Math.max(0.02, Math.round(areaOpacity * 0.12 * 100) / 100))}
+                ]
+              }
+            };
+          } else {
+            lineAreaStyle = {color: lineColor || undefined, opacity: areaOpacity};
+          }
+        }
+        var lineDash = seriesStyle.dash || display.line_style || "solid";
         return {id: s.id || "series-" + i, name: s.name || s.id || "Series " + (i + 1),
           type: isLine ? "line" : "bar", smooth: isLine && !!display.smooth,
+          connectNulls: isLine ? !!display.connect_nulls : undefined,
           universalTransition: animEnabled,
-          xAxisIndex: dualXAxis && Number(s.axis) === 1 ? 1 : 0,
-          yAxisIndex: dualYAxis && Number(s.axis) === 1 ? 1 : 0,
+          xAxisIndex: dualXAxis && isSecondaryAxis ? 1 : 0,
+          yAxisIndex: dualYAxis && isSecondaryAxis ? 1 : 0,
           step: isLine && ["hv", "vh", "hvh", "vhv"].indexOf(display.line_shape) >= 0 ?
             (display.line_shape === "vh" || display.line_shape === "vhv" ? "end" :
               display.line_shape === "hvh" ? "middle" : "start") : undefined,
           showSymbol: isLine && display.markers !== false,
           symbolSize: isLine ? Number(display.marker_size || 6) : undefined,
           lineStyle: isLine ? {width: Number(display.line_width || 2),
-            color: seriesStyle.color, type: seriesStyle.dash || "solid"} : undefined,
-          areaStyle: isLine && display.line_fill && display.line_fill !== "none" ?
-            {opacity: 0.22} : undefined,
+            color: lineColor || undefined, type: lineDash} : undefined,
+          areaStyle: lineAreaStyle,
           stack: !isLine && (display.bar_mode === "stack" || display.bar_mode === "relative") ?
-            "lytrize-bars" : (isLine && (display.line_fill === "tonexty" ||
-              display.line_fill === "tonextx") ? "lytrize-area" : undefined),
+            "lytrize-bars" : (isLine && isStackedArea && !isSecondaryAxis ? "lytrize-area" : undefined),
           // The legacy bar-gap control means spacing between category groups.
           // ECharts distinguishes that from barGap between series in a group.
-          barCategoryGap: isCategorical ?
+          barCategoryGap: (isCategorical || model.chart_type === "distribution") ?
             (Math.round(Math.max(0, Math.min(0.9,
               Number(display.bar_gap == null ? 0.28 : display.bar_gap))) * 1000) / 10) + "%" : undefined,
           barGap: display.histogram_overlay || display.bar_mode === "overlay" ?
             "-100%" : undefined,
-          itemStyle: !isLine && display.histogram_opacity !== undefined ?
-            {opacity: Number(display.histogram_opacity)} : undefined,
+          itemStyle: isLine ? (lineColor ? {color: lineColor} : undefined) :
+            (display.histogram_opacity !== undefined ? {opacity: Number(display.histogram_opacity)} : undefined),
           barMaxWidth: isCategorical ? 48 : undefined,
           label: {
             show: axisLabelsVisible,
@@ -1844,6 +1910,9 @@
               var value = params.value && typeof params.value === "object" ? params.value.value : params.value;
               if (value == null) return "";
               var n = Number(value);
+              if (isLine && isStacked100 && !isSecondaryAxis && isFinite(n)) {
+                return n.toFixed(1).replace(/\.0$/, "") + "%";
+              }
               // Data-point labels follow the same value format as the tooltip,
               // so the number on the bar and the number in the hover annotation
               // can never disagree.
@@ -1916,9 +1985,9 @@
     [].concat(option.xAxis || []).forEach(function (axis) {
       if (axis && axis.name && !axis.nameLocation) {
         axis.nameLocation = "middle";
-        axis.nameGap = Number(axis.nameGap || 26);
+        axis.nameGap = Number(axis.nameGap || 24);
         if (option.grid && typeof option.grid.bottom === "number") {
-          option.grid.bottom += axis.nameGap + xAxisTitleSize + 4;
+          option.grid.bottom += Math.min(28, xAxisTitleSize + 10);
         }
       }
     });
@@ -1926,20 +1995,14 @@
     [].concat(option.yAxis || []).forEach(function (axis) {
       if (axis && axis.name && !axis.nameLocation) {
         axis.nameLocation = "middle";
-        // A vertical axis reads best with its title rotated alongside the
-        // line. ECharts draws a y-axis name unrotated (horizontal) by
-        // default, so without this the centred title still sits flat.
         if (axis.nameRotate === undefined || axis.nameRotate === null) axis.nameRotate = 90;
-        // Gap between the axis line and the rotated title: wide enough to
-        // clear the tick labels (containLabel only reserves those, not the
-        // name), then the name itself.
-        axis.nameGap = Number(axis.nameGap || 56);
+        axis.nameGap = Number(axis.nameGap || 38);
         if (option.grid && typeof option.grid === "object") {
-          var pad = axis.nameGap + yAxisTitleSize + 4;
+          var pad = Math.min(28, yAxisTitleSize + 10);
           if ((axis.position || "left") === "right") {
             if (typeof option.grid.right === "number") option.grid.right += pad;
           } else if (typeof option.grid.left === "number") {
-            option.grid.left += pad;
+            option.grid.left = Math.max(option.grid.left, 28) + pad;
           }
         }
       }

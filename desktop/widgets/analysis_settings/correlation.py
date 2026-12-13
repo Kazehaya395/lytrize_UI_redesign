@@ -343,8 +343,10 @@ class CorrelationSettings(StatisticalSettings):
                     continue
                 w.blockSignals(True)
                 want = str(self._layout_opts.get(key, dflt) or dflt)
-                if want not in [w.itemText(i) for i in range(w.count())]:
-                    want = dflt
+                items = [w.itemText(i) for i in range(w.count())]
+                if want not in items:
+                    ci = next((t for t in items if t.lower() == want.lower()), None)
+                    want = ci if ci is not None else dflt
                     self._layout_opts[key] = want
                 w.setCurrentText(want)
                 w.blockSignals(False)
@@ -353,7 +355,7 @@ class CorrelationSettings(StatisticalSettings):
         # Checkboxes: the heatmap's own Annotations toggle, plus Show border
         # (the colour-bar frame).
         for attr, key, dflt in (("_ck_ann", "heatmap_show_text", True),
-                                ("_ck_border", "show_border", True)):
+                                ("_ck_border", "show_border", False)):
             try:
                 w = getattr(self, attr, None)
                 if w is not None:

@@ -56,6 +56,11 @@ EDITOR_CSS = """
 .ly-editing.ly-free .title-card,
 .ly-editing.ly-free .timestamp-card,
 .ly-editing.ly-free .story-card { cursor: grab; }
+.ly-editing.ly-free .chart-card[data-chart-type="map_plot"] .chart,
+.ly-editing.ly-free .chart-card.ly-map-card .chart,
+.ly-editing.ly-free .ly-gl-canvas-wrap,
+.ly-editing.ly-free .maplibregl-map,
+.ly-editing.ly-free .lytrize-map-3d { cursor: default; user-select: none; -webkit-user-select: none; }
 .ly-editing.ly-grid-editing .ly-grip { cursor: grab; }
 
 /* A dashed cell outline shows the snap target BEFORE the drop, so a drag is a
@@ -171,6 +176,14 @@ EDITOR_CSS = """
   cursor: grab; background: __ACCENT__; color: #fff; font-size: 13px;
   border-radius: 5px; z-index: 35; user-select: none; line-height: 1; }
 .ly-editing.ly-grid-editing .ly-grip { display: flex; }
+.ly-editing.ly-free .chart-card.ly-map-card > .ly-grip,
+.ly-editing.ly-free .chart-card[data-chart-type="map_plot"] > .ly-grip {
+  display: flex; opacity: 0; transition: opacity .15s ease;
+}
+.ly-editing.ly-free .chart-card.ly-map-card:hover > .ly-grip,
+.ly-editing.ly-free .chart-card.ly-map-card.ly-selected > .ly-grip,
+.ly-editing.ly-free .chart-card[data-chart-type="map_plot"]:hover > .ly-grip,
+.ly-editing.ly-free .chart-card[data-chart-type="map_plot"].ly-selected > .ly-grip { opacity: 0.92; }
 /* Hovering a resizable edge brightens the card's own border slightly, so the
    invisible resize zones can be discovered without any permanent chrome. */
 .ly-editing.ly-free .chart-card:hover,
@@ -518,7 +531,19 @@ EDITOR_JS = r"""
     });
   }
 
-  function select(el) {
+  function isMapCard(el) {
+    if (!el || !el.classList || !el.classList.contains('chart-card')) return false;
+    if (el.classList.contains('ly-map-card') || el.getAttribute('data-chart-type') === 'map_plot') return true;
+    return !!(el.querySelector && el.querySelector('.ly-gl-canvas-wrap, .maplibregl-map, .maplibregl-canvas, .lytrize-map-3d'));
+  }
+
+  function isMapSurfaceTarget(t, el) {
+    if (!t || !t.closest) return false;
+    if (t.closest('.ly-gl-canvas-wrap, .maplibregl-map, .maplibregl-canvas, .lytrize-map-3d, .ly-map-hud')) return true;
+    return isMapCard(el) && !!t.closest('.chart');
+  }
+
+  function select(el, opts) {
     Array.prototype.forEach.call(
       document.querySelectorAll('.ly-selected, .ly-focus-card, .ly-focus-tile'),
       function (n) {
@@ -536,9 +561,10 @@ EDITOR_JS = r"""
       var tile = (el.closest && el.closest('.tile')) || el;
       if (tile && tile !== el && tile.classList) tile.classList.add('ly-focus-tile');
       el.classList.add('ly-focus-card');
+      var skipFocus = opts && opts.skipFocus;
       var active = document.activeElement;
-      if (el.focus && !(active && el.contains(active) &&
-          active.matches && active.matches('input, select, textarea, [contenteditable]'))) {
+      if (!skipFocus && el.focus && !(active && el.contains(active) &&
+          active.matches && active.matches('input, select, textarea, [contenteditable], .maplibregl-canvas, .lytrize-map-3d'))) {
         try { el.focus({ preventScroll: true }); } catch (e) { el.focus(); }
       }
     }
@@ -886,8 +912,15 @@ EDITOR_JS = r"""
     }
     el.appendChild(bar);
 
+    if (isMapCard(el)) el.classList.add('ly-map-card');
     el.tabIndex = 0;
-    el.addEventListener('pointerdown', function () { select(el); });
+    el.addEventListener('pointerdown', function (ev) {
+      if (isMapSurfaceTarget(ev.target, el)) {
+        select(el, { skipFocus: true });
+        return;
+      }
+      select(el);
+    });
 
     /* Free canvas only: the card body itself is a drag handle, the way a window
      * manager behaves. Grid mode is left alone -- there the plot fills the card
@@ -913,7 +946,8 @@ EDITOR_JS = r"""
           el.style.cursor = '';
           return;
         }
-        var rect = el.getBoundingClientRect(), pad = 9;
+        var mapCard = isMapCard(el);
+        var rect = el.getBoundingClientRect(), pad = mapCard ? 5 : 9;
         var west = ev.clientX - rect.left <= pad;
         var east = rect.right - ev.clientX <= pad;
         var north = ev.clientY - rect.top <= pad;
@@ -924,6 +958,7 @@ EDITOR_JS = r"""
         else if (edge === 'topright' || edge === 'bottomleft') el.style.cursor = 'nesw-resize';
         else if (edge === 'left' || edge === 'right') el.style.cursor = 'ew-resize';
         else if (edge === 'top' || edge === 'bottom') el.style.cursor = 'ns-resize';
+        else if (mapCard && !isMapSurfaceTarget(t, el)) el.style.cursor = 'grab';
         else el.style.cursor = '';
       });
       el.addEventListener('pointerleave', function () {
@@ -937,13 +972,15 @@ EDITOR_JS = r"""
                                     'button, input, select, textarea, label, ' +
                                     '[contenteditable], ' +
                                     '.notes, .slicer-body')) return;
-        var rect = el.getBoundingClientRect(), pad = 9;
+        var mapCard = isMapCard(el);
+        var rect = el.getBoundingClientRect(), pad = mapCard ? 5 : 9;
         var west = ev.clientX - rect.left <= pad;
         var east = rect.right - ev.clientX <= pad;
         var north = ev.clientY - rect.top <= pad;
         var south = rect.bottom - ev.clientY <= pad;
         var edge = (north ? 'top' : (south ? 'bottom' : '')) +
                    (west ? 'left' : (east ? 'right' : ''));
+        if (!edge && isMapSurfaceTarget(t, el)) return;
         /* A click remains a chart click. Start the edit gesture only after a
          * small movement threshold; this also avoids stealing simple plot
          * hover/click interactions while allowing a drag from anywhere. */
