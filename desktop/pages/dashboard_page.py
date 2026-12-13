@@ -152,7 +152,7 @@ _LIVE_STYLE_KEYS = frozenset({
     "ex_kpi_text_color", "ex_kpi_val_size", "ex_kpi_val_color",
     "ex_kpi_label_size", "ex_kpi_label_upper",
     "ex_kpi_val_align", "ex_kpi_label_align", "ex_kpi_gap", "ex_kpi_pad",
-    "ex_slicer_bg", "ex_slicer_bd", "ex_slicer_text", "ex_slicer_accent",
+    "ex_slicer_bg", "ex_slicer_bd", "ex_slicer_text",
     "ex_slicer_label_size", "ex_slicer_label_color",
     "ex_slicer_value_size", "ex_slicer_value_color",
     "ex_title_font", "ex_title_style", "ex_title_size", "ex_title_color",
@@ -195,7 +195,7 @@ _OVERRIDABLE_COLORS = (
     "ex_bg", "ex_card", "ex_kpi", "ex_border", "ex_text", "ex_accent",
     "ex_not_bg", "ex_not_bd", "ex_title_color", "ex_notes_color",
     "ex_kpi_text_color", "ex_kpi_val_color",
-    "ex_slicer_bg", "ex_slicer_bd", "ex_slicer_text", "ex_slicer_accent",
+    "ex_slicer_bg", "ex_slicer_bd", "ex_slicer_text",
     "ex_slicer_label_color", "ex_slicer_value_color",
 )
 
@@ -3601,8 +3601,9 @@ class DashboardPage(QWidget):
         # only where a NEW card starts.
         kpi_map = tile_geometry.auto_place(
             [str(i) for i in range(len(kpis))], kpi_map, gap_px=gap,
-            h=tile_geometry.KPI_MIN_H,
-            min_h=tile_geometry.KPI_MIN_H, floor_px=floor)
+            h=tile_geometry.KPI_DEFAULT_H,
+            min_h=tile_geometry.KPI_MIN_H,
+            min_w=tile_geometry.KPI_MIN_W, floor_px=floor)
         chart_map = tile_geometry.auto_place(
             chart_uids, chart_map, gap_px=gap, h=self._card_height(),
             floor_px=(tile_geometry.canvas_height(kpi_map, gap) if kpi_map
@@ -3823,7 +3824,8 @@ class DashboardPage(QWidget):
             # be dragged down to KPI_MIN_H (66). Persisting the drag at 120
             # meant every short KPI sprang back to chart height -- which the
             # user reads as "my resize was reset".
-            clamped = tile_geometry.clamp(geom, min_h=tile_geometry.KPI_MIN_H)
+            clamped = tile_geometry.clamp(
+                geom, min_h=tile_geometry.KPI_MIN_H, min_w=tile_geometry.KPI_MIN_W)
         elif str(uid) == _TITLE_UID:
             key = str(uid)
             clamped = tile_geometry.clamp(geom, min_h=tile_geometry.TITLE_MIN_H)

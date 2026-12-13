@@ -13,16 +13,19 @@ Design invariants:
 
 from __future__ import annotations
 
+import base64
 import logging
+import mimetypes
+from pathlib import Path
 from typing import Optional
 
 import pandas as pd
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QColorDialog, QDialog, QDialogButtonBox, QFrame,
-    QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox,
-    QPushButton, QSpinBox, QTabWidget, QVBoxLayout, QWidget,
+    QCheckBox, QComboBox, QColorDialog, QDialog, QDialogButtonBox, QFileDialog,
+    QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem,
+    QMessageBox, QPushButton, QSlider, QSpinBox, QTabWidget, QVBoxLayout, QWidget,
 )
 
 from services import slicer_service as slicer_svc
@@ -32,8 +35,36 @@ log = logging.getLogger(__name__)
 
 _ALLOWED_SLICER_STYLE_KEYS = (
     "label_color", "value_color", "card_bg", "border_color",
-    "accent_color", "label_size", "value_size", "border_radius",
+    "label_size", "value_size", "border_radius",
+    "label_font", "label_font_style", "label_align",
+    "value_font", "value_font_style",
+    "list_orientation", "bg_image", "bg_image_opacity",
 )
+
+_FONT_STYLES = (
+    ("Auto", ""),
+    ("Regular", "regular"),
+    ("Bold", "bold"),
+    ("Italic", "italic"),
+    ("Bold Italic", "bold_italic"),
+)
+
+_ALIGN_CHOICES = (
+    ("Auto", ""),
+    ("Left", "left"),
+    ("Center", "center"),
+    ("Right", "right"),
+)
+
+
+def _encode_image_file(path: str | Path) -> str:
+    p = Path(path).expanduser().resolve()
+    raw = p.read_bytes()
+    mime, _ = mimetypes.guess_type(str(p))
+    if not mime or not mime.startswith("image/"):
+        mime = "image/png"
+    b64 = base64.b64encode(raw).decode("ascii")
+    return f"data:{mime};base64,{b64}"
 
 
 def _field_row(label: str, widget: QWidget, tip: str = "", label_w: int = 100) -> QWidget:
@@ -244,7 +275,6 @@ class SlicerDialog(QDialog):
             ("value_color", "Values"),
             ("card_bg", "Card BG"),
             ("border_color", "Border"),
-            ("accent_color", "Accent"),
         ):
             style_row.addWidget(self._make_swatch(key, text))
         style_row.addStretch()
@@ -284,6 +314,98 @@ class SlicerDialog(QDialog):
         typo_lay.addWidget(QLabel("Radius:"))
         typo_lay.addWidget(self.sp_radius)
         style_lay.addWidget(_field_row("Text & Shape", typo_widget))
+
+        try:
+            from font_bundle import PREFERRED_ORDER as _FONTS
+        except Exception:
+            _FONTS = ("Inter", "Lato", "Roboto", "Open Sans", "Arial", "Georgia",
+                      "Times New Roman", "Verdana", "Courier New", "Consolas")
+
+        def _make_font_combo() -> QComboBox:
+            cb = QComboBox()
+            cb.addItem("Auto (board font)", "")
+            for _f in _FONTS:
+                cb.addItem(_f, _f)
+            return cb
+
+        def _make_style_combo() -> QComboBox:
+            cb = QComboBox()
+            for lbl, val in _FONT_STYLES:
+                cb.addItem(lbl, val)
+            return cb
+
+        title_font_w = QWidget()
+        title_font_lay = QHBoxLayout(title_font_w)
+        title_font_lay.setContentsMargins(0, 0, 0, 0)
+        title_font_lay.setSpacing(6)
+        self.cb_label_font = _make_font_combo()
+        self.cb_label_style = _make_style_combo()
+        self.cb_label_align = QComboBox()
+        for lbl, val in _ALIGN_CHOICES:
+            self.cb_label_align.addItem(lbl, val)
+        title_font_lay.addWidget(self.cb_label_font, 2)
+        title_font_lay.addWidget(self.cb_label_style, 1)
+        title_font_lay.addWidget(QLabel("Align:"))
+        title_font_lay.addWidget(self.cb_label_align, 1)
+        style_lay.addWidget(_field_row(
+            "Title font", title_font_w,
+            "Font family, style, and horizontal alignment for the slicer title."))
+
+        val_font_w = QWidget()
+        val_font_lay = QHBoxLayout(val_font_w)
+        val_font_lay.setContentsMargins(0, 0, 0, 0)
+        val_font_lay.setSpacing(6)
+        self.cb_value_font = _make_font_combo()
+        self.cb_value_style = _make_style_combo()
+        val_font_lay.addWidget(self.cb_value_font, 2)
+        val_font_lay.addWidget(self.cb_value_style, 1)
+        style_lay.addWidget(_field_row(
+            "Values font", val_font_w,
+            "Font family and style for the slicer values and controls."))
+
+        self.cb_list_orientation = QComboBox()
+        self.cb_list_orientation.addItem("Vertical", "vertical")
+        self.cb_list_orientation.addItem("Horizontal", "horizontal")
+        self._row_list_orientation = _field_row(
+            "List layout", self.cb_list_orientation,
+            "Arrange list slicer checkboxes vertically (stacked) or horizontally (wrapped side by side).")
+        style_lay.addWidget(self._row_list_orientation)
+
+        bg_img_widget = QWidget()
+        bg_img_lay = QHBoxLayout(bg_img_widget)
+        bg_img_lay.setContentsMargins(0, 0, 0, 0)
+        bg_img_lay.setSpacing(8)
+        self.btn_pick_bg_img = QPushButton("Choose Image...")
+        self.btn_pick_bg_img.setCursor(Qt.PointingHandCursor)
+        self.btn_pick_bg_img.setToolTip(
+            "Select a background image that auto-stretches to fill this slicer card as you resize it.")
+        self.btn_clear_bg_img = QPushButton("Clear")
+        self.btn_clear_bg_img.setCursor(Qt.PointingHandCursor)
+        self.lbl_bg_img_status = QLabel("None")
+        self.lbl_bg_img_status.setStyleSheet("font-size: 11px; opacity: 0.78;")
+        bg_img_lay.addWidget(self.btn_pick_bg_img)
+        bg_img_lay.addWidget(self.btn_clear_bg_img)
+        bg_img_lay.addWidget(self.lbl_bg_img_status, 1)
+        style_lay.addWidget(_field_row(
+            "Background", bg_img_widget,
+            "Optional background image for this slicer card (auto-stretches to card size)."))
+
+        bg_op_widget = QWidget()
+        bg_op_lay = QHBoxLayout(bg_op_widget)
+        bg_op_lay.setContentsMargins(0, 0, 0, 0)
+        bg_op_lay.setSpacing(8)
+        self.sl_bg_opacity = QSlider(Qt.Horizontal)
+        self.sl_bg_opacity.setRange(0, 100)
+        self.sl_bg_opacity.setValue(100)
+        self.lbl_bg_opacity = QLabel("100%")
+        self.lbl_bg_opacity.setFixedWidth(38)
+        self.lbl_bg_opacity.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        bg_op_lay.addWidget(self.sl_bg_opacity, 1)
+        bg_op_lay.addWidget(self.lbl_bg_opacity)
+        self._row_bg_opacity = _field_row(
+            "Image opacity", bg_op_widget,
+            "Opacity of the slicer background image without fading the title or values.")
+        style_lay.addWidget(self._row_bg_opacity)
 
         style_lay.addStretch(1)
         return style_box
@@ -333,17 +455,113 @@ class SlicerDialog(QDialog):
 
     def _sync_style_controls_from_override(self) -> None:
         ov = self._style_override
-        for w in (self.sp_label_size, self.sp_value_size, self.sp_radius):
+        ctrls = (
+            self.sp_label_size, self.sp_value_size, self.sp_radius,
+            self.cb_label_font, self.cb_label_style, self.cb_label_align,
+            self.cb_value_font, self.cb_value_style,
+            self.cb_list_orientation, self.sl_bg_opacity,
+        )
+        for w in ctrls:
             w.blockSignals(True)
         try:
             self.sp_label_size.setValue(int(ov["label_size"]) if ov.get("label_size") not in (None, "") else 6)
             self.sp_value_size.setValue(int(ov["value_size"]) if ov.get("value_size") not in (None, "") else 6)
             self.sp_radius.setValue(int(ov["border_radius"]) if ov.get("border_radius") not in (None, "") else -1)
+            for cb, key in (
+                (self.cb_label_font, "label_font"),
+                (self.cb_label_style, "label_font_style"),
+                (self.cb_label_align, "label_align"),
+                (self.cb_value_font, "value_font"),
+                (self.cb_value_style, "value_font_style"),
+            ):
+                val = str(ov.get(key) or "").strip()
+                idx = cb.findData(val)
+                if idx < 0 and val:
+                    cb.addItem(val, val)
+                    idx = cb.count() - 1
+                cb.setCurrentIndex(idx if idx >= 0 else 0)
+            orient = str(ov.get("list_orientation") or "vertical").strip().lower()
+            idx = self.cb_list_orientation.findData(orient)
+            self.cb_list_orientation.setCurrentIndex(idx if idx >= 0 else 0)
+            raw_op = ov.get("bg_image_opacity")
+            try:
+                op_pct = max(0, min(100, int(round(float(raw_op))))) if raw_op not in (None, "") else 100
+            except (TypeError, ValueError):
+                op_pct = 100
+            self.sl_bg_opacity.setValue(op_pct)
+            self.lbl_bg_opacity.setText(f"{op_pct}%")
         finally:
-            for w in (self.sp_label_size, self.sp_value_size, self.sp_radius):
+            for w in ctrls:
                 w.blockSignals(False)
         for key in self._style_buttons:
             self._refresh_swatch(key)
+        self._refresh_bg_image_status()
+
+    def _refresh_bg_image_status(self) -> None:
+        uri = str(self._style_override.get("bg_image") or "").strip()
+        has_img = bool(uri)
+        if has_img:
+            kb = max(1, len(uri) // 1024)
+            self.lbl_bg_img_status.setText(f"Image set ({kb} KB, auto-stretch)")
+        else:
+            self.lbl_bg_img_status.setText("None")
+        self.btn_clear_bg_img.setEnabled(has_img)
+        if hasattr(self, "sl_bg_opacity"):
+            self.sl_bg_opacity.setEnabled(has_img)
+            self.lbl_bg_opacity.setEnabled(has_img)
+
+    def _on_style_combo_changed(self) -> None:
+        for cb, key in (
+            (self.cb_label_font, "label_font"),
+            (self.cb_label_style, "label_font_style"),
+            (self.cb_label_align, "label_align"),
+            (self.cb_value_font, "value_font"),
+            (self.cb_value_style, "value_font_style"),
+        ):
+            val = str(cb.currentData() or "").strip()
+            if val:
+                self._style_override[key] = val
+            else:
+                self._style_override.pop(key, None)
+        self._paint_preview_style()
+
+    def _on_bg_opacity_changed(self, value: int) -> None:
+        pct = max(0, min(100, int(value)))
+        self.lbl_bg_opacity.setText(f"{pct}%")
+        if self._style_override.get("bg_image"):
+            self._style_override["bg_image_opacity"] = pct
+        else:
+            self._style_override.pop("bg_image_opacity", None)
+        self._paint_preview_style()
+
+    def _on_list_orientation_changed(self) -> None:
+        orient = str(self.cb_list_orientation.currentData() or "vertical").strip().lower()
+        if orient == "horizontal":
+            self._style_override["list_orientation"] = "horizontal"
+        else:
+            self._style_override.pop("list_orientation", None)
+        self._paint_preview_style()
+
+    def _pick_bg_image(self) -> None:
+        fp, _ = QFileDialog.getOpenFileName(
+            self, "Choose Slicer Background Image", "",
+            "Images (*.png *.jpg *.jpeg *.webp *.gif *.bmp *.svg);;All Files (*)",
+        )
+        if not fp:
+            return
+        try:
+            self._style_override["bg_image"] = _encode_image_file(fp)
+        except Exception as exc:
+            QMessageBox.warning(self, "Image Error", f"Could not load image:\n{exc}")
+            return
+        self._refresh_bg_image_status()
+        self._paint_preview_style()
+
+    def _clear_bg_image(self) -> None:
+        self._style_override.pop("bg_image", None)
+        self._style_override.pop("bg_image_opacity", None)
+        self._refresh_bg_image_status()
+        self._paint_preview_style()
 
     def _on_style_spin_changed(self) -> None:
         def _put(k: str, val) -> None:
@@ -392,12 +610,28 @@ class SlicerDialog(QDialog):
 
         lsz = int(ov.get("label_size") or 11)
         lcol = f"color: {ov['label_color']};" if ov.get("label_color") else "opacity: 0.75;"
+        lfont = f"font-family: '{ov['label_font']}';" if ov.get("label_font") else ""
+        lst = str(ov.get("label_font_style") or "").lower()
+        lweight = "font-weight: 400;" if lst in ("regular", "italic") else "font-weight: 700;"
+        lital = "font-style: italic;" if "italic" in lst else "font-style: normal;"
+        lalign = str(ov.get("label_align") or "").lower()
+        if lalign == "center":
+            self.lbl_preview_head.setAlignment(Qt.AlignHCenter | Qt.AlignVCenter)
+        elif lalign == "right":
+            self.lbl_preview_head.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        else:
+            self.lbl_preview_head.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
         self.lbl_preview_head.setStyleSheet(
-            f"font-size: {lsz}px; font-weight: 600; {lcol}")
+            f"font-size: {lsz}px; {lweight} {lital} {lfont} {lcol}")
 
         vsz = int(ov.get("value_size") or 12)
         vcol = f"color: {ov['value_color']};" if ov.get("value_color") else ""
-        self.lbl_preview.setStyleSheet(f"font-size: {vsz}px; {vcol}")
+        vfont = f"font-family: '{ov['value_font']}';" if ov.get("value_font") else ""
+        vst = str(ov.get("value_font_style") or "").lower()
+        vweight = "font-weight: 700;" if "bold" in vst else ("font-weight: 400;" if vst else "")
+        vital = "font-style: italic;" if "italic" in vst else ("font-style: normal;" if vst else "")
+        self.lbl_preview.setStyleSheet(
+            f"font-size: {vsz}px; {vweight} {vital} {vfont} {vcol}")
 
     def _wire(self) -> None:
         self.cb_column.currentTextChanged.connect(self._on_column_changed)
@@ -415,6 +649,14 @@ class SlicerDialog(QDialog):
         self.chk_exclude_kpis.toggled.connect(lambda _c: self._update_affected())
         for sp in (self.sp_label_size, self.sp_value_size, self.sp_radius):
             sp.valueChanged.connect(lambda _v: self._on_style_spin_changed())
+        for cb in (self.cb_label_font, self.cb_label_style, self.cb_label_align,
+                   self.cb_value_font, self.cb_value_style):
+            cb.currentIndexChanged.connect(lambda _i: self._on_style_combo_changed())
+        self.cb_list_orientation.currentIndexChanged.connect(
+            lambda _i: self._on_list_orientation_changed())
+        self.btn_pick_bg_img.clicked.connect(self._pick_bg_image)
+        self.btn_clear_bg_img.clicked.connect(self._clear_bg_image)
+        self.sl_bg_opacity.valueChanged.connect(self._on_bg_opacity_changed)
 
     @staticmethod
     def _fill(combo: QComboBox, items: list) -> None:
@@ -495,9 +737,12 @@ class SlicerDialog(QDialog):
         self._row_targets.setVisible(multi_chart and has_charts)
         if hasattr(self, "_row_exclude_kpis"):
             self._row_exclude_kpis.setVisible(not one_chart and not multi_chart)
-        is_topn = str(self.cb_widget.currentText()).strip().lower() == "top_n"
+        widget_txt = str(self.cb_widget.currentText()).strip().lower()
+        is_topn = widget_txt == "top_n"
         self._row_topn.setVisible(is_topn)
         self._row_least.setVisible(is_topn)
+        if hasattr(self, "_row_list_orientation"):
+            self._row_list_orientation.setVisible(widget_txt == "list")
 
     def _on_widget_changed(self, _widget: str) -> None:
         self._sync_row_visibility()

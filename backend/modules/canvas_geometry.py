@@ -77,7 +77,13 @@ STORY_MIN_H = 64.0
 # padding a side; that padding is now 5px, and a floor left at 76 would simply
 # hold the difference open as dead space -- which is precisely what the batch
 # 21 padding report was about.
-KPI_MIN_H = 66.0
+# Minimum resize floor for KPI cards so compact KPIs (small font / minimal
+# padding) can squeeze tightly around their text. Newly placed KPI cards still
+# start at KPI_DEFAULT_H (66px) so default typography renders cleanly without
+# clipping while remaining freely resizable down to KPI_MIN_H / KPI_MIN_W.
+KPI_DEFAULT_H = 66.0
+KPI_MIN_H = 32.0
+KPI_MIN_W = 0.04
 
 # What a card gets when it has never been placed. Half the canvas wide reads as
 # a deliberate two-up board rather than one lonely full-bleed chart.
@@ -148,14 +154,14 @@ def _num(value, default: float) -> float:
     return f
 
 
-def clamp(g: dict, min_h: float = MIN_H) -> dict:
+def clamp(g: dict, min_h: float = MIN_H, min_w: float = MIN_W) -> dict:
     """Force one placement inside the canvas, as a new dict.
 
     The single choke point for validation. A card can never be dragged partly
     off the right edge or shrunk to nothing, and can never sit above the canvas
     top -- both of which produce a card that is unreachable or invisible.
     """
-    w = max(MIN_W, min(1.0, _num(g.get("w"), DEFAULT_W)))
+    w = max(min_w, min(1.0, _num(g.get("w"), DEFAULT_W)))
     x = max(0.0, min(_num(g.get("x"), 0.0), 1.0 - w))
     return {
         "x": round(x, 5),
@@ -185,13 +191,23 @@ def min_h_for_uid(uid: object) -> float:
     return MIN_H
 
 
-def clamp_all(geom: Optional[dict], min_h: Optional[float] = None) -> dict:
+def min_w_for_uid(uid: object) -> float:
+    """Minimum fractional width allowed for *uid*."""
+    if isinstance(uid, str) and (uid.startswith("kpi:") or uid.startswith("kpi-")
+                                 or uid.isdigit()):
+        return KPI_MIN_W
+    return MIN_W
+
+
+def clamp_all(geom: Optional[dict], min_h: Optional[float] = None,
+              min_w: Optional[float] = None) -> dict:
     """Clamp a whole arrangement, dropping entries that are not placements."""
     out: dict = {}
     for uid, g in (geom or {}).items():
         if isinstance(g, dict):
             floor_h = min_h if min_h is not None else min_h_for_uid(uid)
-            out[uid] = clamp(g, min_h=floor_h)
+            floor_w = min_w if min_w is not None else min_w_for_uid(uid)
+            out[uid] = clamp(g, min_h=floor_h, min_w=floor_w)
     return out
 
 
@@ -310,7 +326,7 @@ def tidy_dashboard(
         out.update(packed_hdr)
 
     # Band 2: Top strip -- KPIs first, then Slicers, packed together cleanly
-    clean_kpis = clamp_all(kpi_map, min_h=KPI_MIN_H) if kpi_map else {}
+    clean_kpis = clamp_all(kpi_map, min_h=KPI_MIN_H, min_w=KPI_MIN_W) if kpi_map else {}
     clean_slicers = clamp_all(slicer_map, min_h=SLICER_MIN_H) if slicer_map else {}
     top_items = (
         [(u, clean_kpis[u]) for u in visual_order(clean_kpis)]
@@ -339,6 +355,7 @@ def auto_place(uids: Iterable[str], existing: Optional[dict] = None,
                w: float = DEFAULT_W, h: float = DEFAULT_H,
                floor_px: float = 0.0,
                min_h: Optional[float] = None,
+               min_w: Optional[float] = None,
                avoid_overlap: bool = True) -> dict:
     """Place *uids* that have no geometry yet, below whatever is already there.
 
@@ -363,11 +380,12 @@ def auto_place(uids: Iterable[str], existing: Optional[dict] = None,
     placed are moved: a user's deliberate overlap between two already-placed
     cards is still allowed and still round-trips through the saved session.
     """
-    out = clamp_all(existing, min_h=min_h)
+    out = clamp_all(existing, min_h=min_h, min_w=min_w)
     missing = [u for u in uids if u not in out]
     if not missing:
         return out
-    w = max(MIN_W, min(1.0, _num(w, DEFAULT_W)))
+    floor_w = min_w if min_w is not None else MIN_W
+    w = max(floor_w, min(1.0, _num(w, DEFAULT_W)))
     floor_h = min_h if min_h is not None else MIN_H
     h = max(floor_h, _num(h, DEFAULT_H))
     floor = _num(floor_px, 0.0)
@@ -413,7 +431,7 @@ def auto_place(uids: Iterable[str], existing: Optional[dict] = None,
         row_bottom = max(row_bottom, candidate["y"] + h)
         x += w + gap_frac
         lead = gap_frac
-    return clamp_all(out, min_h=min_h)
+    return clamp_all(out, min_h=min_h, min_w=min_w)
 
 
 def ensure_title_band(geom: Optional[dict], height: float = DEFAULT_TITLE_H,

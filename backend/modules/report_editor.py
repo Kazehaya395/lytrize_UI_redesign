@@ -271,9 +271,11 @@ EDITOR_JS = r"""
   /* Mirrors canvas_geometry.KPI_MIN_H: a KPI is a label and a number, so it may
    * be resized below the CHART floor. Clamping it to MIN_H is what left a
    * 120px box around 55px of text -- dead bands above and below the value. */
-  // 66 = 16px label line box + 38px value line box + 2 x 5px padding + 2px
-  // border. Was 76 while the card carried 8px of padding a side.
-  var KPI_MIN_H = 66;
+  /* Mirrors canvas_geometry.KPI_MIN_H / KPI_MIN_W / KPI_DEFAULT_H. Compact
+   * KPI cards (small font / minimal padding) can resize tightly to fit text. */
+  var KPI_DEFAULT_H = 66;
+  var KPI_MIN_H = 32;
+  var KPI_MIN_W = 0.04;
   var bridge = null;
 
   /* The per-card height floor. One function, because the old inline ternary
@@ -287,6 +289,11 @@ EDITOR_JS = r"""
       if (el.classList.contains('story-card')) return STORY_MIN_H;
     }
     return MIN_H;
+  }
+
+  function minWidthFor(el) {
+    if (el && el.classList && el.classList.contains('kpi-card')) return KPI_MIN_W;
+    return MIN_W;
   }
 
   function uidOf(el) {
@@ -362,7 +369,7 @@ EDITOR_JS = r"""
    * deliberate: this one keeps the drag honest while it is happening, and the
    * Python one is still the authority for what gets persisted. */
   function clampGeom(g, el) {
-    var w = Math.max(MIN_W, Math.min(1, g.w));
+    var w = Math.max(minWidthFor(el), Math.min(1, g.w));
     g.w = w;
     g.x = Math.max(0, Math.min(g.x, 1 - w));
     g.y = Math.max(0, g.y);
@@ -657,13 +664,14 @@ EDITOR_JS = r"""
       clampGeom(g, el);
       if (drag.mode === 'resize') {
         var minH = floorFor(el);
+        var minW = minWidthFor(el);
         if (edge.indexOf('left') >= 0) {
           var fixedRight = drag.start.x + drag.start.w;
-          g.w = Math.max(MIN_W, Math.min(fixedRight, g.w));
+          g.w = Math.max(minW, Math.min(fixedRight, g.w));
           g.x = fixedRight - g.w;
         } else if (edge.indexOf('right') >= 0) {
           g.x = drag.start.x;
-          g.w = Math.max(MIN_W, Math.min(1 - g.x, g.w));
+          g.w = Math.max(minW, Math.min(1 - g.x, g.w));
         }
         if (edge.indexOf('top') >= 0) {
           var fixedBottom = drag.start.y + drag.start.h;
@@ -1036,7 +1044,7 @@ EDITOR_JS = r"""
       card.style.width = (Number(geom.w || 0.3) * 100) + '%';
       /* Fall back to the KPI floor, not the 120px CHART floor: a card that has
        * never been placed should not start life half empty. */
-      card.style.height = Math.max(KPI_MIN_H, Number(geom.h || KPI_MIN_H)) + 'px';
+      card.style.height = Math.max(KPI_MIN_H, Number(geom.h || KPI_DEFAULT_H)) + 'px';
 
       var kpiBox = card.querySelector('.kpi');
       var labelNode = card.querySelector('.kpi-label');
@@ -1387,7 +1395,8 @@ EDITOR_JS = r"""
       body.className = 'slicer-controls';
       if (widget === 'list') {
         var list = document.createElement('div');
-        list.className = 'slicer-list';
+        var listOrient = (slicer.style && String(slicer.style.list_orientation || '').toLowerCase() === 'horizontal');
+        list.className = listOrient ? 'slicer-list slicer-list-horizontal' : 'slicer-list';
         list.setAttribute('data-ly-uid', uidStr);
         list.setAttribute('data-ly-slicer-idx', key);
         (spec.options || []).forEach(function (opt) {
@@ -1846,13 +1855,36 @@ EDITOR_JS = r"""
       var sValueColor = slicerStyle.value_color || '';
       var sCardBg = slicerStyle.card_bg || '';
       var sBorderColor = slicerStyle.border_color || '';
-      var sAccentColor = slicerStyle.accent_color || '';
       var sLabelSize = slicerStyle.label_size;
       var sValueSize = slicerStyle.value_size;
       var sRadius = slicerStyle.border_radius;
+      var sLabelFont = String(slicerStyle.label_font || '').trim();
+      var sLabelStyle = String(slicerStyle.label_font_style || '').trim().toLowerCase();
+      var sLabelAlign = String(slicerStyle.label_align || '').trim().toLowerCase();
+      var sValueFont = String(slicerStyle.value_font || '').trim();
+      var sValueStyle = String(slicerStyle.value_font_style || '').trim().toLowerCase();
+      var sListHoriz = String(slicerStyle.list_orientation || '').toLowerCase() === 'horizontal';
+      var sBgImage = String(slicerStyle.bg_image || '').trim();
+      var sBgOpacity = slicerStyle.bg_image_opacity;
+      var bgOpFloat = (sBgOpacity !== undefined && sBgOpacity !== null && sBgOpacity !== '')
+        ? Math.max(0, Math.min(1, Number(sBgOpacity) / 100)) : 1;
 
-      if (sCardBg) { card.style.background = sCardBg; card.setAttribute('data-ly-nostyle', '1'); card.setAttribute('data-ly-nostyle-bg', '1'); }
-      else { card.style.background = ''; card.removeAttribute('data-ly-nostyle'); card.removeAttribute('data-ly-nostyle-bg'); }
+      if (sCardBg) { card.style.backgroundColor = sCardBg; card.setAttribute('data-ly-nostyle', '1'); card.setAttribute('data-ly-nostyle-bg', '1'); }
+      else { card.style.backgroundColor = ''; card.removeAttribute('data-ly-nostyle'); card.removeAttribute('data-ly-nostyle-bg'); }
+      card.style.backgroundImage = '';
+      if (sBgImage) {
+        card.style.setProperty('--tile-image', 'url("' + sBgImage.replace(/"/g, '\\"') + '")');
+        card.style.setProperty('--tile-image-fit', '100% 100%');
+        card.style.setProperty('--tile-image-repeat', 'no-repeat');
+        card.style.setProperty('--tile-image-position', 'center');
+        card.style.setProperty('--tile-image-opacity', String(bgOpFloat));
+      } else {
+        card.style.removeProperty('--tile-image');
+        card.style.removeProperty('--tile-image-fit');
+        card.style.removeProperty('--tile-image-repeat');
+        card.style.removeProperty('--tile-image-position');
+        card.style.removeProperty('--tile-image-opacity');
+      }
       if (sBorderColor) { card.style.borderColor = sBorderColor; card.setAttribute('data-ly-nostyle-bd', '1'); }
       else { card.style.borderColor = ''; card.removeAttribute('data-ly-nostyle-bd'); }
       if (sRadius !== undefined && sRadius !== null && sRadius !== '') { card.style.borderRadius = Math.max(0, parseInt(sRadius, 10) || 0) + 'px'; card.setAttribute('data-ly-nostyle-radius', '1'); }
@@ -1860,27 +1892,39 @@ EDITOR_JS = r"""
       if (sValueColor) { card.style.color = sValueColor; card.setAttribute('data-ly-nostyle-color', '1'); }
       else { card.style.color = ''; card.removeAttribute('data-ly-nostyle-color'); }
 
+      var listNode = card.querySelector('.slicer-list');
+      if (listNode) {
+        if (sListHoriz) listNode.classList.add('slicer-list-horizontal');
+        else listNode.classList.remove('slicer-list-horizontal');
+      }
+
       if (titleNode) {
         if (sLabelColor) { titleNode.style.color = sLabelColor; titleNode.setAttribute('data-ly-nostyle-color', '1'); }
         else { titleNode.style.color = ''; titleNode.removeAttribute('data-ly-nostyle-color'); }
         if (sLabelSize !== undefined && sLabelSize !== null && sLabelSize !== '') { titleNode.style.fontSize = Math.max(7, parseInt(sLabelSize, 10) || 13) + 'px'; titleNode.setAttribute('data-ly-nostyle-size', '1'); }
         else { titleNode.style.fontSize = ''; titleNode.removeAttribute('data-ly-nostyle-size'); }
+        titleNode.style.fontFamily = sLabelFont || '';
+        titleNode.style.fontWeight = sLabelStyle ? (sLabelStyle.indexOf('bold') >= 0 ? '700' : '400') : '';
+        titleNode.style.fontStyle = sLabelStyle ? (sLabelStyle.indexOf('italic') >= 0 ? 'italic' : 'normal') : '';
+        titleNode.style.textAlign = (sLabelAlign === 'left' || sLabelAlign === 'center' || sLabelAlign === 'right') ? sLabelAlign : '';
         titleNode.textContent = String(slicer.label || slicer.column || 'Filter');
       }
       if (bodyNode) {
         bodyNode.style.color = sValueColor || '';
         if (sValueSize !== undefined && sValueSize !== null && sValueSize !== '') { bodyNode.style.fontSize = Math.max(7, parseInt(sValueSize, 10) || 13) + 'px'; bodyNode.setAttribute('data-ly-nostyle-size', '1'); }
         else { bodyNode.style.fontSize = ''; bodyNode.removeAttribute('data-ly-nostyle-size'); }
-        if (sAccentColor) { bodyNode.style.accentColor = sAccentColor; bodyNode.setAttribute('data-ly-nostyle-accent', '1'); }
-        else { bodyNode.style.accentColor = ''; bodyNode.removeAttribute('data-ly-nostyle-accent'); }
+        bodyNode.style.fontFamily = sValueFont || '';
+        bodyNode.style.fontWeight = sValueStyle ? (sValueStyle.indexOf('bold') >= 0 ? '700' : '400') : '';
+        bodyNode.style.fontStyle = sValueStyle ? (sValueStyle.indexOf('italic') >= 0 ? 'italic' : 'normal') : '';
       }
       Array.prototype.forEach.call(card.querySelectorAll('.slicer-select, .slicer-search'), function (ctrl) {
         if (sValueColor) { ctrl.style.color = sValueColor; ctrl.setAttribute('data-ly-nostyle-color', '1'); }
         else { ctrl.style.color = ''; ctrl.removeAttribute('data-ly-nostyle-color'); }
         if (sValueSize !== undefined && sValueSize !== null && sValueSize !== '') { ctrl.style.fontSize = Math.max(7, parseInt(sValueSize, 10) || 13) + 'px'; ctrl.setAttribute('data-ly-nostyle-size', '1'); }
         else { ctrl.style.fontSize = ''; ctrl.removeAttribute('data-ly-nostyle-size'); }
-        if (sAccentColor) { ctrl.style.accentColor = sAccentColor; ctrl.setAttribute('data-ly-nostyle-accent', '1'); }
-        else { ctrl.style.accentColor = ''; ctrl.removeAttribute('data-ly-nostyle-accent'); }
+        ctrl.style.fontFamily = sValueFont || '';
+        ctrl.style.fontWeight = sValueStyle ? (sValueStyle.indexOf('bold') >= 0 ? '700' : '400') : '';
+        ctrl.style.fontStyle = sValueStyle ? (sValueStyle.indexOf('italic') >= 0 ? 'italic' : 'normal') : '';
       });
       Array.prototype.forEach.call(card.querySelectorAll('[data-ly-slicer="' + key + '"]'), function (ctrl) {
         ctrl.setAttribute('data-ly-uid', uid);

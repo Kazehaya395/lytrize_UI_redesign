@@ -118,7 +118,7 @@ class _SessionRowWidget(QWidget):
 
         self.meta_lbl = QLabel()
         self.meta_lbl.setProperty("class", "faint")
-        self.meta_lbl.setStyleSheet("font-size: 11px;")
+        self.meta_lbl.setStyleSheet("QLabel { font-size: 11px; }")
         self.meta_lbl.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         self.meta_lbl.setToolTip(self._raw_meta)
         text_lay.addWidget(self.meta_lbl)
@@ -358,7 +358,10 @@ class HomePage(QWidget):
         sess_lay.addLayout(section_row)
 
         self.session_list = QListWidget()
-        self.session_list.setStyleSheet("font-size: 13px; border: none; background: transparent;")
+        self.session_list.setObjectName("saved_session_list")
+        self.session_list.setStyleSheet(
+            "QListWidget#saved_session_list { font-size: 13px; border: none; background: transparent; }"
+        )
         self.session_list.setMinimumHeight(140)
         self.session_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         sess_lay.addWidget(self.session_list, 1)

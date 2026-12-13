@@ -488,6 +488,19 @@ class AnalysisPage(QWidget):
                     card.plot_view.apply_theme()
             except Exception:
                 log.debug("chart theme repaint failed", exc_info=True)
+        # Descriptive Statistics lives in descriptive_container_layout rather
+        # than _chart_cards, so re-theme its table view explicitly too.
+        desc_lay = getattr(self, "descriptive_container_layout", None)
+        if desc_lay is not None:
+            for idx in range(desc_lay.count()):
+                item = desc_lay.itemAt(idx)
+                widget = item.widget() if item is not None else None
+                pv = getattr(widget, "plot_view", None)
+                if pv is not None and hasattr(pv, "apply_theme"):
+                    try:
+                        pv.apply_theme()
+                    except Exception:
+                        log.debug("descriptive table theme repaint failed", exc_info=True)
 
     # -- Analysis selection -------------------------------------------------
 

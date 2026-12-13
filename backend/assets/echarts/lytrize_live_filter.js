@@ -534,10 +534,27 @@ function calcList(vals, op) {
 function dateBucket(raw, part) {
   if (raw === null || raw === undefined || raw === "") return null;
   var p = String(part || "None").trim().toLowerCase();
-  if (!p || p === "none") return {label: strVal(raw), order: isFinite(Date.parse(raw)) ? Date.parse(raw) : 0};
-  var rawTs=Date.parse(raw);
-  if (!isFinite(rawTs)) return {label: strVal(raw), order: 0};
-  var d = new Date(rawTs), y = d.getUTCFullYear(), mo = d.getUTCMonth() + 1, da = d.getUTCDate();
+  var rawStr = strVal(raw).trim();
+  if (!p || p === "none") return {label: rawStr, order: isFinite(Date.parse(raw)) ? Date.parse(raw) : 0};
+  var mIso = rawStr.match(/^(\d{4})-(\d{1,2})-(\d{1,2})(?:[T ](\d{1,2})(?::(\d{1,2})(?::(\d{1,2}))?)?)?/);
+  var rawTs = Date.parse(raw);
+  var y, mo, da, hr, dw;
+  if (mIso) {
+    y = parseInt(mIso[1], 10);
+    mo = parseInt(mIso[2], 10);
+    da = parseInt(mIso[3], 10);
+    hr = mIso[4] !== undefined ? parseInt(mIso[4], 10) : 0;
+    var utcDay = new Date(Date.UTC(y, mo - 1, da)).getUTCDay();
+    dw = utcDay === 0 ? 7 : utcDay;
+  } else {
+    if (!isFinite(rawTs)) return {label: rawStr, order: 0};
+    var d = new Date(rawTs);
+    y = d.getUTCFullYear();
+    mo = d.getUTCMonth() + 1;
+    da = d.getUTCDate();
+    hr = d.getUTCHours();
+    dw = d.getUTCDay() === 0 ? 7 : d.getUTCDay();
+  }
   if (p === "year" || p === "y") return {label: String(y), order: y};
   if (p.indexOf("quarter") >= 0 || p === "q") {
     var qn = Math.floor((mo - 1) / 3) + 1;
@@ -548,21 +565,19 @@ function dateBucket(raw, part) {
     return {label: mfull[mo - 1], order: mo};
   }
   if (p.indexOf("month") >= 0 || p === "m" || p === "m_num") {
-    return {label: y + "-" + String(mo).padStart(2, "0") + "-01", order: y * 100 + mo};
+    return {label: String(mo), order: mo};
   }
   if (p.indexOf("weekday") >= 0 || p.indexOf("day of week") >= 0 || p === "dow") {
-    var dw = d.getUTCDay() === 0 ? 7 : d.getUTCDay();
     var dfull = ["Monday","Tuesday","Wednesday","Thursday","Friday","Saturday","Sunday"];
     return {label: dfull[dw - 1], order: dw};
   }
   if (p === "day" || p === "d" || p.indexOf("yyyy-mm-dd") >= 0) {
-    return {label: y + "-" + String(mo).padStart(2, "0") + "-" + String(da).padStart(2, "0"), order: y * 10000 + mo * 100 + da};
+    return {label: String(da), order: da};
   }
   if (p.indexOf("hour") >= 0 || p === "h") {
-    var hr = d.getUTCHours();
-    return {label: y + "-" + String(mo).padStart(2, "0") + "-" + String(da).padStart(2, "0") + "T" + String(hr).padStart(2, "0") + ":00:00", order: rawTs};
+    return {label: String(hr).padStart(2, "0") + ":00", order: hr};
   }
-  return {label: strVal(raw), order: rawTs};
+  return {label: rawStr, order: isFinite(rawTs) ? rawTs : 0};
 }
 function buildCrossTab(payload, idx, rowCol, colCol, valCol, op, sortRows, topNRows) {
   var ri = payload.columns.indexOf(rowCol), ci = payload.columns.indexOf(colCol);

@@ -399,6 +399,8 @@ def _table_model_fragment(model: dict, *, key: Optional[str] = None) -> str:
 
     def safe_color(key: str, default: str) -> str:
         value = str(display.get(key, default))
+        if value.strip().lower() == "transparent":
+            return "transparent"
         if value.lower() in {"", "auto", "none"}:
             return {"table_font_color": "#1f2937" if theme_mode == "light" else "#f1f5f9",
                     "text_color": "#1f2937" if theme_mode == "light" else "#e2e8f0",
@@ -523,7 +525,7 @@ def _table_model_fragment(model: dict, *, key: Optional[str] = None) -> str:
         f'<style>.table-model{{height:100%;display:flex;flex-direction:column;padding:8px;box-sizing:border-box;overflow:hidden}}'
         f'.table-model h2{{margin:0 0 8px;color:{safe_color("text_color", "#e2e8f0")};font-family:\'{table_header_font}\',sans-serif;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}}'
         '.table-scroll{overflow:auto;flex:1;min-height:0}table{border-collapse:collapse;min-width:max-content;width:100%}'
-        f'th{{position:sticky;top:0;z-index:1;height:{header_height}px;padding:4px 8px;background:{header_color};color:white;font-size:{header_size}px;text-align:left;white-space:nowrap;cursor:pointer;user-select:none}}th:focus-visible{{outline:2px solid #fff;outline-offset:-2px}}.sort-indicator{{display:inline-block;min-width:1em;margin-left:4px}}'
+        f'th{{position:sticky;top:0;z-index:1;height:{header_height}px;padding:4px 8px;background:{header_color};color:{font_color if header_color == "transparent" else "white"};font-weight:700;font-size:{header_size}px;text-align:left;white-space:nowrap;cursor:pointer;user-select:none;border-bottom:1px solid rgba(100,116,139,.35)}}th:focus-visible{{outline:2px solid #fff;outline-offset:-2px}}.sort-indicator{{display:inline-block;min-width:1em;margin-left:4px}}'
         f'td{{height:{row_height}px;padding:3px 8px;color:{font_color};white-space:nowrap;border-bottom:1px solid rgba(100,116,139,.28)}}'
         f'.tree-cell{{padding-left:calc(8px + var(--depth,0)*16px)}}.tree-cell[data-depth="1"]{{padding-left:24px}}.tree-cell[data-depth="2"]{{padding-left:40px}}'
         '.tree-toggle{border:0;background:transparent;color:inherit;cursor:pointer;margin-right:5px;font:inherit}.table-model tr[hidden]{display:none}'
@@ -1708,9 +1710,9 @@ window.__lytrizeApplyDashboardStyle=function(s,changed){
   document.querySelectorAll('.kpi-delta').forEach(function(el){if(!el.hasAttribute('data-ly-nostyle-align'))put(el,'textAlign',kpiValAlign);});
   document.querySelectorAll('.kpi-sparkline').forEach(function(el){if(!el.hasAttribute('data-ly-nostyle-align')){el.style.marginLeft=kpiValAlign==='left'?'0':'auto';el.style.marginRight=kpiValAlign==='right'?'0':'auto';}});
   document.querySelectorAll('.slicer-title').forEach(function(el){if(!el.hasAttribute('data-ly-nostyle-color'))put(el,'color',s.ex_slicer_label_color||s.ex_slicer_text||s.ex_text);if(!el.hasAttribute('data-ly-nostyle-size'))put(el,'fontSize',Number(s.ex_slicer_label_size||13)+'px');});
-  document.querySelectorAll('.slicer-select').forEach(function(el){if(!el.hasAttribute('data-ly-nostyle-color'))put(el,'color',s.ex_slicer_value_color||s.ex_slicer_text||s.ex_text);if(!el.hasAttribute('data-ly-nostyle-size'))put(el,'fontSize',Number(s.ex_slicer_value_size||13)+'px');if(!el.hasAttribute('data-ly-nostyle-accent'))el.style.accentColor=s.ex_slicer_accent||s.ex_accent;});
-  document.querySelectorAll('.slicer-search').forEach(function(el){if(!el.hasAttribute('data-ly-nostyle-color'))put(el,'color',s.ex_slicer_value_color||s.ex_slicer_text||s.ex_text);if(!el.hasAttribute('data-ly-nostyle-size'))put(el,'fontSize',Number(s.ex_slicer_value_size||13)+'px');if(!el.hasAttribute('data-ly-nostyle-accent'))el.style.accentColor=s.ex_slicer_accent||s.ex_accent;});
-  document.querySelectorAll('.slicer-body').forEach(function(el){if(!el.hasAttribute('data-ly-nostyle-size'))put(el,'fontSize',Number(s.ex_slicer_value_size||13)+'px');if(!el.hasAttribute('data-ly-nostyle-accent'))el.style.accentColor=s.ex_slicer_accent||s.ex_accent;});
+  document.querySelectorAll('.slicer-select').forEach(function(el){if(!el.hasAttribute('data-ly-nostyle-color'))put(el,'color',s.ex_slicer_value_color||s.ex_slicer_text||s.ex_text);if(!el.hasAttribute('data-ly-nostyle-size'))put(el,'fontSize',Number(s.ex_slicer_value_size||13)+'px');el.style.accentColor=s.ex_accent;});
+  document.querySelectorAll('.slicer-search').forEach(function(el){if(!el.hasAttribute('data-ly-nostyle-color'))put(el,'color',s.ex_slicer_value_color||s.ex_slicer_text||s.ex_text);if(!el.hasAttribute('data-ly-nostyle-size'))put(el,'fontSize',Number(s.ex_slicer_value_size||13)+'px');el.style.accentColor=s.ex_accent;});
+  document.querySelectorAll('.slicer-body').forEach(function(el){if(!el.hasAttribute('data-ly-nostyle-size'))put(el,'fontSize',Number(s.ex_slicer_value_size||13)+'px');el.style.accentColor=s.ex_accent;});
   document.querySelectorAll('.notes').forEach(function(el){put(el,'backgroundColor',s.ex_not_bg);put(el,'borderColor',s.ex_not_bd);put(el,'color',s.ex_notes_color||s.ex_text);put(el,'fontSize',Number(s.ex_notes_size||12)+'px');put(el,'fontFamily',s.ex_notes_font);var st=String(s.ex_notes_style||'').toLowerCase();el.style.fontWeight=st.indexOf('bold')>=0?'700':'400';el.style.fontStyle=st.indexOf('italic')>=0?'italic':'normal';});
   /* Per-card note overrides run AFTER the global pass, by uid, so one card's
      note can differ (its own background, its own colour, or no background at
@@ -2025,7 +2027,12 @@ def _page_tiles(board, *, width, text_color, index_offset=0, page_id=None,
                 has_spark=bool(isinstance(props.get("sparkline"), dict)
                                and props["sparkline"].get("enabled") is not False
                                and props.get("trend")),
-                pad=5, gap=0,
+                pad=(_kpi_ov.get("pad")
+                     if _kpi_ov.get("pad") not in (None, "")
+                     else (report_style or {}).get("ex_kpi_pad", 5)),
+                gap=(_kpi_ov.get("gap")
+                     if _kpi_ov.get("gap") not in (None, "")
+                     else (report_style or {}).get("ex_kpi_gap", 0)),
             )
             try:
                 _want_h = float(geom.get("h") or 0)
@@ -2069,15 +2076,33 @@ def _page_tiles(board, *, width, text_color, index_offset=0, page_id=None,
         slicer_value_color = str(slicer_style.get("value_color") or "").strip()
         slicer_card_bg = str(slicer_style.get("card_bg") or "").strip()
         slicer_border_color = str(slicer_style.get("border_color") or "").strip()
-        slicer_accent_color = str(slicer_style.get("accent_color") or "").strip()
         slicer_label_size = slicer_style.get("label_size")
         slicer_value_size = slicer_style.get("value_size")
         slicer_radius = slicer_style.get("border_radius")
+        slicer_label_font = str(slicer_style.get("label_font") or "").strip()
+        slicer_label_style = str(slicer_style.get("label_font_style") or "").strip().lower()
+        slicer_label_align = str(slicer_style.get("label_align") or "").strip().lower()
+        slicer_value_font = str(slicer_style.get("value_font") or "").strip()
+        slicer_value_style = str(slicer_style.get("value_font_style") or "").strip().lower()
+        slicer_list_orient = str(slicer_style.get("list_orientation") or "").strip().lower()
+        slicer_bg_image = _optional_image_uri(slicer_style.get("bg_image"), "slicer background")
+        _raw_bg_op = slicer_style.get("bg_image_opacity")
+        try:
+            slicer_bg_opacity = max(0.0, min(1.0, float(_raw_bg_op) / 100.0)) if _raw_bg_op not in (None, "") else 1.0
+        except (TypeError, ValueError):
+            slicer_bg_opacity = 1.0
 
         slicer_nostyle = ""
         if slicer_card_bg:
-            style_attr += f"background:{escape(slicer_card_bg)};"
+            style_attr += f"background-color:{escape(slicer_card_bg)};"
             slicer_nostyle += ' data-ly-nostyle="1" data-ly-nostyle-bg="1"'
+        if slicer_bg_image:
+            safe_bg = escape(slicer_bg_image).replace("'", "%27")
+            style_attr += (
+                f"--tile-image:url('{safe_bg}');"
+                "--tile-image-fit:100% 100%;--tile-image-repeat:no-repeat;"
+                f"--tile-image-position:center;--tile-image-opacity:{slicer_bg_opacity:.2f};"
+            )
         if slicer_border_color:
             style_attr += f"border-color:{escape(slicer_border_color)};"
             slicer_nostyle += ' data-ly-nostyle-bd="1"'
@@ -2101,6 +2126,13 @@ def _page_tiles(board, *, width, text_color, index_offset=0, page_id=None,
                 st_flags += ' data-ly-nostyle-size="1"'
             except (TypeError, ValueError):
                 pass
+        if slicer_label_font:
+            st_css.append(f"font-family:'{escape(slicer_label_font)}',sans-serif")
+        if slicer_label_style:
+            st_css.append(f"font-weight:{'700' if 'bold' in slicer_label_style else '400'}")
+            st_css.append(f"font-style:{'italic' if 'italic' in slicer_label_style else 'normal'}")
+        if slicer_label_align in ("left", "center", "right"):
+            st_css.append(f"text-align:{slicer_label_align}")
         slicer_title_attrs = (f' style="{";".join(st_css)}"' if st_css else "") + st_flags
 
         sc_css, sc_flags = [], ""
@@ -2119,11 +2151,15 @@ def _page_tiles(board, *, width, text_color, index_offset=0, page_id=None,
                 sb_flags += ' data-ly-nostyle-size="1"'
             except (TypeError, ValueError):
                 pass
-        if slicer_accent_color:
-            sc_css.append(f"accent-color:{escape(slicer_accent_color)}")
-            sb_css.append(f"accent-color:{escape(slicer_accent_color)}")
-            sc_flags += ' data-ly-nostyle-accent="1"'
-            sb_flags += ' data-ly-nostyle-accent="1"'
+        if slicer_value_font:
+            _vf = f"font-family:'{escape(slicer_value_font)}',sans-serif"
+            sc_css.append(_vf)
+            sb_css.append(_vf)
+        if slicer_value_style:
+            _vw = f"font-weight:{'700' if 'bold' in slicer_value_style else '400'}"
+            _vi = f"font-style:{'italic' if 'italic' in slicer_value_style else 'normal'}"
+            sc_css.extend((_vw, _vi))
+            sb_css.extend((_vw, _vi))
         slicer_ctrl_attrs = (f' style="{";".join(sc_css)}"' if sc_css else "") + sc_flags
         slicer_body_attrs = (f' style="{";".join(sb_css)}"' if sb_css else "") + sb_flags
         slicer_title_open = '<b class="slicer-title"' + slicer_title_attrs + '>'
@@ -2273,8 +2309,9 @@ def _page_tiles(board, *, width, text_color, index_offset=0, page_id=None,
                 options = "".join(
                     '<label><input type="checkbox" data-ly-slicer="' + idx + '" data-ly-uid="' + slicer_uid + '" data-ly-role="value" value="' + escape(str(value)) + '"' + (' checked' if str(value) in selected_set else '') + '><span>' + escape(str(value)) + '</span></label>'
                     for value in choices)
+                list_cls = 'slicer-list slicer-list-horizontal' if slicer_list_orient == 'horizontal' else 'slicer-list'
                 content = ('<div class="slicer">' + slicer_header_html
-                           + slicer_body_open + '<div class="slicer-list" data-ly-slicer-idx="' + idx + '" data-ly-uid="' + slicer_uid + '">' + options + '</div>'
+                           + slicer_body_open + '<div class="' + list_cls + '" data-ly-slicer-idx="' + idx + '" data-ly-uid="' + slicer_uid + '">' + options + '</div>'
                            + '</div></div>')
                 class_name = "slicer-card"
             elif widget == "dropdown":
@@ -3051,7 +3088,7 @@ def board_to_html(document: dict = None, *, editor: bool = False,
 .chart{{width:100%;height:100%;min-height:0}}.chart-card{{display:flex;flex-direction:column;padding:8px}}.chart-card.ly-map-card{{padding:10px}}.chart-card .chart{{flex:1;min-height:0}}.notes{{max-height:24%;overflow:auto;padding:4px 8px;font-size:12px}}
 .slicer,.text-object{{height:100%;width:100%;padding:14px;display:flex;flex-direction:column;justify-content:center;overflow:hidden;min-width:0;min-height:0}}.ly-range{{position:relative;--ly-range-h:24px;--ly-range-thumb:16px;height:var(--ly-range-h);display:block;margin:2px 0;flex:0 0 auto;min-height:var(--ly-range-h);width:100%;max-width:100%;box-sizing:border-box}}.ly-range-ends{{flex:0 0 auto}}.ly-range::before{{content:'';position:absolute;left:0;right:0;top:50%;height:3px;margin-top:-1.5px;border-radius:3px;background:rgba(148,163,184,.45)}}.ly-range-fill{{position:absolute;top:50%;height:4px;margin-top:-2px;border-radius:4px;background:var(--ly-range-accent,{accent});pointer-events:none}}.ly-range input[type=range]{{position:absolute;left:0;top:0;width:100%;height:var(--ly-range-h);margin:0;padding:0;border:0;min-height:0;box-sizing:border-box;background:transparent;-webkit-appearance:none;appearance:none;pointer-events:none}}.ly-range input[type=range]::-webkit-slider-runnable-track{{background:transparent;border:none;height:var(--ly-range-h)}}.ly-range input[type=range]::-moz-range-track{{background:transparent;border:none;height:var(--ly-range-h)}}.ly-range input[type=range]::-webkit-slider-thumb{{-webkit-appearance:none;appearance:none;pointer-events:auto;width:var(--ly-range-thumb);height:var(--ly-range-thumb);border-radius:50%;margin-top:calc((var(--ly-range-h) - var(--ly-range-thumb))/2);background:var(--ly-range-accent,{accent});border:2px solid #fff;box-shadow:0 1px 3px rgba(15,23,42,.35);cursor:grab}}.ly-range input[type=range]::-moz-range-thumb{{pointer-events:auto;width:var(--ly-range-thumb);height:var(--ly-range-thumb);border-radius:50%;background:var(--ly-range-accent,{accent});border:2px solid #fff;box-shadow:0 1px 3px rgba(15,23,42,.35);cursor:grab}}.ly-range input[type=range][data-ly-role=low]{{z-index:2}}.ly-range input[type=range][data-ly-role=high]{{z-index:3}}.ly-range-body{{flex-direction:column;align-items:stretch;overflow:visible;min-width:0;max-width:100%}}.ly-range-ends{{display:flex;gap:8px;margin:0 0 2px;flex:0 0 auto}}.ly-range-ends .ly-range-date{{flex:1 1 0;min-width:0;font:inherit;font-size:11px;font-variant-numeric:tabular-nums;padding:2px 5px;border-radius:5px;border:1px solid var(--ly-range-border,rgba(148,163,184,.55));background:var(--ly-range-box,transparent);color:inherit;text-align:center;box-sizing:border-box;height:22px}}.ly-range-ends .ly-range-date:focus{{outline:none;border-color:var(--ly-range-accent,#6163df)}}.ly-range-ends .ly-range-date.ly-range-date-tight{{padding:2px 2px;font-size:10px}}.ly-range-ends .ly-range-date.ly-range-date-tight::-webkit-calendar-picker-indicator{{display:none}}.ly-range-dates{{display:none}}.kpi{{height:100%;width:100%;padding:5px;row-gap:0;display:flex;flex-direction:column;justify-content:flex-start;overflow:hidden;min-width:0;min-height:0}}.title-card .text-object{{padding:8px 14px;font-weight:600}}.timestamp-card{{display:flex;align-items:center;justify-content:center}}.ly-timestamp{{width:100%;height:100%;display:flex;align-items:center;justify-content:center;text-align:center;font-variant-numeric:tabular-nums;letter-spacing:.01em;opacity:.92;padding:4px 10px;box-sizing:border-box}}
 .kpi strong{{font-size:clamp(20px,4vw,52px);color:{accent};overflow-wrap:anywhere}}.slicer{{justify-content:flex-start;padding:10px 12px}}.slicer-head{{display:flex;align-items:center;justify-content:space-between;gap:6px;flex:0 0 auto;min-width:0}}.slicer-title{{display:block;flex:1 1 auto;min-width:0;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}.slicer-clear{{appearance:none;border:none;background:rgba(148,163,184,.18);color:inherit;border-radius:4px;width:20px;height:20px;display:inline-flex;align-items:center;justify-content:center;cursor:pointer;font-size:12px;line-height:1;padding:0;flex:0 0 auto;opacity:.75;transition:opacity .15s,background-color .15s}}.slicer-clear:hover{{opacity:1;background:rgba(148,163,184,.34)}}body.ly-editing .slicer-clear{{display:none}}.slicer-body{{display:flex;flex:1 1 auto;min-height:0;min-width:0;margin-top:6px;overflow:auto}}.slicer-select{{display:block;width:100%;min-width:0;min-height:30px;max-height:100%;border:1px solid {border};border-radius:5px;padding:5px 8px;background:transparent;color:inherit;font:inherit}}.slicer-select[multiple]{{height:100%;overflow:auto}}.ly-static-status{{position:fixed;left:8px;bottom:8px;z-index:50;padding:4px 8px;border-radius:4px;background:{card_bg};color:{text_color};font-size:11px;opacity:.8}}.image{{display:block;width:100%;height:100%}}.story-card{{display:flex;flex-direction:column;overflow:hidden}}.story-card .story-bg{{position:absolute;inset:0;width:100%;height:100%;z-index:0;pointer-events:none}}.story-card .story-scrim{{position:absolute;inset:0;z-index:0;pointer-events:none}}.story-card .story-content{{position:relative;z-index:1;width:100%;height:100%;display:flex;flex-direction:column;gap:6px;overflow:auto;min-width:0;min-height:0;box-sizing:border-box}}.story-card .story-heading{{font-weight:700;line-height:1.25;word-break:break-word}}.story-card .story-body{{line-height:1.45;word-break:break-word;opacity:.94}}</style>
-{f'<style>{editor_css_block}</style>' if editor_css_block else ''}{mapgl_css}<style>.kpi-sparkline{{display:block;width:100%;max-width:100%;height:32px;margin-top:5px;overflow:visible}}.kpi-delta{{font-size:13px;font-weight:700}}.kpi-delta.up{{color:#34d399}}.kpi-delta.down{{color:#f87171}}.slicer-list{{display:flex;flex-direction:column;gap:4px;overflow:auto;width:100%}}.slicer-list label{{display:flex;gap:7px;align-items:center;min-height:24px;cursor:pointer}}.slicer-list input{{accent-color:{accent}}}</style><style>{print_css}</style></head>
+{f'<style>{editor_css_block}</style>' if editor_css_block else ''}{mapgl_css}<style>.kpi-sparkline{{display:block;width:100%;max-width:100%;height:32px;margin-top:5px;overflow:visible}}.kpi-delta{{font-size:13px;font-weight:700}}.kpi-delta.up{{color:#34d399}}.kpi-delta.down{{color:#f87171}}.slicer-list{{display:flex;flex-direction:column;gap:4px;overflow:auto;width:100%}}.slicer-list.slicer-list-horizontal{{flex-direction:row;flex-wrap:wrap;column-gap:12px;row-gap:4px;align-content:flex-start}}.slicer-list.slicer-list-horizontal label{{white-space:nowrap;flex:0 0 auto}}.slicer-list label{{display:flex;gap:7px;align-items:center;min-height:24px;cursor:pointer}}.slicer-list input{{accent-color:{accent}}}</style><style>{print_css}</style></head>
 <body{body_class}>{body_boards}
 {live_banner}<template id="open-source-notices"><pre>{escape(notices)}</pre></template>
 <script>{echarts_js}</script><script>{adapter_js}</script><script>{map3d_js}</script>{mapgl_scripts}

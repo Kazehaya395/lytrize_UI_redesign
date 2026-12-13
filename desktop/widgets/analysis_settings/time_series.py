@@ -276,6 +276,6 @@ class TimeSeriesSettings(StatisticalSettings):
     def build_layout(self):
         """The shared Layout tab plus the line options, minus the bar rows."""
         root = super().build_layout()
-        self._mask_rows(root, ("Bar mode", "Bar gap"))
+        self._mask_rows(root, ("Bar mode", "Bar gap", "Units", "Decimals"))
         self._add_line_rows(root)
         return root

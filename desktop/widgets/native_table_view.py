@@ -133,6 +133,10 @@ class _TableModel(QAbstractTableModel):
                     and math.isfinite(float(value))):
                 return format(value, ",") if isinstance(value, int) else format(float(value), ",.4f")
             return None
+        transparent_surface = (
+            bool(self.display.get("table_transparent_surface"))
+            or str(self.display.get("table_stripe_even_color", "")).strip().lower() == "transparent"
+        )
         if role == Qt.ItemDataRole.BackgroundRole:
             bounds = self.ranges.get(column)
             heat_enabled = bool(self.display.get("table_heat_enabled", True))
@@ -143,14 +147,19 @@ class _TableModel(QAbstractTableModel):
                 low, high = bounds
                 if high > low:
                     ratio = max(0.0, min(1.0, (float(value) - low) / (high - low)))
-                    color, accent = QColor(base), QColor(
-                        str(self.display.get("table_heat_color", "#1e40af")))
+                    accent = QColor(str(self.display.get("table_heat_color", "#1e40af")))
+                    if transparent_surface:
+                        if ratio <= 0.02:
+                            return None
+                        return QColor(accent.red(), accent.green(), accent.blue(),
+                                      round(35 + ratio * 185))
+                    color = QColor(base)
                     return QColor(
                         round(color.red() + ratio * (accent.red() - color.red())),
                         round(color.green() + ratio * (accent.green() - color.green())),
                         round(color.blue() + ratio * (accent.blue() - color.blue())),
                     )
-            return QColor(base)
+            return None if transparent_surface else QColor(base)
         if role == Qt.ItemDataRole.ForegroundRole:
             font_ink = QColor(_theme_color(self.display.get("table_font_color", "auto"), "font", mode))
             bounds = self.ranges.get(column)
@@ -162,14 +171,24 @@ class _TableModel(QAbstractTableModel):
                 low, high = bounds
                 if high > low:
                     ratio = max(0.0, min(1.0, (float(value) - low) / (high - low)))
-                    even = _theme_color(self.display.get("table_stripe_even_color", "auto"), "even", mode)
-                    odd = _theme_color(self.display.get("table_stripe_odd_color", "auto"), "odd", mode)
-                    base = QColor(even if row % 2 == 0 else odd)
                     accent = QColor(str(self.display.get("table_heat_color", "#1e40af")))
-                    blended = QColor(
-                        round(base.red() + ratio * (accent.red() - base.red())),
-                        round(base.green() + ratio * (accent.green() - base.green())),
-                        round(base.blue() + ratio * (accent.blue() - base.blue())))
+                    if transparent_surface:
+                        if ratio <= 0.02:
+                            return font_ink
+                        alpha = (35.0 + ratio * 185.0) / 255.0
+                        surf = QColor("#0f172a" if mode == "dark" else "#ffffff")
+                        blended = QColor(
+                            round(surf.red() * (1.0 - alpha) + accent.red() * alpha),
+                            round(surf.green() * (1.0 - alpha) + accent.green() * alpha),
+                            round(surf.blue() * (1.0 - alpha) + accent.blue() * alpha))
+                    else:
+                        even = _theme_color(self.display.get("table_stripe_even_color", "auto"), "even", mode)
+                        odd = _theme_color(self.display.get("table_stripe_odd_color", "auto"), "odd", mode)
+                        base_c = QColor(even if row % 2 == 0 else odd)
+                        blended = QColor(
+                            round(base_c.red() + ratio * (accent.red() - base_c.red())),
+                            round(base_c.green() + ratio * (accent.green() - base_c.green())),
+                            round(base_c.blue() + ratio * (accent.blue() - base_c.blue())))
                     # Contrast: ink that reads on the blended cell.
                     luminance = (0.2126 * blended.red() + 0.7152 * blended.green()
                                  + 0.0722 * blended.blue()) / 255.0
@@ -253,8 +272,15 @@ class NativeTableView(QWidget):
         layout.addWidget(self._table, 1)
 
     def set_chart_model(self, model: dict) -> None:
-        self._chart_model = dict(model)
+        model = dict(model)
         display = dict(model.get("display") or {})
+        try:
+            from desktop.theme import current_mode
+            display["theme_mode"] = str(display.get("theme_mode") or current_mode())
+        except Exception:
+            display["theme_mode"] = str(display.get("theme_mode", "light"))
+        model["display"] = display
+        self._chart_model = model
         self._model.replace(model)
         self._apply_styles(display, model)
 
@@ -279,9 +305,11 @@ class NativeTableView(QWidget):
         self._chart_model = model
         self._model.display = dict(display)
         self._apply_styles(display, model)
-        # Repaint cells (Background/Foreground roles read display live).
+        # Repaint cells & header (Background/Foreground roles read display live).
         self._model.beginResetModel()
         self._model.endResetModel()
+        self._table.viewport().update()
+        self._table.horizontalHeader().viewport().update()
 
     def _apply_styles(self, display: dict, model: dict) -> None:
         try:
@@ -329,12 +357,21 @@ class NativeTableView(QWidget):
         except Exception:
             mode = str(display.get("theme_mode", "light"))
         display["theme_mode"] = mode
-        header_color = str(display.get("table_header_color", "#6163df"))
-        header_text = "#1f2937" if mode != "dark" and header_color.lower() in ("#ffffff", "#f1f5f9") else "white"
+        header_color = str(display.get("table_header_color", "#6163df")).strip()
+        grid_color = _theme_color("auto", "grid", mode)
+        if header_color.lower() in ("", "auto", "transparent", "none"):
+            header_bg = "transparent"
+            header_text = _theme_color(display.get("table_font_color", "auto"), "font", mode)
+        else:
+            header_bg = header_color
+            header_text = "#1f2937" if mode != "dark" and header_color.lower() in ("#ffffff", "#f1f5f9") else "white"
         header.setStyleSheet(
-            f"QHeaderView::section {{ background: {header_color}; color: {header_text}; "
-            f"padding-left: 6px; border: 1px solid {_theme_color('auto', 'grid', mode)}; }}")
-        self._table.setStyleSheet(f"QTableView {{ background: transparent; gridline-color: {_theme_color('auto', 'grid', mode)}; }}")
+            "QHeaderView { background: transparent; }"
+            f"QHeaderView::section {{ background: {header_bg}; color: {header_text}; "
+            f"font-weight: 700; padding-left: 6px; border: 1px solid {grid_color}; }}")
+        self._table.setStyleSheet(
+            f"QTableView {{ background: transparent; gridline-color: {grid_color}; }}"
+            "QTableView::viewport { background: transparent; }")
         for column, label in enumerate(self._model.headers):
             longest = len(label)
             for row in self._model.rows[:100]:

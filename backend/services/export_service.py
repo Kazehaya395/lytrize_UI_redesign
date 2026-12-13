@@ -417,7 +417,7 @@ def _native_board(*, charts, kpis, slicers, slicer_values,
     board_w, board_h = 1600.0, 900.0
     from modules.canvas_geometry import (
         TITLE_UID, GAP_PX, DEFAULT_H, MIN_W, DEFAULT_W, MIN_H, SLICER_MIN_H,
-        KPI_MIN_H, STORY_MIN_H,
+        KPI_DEFAULT_H, KPI_MIN_H, KPI_MIN_W, STORY_MIN_H,
         SLICER_DEFAULT_W, auto_place, canvas_height, clamp_all, ensure_title_band,
         from_grid, is_grid_shaped, title_band_height)
     from modules.board_model import make_board
@@ -492,8 +492,8 @@ def _native_board(*, charts, kpis, slicers, slicer_values,
     # (120), which silently overrode `h` and is why the first attempt at this
     # fix changed nothing.
     merged = auto_place([u for u in kpi_uids if u not in merged],
-                        existing=merged, gap_px=gap, h=KPI_MIN_H,
-                        min_h=KPI_MIN_H,
+                        existing=merged, gap_px=gap, h=KPI_DEFAULT_H,
+                        min_h=KPI_MIN_H, min_w=KPI_MIN_W,
                         floor_px=canvas_height(merged, gap))
     merged = auto_place([u for u in chart_uids if u not in merged],
                         existing=merged, gap_px=gap, h=DEFAULT_H,

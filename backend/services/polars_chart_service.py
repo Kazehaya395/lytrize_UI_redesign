@@ -1257,9 +1257,10 @@ def build_descriptive_table_chart(dataset: PolarsDataset, *,
             "table_index_align": "left", "table_data_align": "right",
             "table_number_format": str(layout.get("table_number_format", "compact")),
             "table_font_color": str(layout.get("table_font_color", "auto")),
-            "table_header_color": str(layout.get("table_header_color", "#6163df")),
-            "table_stripe_even_color": str(layout.get("table_stripe_even_color", "auto")),
-            "table_stripe_odd_color": str(layout.get("table_stripe_odd_color", "auto")),
+            "table_header_color": str(layout.get("table_header_color", "transparent")),
+            "table_stripe_even_color": str(layout.get("table_stripe_even_color", "transparent")),
+            "table_stripe_odd_color": str(layout.get("table_stripe_odd_color", "transparent")),
+            "table_transparent_surface": True,
             "title_size": int(typography.get("header_size", 20)),
             "text_color": str(typography.get("axis_tick_color", "auto")),
             "chart_background": "transparent",
@@ -5147,14 +5148,30 @@ def build_time_series_chart(dataset: PolarsDataset, config: dict, *,
             values = [(f"{year} Q{quarter}", value)
                       for year, quarter, value in result.iter_rows()]
             x_title = "Quarter"
-        elif part in {"month", "day", "hour"}:
-            unit = {"month": "1mo", "day": "1d", "hour": "1h"}[part]
-            keyed = base.with_columns(pl.col("__date").dt.truncate(unit).alias("__bucket"))
+        elif part == "month":
+            keyed = base.with_columns(pl.col("__date").dt.month().alias("__bucket"))
             grouped = keyed.group_by("__bucket").agg(
                 _aggregate_expression(operation, "__metric").alias("__value"))
             result = grouped.sort("__bucket").collect()
-            values = [(_json_scalar(bucket), value) for bucket, value in result.iter_rows()]
-            x_title = {"month": "Month", "day": date_col, "hour": date_col}[part]
+            values = [(str(int(bucket)), value)
+                      for bucket, value in result.iter_rows() if bucket is not None]
+            x_title = "Month"
+        elif part == "day":
+            keyed = base.with_columns(pl.col("__date").dt.day().alias("__bucket"))
+            grouped = keyed.group_by("__bucket").agg(
+                _aggregate_expression(operation, "__metric").alias("__value"))
+            result = grouped.sort("__bucket").collect()
+            values = [(str(int(bucket)), value)
+                      for bucket, value in result.iter_rows() if bucket is not None]
+            x_title = "Day"
+        elif part == "hour":
+            keyed = base.with_columns(pl.col("__date").dt.hour().alias("__bucket"))
+            grouped = keyed.group_by("__bucket").agg(
+                _aggregate_expression(operation, "__metric").alias("__value"))
+            result = grouped.sort("__bucket").collect()
+            values = [(f"{int(bucket):02d}:00", value)
+                      for bucket, value in result.iter_rows() if bucket is not None]
+            x_title = "Hour"
         elif part in {"month_name", "weekday_name"}:
             ordinal = pl.col("__date").dt.month() if part == "month_name" else pl.col("__date").dt.weekday()
             keyed = base.with_columns(ordinal.alias("__bucket"))
