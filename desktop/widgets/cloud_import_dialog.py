@@ -47,13 +47,16 @@ class GoogleDriveImportWorker(QThread):
     failed = Signal(str)
 
     def __init__(self, parent=None) -> None:
+        """Initialize the instance and its state."""
         super().__init__(parent)
         self._cancel_event = threading.Event()
 
     def request_cancel(self) -> None:
+        """Perform request cancel."""
         self._cancel_event.set()
 
     def run(self) -> None:
+        """Run the widget."""
         try:
             from services.cloud_connectors import (
                 CloudCancelledError,
@@ -106,15 +109,18 @@ class CloudSyncWorker(QThread):
     failed = Signal(str)
 
     def __init__(self, cloud_ref: Any, *, force: bool = False, parent=None) -> None:
+        """Initialize the instance and its state."""
         super().__init__(parent)
         self._ref = cloud_ref
         self._force = bool(force)
         self._cancel_event = threading.Event()
 
     def request_cancel(self) -> None:
+        """Perform request cancel."""
         self._cancel_event.set()
 
     def run(self) -> None:
+        """Run the widget."""
         try:
             from services.cloud_connectors import CloudFileRef, get_provider
 
@@ -170,6 +176,7 @@ class MultiCloudSyncWorker(QThread):
     failed = Signal(str)
 
     def __init__(self, compose_spec: dict, *, force: bool = False, parent=None) -> None:
+        """Initialize the instance and its state."""
         super().__init__(parent)
         import copy
         self._compose_spec = copy.deepcopy(compose_spec or {})
@@ -177,9 +184,11 @@ class MultiCloudSyncWorker(QThread):
         self._cancel_event = threading.Event()
 
     def request_cancel(self) -> None:
+        """Perform request cancel."""
         self._cancel_event.set()
 
     def run(self) -> None:
+        """Run the widget."""
         try:
             from services.cloud_connectors import CloudFileRef, get_provider
 
@@ -283,6 +292,7 @@ class ImportSourceDialog(QDialog):
     """Compact modal launcher letting the user import from Local or Cloud Drive."""
 
     def __init__(self, parent=None, *, cloud_only: bool = False) -> None:
+        """Initialize the instance and its state."""
         super().__init__(parent)
         self._cloud_only = bool(cloud_only)
         self.setWindowTitle("Add Cloud Dataset" if self._cloud_only else "Import Dataset")
@@ -298,6 +308,7 @@ class ImportSourceDialog(QDialog):
         self._refresh_account_badges()
 
     def _build_ui(self) -> None:
+        """Build ui."""
         root = QVBoxLayout(self)
         root.setContentsMargins(20, 18, 20, 18)
         root.setSpacing(12)
@@ -417,6 +428,7 @@ class ImportSourceDialog(QDialog):
 
     @staticmethod
     def _make_card(title: str, desc: str, icon_key: str = "") -> QFrame:
+        """Build card."""
         card = QFrame()
         card.setProperty("class", "card")
         lay = QVBoxLayout(card)
@@ -444,6 +456,7 @@ class ImportSourceDialog(QDialog):
         return card
 
     def _refresh_account_badges(self) -> None:
+        """Refresh account badges."""
         try:
             from services.cloud_connectors import GoogleDriveProvider
 
@@ -475,6 +488,7 @@ class ImportSourceDialog(QDialog):
             self.btn_ms_signout.setVisible(False)
 
     def _set_busy(self, busy: bool, message: str = "") -> None:
+        """Set busy."""
         self.btn_local.setEnabled(not busy)
         self.btn_gdrive.setEnabled(not busy)
         self.btn_gdrive_signout.setEnabled(not busy)
@@ -488,10 +502,12 @@ class ImportSourceDialog(QDialog):
             self.progress.setRange(0, 0)
 
     def _on_pick_local(self) -> None:
+        """Handle the pick local event."""
         self.choice = "local"
         self.accept()
 
     def _on_ms_signout(self) -> None:
+        """Handle the ms signout event."""
         try:
             from services.cloud_connectors import MSGraphProvider
 
@@ -501,6 +517,7 @@ class ImportSourceDialog(QDialog):
         self._refresh_account_badges()
 
     def _on_pick_msgraph(self, mode: str) -> None:
+        """Handle the pick msgraph event."""
         from desktop.widgets.msgraph_browser_dialog import MSGraphBrowserDialog
 
         browser = MSGraphBrowserDialog(mode=mode, parent=self)
@@ -513,6 +530,7 @@ class ImportSourceDialog(QDialog):
             self._refresh_account_badges()
 
     def _on_gdrive_signout(self) -> None:
+        """Handle the gdrive signout event."""
         try:
             from services.cloud_connectors import GoogleDriveProvider
 
@@ -522,6 +540,7 @@ class ImportSourceDialog(QDialog):
         self._refresh_account_badges()
 
     def _on_pick_gdrive(self) -> None:
+        """Handle the pick gdrive event."""
         from desktop.widgets.gdrive_browser_dialog import GDriveBrowserDialog
 
         browser = GDriveBrowserDialog(parent=self)
@@ -534,6 +553,7 @@ class ImportSourceDialog(QDialog):
             self._refresh_account_badges()
 
     def _on_worker_progress(self, pct: int) -> None:
+        """Handle the worker progress event."""
         if pct < 0:
             self.progress.setRange(0, 0)
         else:
@@ -541,6 +561,7 @@ class ImportSourceDialog(QDialog):
             self.progress.setValue(pct)
 
     def _finish_worker(self, *, cancel: bool = False) -> None:
+        """Perform finish worker."""
         w = self._worker
         self._worker = None
         if w is None:
@@ -555,6 +576,7 @@ class ImportSourceDialog(QDialog):
             pass
 
     def _on_gdrive_done(self, ref: Any, local_path: str) -> None:
+        """Handle the gdrive done event."""
         self._finish_worker(cancel=False)
         self.choice = "cloud"
         self.cloud_ref = ref
@@ -562,17 +584,20 @@ class ImportSourceDialog(QDialog):
         self.accept()
 
     def _on_gdrive_cancelled(self) -> None:
+        """Handle the gdrive cancelled event."""
         self._finish_worker(cancel=False)
         self._set_busy(False)
         self._refresh_account_badges()
 
     def _on_gdrive_failed(self, error: str) -> None:
+        """Handle the gdrive failed event."""
         self._finish_worker(cancel=False)
         self._set_busy(False)
         self._refresh_account_badges()
         QMessageBox.warning(self, "Google Drive Import", error)
 
     def _on_cancel(self) -> None:
+        """Handle the cancel event."""
         if self._worker is not None and self._worker.isRunning():
             self._worker.request_cancel()
             self.lbl_progress.setText("Cancelling…")
@@ -580,5 +605,6 @@ class ImportSourceDialog(QDialog):
         self.reject()
 
     def closeEvent(self, event) -> None:  # noqa: N802
+        """Handle widget close cleanup."""
         self._finish_worker(cancel=True)
         super().closeEvent(event)

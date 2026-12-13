@@ -131,7 +131,6 @@ def auto_fit_index_header(table, rows: int | None = None) -> int:
     # property is the floor for the section size on BOTH axes, and the
     # vertical header's section size IS the row height -- so setting it to
     # the gutter width (53px) silently inflated every data row to 53px.
-    # That is exactly the regression this replaced: "compact the index
     # column" must never come at the cost of taller rows.
     #
     # The gutter width is constrained purely by setFixedWidth(), and the row

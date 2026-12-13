@@ -181,6 +181,7 @@ def _to_datetime_safe(value):
 
 
 def _is_text_like_dtype(dtype) -> bool:
+    """Return whether text like dtype."""
     return dtype in (pl.Utf8, pl.String, pl.Categorical) or str(dtype).startswith("Enum")
 
 
@@ -570,6 +571,7 @@ _MASK_CACHE: Dict[tuple, tuple] = {}   # key -> (df, filtered)
 
 
 def _mask_cache_key(df: pl.DataFrame, sig: str) -> Optional[tuple]:
+    """Hide cache key."""
     if sig is None:
         return None
     try:
@@ -580,6 +582,7 @@ def _mask_cache_key(df: pl.DataFrame, sig: str) -> Optional[tuple]:
 
 
 def _mask_cache_get(df: pl.DataFrame, sig: str) -> Optional[pl.DataFrame]:
+    """Hide cache get."""
     key = _mask_cache_key(df, sig)
     if key is None:
         return None
@@ -591,6 +594,7 @@ def _mask_cache_get(df: pl.DataFrame, sig: str) -> Optional[pl.DataFrame]:
 
 
 def _mask_cache_put(df: pl.DataFrame, sig: str, out: pl.DataFrame) -> None:
+    """Hide cache put."""
     key = _mask_cache_key(df, sig)
     if key is None:
         return
@@ -645,13 +649,68 @@ def filterable_columns(df: pl.DataFrame,
     return out
 
 
-def numeric_bounds(df: pl.DataFrame, column: str) -> dict:
-    """``{"min", "max", "kind"}`` for a range slider, or ``{}`` if unusable.
+def _lazy_frame_and_schema(df: Any):
+    """Return ``(LazyFrame, schema_dict)`` without materializing all columns, or ``(None, None)``."""
+    if df is None:
+        return None, None
+    lf = None
+    if isinstance(df, pl.LazyFrame):
+        lf = df
+    else:
+        frame_attr = getattr(df, "frame", None)
+        if isinstance(frame_attr, pl.LazyFrame):
+            lf = frame_attr
+    if lf is None:
+        return None, None
+    schema = getattr(df, "schema", None)
+    if schema is None:
+        try:
+            schema = lf.collect_schema()
+        except Exception:
+            schema = lf.schema
+    return lf, schema
 
-    Datetime columns report ISO strings, because the bound travels through the
-    slicer's JSON and a Python ``datetime`` does not survive that round-trip.
+
+def numeric_bounds(df: pl.DataFrame, column: str) -> dict:
+    """Return ``{"min", "max", "kind"}`` for a range slider, or ``{}`` if unusable.
+
+    Uses single-column lazy projection when given a LazyFrame or PolarsDataset
+    so large datasets do not materialize unrelated columns.
     """
-    df = _coerce_df(df)
+    lf, schema = _lazy_frame_and_schema(df)
+    if lf is not None and schema is not None:
+        if column not in schema:
+            return {}
+        dtype = schema[column]
+        try:
+            if dtype in (pl.Date, pl.Datetime, pl.Time):
+                res = lf.select(
+                    pl.col(column).min().alias("lo"),
+                    pl.col(column).max().alias("hi"),
+                ).collect()
+                lo, hi = res["lo"][0], res["hi"][0]
+                if lo is None or hi is None:
+                    return {}
+                return {"min": str(lo), "max": str(hi), "kind": "datetime"}
+            if dtype.is_numeric():
+                res = lf.select(
+                    pl.col(column).min().alias("lo"),
+                    pl.col(column).max().alias("hi"),
+                ).collect()
+                lo, hi = res["lo"][0], res["hi"][0]
+                if lo is None or hi is None:
+                    return {}
+                return {"min": float(lo), "max": float(hi), "kind": "numeric"}
+        except Exception as exc:
+            log.debug("lazy numeric_bounds failed on %r: %s", column, exc)
+            return {}
+        # Text date fallback: project only the target column
+        try:
+            df = lf.select(pl.col(column)).collect()
+        except Exception:
+            return {}
+    else:
+        df = _coerce_df(df)
     s = _as_series(df, column)
     if s is None:
         return {}
@@ -708,9 +767,14 @@ def describe_spec(spec: dict, df: Optional[pl.DataFrame] = None) -> dict:
     if kind not in KINDS:
         out.update(ok=False, reason=f"unknown filter kind '{kind}'")
         return out
-    coerced = _coerce_df(df) if df is not None else None
-    if coerced is not None and column not in coerced.columns:
-        out.update(ok=False, reason=f"column '{column}' is missing")
+    lf, schema = _lazy_frame_and_schema(df)
+    if schema is not None:
+        if column not in schema:
+            out.update(ok=False, reason=f"column '{column}' is missing")
+    else:
+        coerced = _coerce_df(df) if df is not None else None
+        if coerced is not None and column not in coerced.columns:
+            out.update(ok=False, reason=f"column '{column}' is missing")
     return out
 
 
@@ -757,31 +821,35 @@ def distinct_values(df: pl.DataFrame, column: str, *,
     cached = _distinct_cache_get(df, column, limit)
     if cached is not None:
         return cached
-    s = _as_series(df, column)
+    lf, schema = _lazy_frame_and_schema(df)
+    if lf is not None and schema is not None:
+        if column not in schema:
+            return []
+        try:
+            s = lf.select(pl.col(column)).collect().get_column(column)
+        except Exception as exc:
+            log.debug("lazy distinct_values projection failed on %r: %s", column, exc)
+            return []
+    else:
+        s = _as_series(df, column)
     if s is None:
         return []
     try:
         if s.dtype == pl.Boolean:
             values = [True, False]
-        elif s.dtype.is_numeric():
-            values = s.drop_nulls().unique().sort().to_list()
-        elif s.dtype in (pl.Date, pl.Datetime):
-            values = s.drop_nulls().unique().sort().to_list()
+        elif s.dtype.is_numeric() or s.dtype in (pl.Date, pl.Datetime):
+            uniq = s.drop_nulls().unique().sort()
+            values = (uniq.head(limit) if limit else uniq).to_list()
         elif s.dtype == pl.Utf8:
-            # Most-frequent-first: the common values are the ones worth
-            # clicking. ``value_counts`` is a single hash aggregate.
             counts = s.drop_nulls().value_counts(sort=True)
-            values = counts.get_column(s.name).to_list()
+            col_s = counts.get_column(s.name)
+            values = (col_s.head(limit) if limit else col_s).to_list()
         else:
-            values = s.drop_nulls().unique().to_list()
+            uniq = s.drop_nulls().unique()
+            values = (uniq.head(limit) if limit else uniq).to_list()
     except Exception as exc:
         log.debug("distinct_values failed on %r: %s", column, exc)
         return []
-
-    if limit and len(values) > limit:
-        log.info("distinct_values: %r has %d values, capping at %d",
-                 column, len(values), limit)
-        values = values[:limit]
     _distinct_cache_put(df, column, limit, values)
     return list(values)
 
@@ -808,6 +876,7 @@ def clear_distinct_cache() -> None:
 
 
 def _distinct_cache_key(df: pl.DataFrame, column: str, limit):
+    """Perform distinct cache key."""
     try:
         shape = df.shape
     except Exception:
@@ -818,6 +887,7 @@ def _distinct_cache_key(df: pl.DataFrame, column: str, limit):
 
 
 def _distinct_cache_get(df, column, limit):
+    """Perform distinct cache get."""
     key = _distinct_cache_key(df, column, limit)
     if key is None:
         return None
@@ -831,6 +901,7 @@ def _distinct_cache_get(df, column, limit):
 
 
 def _distinct_cache_put(df, column, limit, values) -> None:
+    """Perform distinct cache put."""
     key = _distinct_cache_key(df, column, limit)
     if key is None:
         return

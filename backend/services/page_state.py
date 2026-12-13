@@ -41,10 +41,12 @@ MAX_PAGE_NAME = 80
 
 
 def new_page_id() -> str:
+    """Perform new page id."""
     return "p" + uuid.uuid4().hex[:10]
 
 
 def _clean_name(value) -> str:
+    """Clean name."""
     name = str(value or "").strip()
     return (name or DEFAULT_PAGE_NAME)[:MAX_PAGE_NAME]
 
@@ -71,6 +73,7 @@ def normalize_pages(raw) -> list[dict]:
 
 
 def _valid_page_ids(pages: list[dict]) -> set[str]:
+    """Perform valid page ids."""
     return {p["id"] for p in pages}
 
 
@@ -305,6 +308,7 @@ def apply_to_bridge(set_fn, state_raw) -> dict:
 
 
 def _is_global(slicer: dict) -> bool:
+    """Return whether global."""
     page = slicer.get("page")
     return not page or page == GLOBAL_SLICER_KEY
 

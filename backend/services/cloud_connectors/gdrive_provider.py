@@ -78,6 +78,7 @@ class DriveItem:
 
 
 def _pkce_pair() -> tuple[str, str]:
+    """Perform pkce pair."""
     verifier = base64.urlsafe_b64encode(secrets.token_bytes(32)).rstrip(b"=").decode("ascii")
     digest = hashlib.sha256(verifier.encode("ascii")).digest()
     challenge = base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
@@ -85,6 +86,7 @@ def _pkce_pair() -> tuple[str, str]:
 
 
 def _parse_http_error(exc: urllib.error.HTTPError) -> tuple[int, str, Dict[str, Any]]:
+    """Parse http error."""
     status = int(getattr(exc, "code", 0) or 0)
     raw = b""
     try:
@@ -103,6 +105,7 @@ def _parse_http_error(exc: urllib.error.HTTPError) -> tuple[int, str, Dict[str, 
 
 
 def _is_network_error(exc: Exception) -> bool:
+    """Return whether network error."""
     return isinstance(exc, (urllib.error.URLError, socket.gaierror, TimeoutError, ConnectionError))
 
 
@@ -120,6 +123,7 @@ class GoogleDriveProvider(CloudProvider):
         client_secret: Optional[str] = None,
         picker_api_key: Optional[str] = None,
     ) -> None:
+        """Initialize the instance and its state."""
         self._store = token_store or LocalTokenStore()
         self._client_id = client_id if client_id is not None else creds.get_google_client_id()
         self._client_secret = client_secret if client_secret is not None else creds.get_google_client_secret()
@@ -131,6 +135,7 @@ class GoogleDriveProvider(CloudProvider):
         )
 
     def _require_configured(self, *, need_picker: bool = False) -> None:
+        """Perform require configured."""
         if not self._client_id:
             raise CloudNotConfiguredError(
                 "Google Drive Client ID is not configured in "
@@ -140,14 +145,17 @@ class GoogleDriveProvider(CloudProvider):
         # Google's 2026 Desktop Picker uses OAuth trigger_onepick=true (no Picker API Key required).
 
     def is_authenticated(self) -> bool:
+        """Return whether authenticated."""
         tok = self._store.get_tokens(self.provider_id)
         return bool(tok and (tok.get("refresh_token") or tok.get("access_token")))
 
     def get_account_label(self) -> str:
+        """Return account label."""
         tok = self._store.get_tokens(self.provider_id) or {}
         return str(tok.get("account_email") or "")
 
     def sign_out(self) -> None:
+        """Perform sign out."""
         self._store.delete_tokens(self.provider_id)
 
     # ------------------------------------------------------------------
@@ -160,6 +168,7 @@ class GoogleDriveProvider(CloudProvider):
         force_interactive: bool = False,
         cancel_event: Optional[threading.Event] = None,
     ) -> str:
+        """Perform authenticate."""
         self._require_configured()
         tok = self._store.get_tokens(self.provider_id) or {}
         now = time.time()
@@ -202,6 +211,7 @@ class GoogleDriveProvider(CloudProvider):
         return self._exchange_code(cb["code"], cb["redirect_uri"], verifier)
 
     def _post_token_form(self, form_data: Dict[str, str]) -> Dict[str, Any]:
+        """Perform post token form."""
         encoded = urllib.parse.urlencode(form_data).encode("utf-8")
         req = urllib.request.Request(
             _TOKEN_ENDPOINT,
@@ -225,6 +235,7 @@ class GoogleDriveProvider(CloudProvider):
             raise
 
     def _exchange_code(self, code: str, redirect_uri: str, verifier: str) -> str:
+        """Perform exchange code."""
         form = {
             "client_id": self._client_id,
             "code": code,
@@ -250,6 +261,7 @@ class GoogleDriveProvider(CloudProvider):
         return access_token
 
     def _refresh_access_token(self, refresh_token: str, *, existing: Dict[str, Any]) -> str:
+        """Refresh access token."""
         form = {
             "client_id": self._client_id,
             "refresh_token": refresh_token,
@@ -273,6 +285,7 @@ class GoogleDriveProvider(CloudProvider):
         return access_token
 
     def _fetch_user_email(self, access_token: str) -> str:
+        """Fetch user email."""
         req = urllib.request.Request(
             _USERINFO_ENDPOINT,
             headers={"Authorization": f"Bearer {access_token}"},
@@ -419,6 +432,7 @@ class GoogleDriveProvider(CloudProvider):
         return items
 
     def item_to_cloud_ref(self, item: DriveItem) -> CloudFileRef:
+        """Perform item to cloud ref."""
         return CloudFileRef(
             provider=self.provider_id,
             file_id=item.item_id,
@@ -437,6 +451,7 @@ class GoogleDriveProvider(CloudProvider):
     # ------------------------------------------------------------------
 
     def _get_file_metadata_raw(self, file_id: str, token: str, *, _retried: bool = False) -> Dict[str, Any]:
+        """Return file metadata raw."""
         fields = "id,name,mimeType,modifiedTime,md5Checksum,size,webViewLink"
         url = f"{_DRIVE_FILES_API}/{urllib.parse.quote(file_id, safe='')}?fields={urllib.parse.quote(fields, safe=',')}&supportsAllDrives=true"
         req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
@@ -464,6 +479,7 @@ class GoogleDriveProvider(CloudProvider):
             raise
 
     def check_metadata(self, file_ref: CloudFileRef) -> RemoteChangeResult:
+        """Check metadata."""
         token = self.authenticate()
         meta = self._get_file_metadata_raw(file_ref.file_id, token)
         new_mod = str(meta.get("modifiedTime") or "")
@@ -497,6 +513,7 @@ class GoogleDriveProvider(CloudProvider):
         cancel_event: Optional[threading.Event] = None,
         _retried: bool = False,
     ) -> pathlib.Path:
+        """Download to cache."""
         token = self.authenticate(cancel_event=cancel_event)
         cache_dir = get_cloud_cache_dir(self.provider_id)
 
@@ -570,6 +587,7 @@ class GoogleDriveProvider(CloudProvider):
 
     @staticmethod
     def _safe_unlink(path: pathlib.Path) -> None:
+        """Perform safe unlink."""
         try:
             if path.exists():
                 path.unlink()

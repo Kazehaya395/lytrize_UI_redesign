@@ -169,6 +169,7 @@ class DataCleanerPanel(QWidget):
     settings_width_changed = Signal(int)
 
     def __init__(self, bridge, parent=None) -> None:
+        """Initialize the instance and its state."""
         super().__init__(parent)
         self.bridge = bridge
         self._df: Optional[pl.DataFrame] = None
@@ -204,6 +205,7 @@ class DataCleanerPanel(QWidget):
         return splitter
 
     def _on_tab_splitter_moved(self, source: QSplitter) -> None:
+        """Handle the tab splitter moved event."""
         if self._syncing_splitters:
             return
         sizes = source.sizes()
@@ -229,6 +231,7 @@ class DataCleanerPanel(QWidget):
             self._syncing_splitters = False
 
     def showEvent(self, event) -> None:
+        """Handle widget show initialization."""
         super().showEvent(event)
         pending = getattr(self, "_pending_settings_width", None)
         if pending:
@@ -237,6 +240,7 @@ class DataCleanerPanel(QWidget):
     # -- UI construction ----------------------------------------------------
 
     def _build_ui(self) -> None:
+        """Build ui."""
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(8)
@@ -294,6 +298,7 @@ class DataCleanerPanel(QWidget):
         cap_input_widths(self.tabs)
 
     def _build_text_tab(self) -> None:
+        """Build text tab."""
         self.table_text_preview = make_preview_table(["Before", "After"])
         side, side_layout = make_side_panel()
         self._attach_tab_splitter(self.tab_text, self.table_text_preview, side)
@@ -349,6 +354,7 @@ class DataCleanerPanel(QWidget):
         self.btn_text_apply.clicked.connect(self._on_text_apply)
 
     def _build_find_tab(self) -> None:
+        """Build find tab."""
         self.table_find_preview = make_preview_table(["Before", "After"])
         side, side_layout = make_side_panel()
         self._attach_tab_splitter(self.tab_find, self.table_find_preview, side)
@@ -395,6 +401,7 @@ class DataCleanerPanel(QWidget):
         self.btn_find_apply.clicked.connect(self._on_find_apply)
 
     def _build_validate_tab(self) -> None:
+        """Build validate tab."""
         self.table_failures = make_preview_table(["Failing Values"])
         side, side_layout = make_side_panel()
         self._attach_tab_splitter(self.tab_validate, self.table_failures, side)
@@ -469,6 +476,7 @@ class DataCleanerPanel(QWidget):
         self.txt_val_allowed.textChanged.connect(lambda _t: self._run_validation())
 
     def _build_string_tab(self) -> None:
+        """Build string tab."""
         self.table_str_preview = make_preview_table(["Before", "After"])
         side, side_layout = make_side_panel()
         self._attach_tab_splitter(self.tab_string, self.table_str_preview, side)
@@ -514,6 +522,7 @@ class DataCleanerPanel(QWidget):
         self._on_str_op_changed(self.cmb_str_op.currentText())
 
     def _build_numeric_tab(self) -> None:
+        """Build numeric tab."""
         self.table_num_preview = make_preview_table(["Before", "After"])
         side, side_layout = make_side_panel()
         self._attach_tab_splitter(self.tab_numeric, self.table_num_preview, side)
@@ -676,6 +685,7 @@ class DataCleanerPanel(QWidget):
         # String Ops / Numeric Clean tabs (Issue 11: a stale "N values will
         # change" label with an enabled Apply button let users apply an
         # operation whose parameters no longer matched the preview).
+        """Connect signals."""
         self.cmb_str_col.currentTextChanged.connect(self._reset_string_preview)
         self.cmb_num_col.currentTextChanged.connect(self._reset_numeric_preview)
 
@@ -719,6 +729,7 @@ class DataCleanerPanel(QWidget):
         return sliced, sampled
 
     def _on_text_preview(self) -> None:
+        """Handle the text preview event."""
         if self._df is None:
             return
         col = self.cmb_text_col.currentText()
@@ -755,6 +766,7 @@ class DataCleanerPanel(QWidget):
             QMessageBox.critical(self, "Preview Error", str(exc))
 
     def _on_text_apply(self) -> None:
+        """Handle the text apply event."""
         if self._df is None:
             return
         col = self.cmb_text_col.currentText()
@@ -811,6 +823,7 @@ class DataCleanerPanel(QWidget):
     # -- Slots: Find & Replace ----------------------------------------------
 
     def _on_find_preview(self) -> None:
+        """Handle the find preview event."""
         if self._df is None:
             return
         col = self.cmb_find_col.currentText()
@@ -842,6 +855,7 @@ class DataCleanerPanel(QWidget):
             QMessageBox.warning(self, "Invalid Regex", str(e))
 
     def _on_find_apply(self) -> None:
+        """Handle the find apply event."""
         if self._df is None:
             return
         col = self.cmb_find_col.currentText()
@@ -890,9 +904,11 @@ class DataCleanerPanel(QWidget):
     # -- Slots: Validate ----------------------------------------------------
 
     def _on_validate_col_changed(self, text: str) -> None:
+        """Handle the validate col changed event."""
         self._run_validation()
 
     def _on_validate_pattern_changed(self, text: str) -> None:
+        """Handle the validate pattern changed event."""
         self.txt_val_custom.setVisible(text == "Custom regex…")
         needs_range = text in ("Numeric Range", "String Length")
         needs_allowed = "Allowed Values" in text
@@ -903,6 +919,7 @@ class DataCleanerPanel(QWidget):
         self._run_validation()
 
     def _parse_val_params(self) -> tuple[Optional[float], Optional[float], Optional[list[str]]]:
+        """Parse val params."""
         min_v: Optional[float] = None
         max_v: Optional[float] = None
         if self.txt_val_min.text().strip():
@@ -920,6 +937,7 @@ class DataCleanerPanel(QWidget):
         return min_v, max_v, allowed
 
     def _on_val_apply(self) -> None:
+        """Handle the val apply event."""
         if self._df is None:
             return
         col = self.cmb_val_col.currentText()
@@ -1022,6 +1040,7 @@ class DataCleanerPanel(QWidget):
         self._set_processing(False, "validate")
 
     def _run_validation(self) -> None:
+        """Run validation."""
         if self._df is None:
             return
         col = self.cmb_val_col.currentText()
@@ -1070,6 +1089,7 @@ class DataCleanerPanel(QWidget):
     # -- Slots: String Ops --------------------------------------------------
 
     def _on_str_op_changed(self, text: str) -> None:
+        """Handle the str op changed event."""
         while self.str_options_layout.count():
             item = self.str_options_layout.takeAt(0)
             if item.widget():
@@ -1190,6 +1210,7 @@ class DataCleanerPanel(QWidget):
         cap_input_widths(self.tabs)
 
     def _on_str_preview(self) -> None:
+        """Handle the str preview event."""
         if self._df is None:
             return
         col = self.cmb_str_col.currentText()
@@ -1301,6 +1322,7 @@ class DataCleanerPanel(QWidget):
             QMessageBox.critical(self, "Preview Error", str(exc))
 
     def _on_str_apply(self) -> None:
+        """Handle the str apply event."""
         if self._df is None:
             return
         if getattr(self, "_str_preview_rev", None) not in (None, frame_revision_token(self._df)):
@@ -1393,6 +1415,7 @@ class DataCleanerPanel(QWidget):
         self._worker.start()
 
     def _on_split_part_changed(self, part_text: str) -> None:
+        """Handle the split part changed event."""
         is_all = "All parts" in part_text
         if hasattr(self, "str_op_maxparts"):
             self.str_op_maxparts.setVisible(is_all)
@@ -1538,6 +1561,7 @@ class DataCleanerPanel(QWidget):
         return NUMERIC_CLEAN_OP_KEYS.get(display_name, "")
 
     def _on_num_op_changed(self, text: str) -> None:
+        """Handle the num op changed event."""
         while self.num_options_layout.count():
             item = self.num_options_layout.takeAt(0)
             if item.widget():
@@ -1616,6 +1640,7 @@ class DataCleanerPanel(QWidget):
         cap_input_widths(self.tabs)
 
     def _on_num_preview(self) -> None:
+        """Handle the num preview event."""
         if self._df is None:
             return
         col = self.cmb_num_col.currentText()
@@ -1674,6 +1699,7 @@ class DataCleanerPanel(QWidget):
             QMessageBox.critical(self, "Preview Error", str(exc))
 
     def _on_num_apply(self) -> None:
+        """Handle the num apply event."""
         if self._df is None:
             return
         if getattr(self, "_num_preview_rev", None) not in (None, frame_revision_token(self._df)):
@@ -1839,6 +1865,7 @@ class DataCleanerPanel(QWidget):
         self.operation_applied.emit(f"✅ Standardized {n_converted:,} missing token(s) in '{col}'")
 
     def _selected_dup_subset(self) -> Optional[list[str]]:
+        """Perform selected dup subset."""
         items = self.list_dup_cols.selectedItems()
         return [it.text() for it in items] if items else None
 

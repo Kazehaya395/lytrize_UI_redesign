@@ -56,6 +56,7 @@ def _json_value(value: Any, path: str = "value") -> Any:
 
 
 def _geometry(value: Any, path: str) -> dict[str, float]:
+    """Perform geometry."""
     if not isinstance(value, dict):
         raise BoardModelError(f"{path} must be an object")
     geometry = {}

@@ -111,6 +111,7 @@ class _ReportWriteTask(QRunnable):
 
     def __init__(self, html: str, payload_text: str,
                  signals: _ReportWriteSignals) -> None:
+        """Initialize the instance and its state."""
         super().__init__()
         self.html = html
         self.payload_text = payload_text or ""
@@ -118,6 +119,7 @@ class _ReportWriteTask(QRunnable):
         self.signals = signals
 
     def run(self) -> None:
+        """Run the widget."""
         try:
             _REPORT_DIR.mkdir(parents=True, exist_ok=True)
             # The dataset goes in a sibling file the loaded page FETCHES. Not a
@@ -166,6 +168,7 @@ class _ReportBridge(QObject):
     editing_ready = Signal()
 
     def __init__(self, parent=None) -> None:
+        """Initialize the instance and its state."""
         super().__init__(parent)
         self._pending_reveal = ""
         self._ready = False
@@ -189,11 +192,13 @@ class _ReportBridge(QObject):
 
     @Slot(str, str)
     def notesChanged(self, uid: str, text: str) -> None:  # noqa: N802
+        """Perform notes changed."""
         if uid:
             self.notes_changed.emit(str(uid), str(text))
 
     @Slot(str, str)
     def actionRequested(self, uid: str, action: str) -> None:  # noqa: N802
+        """Perform action requested."""
         if uid:
             self.action_requested.emit(str(uid), str(action))
 
@@ -233,6 +238,7 @@ class ReportCanvas(QWidget):
     slicer_changed = Signal(str, str)     # index, raw payload JSON
 
     def __init__(self, parent=None) -> None:
+        """Initialize the instance and its state."""
         super().__init__(parent)
         self._layout = QVBoxLayout(self)
         self._layout.setContentsMargins(0, 0, 0, 0)
@@ -434,6 +440,7 @@ class ReportCanvas(QWidget):
             f"window.lySetEditing && window.lySetEditing({str(on).lower()});")
 
     def is_editing(self) -> bool:
+        """Return whether editing."""
         return self._editing
 
     def _attach_payload(self, name: str, digest: str = "") -> None:
@@ -463,6 +470,7 @@ class ReportCanvas(QWidget):
         self._view.page().runJavaScript(script)
 
     def _on_load_finished(self, ok: bool) -> None:
+        """Handle the load finished event."""
         self._loading = False
         if ok and self._pending_payload_name:
             digest = getattr(self, "_pending_payload_digest", "")

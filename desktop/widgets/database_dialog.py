@@ -72,6 +72,7 @@ def _core_sql_spec() -> ConnectorSpec:
 
 
 def _make_sqlite_sql(**kwargs):
+    """Build sqlite sql."""
     from services import data_source as ds
     return ds.make_source("sql", **kwargs)
 
@@ -89,10 +90,12 @@ class _TestWorker(QThread):
     failed = Signal(str)     # redacted error message
 
     def __init__(self, spec: dict, parent=None) -> None:
+        """Initialize the instance and its state."""
         super().__init__(parent)
         self._spec = dict(spec or {})
 
     def run(self) -> None:
+        """Run the widget."""
         import time
         try:
             from services import data_source as ds
@@ -120,6 +123,7 @@ class DatabaseDialog(QDialog):
     DEFAULT_LIMIT = 500_000
 
     def __init__(self, parent=None) -> None:
+        """Initialize the instance and its state."""
         super().__init__(parent)
         self.setWindowTitle("Connect to database")
         self.setMinimumWidth(560)
@@ -303,17 +307,21 @@ class DatabaseDialog(QDialog):
 
     # -- UI state --------------------------------------------------------------
     def _on_mode_toggled(self, fields_on: bool) -> None:
+        """Handle the mode toggled event."""
         self.fields_box.setVisible(bool(fields_on))
         self.uri_box.setVisible(not fields_on)
 
     def _on_source_toggled(self, table_on: bool) -> None:
+        """Handle the source toggled event."""
         self.le_table.setVisible(bool(table_on))
         self.te_query.setVisible(not table_on)
 
     def _current_spec(self) -> ConnectorSpec:
+        """Perform current spec."""
         return self._specs[self.cb_kind.currentIndex()]
 
     def _on_connector_changed(self, index: int) -> None:
+        """Handle the connector changed event."""
         spec = self._current_spec()
         is_sql = spec.kind == "sql"
 
@@ -354,6 +362,7 @@ class DatabaseDialog(QDialog):
     # -- Building the load spec -------------------------------------------------
 
     def _composed_uri(self) -> str:
+        """Perform composed uri."""
         if self.rb_uri.isChecked():
             return self.le_uri.text().strip()
         spec = self._current_spec()
@@ -369,6 +378,7 @@ class DatabaseDialog(QDialog):
         )
 
     def _load_spec(self) -> Optional[dict]:
+        """Load spec."""
         spec = self._current_spec()
         kind = spec.kind
         uri = self._composed_uri()
@@ -414,12 +424,14 @@ class DatabaseDialog(QDialog):
     # -- Test connection ---------------------------------------------------------
 
     def _set_status(self, text: str, *, error: bool = False) -> None:
+        """Set status."""
         self.lbl_status.setText(text)
         self.lbl_status.setStyleSheet(
             "font-size: 11px; color: #ef4444;" if error
             else "font-size: 11px; color: #22c55e;")
 
     def _on_test(self) -> None:
+        """Handle the test event."""
         spec = self._load_spec()
         if spec is None:
             return
@@ -433,12 +445,15 @@ class DatabaseDialog(QDialog):
         worker.start()
 
     def _on_test_ok(self, seconds: float) -> None:
+        """Handle the test ok event."""
         self._set_status(f"Connected — round trip {seconds * 1000:.0f} ms.")
 
     def _on_test_failed(self, message: str) -> None:
+        """Handle the test failed event."""
         self._set_status(f"Could not connect: {message}", error=True)
 
     def _on_load(self) -> None:
+        """Handle the load event."""
         spec = self._load_spec()
         if spec is None:
             return

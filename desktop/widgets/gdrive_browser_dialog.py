@@ -34,6 +34,7 @@ log = logging.getLogger(__name__)
 
 
 def _fmt_size(n: int) -> str:
+    """Format size."""
     if n <= 0:
         return "—"
     for unit in ("B", "KB", "MB", "GB"):
@@ -48,11 +49,13 @@ class _GDriveListWorker(QThread):
     failed = Signal(str)
 
     def __init__(self, provider, folder_id: Optional[str] = None) -> None:
+        """Initialize the instance and its state."""
         super().__init__(parent=None)
         self._provider = provider
         self._folder_id = folder_id
 
     def run(self) -> None:
+        """Run the widget."""
         try:
             items = self._provider.list_authorized_items(folder_id=self._folder_id)
             self.items_loaded.emit(items)
@@ -67,14 +70,17 @@ class _GDrivePickWorker(QThread):
     failed = Signal(str)
 
     def __init__(self, provider) -> None:
+        """Initialize the instance and its state."""
         super().__init__(parent=None)
         self._provider = provider
         self._cancel = threading.Event()
 
     def request_cancel(self) -> None:
+        """Perform request cancel."""
         self._cancel.set()
 
     def run(self) -> None:
+        """Run the widget."""
         try:
             refs = self._provider.pick_items(cancel_event=self._cancel)
             if not refs:
@@ -97,15 +103,18 @@ class _GDriveDownloadWorker(QThread):
     failed = Signal(str)
 
     def __init__(self, provider, cloud_ref) -> None:
+        """Initialize the instance and its state."""
         super().__init__(parent=None)
         self._provider = provider
         self._ref = cloud_ref
         self._cancel = threading.Event()
 
     def request_cancel(self) -> None:
+        """Perform request cancel."""
         self._cancel.set()
 
     def run(self) -> None:
+        """Run the widget."""
         try:
             def _on_prog(done: int, total: int) -> None:
                 if total > 0:
@@ -125,6 +134,7 @@ class GDriveBrowserDialog(QDialog):
     """Native PySide6 hybrid explorer for Google Drive & Google Sheets."""
 
     def __init__(self, parent=None) -> None:
+        """Initialize the instance and its state."""
         super().__init__(parent)
         self.setWindowTitle("Google Drive & Sheets")
         self.setMinimumSize(680, 500)
@@ -151,6 +161,7 @@ class GDriveBrowserDialog(QDialog):
             )
 
     def _build_ui(self) -> None:
+        """Build ui."""
         root = QVBoxLayout(self)
         root.setContentsMargins(16, 14, 16, 14)
         root.setSpacing(10)
@@ -239,6 +250,7 @@ class GDriveBrowserDialog(QDialog):
         root.addLayout(footer)
 
     def _finish_worker(self, attr: str, *, cancel: bool = False) -> None:
+        """Perform finish worker."""
         w = getattr(self, attr, None)
         setattr(self, attr, None)
         if w is None:
@@ -253,6 +265,7 @@ class GDriveBrowserDialog(QDialog):
             pass
 
     def _set_loading(self, loading: bool, msg: str = "") -> None:
+        """Set loading."""
         self.progress.setVisible(loading)
         if loading:
             self.progress.setRange(0, 0)
@@ -262,6 +275,7 @@ class GDriveBrowserDialog(QDialog):
         self.btn_pick_new.setEnabled(not loading)
 
     def _load_folder(self, folder_id: Optional[str]) -> None:
+        """Load folder."""
         self._finish_worker("_list_worker", cancel=False)
         self._set_loading(True, "Loading authorized Google Drive files…")
         w = _GDriveListWorker(self._provider, folder_id=folder_id)
@@ -271,6 +285,7 @@ class GDriveBrowserDialog(QDialog):
         w.start()
 
     def _on_items_loaded(self, items: list) -> None:
+        """Handle the items loaded event."""
         self._finish_worker("_list_worker", cancel=False)
         self._all_items = list(items)
         self._update_breadcrumb()
@@ -287,16 +302,19 @@ class GDriveBrowserDialog(QDialog):
             )
 
     def _on_list_failed(self, error: str) -> None:
+        """Handle the list failed event."""
         self._finish_worker("_list_worker", cancel=False)
         self._set_loading(False, error)
         if "cancelled" not in error.lower():
             QMessageBox.warning(self, "Google Drive", error)
 
     def _update_breadcrumb(self) -> None:
+        """Update breadcrumb."""
         self.lbl_path.setText(" › ".join(label for _fid, label in self._folder_stack))
         self.btn_up.setEnabled(len(self._folder_stack) > 1)
 
     def _apply_filter(self) -> None:
+        """Apply filter."""
         from services.cloud_connectors.base import GOOGLE_SHEET_MIME
 
         needle = self.search_input.text().strip().lower()
@@ -325,6 +343,7 @@ class GDriveBrowserDialog(QDialog):
         self.btn_import.setEnabled(False)
 
     def _selected_item(self):
+        """Perform selected item."""
         rows = self.table.selectionModel().selectedRows()
         if not rows:
             return None
@@ -332,10 +351,12 @@ class GDriveBrowserDialog(QDialog):
         return cell.data(Qt.UserRole) if cell is not None else None
 
     def _on_selection_changed(self) -> None:
+        """Handle the selection changed event."""
         it = self._selected_item()
         self.btn_import.setEnabled(bool(it is not None and not it.is_folder))
 
     def _on_item_double_clicked(self, _cell) -> None:
+        """Handle the item double clicked event."""
         it = self._selected_item()
         if it is None:
             return
@@ -346,15 +367,18 @@ class GDriveBrowserDialog(QDialog):
             self._on_import_selected()
 
     def _on_up(self) -> None:
+        """Handle the up event."""
         if len(self._folder_stack) > 1:
             self._folder_stack.pop()
             self._load_folder(self._folder_stack[-1][0])
 
     def _refresh_current_folder(self) -> None:
+        """Refresh current folder."""
         if self._provider.is_authenticated():
             self._load_folder(self._folder_stack[-1][0])
 
     def _on_pick_new(self) -> None:
+        """Handle the pick new event."""
         self._finish_worker("_pick_worker", cancel=True)
         self._set_loading(True, "Sign in and pick a file or folder in your browser…")
         w = _GDrivePickWorker(self._provider)
@@ -365,6 +389,7 @@ class GDriveBrowserDialog(QDialog):
         w.start()
 
     def _on_picked(self, refs: list) -> None:
+        """Handle the picked event."""
         self._finish_worker("_pick_worker", cancel=False)
         # If user picked a single dataset file (not a folder), download & import immediately!
         if len(refs) == 1 and refs[0].mime_type != "application/vnd.google-apps.folder":
@@ -379,15 +404,18 @@ class GDriveBrowserDialog(QDialog):
             self._load_folder(None)
 
     def _on_pick_cancelled(self) -> None:
+        """Handle the pick cancelled event."""
         self._finish_worker("_pick_worker", cancel=False)
         self._set_loading(False, "Selection cancelled.")
 
     def _on_pick_failed(self, error: str) -> None:
+        """Handle the pick failed event."""
         self._finish_worker("_pick_worker", cancel=False)
         self._set_loading(False, error)
         QMessageBox.warning(self, "Google Drive", error)
 
     def _on_import_selected(self) -> None:
+        """Handle the import selected event."""
         it = self._selected_item()
         if it is None or it.is_folder:
             return
@@ -395,6 +423,7 @@ class GDriveBrowserDialog(QDialog):
         self._start_download(ref)
 
     def _start_download(self, ref) -> None:
+        """Start download."""
         self._finish_worker("_dl_worker", cancel=True)
         self.btn_import.setEnabled(False)
         self._set_loading(True, f"Downloading {ref.effective_filename()}…")
@@ -408,6 +437,7 @@ class GDriveBrowserDialog(QDialog):
         w.start()
 
     def _on_download_done(self, ref, local_path: str) -> None:
+        """Handle the download done event."""
         self._finish_worker("_dl_worker", cancel=False)
         self._finish_worker("_list_worker", cancel=False)
         self._finish_worker("_pick_worker", cancel=False)
@@ -416,17 +446,20 @@ class GDriveBrowserDialog(QDialog):
         self.accept()
 
     def _on_download_failed(self, error: str) -> None:
+        """Handle the download failed event."""
         self._finish_worker("_dl_worker", cancel=False)
         self._set_loading(False, error)
         QMessageBox.warning(self, "Google Drive Download", error)
 
     def reject(self) -> None:
+        """Cancel and close the dialog."""
         self._finish_worker("_dl_worker", cancel=True)
         self._finish_worker("_pick_worker", cancel=True)
         self._finish_worker("_list_worker", cancel=False)
         super().reject()
 
     def closeEvent(self, event) -> None:  # noqa: N802
+        """Handle widget close cleanup."""
         self._finish_worker("_dl_worker", cancel=True)
         self._finish_worker("_pick_worker", cancel=True)
         self._finish_worker("_list_worker", cancel=False)

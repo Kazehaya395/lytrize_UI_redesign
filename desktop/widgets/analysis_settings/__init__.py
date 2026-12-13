@@ -42,8 +42,10 @@ _REGISTRY['waterfall'] = WaterfallSettings
 _REGISTRY['funnel'] = FunnelSettings
 _REGISTRY['outlier'] = OutlierSettings
 def register(aid: str, cls: Type[AnalysisSettingsBase]) -> None:
+    """Register the value."""
     _REGISTRY[aid] = cls
 def get_builder(aid: str, parent: QWidget | None = None, **ctx):
+    """Return builder."""
     cls = _REGISTRY.get(aid)
     if cls is None:
         return None
@@ -61,4 +63,5 @@ def get_builder(aid: str, parent: QWidget | None = None, **ctx):
         pass
     return b
 def registered() -> list:
+    """Perform registered."""
     return sorted(_REGISTRY.keys())

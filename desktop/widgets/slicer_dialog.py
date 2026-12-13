@@ -58,6 +58,7 @@ _ALIGN_CHOICES = (
 
 
 def _encode_image_file(path: str | Path) -> str:
+    """Encode image file."""
     p = Path(path).expanduser().resolve()
     raw = p.read_bytes()
     mime, _ = mimetypes.guess_type(str(p))
@@ -93,6 +94,7 @@ class SlicerDialog(QDialog):
                  recipes: Optional[dict] = None,
                  preset_scope: Optional[str] = None,
                  preset_target: Optional[str] = None) -> None:
+        """Initialize the instance and its state."""
         super().__init__(parent)
         self.setWindowTitle("Edit Slicer" if existing else "Add Slicer")
         self.setMinimumWidth(560)
@@ -142,6 +144,7 @@ class SlicerDialog(QDialog):
     # -- Tab builders -----------------------------------------------------
 
     def _build_filter_tab(self) -> QWidget:
+        """Build filter tab."""
         page = QWidget()
         page.setObjectName("slicer_tab_filter")
         lay = QVBoxLayout(page)
@@ -252,6 +255,7 @@ class SlicerDialog(QDialog):
         return page
 
     def _build_appearance_tab(self) -> QWidget:
+        """Build appearance tab."""
         style_box = QFrame()
         style_box.setObjectName("slicer_style_override")
         style_lay = QVBoxLayout(style_box)
@@ -413,6 +417,7 @@ class SlicerDialog(QDialog):
     # -- Construction helpers ---------------------------------------------
 
     def _make_swatch(self, key: str, text: str) -> QWidget:
+        """Build swatch."""
         wrap = QWidget()
         v = QVBoxLayout(wrap)
         v.setContentsMargins(0, 0, 0, 0)
@@ -432,6 +437,7 @@ class SlicerDialog(QDialog):
         return wrap
 
     def _refresh_swatch(self, key: str) -> None:
+        """Refresh swatch."""
         btn = self._style_buttons[key]
         value = str(self._style_override.get(key) or "")
         if value:
@@ -446,6 +452,7 @@ class SlicerDialog(QDialog):
             btn.setText("Auto")
 
     def _pick_style_color(self, key: str) -> None:
+        """Open a picker to select style color."""
         current = str(self._style_override.get(key) or "#38bdf8")
         color = QColorDialog.getColor(QColor(current), self)
         if color.isValid():
@@ -454,6 +461,7 @@ class SlicerDialog(QDialog):
             self._paint_preview_style()
 
     def _sync_style_controls_from_override(self) -> None:
+        """Synchronize style controls from override."""
         ov = self._style_override
         ctrls = (
             self.sp_label_size, self.sp_value_size, self.sp_radius,
@@ -498,6 +506,7 @@ class SlicerDialog(QDialog):
         self._refresh_bg_image_status()
 
     def _refresh_bg_image_status(self) -> None:
+        """Refresh bg image status."""
         uri = str(self._style_override.get("bg_image") or "").strip()
         has_img = bool(uri)
         if has_img:
@@ -511,6 +520,7 @@ class SlicerDialog(QDialog):
             self.lbl_bg_opacity.setEnabled(has_img)
 
     def _on_style_combo_changed(self) -> None:
+        """Handle the style combo changed event."""
         for cb, key in (
             (self.cb_label_font, "label_font"),
             (self.cb_label_style, "label_font_style"),
@@ -526,6 +536,7 @@ class SlicerDialog(QDialog):
         self._paint_preview_style()
 
     def _on_bg_opacity_changed(self, value: int) -> None:
+        """Handle the bg opacity changed event."""
         pct = max(0, min(100, int(value)))
         self.lbl_bg_opacity.setText(f"{pct}%")
         if self._style_override.get("bg_image"):
@@ -535,6 +546,7 @@ class SlicerDialog(QDialog):
         self._paint_preview_style()
 
     def _on_list_orientation_changed(self) -> None:
+        """Handle the list orientation changed event."""
         orient = str(self.cb_list_orientation.currentData() or "vertical").strip().lower()
         if orient == "horizontal":
             self._style_override["list_orientation"] = "horizontal"
@@ -543,6 +555,7 @@ class SlicerDialog(QDialog):
         self._paint_preview_style()
 
     def _pick_bg_image(self) -> None:
+        """Open a picker to select bg image."""
         fp, _ = QFileDialog.getOpenFileName(
             self, "Choose Slicer Background Image", "",
             "Images (*.png *.jpg *.jpeg *.webp *.gif *.bmp *.svg);;All Files (*)",
@@ -558,12 +571,14 @@ class SlicerDialog(QDialog):
         self._paint_preview_style()
 
     def _clear_bg_image(self) -> None:
+        """Clear bg image."""
         self._style_override.pop("bg_image", None)
         self._style_override.pop("bg_image_opacity", None)
         self._refresh_bg_image_status()
         self._paint_preview_style()
 
     def _on_style_spin_changed(self) -> None:
+        """Handle the style spin changed event."""
         def _put(k: str, val) -> None:
             if val in (None, ""):
                 self._style_override.pop(k, None)
@@ -576,11 +591,13 @@ class SlicerDialog(QDialog):
         self._paint_preview_style()
 
     def _reset_style_override(self) -> None:
+        """Reset style override."""
         self._style_override.clear()
         self._sync_style_controls_from_override()
         self._paint_preview_style()
 
     def _build_preview(self) -> QWidget:
+        """Build preview."""
         box = QFrame()
         box.setObjectName("slicer_preview")
         lay = QVBoxLayout(box)
@@ -597,6 +614,7 @@ class SlicerDialog(QDialog):
         return box
 
     def _paint_preview_style(self) -> None:
+        """Paint preview style."""
         ov = self._style_override
         box_css = []
         if ov.get("card_bg"):
@@ -634,6 +652,7 @@ class SlicerDialog(QDialog):
             f"font-size: {vsz}px; {vweight} {vital} {vfont} {vcol}")
 
     def _wire(self) -> None:
+        """Connect UI signals for the widget."""
         self.cb_column.currentTextChanged.connect(self._on_column_changed)
         self.cb_widget.currentTextChanged.connect(self._on_widget_changed)
         self.cb_scope.currentTextChanged.connect(self._on_scope_changed)
@@ -660,6 +679,7 @@ class SlicerDialog(QDialog):
 
     @staticmethod
     def _fill(combo: QComboBox, items: list) -> None:
+        """Populate the widget."""
         want = combo.currentText()
         texts = [str(i) for i in items]
         combo.blockSignals(True)
@@ -672,6 +692,7 @@ class SlicerDialog(QDialog):
     # -- Behaviour ---------------------------------------------------------
 
     def _checked_targets(self) -> list[str]:
+        """Perform checked targets."""
         out: list[str] = []
         lw = getattr(self, "lw_targets", None)
         if lw is None:
@@ -685,6 +706,7 @@ class SlicerDialog(QDialog):
         return out
 
     def _set_checked_targets(self, uids) -> None:
+        """Set checked targets."""
         want = {str(u or "").strip() for u in (uids or []) if str(u or "").strip()}
         lw = getattr(self, "lw_targets", None)
         if lw is None:
@@ -702,6 +724,7 @@ class SlicerDialog(QDialog):
         self._refresh_targets_count()
 
     def _set_all_targets(self, checked: bool) -> None:
+        """Set all targets."""
         lw = getattr(self, "lw_targets", None)
         if lw is None:
             return
@@ -717,6 +740,7 @@ class SlicerDialog(QDialog):
         self._on_targets_changed()
 
     def _refresh_targets_count(self) -> None:
+        """Refresh targets count."""
         lbl = getattr(self, "lbl_targets_count", None)
         if lbl is not None:
             n = len(self._checked_targets())
@@ -724,6 +748,7 @@ class SlicerDialog(QDialog):
             lbl.setText(f"{n} of {total} selected" if total else "0 selected")
 
     def _on_targets_changed(self) -> None:
+        """Handle the targets changed event."""
         self._refresh_targets_count()
         self._update_affected()
 
@@ -745,11 +770,13 @@ class SlicerDialog(QDialog):
             self._row_list_orientation.setVisible(widget_txt == "list")
 
     def _on_widget_changed(self, _widget: str) -> None:
+        """Handle the widget changed event."""
         self._sync_row_visibility()
         self._refresh()
         self._update_affected()
 
     def _on_column_changed(self, column: str) -> None:
+        """Handle the column changed event."""
         if not column:
             self.cb_widget.clear()
             self._sync_row_visibility()
@@ -770,6 +797,7 @@ class SlicerDialog(QDialog):
         self._update_affected()
 
     def _on_scope_changed(self, _scope: str) -> None:
+        """Handle the scope changed event."""
         if self.cb_scope.currentText() == "Multiple charts" and not self._checked_targets():
             cur_single = str(self.cb_target.currentData() or "").strip()
             if cur_single:
@@ -778,6 +806,7 @@ class SlicerDialog(QDialog):
         self._update_affected()
 
     def _apply_presets(self) -> None:
+        """Apply presets."""
         if not self._existing:
             if self._preset_scope and self.cb_scope.findText(str(self._preset_scope)) >= 0:
                 self.cb_scope.setCurrentText(str(self._preset_scope))
@@ -792,6 +821,7 @@ class SlicerDialog(QDialog):
         self._update_affected()
 
     def _update_affected(self) -> None:
+        """Update affected."""
         lbl = getattr(self, "lbl_affected", None)
         if lbl is None:
             return
@@ -845,6 +875,7 @@ class SlicerDialog(QDialog):
         lbl.setVisible(True)
 
     def _load_existing(self) -> None:
+        """Load existing."""
         s = self._existing
         if not s:
             return
@@ -881,6 +912,7 @@ class SlicerDialog(QDialog):
         self.chk_exclude_kpis.setChecked(s.get("affect_kpis", True) is False)
 
     def accept(self) -> None:
+        """Validate and accept the dialog."""
         scope_txt = self.cb_scope.currentText()
         if scope_txt == "One chart" and self._charts:
             if not str(self.cb_target.currentData() or "").strip():
@@ -893,6 +925,7 @@ class SlicerDialog(QDialog):
         super().accept()
 
     def _current_args(self) -> dict:
+        """Perform current args."""
         scope_txt = self.cb_scope.currentText()
         if scope_txt == "One chart":
             scope = "chart"
@@ -919,6 +952,7 @@ class SlicerDialog(QDialog):
         }
 
     def _refresh(self) -> None:
+        """Refresh the widget."""
         try:
             column = self.cb_column.currentText()
             title_txt = self.le_label.text().strip() or column or "Filter"

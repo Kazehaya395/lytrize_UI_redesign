@@ -65,13 +65,16 @@ class _ModeTabWidget(QTabWidget):
     """
 
     def __init__(self, parent=None):
+        """Initialize the instance and its state."""
         super().__init__(parent)
         self._compact_indices = {0}  # Union tab
 
     def _use_compact(self) -> bool:
+        """Perform use compact."""
         return self.currentIndex() in self._compact_indices
 
     def sizeHint(self):  # noqa: N802
+        """Return the preferred widget size."""
         if not self._use_compact():
             return super().sizeHint()
         cur = self.currentWidget()
@@ -84,6 +87,7 @@ class _ModeTabWidget(QTabWidget):
         return hint
 
     def minimumSizeHint(self):  # noqa: N802
+        """Return the minimum widget size."""
         if not self._use_compact():
             return super().minimumSizeHint()
         cur = self.currentWidget()
@@ -100,6 +104,7 @@ class CombineDatasetsDialog(QDialog):
     """Combine multiple CSV/Parquet/Excel datasets via Union, Join, or Relationship Model."""
 
     def __init__(self, parent=None) -> None:
+        """Initialize the instance and its state."""
         super().__init__(parent)
         self.setWindowTitle("Combine / Merge Datasets")
         self.setMinimumSize(860, 720)
@@ -116,6 +121,7 @@ class CombineDatasetsDialog(QDialog):
         self._build_ui()
 
     def _build_ui(self) -> None:
+        """Build ui."""
         root = QVBoxLayout(self)
         root.setSpacing(10)
 
@@ -327,6 +333,7 @@ class CombineDatasetsDialog(QDialog):
         self._on_tab_changed(self.tabs.currentIndex())
 
     def _build_relationship_tab(self) -> QWidget:
+        """Build relationship tab."""
         tab = QWidget()
         lay = QVBoxLayout(tab)
         lay.setContentsMargins(6, 8, 6, 6)
@@ -441,6 +448,7 @@ class CombineDatasetsDialog(QDialog):
     def _on_tab_changed(self, index: int) -> None:
         # Keep Union tab compact so the preview table gets the free vertical space.
         # Join needs some room but still benefits from preview; Model needs full space.
+        """Handle the tab changed event."""
         is_union = index == 0
         is_model = index == 2
         root = getattr(self, "_root_layout", None)
@@ -604,6 +612,7 @@ class CombineDatasetsDialog(QDialog):
         self._load_selected_rel_into_editor()
 
     def _sample_frame_for_source(self, src_dict: dict, max_rows: int = 5_000):
+        """Perform sample frame for source."""
         name = src_dict["name"]
         if self._existing_model is not None and name in self._existing_model.tables:
             df = self._existing_model.get_frame(name)
@@ -750,6 +759,7 @@ class CombineDatasetsDialog(QDialog):
     # -- Slots: File list ---------------------------------------------------
 
     def _on_add_files(self) -> None:
+        """Handle the add files event."""
         files, _ = QFileDialog.getOpenFileNames(
             self,
             "Select Datasets to Combine",
@@ -763,6 +773,7 @@ class CombineDatasetsDialog(QDialog):
                 QMessageBox.warning(self, "Could Not Read File", f"{Path(fp).name}:\n{exc}")
 
     def _on_add_cloud_file(self) -> None:
+        """Handle the add cloud file event."""
         from desktop.widgets.cloud_import_dialog import ImportSourceDialog
 
         dlg = ImportSourceDialog(self, cloud_only=True)
@@ -780,6 +791,7 @@ class CombineDatasetsDialog(QDialog):
                 QMessageBox.warning(self, "Could Not Read Cloud File", f"{label}:\n{exc}")
 
     def _on_remove_selected(self) -> None:
+        """Handle the remove selected event."""
         row = self.list_files.currentRow()
         if 0 <= row < len(self._sources):
             removed = self._sources.pop(row)
@@ -794,6 +806,7 @@ class CombineDatasetsDialog(QDialog):
             self._refresh_source_widgets()
 
     def _refresh_source_widgets(self) -> None:
+        """Refresh source widgets."""
         self.list_files.clear()
         self.cmb_fact.blockSignals(True)
         self.cmb_model_default.blockSignals(True)
@@ -840,18 +853,21 @@ class CombineDatasetsDialog(QDialog):
     # -- Slots: Relationship Model tab --------------------------------------
 
     def _source_by_name(self, name: str) -> Optional[dict]:
+        """Perform source by name."""
         for s in self._sources:
             if s["name"] == name:
                 return s
         return None
 
     def _rel_by_id(self, rel_id: str) -> Optional[dict]:
+        """Perform rel by id."""
         for r in self._model_rels:
             if r.get("id") == rel_id:
                 return r
         return None
 
     def _set_rel_editor_enabled(self, enabled: bool) -> None:
+        """Set rel editor enabled."""
         for w in (
             self.cmb_rel_from_tbl, self.cmb_rel_from_col,
             self.cmb_rel_to_tbl, self.cmb_rel_to_col,
@@ -860,6 +876,7 @@ class CombineDatasetsDialog(QDialog):
             w.setEnabled(enabled)
 
     def _sync_rel_table_combos(self) -> None:
+        """Synchronize rel table combos."""
         names = [s["name"] for s in self._sources]
         self._syncing_rel_editor = True
         try:
@@ -874,6 +891,7 @@ class CombineDatasetsDialog(QDialog):
         self._load_selected_rel_into_editor()
 
     def _redraw_relationship_canvas(self, saved_positions=None) -> None:
+        """Perform redraw relationship canvas."""
         tables = [
             {
                 "name": s["name"],
@@ -893,11 +911,13 @@ class CombineDatasetsDialog(QDialog):
         )
 
     def _on_model_default_changed(self, table_name: str) -> None:
+        """Handle the model default changed event."""
         if table_name:
             self._model_roles[table_name] = "fact"
         self._redraw_relationship_canvas()
 
     def _on_auto_detect_relationships(self) -> None:
+        """Handle the auto detect relationships event."""
         if len(self._sources) < 2:
             self.lbl_rel_diag.setText("Add at least 2 tables first to auto-detect relationships.")
             return
@@ -952,6 +972,7 @@ class CombineDatasetsDialog(QDialog):
             self.lbl_rel_diag.setText(f"Auto-detect failed: {exc}")
 
     def _on_add_relationship(self) -> None:
+        """Handle the add relationship event."""
         if len(self._sources) < 2:
             self.lbl_rel_diag.setText("Add at least 2 tables before creating a relationship.")
             return
@@ -977,6 +998,7 @@ class CombineDatasetsDialog(QDialog):
         self._redraw_relationship_canvas()
 
     def _on_remove_relationship(self) -> None:
+        """Handle the remove relationship event."""
         if not self._selected_rel_id:
             return
         self._model_rels = [r for r in self._model_rels if r.get("id") != self._selected_rel_id]
@@ -986,10 +1008,12 @@ class CombineDatasetsDialog(QDialog):
         self._redraw_relationship_canvas()
 
     def _on_canvas_rel_selected(self, rel_id: str) -> None:
+        """Handle the canvas rel selected event."""
         self._selected_rel_id = rel_id
         self._load_selected_rel_into_editor()
 
     def _load_selected_rel_into_editor(self) -> None:
+        """Load selected rel into editor."""
         rel = self._rel_by_id(self._selected_rel_id)
         if not rel:
             self._set_rel_editor_enabled(False)
@@ -1040,6 +1064,7 @@ class CombineDatasetsDialog(QDialog):
             self._syncing_rel_editor = False
 
     def _on_rel_from_table_changed(self, table_name: str) -> None:
+        """Handle the rel from table changed event."""
         if self._syncing_rel_editor:
             return
         s = self._source_by_name(table_name)
@@ -1053,6 +1078,7 @@ class CombineDatasetsDialog(QDialog):
         self._on_rel_editor_changed()
 
     def _on_rel_to_table_changed(self, table_name: str) -> None:
+        """Handle the rel to table changed event."""
         if self._syncing_rel_editor:
             return
         s = self._source_by_name(table_name)
@@ -1066,6 +1092,7 @@ class CombineDatasetsDialog(QDialog):
         self._on_rel_editor_changed()
 
     def _on_rel_editor_changed(self, *_args) -> None:
+        """Handle the rel editor changed event."""
         if self._syncing_rel_editor:
             return
         rel = self._rel_by_id(self._selected_rel_id)
@@ -1082,6 +1109,7 @@ class CombineDatasetsDialog(QDialog):
     # -- Slots: Flat Join tab -----------------------------------------------
 
     def _rebuild_join_configs(self) -> None:
+        """Perform rebuild join configs."""
         while self._join_layout.count():
             it = self._join_layout.takeAt(0)
             if it.widget():
@@ -1156,6 +1184,7 @@ class CombineDatasetsDialog(QDialog):
     # -- Preview & Accept ---------------------------------------------------
 
     def _on_preview(self) -> None:
+        """Handle the preview event."""
         if len(self._sources) < 2:
             self.lbl_preview.setText("Select at least 2 datasets first.")
             self._clear_preview_table()
@@ -1247,6 +1276,7 @@ class CombineDatasetsDialog(QDialog):
             self._clear_preview_table()
 
     def _clear_preview_table(self) -> None:
+        """Clear preview table."""
         table = getattr(self, "preview_table", None)
         if table is None:
             return
@@ -1259,6 +1289,7 @@ class CombineDatasetsDialog(QDialog):
         table.setVisible(not is_model)
 
     def _on_accept(self) -> None:
+        """Handle the accept event."""
         if len(self._sources) < 2:
             QMessageBox.warning(
                 self, "Need More Files",

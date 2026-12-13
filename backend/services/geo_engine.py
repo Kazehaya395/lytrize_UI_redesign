@@ -167,17 +167,20 @@ def compute_coordinate_diagnostics(
 
 def _col_name_tokens(name: str) -> set[str]:
     # Split snake_case / punctuation AND camelCase boundaries ("merchLat" -> "merch", "lat")
+    """Perform col name tokens."""
     spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", str(name))
     return {t for t in re.split(r"[^a-z0-9]+", spaced.lower()) if t}
 
 
 def _matches_any(tokens: set[str], lower: str, exact: tuple[str, ...], substr: tuple[str, ...]) -> bool:
+    """Perform matches any."""
     if tokens & set(exact):
         return True
     return any(s in lower for s in substr)
 
 
 def _match_country_alias(norm_text: str, country_aliases: dict[str, str]) -> Optional[str]:
+    """Match country alias."""
     if not norm_text or not country_aliases:
         return None
     found = country_aliases.get(norm_text)

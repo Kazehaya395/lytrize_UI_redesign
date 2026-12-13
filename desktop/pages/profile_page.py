@@ -51,6 +51,7 @@ class _BackupTask(QRunnable):
 
     def __init__(self, operation: str, signals: _BackupSignals, *,
                  path: Path, sessions: list[dict] | None = None) -> None:
+        """Initialize the instance and its state."""
         super().__init__()
         self.operation = operation
         self.signals = signals
@@ -58,6 +59,7 @@ class _BackupTask(QRunnable):
         self.sessions = sessions
 
     def run(self) -> None:
+        """Run the widget."""
         try:
             if self.operation == "export":
                 sessions = self.sessions or []
@@ -272,6 +274,7 @@ class ProfilePage(QWidget):
     navigate_requested = Signal(str)
 
     def __init__(self, bridge: SessionBridge, parent=None) -> None:
+        """Initialize the instance and its state."""
         super().__init__(parent)
         self.bridge = bridge
         self._backup_signals = _BackupSignals(self)
@@ -301,6 +304,7 @@ class ProfilePage(QWidget):
     # -- UI construction ----------------------------------------------------
 
     def _build_ui(self) -> None:
+        """Build ui."""
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
@@ -573,6 +577,7 @@ class ProfilePage(QWidget):
     # -- Signal connections -------------------------------------------------
 
     def _connect_signals(self) -> None:
+        """Connect signals."""
         self.btn_backup.clicked.connect(self._on_backup)
         self.btn_restore.clicked.connect(self._on_restore)
         self.btn_refresh_sessions.clicked.connect(self._populate_sessions_combo)
@@ -593,6 +598,7 @@ class ProfilePage(QWidget):
     # -- Session Dataset Refresh Workflow -----------------------------------
 
     def _selected_session_id(self) -> Optional[int]:
+        """Perform selected session id."""
         idx = self.cmb_session.currentIndex()
         if idx < 0:
             return None
@@ -600,6 +606,7 @@ class ProfilePage(QWidget):
         return int(val) if val is not None else None
 
     def _populate_sessions_combo(self, select_session_id: Optional[int] = None) -> None:
+        """Populate sessions combo."""
         user_id = self.bridge.get("user_id")
         prev_sid = select_session_id if select_session_id is not None else self._selected_session_id()
 
@@ -635,6 +642,7 @@ class ProfilePage(QWidget):
         self._reset_refresh_validation()
 
     def _reset_refresh_validation(self) -> None:
+        """Reset refresh validation."""
         self._pending_df = None
         self._pending_source_spec = None
         self._pending_report = None
@@ -653,6 +661,7 @@ class ProfilePage(QWidget):
         self.lbl_refresh_details.setVisible(False)
 
     def _selected_model_table(self) -> Optional[str]:
+        """Perform selected model table."""
         if not getattr(self, "model_table_row", None) or not self.model_table_row.isVisible():
             return None
         val = self.cmb_model_table.currentData()
@@ -685,10 +694,12 @@ class ProfilePage(QWidget):
         self.model_table_row.setVisible(len(tables) > 0)
 
     def _on_model_table_changed(self, _index: int) -> None:
+        """Handle the model table changed event."""
         if self._pending_file_path or self._pending_db_spec:
             self._start_validation_worker()
 
     def _on_session_selection_changed(self, _index: int) -> None:
+        """Handle the session selection changed event."""
         self.btn_open_refreshed.setVisible(False)
         self._sync_refresh_model_tables()
         # If a replacement source was already selected, re-validate against the newly chosen session
@@ -698,10 +709,12 @@ class ProfilePage(QWidget):
             self._reset_refresh_validation()
 
     def _on_replay_toggled(self, _checked: bool) -> None:
+        """Handle the replay toggled event."""
         if self._pending_file_path or self._pending_db_spec:
             self._start_validation_worker()
 
     def _on_pick_replacement_file(self) -> None:
+        """Handle the pick replacement file event."""
         sid = self._selected_session_id()
         if sid is None:
             QMessageBox.information(self, "No Session", "Select a saved session first.")
@@ -721,6 +734,7 @@ class ProfilePage(QWidget):
         self._start_validation_worker()
 
     def _on_pick_replacement_db(self) -> None:
+        """Handle the pick replacement db event."""
         sid = self._selected_session_id()
         if sid is None:
             QMessageBox.information(self, "No Session", "Select a saved session first.")
@@ -738,6 +752,7 @@ class ProfilePage(QWidget):
         self._start_validation_worker()
 
     def _set_refresh_busy(self, busy: bool, status_text: str = "") -> None:
+        """Set refresh busy."""
         self._refresh_busy = bool(busy)
         has_sessions = bool(self._sessions_cache)
         self.cmb_session.setEnabled(has_sessions and not busy)
@@ -758,6 +773,7 @@ class ProfilePage(QWidget):
             self.btn_apply_refresh.setEnabled(can_apply)
 
     def _start_validation_worker(self) -> None:
+        """Start validation worker."""
         user_id = self.bridge.get("user_id")
         sid = self._selected_session_id()
         if not user_id or sid is None:
@@ -781,6 +797,7 @@ class ProfilePage(QWidget):
 
     @Slot(object, object, object)
     def _on_refresh_validated(self, new_df, source_spec: dict, report: dict) -> None:
+        """Handle the refresh validated event."""
         self._pending_df = new_df
         self._pending_source_spec = dict(source_spec or {})
         self._pending_report = dict(report or {})
@@ -837,6 +854,7 @@ class ProfilePage(QWidget):
 
     @Slot(str)
     def _on_refresh_load_failed(self, error: str) -> None:
+        """Handle the refresh load failed event."""
         self._pending_df = None
         self._pending_source_spec = None
         self._pending_report = None
@@ -846,6 +864,7 @@ class ProfilePage(QWidget):
         self.lbl_refresh_details.setVisible(True)
 
     def _on_apply_refresh(self) -> None:
+        """Handle the apply refresh event."""
         user_id = self.bridge.get("user_id")
         sid = self._selected_session_id()
         if not user_id or sid is None or self._pending_df is None:
@@ -892,6 +911,7 @@ class ProfilePage(QWidget):
 
     @Slot(object)
     def _on_refresh_completed(self, result: dict) -> None:
+        """Handle the refresh completed event."""
         self._set_refresh_busy(False)
         sid = result.get("session_id")
         sname = result.get("session_name") or "Saved Session"
@@ -923,6 +943,7 @@ class ProfilePage(QWidget):
 
     @Slot(str)
     def _on_refresh_apply_failed(self, error: str) -> None:
+        """Handle the refresh apply failed event."""
         self._set_refresh_busy(False)
         self.lbl_refresh_status.setText("❌ Dashboard refresh failed.")
         self.lbl_refresh_details.setText(str(error))
@@ -930,6 +951,7 @@ class ProfilePage(QWidget):
         QMessageBox.critical(self, "Refresh Error", str(error))
 
     def _on_open_refreshed_dashboard(self) -> None:
+        """Handle the open refreshed dashboard event."""
         if not self._last_refreshed_sid:
             return
         self.bridge.set("view_session_id", self._last_refreshed_sid)
@@ -972,6 +994,7 @@ class ProfilePage(QWidget):
 
     @Slot(str, int, object)
     def _on_backup_exported(self, path: str, count: int, missing) -> None:
+        """Handle the backup exported event."""
         self._set_backup_busy(False)
         note = (f"\n{len(missing)} dataset reference(s) were unavailable "
                 "and could not be included." if missing else "")
@@ -999,6 +1022,7 @@ class ProfilePage(QWidget):
 
     @Slot(object, object)
     def _on_backup_restored(self, sessions, warnings) -> None:
+        """Handle the backup restored event."""
         self._set_backup_busy(False)
         if not sessions:
             QMessageBox.warning(self, "Invalid Backup",
@@ -1024,11 +1048,13 @@ class ProfilePage(QWidget):
 
     @Slot(str, str)
     def _on_backup_failed(self, operation: str, error: str) -> None:
+        """Handle the backup failed event."""
         self._set_backup_busy(False)
         title = "Backup Error" if operation == "export" else "Restore Error"
         QMessageBox.critical(self, title, error)
 
     def _set_backup_busy(self, busy: bool) -> None:
+        """Set backup busy."""
         self._backup_busy = bool(busy)
         self.btn_backup.setEnabled(not busy)
         self.btn_restore.setEnabled(not busy)

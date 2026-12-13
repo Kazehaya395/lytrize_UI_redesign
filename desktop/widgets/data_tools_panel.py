@@ -33,6 +33,7 @@ log = logging.getLogger(__name__)
 
 
 def _fill_preview_table(table: QTableWidget, df: pl.DataFrame) -> None:
+    """Populate preview table."""
     table.clear()
     table.setColumnCount(len(df.columns))
     table.setRowCount(df.height)
@@ -53,14 +54,17 @@ class _BaseToolTab(QWidget):
     apply_requested = Signal(object, str)  # new_df, message
 
     def __init__(self, get_df, parent=None) -> None:
+        """Initialize the instance and its state."""
         super().__init__(parent)
         self._get_df = get_df
 
     @property
     def df(self) -> Optional[pl.DataFrame]:
+        """Perform df."""
         return self._get_df()
 
     def _error(self, msg: str) -> None:
+        """Perform error."""
         QMessageBox.warning(self, "Error", msg)
 
 
@@ -70,6 +74,7 @@ class _BaseToolTab(QWidget):
 
 class ColumnManagerTab(_BaseToolTab):
     def __init__(self, get_df, parent=None) -> None:
+        """Initialize the instance and its state."""
         super().__init__(get_df, parent)
         root = QVBoxLayout(self)
         root.setSpacing(10)
@@ -93,10 +98,12 @@ class ColumnManagerTab(_BaseToolTab):
         self._rebuild_form()
 
     def _clear_form(self) -> None:
+        """Clear form."""
         while self.form_layout.rowCount():
             self.form_layout.removeRow(0)
 
     def _rebuild_form(self) -> None:
+        """Perform rebuild form."""
         self._clear_form()
         df = self.df
         cols = list(df.columns) if df is not None else []
@@ -175,6 +182,7 @@ class ColumnManagerTab(_BaseToolTab):
             self.form_layout.addRow("New name", self.new_name)
 
     def _apply(self) -> None:
+        """Apply the widget."""
         df = self.df
         if df is None:
             self._error("No dataset loaded.")
@@ -217,6 +225,7 @@ class ColumnManagerTab(_BaseToolTab):
             self._error(str(e))
 
     def refresh(self) -> None:
+        """Refresh the widget."""
         self._rebuild_form()
 
 
@@ -226,6 +235,7 @@ class ColumnManagerTab(_BaseToolTab):
 
 class DtypeTransformerTab(_BaseToolTab):
     def __init__(self, get_df, parent=None) -> None:
+        """Initialize the instance and its state."""
         super().__init__(get_df, parent)
         root = QVBoxLayout(self)
         root.setSpacing(10)
@@ -260,6 +270,7 @@ class DtypeTransformerTab(_BaseToolTab):
         self.btn_apply.clicked.connect(self._apply)
 
     def refresh(self) -> None:
+        """Refresh the widget."""
         df = self.df
         self.col_select.clear()
         if df is not None:
@@ -269,6 +280,7 @@ class DtypeTransformerTab(_BaseToolTab):
         self.lbl_result.setText("")
 
     def _preview(self) -> None:
+        """Perform preview."""
         df = self.df
         col = self.col_select.currentText()
         if df is None or not col:
@@ -286,6 +298,7 @@ class DtypeTransformerTab(_BaseToolTab):
         self.btn_apply.setEnabled(True)
 
     def _apply(self) -> None:
+        """Apply the widget."""
         df = self.df
         col = self.col_select.currentText()
         try:
@@ -301,6 +314,7 @@ class DtypeTransformerTab(_BaseToolTab):
 
 class DataCleanerTab(_BaseToolTab):
     def __init__(self, get_df, parent=None) -> None:
+        """Initialize the instance and its state."""
         super().__init__(get_df, parent)
         root = QVBoxLayout(self)
         root.setSpacing(10)
@@ -344,9 +358,11 @@ class DataCleanerTab(_BaseToolTab):
         self._rebuild_form()
 
     def refresh(self) -> None:
+        """Refresh the widget."""
         self._rebuild_form()
 
     def _clear_form(self) -> None:
+        """Clear form."""
         while self.form_layout.rowCount():
             self.form_layout.removeRow(0)
         self.preview_table.clear()
@@ -355,6 +371,7 @@ class DataCleanerTab(_BaseToolTab):
         self._pending = None
 
     def _str_cols(self):
+        """Perform str cols."""
         df = self.df
         if df is None:
             return []
@@ -363,6 +380,7 @@ class DataCleanerTab(_BaseToolTab):
         return list(df.select_dtypes(include=["object", "string", "category"]).columns)
 
     def _num_cols(self):
+        """Perform num cols."""
         df = self.df
         if df is None:
             return []
@@ -371,6 +389,7 @@ class DataCleanerTab(_BaseToolTab):
         return list(df.select_dtypes("number").columns)
 
     def _rebuild_form(self) -> None:
+        """Perform rebuild form."""
         self._clear_form()
         op = self.op_select.currentText()
 
@@ -496,6 +515,7 @@ class DataCleanerTab(_BaseToolTab):
             sync()
 
     def _preview(self) -> None:
+        """Perform preview."""
         df = self.df
         if df is None:
             return
@@ -616,6 +636,7 @@ class DataCleanerTab(_BaseToolTab):
             self.btn_apply.setEnabled(False)
 
     def _apply(self) -> None:
+        """Apply the widget."""
         df = self.df
         if df is None or not self._pending:
             return
@@ -644,6 +665,7 @@ class DataCleanerTab(_BaseToolTab):
 
 class DataQualityTab(_BaseToolTab):
     def __init__(self, get_df, parent=None) -> None:
+        """Initialize the instance and its state."""
         super().__init__(get_df, parent)
         root = QVBoxLayout(self)
         self.btn_run = QPushButton("🔍 Run Data Quality Analysis")
@@ -658,9 +680,11 @@ class DataQualityTab(_BaseToolTab):
         self._views = []
 
     def refresh(self) -> None:
+        """Refresh the widget."""
         pass
 
     def _run(self) -> None:
+        """Run the widget."""
         for v in self._views:
             v.deleteLater()
         self._views.clear()
@@ -694,6 +718,7 @@ class DataQualityTab(_BaseToolTab):
 
 class OutlierTab(_BaseToolTab):
     def __init__(self, get_df, parent=None) -> None:
+        """Initialize the instance and its state."""
         super().__init__(get_df, parent)
         root = QVBoxLayout(self)
         root.setSpacing(10)
@@ -738,6 +763,7 @@ class OutlierTab(_BaseToolTab):
         self._chart_views = []
 
     def refresh(self) -> None:
+        """Refresh the widget."""
         self._clear_outlier_charts()
         df = self.df
         self.col_list.clear()
@@ -759,6 +785,7 @@ class OutlierTab(_BaseToolTab):
             self.col_list.addItem(item)
 
     def _selected_cols(self) -> list:
+        """Perform selected cols."""
         cols = []
         for i in range(self.col_list.count()):
             item = self.col_list.item(i)
@@ -767,6 +794,7 @@ class OutlierTab(_BaseToolTab):
         return cols
 
     def _detect(self) -> None:
+        """Detect the widget."""
         df = self.df
         cols = self._selected_cols()
         if df is None or not cols:
@@ -809,6 +837,7 @@ class OutlierTab(_BaseToolTab):
         self.btn_delete_all.setEnabled(True)
 
     def _clear_outlier_charts(self) -> None:
+        """Clear outlier charts."""
         while self.chart_area.count():
             item = self.chart_area.takeAt(0)
             widget = item.widget()
@@ -817,6 +846,7 @@ class OutlierTab(_BaseToolTab):
         self._chart_views.clear()
 
     def _delete_all(self) -> None:
+        """Delete all."""
         df = self.df
         if df is None or not self._results:
             return
@@ -839,6 +869,7 @@ class DataToolsPanel(QWidget):
     df_updated = Signal(object, str)  # new_df, message
 
     def __init__(self, get_df, parent=None) -> None:
+        """Initialize the instance and its state."""
         super().__init__(parent)
         self._get_df = get_df
 
@@ -869,6 +900,7 @@ class DataToolsPanel(QWidget):
             tab.apply_requested.connect(self._on_tool_applied)
 
     def _wrap_scroll(self, widget: QWidget) -> QScrollArea:
+        """Wrap scroll."""
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setWidget(widget)
@@ -876,6 +908,7 @@ class DataToolsPanel(QWidget):
         return scroll
 
     def _on_tool_applied(self, new_df, message: str) -> None:
+        """Handle the tool applied event."""
         self.df_updated.emit(new_df, message)
 
     def refresh(self) -> None:

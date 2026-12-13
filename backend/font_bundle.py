@@ -295,6 +295,7 @@ def font_face_css(*, embed: bool = False, families=None) -> str:
 
 
 def _font_face_css_uncached(*, embed: bool = False, families=None) -> str:
+    """Perform font face css uncached."""
     if not FONT_DIR.is_dir():
         return ""
     wanted = None

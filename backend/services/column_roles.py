@@ -206,6 +206,7 @@ def _resolve_roles_uncached(df: pl.DataFrame,
                             explicit: Optional[Dict[str, List[str]]] = None,
                             value_sig_map: Optional[Dict[Any, tuple]] = None,
                             ) -> Dict[str, List[str]]:
+    """Resolve roles uncached."""
     explicit = explicit or {"numeric": [], "categorical": [], "datetime": []}
     classified: set[str] = set()
     out: Dict[str, List[str]] = {"numeric": [], "categorical": [], "datetime": []}

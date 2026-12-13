@@ -77,6 +77,7 @@ class CheckableComboBox(QComboBox):
     selection_changed = Signal()
 
     def __init__(self, placeholder: str = "Select…", parent=None) -> None:
+        """Initialize the instance and its state."""
         super().__init__(parent)
         self._placeholder = placeholder
         self._model = QStandardItemModel(self)
@@ -90,6 +91,7 @@ class CheckableComboBox(QComboBox):
         self._update_display_text()
 
     def eventFilter(self, obj, event):  # noqa: N802
+        """Intercept and filter Qt events."""
         if obj is self.lineEdit() and event.type() == QEvent.MouseButtonRelease:
             self.showPopup()
             return True
@@ -106,10 +108,12 @@ class CheckableComboBox(QComboBox):
         return super().eventFilter(obj, event)
 
     def _on_item_changed(self, _item: QStandardItem) -> None:
+        """Handle the item changed event."""
         self._update_display_text()
         self.selection_changed.emit()
 
     def _update_display_text(self) -> None:
+        """Update display text."""
         selected = self.selected_items()
         total = self._model.rowCount()
         if not selected:
@@ -123,6 +127,7 @@ class CheckableComboBox(QComboBox):
             self.lineEdit().setText(f"{len(selected)} selected ({', '.join(selected[:2])}…)")
 
     def set_items(self, items: list[str], *, checked: Optional[set[str]] = None, check_all: bool = False) -> None:
+        """Set items."""
         self._model.blockSignals(True)
         self._model.clear()
         for name in items:
@@ -135,6 +140,7 @@ class CheckableComboBox(QComboBox):
         self._update_display_text()
 
     def selected_items(self) -> list[str]:
+        """Perform selected items."""
         out: list[str] = []
         for r in range(self._model.rowCount()):
             it = self._model.item(r)
@@ -147,11 +153,13 @@ class _LazySheets(Mapping):
     """``{sheet_name: DataFrame}`` that parses each sheet on first access."""
 
     def __init__(self, names, loader):
+        """Initialize the instance and its state."""
         self._names = list(names)
         self._loader = loader
         self._cache: dict = {}
 
     def __getitem__(self, key):
+        """Implement Python `getitem` behavior."""
         if key not in self._names:
             raise KeyError(key)
         if key not in self._cache:
@@ -159,15 +167,19 @@ class _LazySheets(Mapping):
         return self._cache[key]
 
     def __iter__(self):
+        """Implement Python `iter` behavior."""
         return iter(self._names)
 
     def __len__(self):
+        """Implement Python `len` behavior."""
         return len(self._names)
 
     def __contains__(self, key):
+        """Implement Python `contains` behavior."""
         return key in self._names
 
     def get(self, key, default=None):
+        """Return the widget."""
         if key not in self._names:
             return default
         try:
@@ -242,6 +254,7 @@ class ExcelLoaderPanel(QWidget):
     settings_width_changed = Signal(int)
 
     def __init__(self, bridge, parent=None) -> None:
+        """Initialize the instance and its state."""
         super().__init__(parent)
         self.bridge = bridge
         self._file_path: Optional[str] = None
@@ -260,6 +273,7 @@ class ExcelLoaderPanel(QWidget):
     # -- UI construction ----------------------------------------------------
 
     def _build_ui(self) -> None:
+        """Build ui."""
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(8)
@@ -475,11 +489,13 @@ class ExcelLoaderPanel(QWidget):
         )
 
     def _connect_signals(self) -> None:
+        """Connect signals."""
         pass
 
     # -- Splitter sync (matches ColumnManagerPanel) -------------------------
 
     def _on_body_splitter_moved(self, _pos: int, _index: int) -> None:
+        """Handle the body splitter moved event."""
         if self._syncing_splitter:
             return
         sizes = self.body_splitter.sizes()
@@ -505,6 +521,7 @@ class ExcelLoaderPanel(QWidget):
     # -- Preview helpers ----------------------------------------------------
 
     def _clear_preview_table(self, status: str) -> None:
+        """Clear preview table."""
         self.lbl_expr_summary.setVisible(False)
         self.lbl_expr_summary.setText("")
         self.table_preview.clear()
@@ -520,6 +537,7 @@ class ExcelLoaderPanel(QWidget):
         status: str = "",
         max_rows: int = 50,
     ) -> None:
+        """Populate preview table."""
         pdf = _to_polars(df)
         if summary:
             self.lbl_expr_summary.setText(summary)
@@ -726,6 +744,7 @@ class ExcelLoaderPanel(QWidget):
             )
 
     def _on_preview_single_sheet(self) -> None:
+        """Handle the preview single sheet event."""
         sheet_name = self.cmb_single_sheet.currentText()
         if not sheet_name or sheet_name not in self._sheets:
             QMessageBox.warning(self, "No Sheet Selected", "Please select a sheet first.")
@@ -939,6 +958,7 @@ class ExcelLoaderPanel(QWidget):
             log.error("Failed to build merged table: %s", exc)
 
     def _on_merge_worker_ok(self, payload: tuple) -> None:
+        """Handle the merge worker ok event."""
         self.merge_progress.setVisible(False)
         self.btn_build_merged.setEnabled(True)
         self.btn_preview_merge.setEnabled(True)
@@ -948,6 +968,7 @@ class ExcelLoaderPanel(QWidget):
         self._finish_merge_emit(merged, log_lines)
 
     def _on_merge_worker_failed(self, err: str) -> None:
+        """Handle the merge worker failed event."""
         self.merge_progress.setVisible(False)
         self.btn_build_merged.setEnabled(True)
         self.btn_preview_merge.setEnabled(True)
@@ -957,6 +978,7 @@ class ExcelLoaderPanel(QWidget):
         log.error("Failed to build merged table: %s", err)
 
     def _finish_merge_emit(self, merged: pl.DataFrame, log_lines: list[str]) -> None:
+        """Perform finish merge emit."""
         summary = "\n".join(log_lines or [])
         polars_df = _to_polars(merged)
         self._populate_preview_table(

@@ -52,6 +52,7 @@ class MatrixHeatmapSettings(CorrelationSettings):
     """Generate + Layout + Typography settings for the Matrix Heatmap type."""
 
     def _build(self):
+        """Build the widget."""
         super()._build()
         for attr in ('_combo_index', '_combo_columns_col', '_combo_values',
                      '_combo_magg', '_combo_msort', '_spin_topn'):
@@ -146,26 +147,32 @@ class MatrixHeatmapSettings(CorrelationSettings):
         return None if str(text or '') in ('', NONE_SENTINEL) else str(text)
 
     def _on_index(self, text):
+        """Handle the index event."""
         self._pending['index_col'] = self._clean(text)
         self._mark_dirty(emit=True)
 
     def _on_columns_col(self, text):
+        """Handle the columns col event."""
         self._pending['columns_col'] = self._clean(text)
         self._mark_dirty(emit=True)
 
     def _on_values(self, text):
+        """Handle the values event."""
         self._pending['values_col'] = self._clean(text)
         self._mark_dirty(emit=True)
 
     def _on_agg(self, text):
+        """Handle the agg event."""
         self._pending['agg'] = str(text)
         self._mark_dirty(emit=True)
 
     def _on_sort(self, text):
+        """Handle the sort event."""
         self._pending['sort_rows'] = str(text)
         self._mark_dirty(emit=True)
 
     def _on_top_n(self, value):
+        """Handle the top n event."""
         self._pending['top_n_rows'] = int(value or 0)
         self._mark_dirty(emit=True)
 
@@ -244,6 +251,7 @@ class MatrixHeatmapSettings(CorrelationSettings):
             pass
 
     def _on_row_hierarchy(self, _level):
+        """Handle the row hierarchy event."""
         if not getattr(self, 'supports_row_hierarchy', False):
             return
         selected = []

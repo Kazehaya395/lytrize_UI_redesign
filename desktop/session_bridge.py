@@ -40,8 +40,10 @@ class SessionBridge(QObject):
     theme_changed = Signal(str)        # emits theme_mode ("dark" | "light")
     pipeline_changed = Signal()        # emits whenever pipeline steps or undo/redo state changes
     data_model_changed = Signal(object)  # emits Optional[RelationshipModel]
+    semantic_catalog_changed = Signal(object)  # emits SemanticCatalog
 
     def __init__(self, manager: Optional[SessionManager] = None, parent=None) -> None:
+        """Initialize the instance and its state."""
         super().__init__(parent)
         self._manager = manager or SessionManager()
 
@@ -53,6 +55,8 @@ class SessionBridge(QObject):
         self._last_df: Optional[pl.DataFrame] = None
         self._polars_dataset = None
         self._data_model = None
+        from services.semantic_model import SemanticCatalog
+        self._semantic_catalog = SemanticCatalog()
         self.pipeline = TransformationPipeline()
 
         # save_draft() is synchronous: the SQLite write is small enough
@@ -62,10 +66,12 @@ class SessionBridge(QObject):
     # -- Access to the underlying manager --
     @property
     def manager(self) -> SessionManager:
+        """Perform manager."""
         return self._manager
 
     # -- Python callbacks -> Qt signals --
     def _on_df_changed(self, df: pl.DataFrame) -> None:
+        """Handle the df changed event."""
         self._last_df = df
         # DataFrame edits still originate in legacy pages. Invalidate the
         # separate Polars snapshot so the next native operation rebuilds it
@@ -86,15 +92,18 @@ class SessionBridge(QObject):
         self.df_changed.emit(df)
 
     def _on_state_changed(self, key: str, value: Any) -> None:
+        """Handle the state changed event."""
         self.state_changed.emit(key, value)
 
     # -- Polars DataFrame access --
     @property
     def df(self) -> Optional[pl.DataFrame]:
+        """Perform df."""
         return self._manager.df
 
     @df.setter
     def df(self, value: Optional[pl.DataFrame]) -> None:
+        """Perform df."""
         self._manager.df = value
 
     def set_df(self, df: Optional[pl.DataFrame], *, reset_pipeline: bool = True) -> None:
@@ -256,6 +265,18 @@ class SessionBridge(QObject):
         """Attach or clear the session's Tableau-style ``RelationshipModel``."""
         self._data_model = model
         self.data_model_changed.emit(model)
+        self.semantic_catalog_changed.emit(self.semantic_catalog)
+
+    @property
+    def semantic_catalog(self):
+        """Return the active ``SemanticCatalog`` (model-owned or single-table)."""
+        if self._data_model is not None and hasattr(self._data_model, "semantic_catalog"):
+            return self._data_model.semantic_catalog
+        return self._semantic_catalog
+
+    def notify_semantic_catalog_changed(self) -> None:
+        """Notify subscribers that metrics or semantic definitions changed."""
+        self.semantic_catalog_changed.emit(self.semantic_catalog)
 
     def model_json(self) -> str:
         """Serialize the active ``RelationshipModel`` to JSON (or '{}' when single-table)."""
@@ -322,22 +343,26 @@ class SessionBridge(QObject):
         self.charts_changed.emit([])
 
     def set_note(self, uid: str, text: str) -> None:
+        """Set note."""
         if hasattr(self._manager, "set_note"):
             self._manager.set_note(uid, text)
         else:
             self._manager.set(f"chart_note_{uid}", str(text or ""))
 
     def get_note(self, uid: str) -> str:
+        """Return note."""
         if hasattr(self._manager, "get_note"):
             return self._manager.get_note(uid)
         return str(self._manager.get(f"chart_note_{uid}", "") or "")
 
     def get_chart_meta(self, uid: str) -> dict:
+        """Return chart meta."""
         if hasattr(self._manager, "get_chart_meta"):
             return self._manager.get_chart_meta(uid)
         return dict(self._manager.get(f"chart_meta_{uid}", {}) or {})
 
     def set_chart_meta(self, uid: str, **kwargs) -> None:
+        """Set chart meta."""
         if hasattr(self._manager, "set_chart_meta"):
             self._manager.set_chart_meta(uid, **kwargs)
         else:
@@ -346,6 +371,7 @@ class SessionBridge(QObject):
             self._manager.set(f"chart_meta_{uid}", meta)
 
     def record_dataset_analysed(self) -> bool:
+        """Perform record dataset analysed."""
         user_id = self._manager.get("user_id")
         if not user_id:
             return False
@@ -423,12 +449,15 @@ class SessionBridge(QObject):
 
     # -- Generic state access --
     def get(self, key: str, default: Any = None) -> Any:
+        """Return the widget."""
         return self._manager.get(key, default)
 
     def set(self, key: str, value: Any) -> None:
+        """Set the widget."""
         self._manager.set(key, value)
 
     def pop(self, key: str, default: Any = None) -> Any:
+        """Perform pop."""
         return self._manager.pop(key, default)
 
     def clear_session(self) -> None:
@@ -443,9 +472,12 @@ class SessionBridge(QObject):
         self._last_df = None
         self._polars_dataset = None
         self._data_model = None
+        from services.semantic_model import SemanticCatalog
+        self._semantic_catalog = SemanticCatalog()
         self.pipeline.reset(None)
         self.pipeline_changed.emit()
         self.data_model_changed.emit(None)
+        self.semantic_catalog_changed.emit(self._semantic_catalog)
         # 1e: two bugs here.
         #  (a) SessionManager stores the frame in self._state["df"] behind a
         #      property -- there is no _manager._df attribute. Assigning one
@@ -464,6 +496,7 @@ class SessionBridge(QObject):
 
     # -- Persistence --
     def save_df_snapshot_async(self, user_id: int) -> None:
+        """Save df snapshot async."""
         df = self._manager.df
         if df is not None:
             self._manager.save_df_snapshot_async(user_id, df)
@@ -490,9 +523,6 @@ class SessionBridge(QObject):
             if k.startswith("chart_meta_") and isinstance(v, dict)
         }
         notes = dict(self._manager.get("chart_notes", {}) or {})
-        # Free-canvas placement. Without this the draft restores every chart
-        # but re-auto-places it, so a relaunch (autosave fires on every edit)
-        # silently undid every drag -- the "canvas position resets" report.
         tile_geometry = dict(self._manager.get("tile_geometry", {}) or {})
         if tile_geometry and "__mode__" not in tile_geometry:
             tile_geometry["__mode__"] = "free"
@@ -543,9 +573,13 @@ class SessionBridge(QObject):
             from services.chart_service import charts_to_json
             charts_json = charts_to_json(full_charts, notes=notes,
                                          meta_map=chart_meta)
-            source_spec = self._manager.get("source_spec", {}) or {}
-            if not isinstance(source_spec, dict):
-                source_spec = {}
+            source_spec = dict(self._manager.get("source_spec", {}) or {}) if isinstance(
+                self._manager.get("source_spec", {}), dict
+            ) else {}
+            if self._data_model is None and self._semantic_catalog and not self._semantic_catalog.is_empty():
+                source_spec["_semantic_catalog"] = self._semantic_catalog.to_dict()
+            else:
+                source_spec.pop("_semantic_catalog", None)
             try:
                 source_spec_json = json.dumps(source_spec, default=str)
             except Exception:
@@ -671,6 +705,10 @@ class SessionBridge(QObject):
         try:
             source_spec = json.loads(draft.get("source_spec_json") or "{}")
             if isinstance(source_spec, dict):
+                raw_sem = source_spec.get("_semantic_catalog")
+                if isinstance(raw_sem, dict):
+                    from services.semantic_model import SemanticCatalog
+                    self._semantic_catalog = SemanticCatalog.from_dict(raw_sem)
                 self._manager.set("source_spec", source_spec)
         except Exception as exc:
             log.warning("restore_draft: source_spec_json failed: %s", exc)

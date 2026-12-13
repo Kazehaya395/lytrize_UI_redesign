@@ -60,10 +60,12 @@ class _MetadataProbeWorker(QThread):
     failed = Signal(str)
 
     def __init__(self, cloud_ref: Any) -> None:
+        """Initialize the instance and its state."""
         super().__init__(parent=None)
         self._ref = cloud_ref
 
     def run(self) -> None:
+        """Run the widget."""
         try:
             from services.cloud_connectors import (
                 CloudAuthError,
@@ -107,6 +109,7 @@ class CloudAutoSyncController(QObject):
     auth_required = Signal(str)            # Pause & inform user to reconnect
 
     def __init__(self, parent=None) -> None:
+        """Initialize the instance and its state."""
         super().__init__(parent)
         self._cloud_ref: Any = None
         self._row_count: int = 0
@@ -121,9 +124,11 @@ class CloudAutoSyncController(QObject):
 
     @property
     def interval_seconds(self) -> int:
+        """Perform interval seconds."""
         return self._interval_sec
 
     def set_busy(self, busy: bool) -> None:
+        """Set busy."""
         self._busy_external = bool(busy)
 
     def configure(self, cloud_ref: Any, *, interval_sec: int, row_count: int = 0) -> None:
@@ -145,6 +150,7 @@ class CloudAutoSyncController(QObject):
         self._cleanup_probe()
 
     def _cleanup_probe(self) -> None:
+        """Perform cleanup probe."""
         w = self._probe_worker
         self._probe_worker = None
         if w is None:
@@ -157,11 +163,13 @@ class CloudAutoSyncController(QObject):
             pass
 
     def _schedule_next(self, seconds: int) -> None:
+        """Schedule next."""
         if self._cloud_ref is None or self._interval_sec <= 0:
             return
         self._timer.start(max(5, int(seconds)) * 1000)
 
     def _is_app_active(self) -> bool:
+        """Return whether app active."""
         app = QApplication.instance()
         if app is None:
             return True
@@ -176,6 +184,7 @@ class CloudAutoSyncController(QObject):
         return True
 
     def _on_tick(self) -> None:
+        """Handle the tick event."""
         if self._cloud_ref is None or self._interval_sec <= 0:
             return
         # Pause silently when window is minimized/unfocused or a sync is already running
@@ -194,6 +203,7 @@ class CloudAutoSyncController(QObject):
         w.start()
 
     def _on_probe_unchanged(self, _ref) -> None:
+        """Handle the probe unchanged event."""
         from datetime import datetime
 
         self._cleanup_probe()
@@ -202,6 +212,7 @@ class CloudAutoSyncController(QObject):
         self._schedule_next(self._interval_sec)
 
     def _on_probe_changed(self, ref, probe) -> None:
+        """Handle the probe changed event."""
         self._cleanup_probe()
         self._consecutive_failures = 0
         size_bytes = int(getattr(probe, "size_bytes", 0) or getattr(ref, "size_bytes", 0) or 0)
@@ -216,6 +227,7 @@ class CloudAutoSyncController(QObject):
             self._schedule_next(self._interval_sec)
 
     def _on_probe_rate_limited(self, retry_after: float, _msg: str) -> None:
+        """Handle the probe rate limited event."""
         self._cleanup_probe()
         self._consecutive_failures += 1
         delay = compute_backoff_seconds(
@@ -225,6 +237,7 @@ class CloudAutoSyncController(QObject):
         self._schedule_next(delay)
 
     def _on_probe_offline(self, _msg: str) -> None:
+        """Handle the probe offline event."""
         self._cleanup_probe()
         self._consecutive_failures += 1
         delay = compute_backoff_seconds(self._interval_sec, self._consecutive_failures)
@@ -232,6 +245,7 @@ class CloudAutoSyncController(QObject):
         self._schedule_next(delay)
 
     def _on_probe_auth_error(self, msg: str) -> None:
+        """Handle the probe auth error event."""
         self._cleanup_probe()
         self._timer.stop()
         self._interval_sec = 0
@@ -239,6 +253,7 @@ class CloudAutoSyncController(QObject):
         self.auth_required.emit(msg)
 
     def _on_probe_failed(self, _msg: str) -> None:
+        """Handle the probe failed event."""
         self._cleanup_probe()
         self._consecutive_failures += 1
         delay = compute_backoff_seconds(self._interval_sec, self._consecutive_failures)

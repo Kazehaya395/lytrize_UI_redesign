@@ -30,6 +30,7 @@ class ChartStylePanel(QWidget):
     style_changed = Signal(dict)
 
     def __init__(self, chart_type: str = "", style: Optional[dict] = None, parent=None) -> None:
+        """Initialize the instance and its state."""
         super().__init__(parent)
         self._chart_type = chart_type
         self._style = {**default_style(), **(style or {})}
@@ -37,6 +38,7 @@ class ChartStylePanel(QWidget):
         self._build_ui()
 
     def _build_ui(self) -> None:
+        """Build ui."""
         root = QVBoxLayout(self)
         root.setContentsMargins(4, 4, 4, 4)
         root.setSpacing(10)
@@ -142,6 +144,7 @@ class ChartStylePanel(QWidget):
         root.addStretch()
 
     def _make_color_field(self, key: str) -> QPushButton:
+        """Build color field."""
         default = self._style.get(key, "#ffffff")
         swatch = QPushButton()
         swatch.setFixedSize(32, 22)
@@ -160,18 +163,21 @@ class ChartStylePanel(QWidget):
 
     @staticmethod
     def _label(text: str) -> QLabel:
+        """Label the widget."""
         lbl = QLabel(text)
         lbl.setProperty("class", "faint")
         lbl.setStyleSheet("font-size: 12px;")
         return lbl
 
     def _on_field(self, key: str, value) -> None:
+        """Handle the field event."""
         if self._updating:
             return
         self._style[key] = value
         self.style_changed.emit(dict(self._style))
 
     def current_style(self) -> dict:
+        """Perform current style."""
         return dict(self._style)
 
 
@@ -192,12 +198,14 @@ class NoteStylePanel(QWidget):
     _MODE_KEYS = ("inherit", "custom", "none")
 
     def __init__(self, style: Optional[dict] = None, parent=None) -> None:
+        """Initialize the instance and its state."""
         super().__init__(parent)
         self._style = dict(style or {})
         self._updating = False
         self._build_ui()
 
     def _build_ui(self) -> None:
+        """Build ui."""
         from PySide6.QtWidgets import (QComboBox, QFormLayout, QGroupBox,
                                        QLineEdit, QPushButton, QSpinBox,
                                        QVBoxLayout)
@@ -255,19 +263,23 @@ class NoteStylePanel(QWidget):
 
     # -- behaviour ---------------------------------------------------------
     def _mode(self) -> str:
+        """Perform mode."""
         index = self.cb_mode.currentIndex()
         return self._MODE_KEYS[index] if 0 <= index < len(self._MODE_KEYS) else "inherit"
 
     def _sync_enabled(self) -> None:
+        """Synchronize enabled."""
         custom = self._mode() == "custom"
         self.ed_bg.setEnabled(custom)
         self.ed_border.setEnabled(custom)
 
     def _on_mode(self, *_args) -> None:
+        """Handle the mode event."""
         self._sync_enabled()
         self._emit()
 
     def _on_clear(self) -> None:
+        """Handle the clear event."""
         self._updating = True
         try:
             self.cb_mode.setCurrentIndex(0)
@@ -295,6 +307,7 @@ class NoteStylePanel(QWidget):
         return data
 
     def _emit(self, *_args) -> None:
+        """Emit the widget."""
         if getattr(self, "_updating", False):
             return
         self.note_style_changed.emit(self.payload())

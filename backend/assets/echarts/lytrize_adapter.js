@@ -59,23 +59,26 @@
     var abs = Math.abs(n);
     var scaled = n, suffix = "";
     var compact = units === "auto" || units === "thousands" ||
-      units === "millions" || units === "billions";
+      units === "millions" || units === "billions" || units === "trillions";
     if (compact) {
       /* A forced unit is the MINIMUM scale, not a cap. "Thousands" applied
          literally printed 6,000,000 as "6000K" and pinned a 0..150 axis to
          "0.001K"; the unit chosen should be the smallest one that keeps the
          number readable, and it escalates from there. */
-      var rank = {thousands: 1, millions: 2, billions: 3}[units] || 0;
+      var rank = {thousands: 1, millions: 2, billions: 3, trillions: 4}[units] || 0;
       var use = 0;
-      if (abs >= 1e9 && rank <= 3) use = 9;
+      if (abs >= 1e12 && rank <= 4) use = 12;
+      else if (abs >= 1e9 && rank <= 3) use = 9;
       else if (abs >= 1e6 && rank <= 2) use = 6;
       else if (abs >= 1e3 && rank <= 1) use = 3;
-      if (units === "auto" || units === "thousands" ||
-          units === "millions" || units === "billions") {
-        if (use === 9) { scaled = n / 1e9; suffix = "B"; }
-        else if (use === 6) { scaled = n / 1e6; suffix = "M"; }
-        else if (use === 3) { scaled = n / 1e3; suffix = "K"; }
-      }
+      else if (units === "trillions" && abs >= 1e10) use = 12;
+      else if (units === "billions" && abs >= 1e7) use = 9;
+      else if (units === "millions" && abs >= 1e4) use = 6;
+      else if (units === "thousands" && abs >= 1e1) use = 3;
+      if (use === 12) { scaled = n / 1e12; suffix = "T"; }
+      else if (use === 9) { scaled = n / 1e9; suffix = "B"; }
+      else if (use === 6) { scaled = n / 1e6; suffix = "M"; }
+      else if (use === 3) { scaled = n / 1e3; suffix = "K"; }
     }
     /* Rounding can cross a unit boundary: 999,999 with one decimal is
        "1000.0 K", which reads as a bug. Escalate to the next unit whenever the
@@ -85,7 +88,7 @@
       if (Math.abs(Number(scaled.toFixed(probePlaces))) >= 1000) {
         if (suffix === "K") { scaled = scaled / 1e3; suffix = "M"; }
         else if (suffix === "M") { scaled = scaled / 1e3; suffix = "B"; }
-        else { scaled = scaled / 1e3; suffix = "T"; }
+        else if (suffix === "B") { scaled = scaled / 1e3; suffix = "T"; }
       }
     }
     // Sub-unit values keep the precision they need; a fixed 0..6 decimal
@@ -201,6 +204,7 @@
     var n = Number(value);
     var sign = n < 0 ? "-" : "";
     var abs = Math.abs(n);
+    if (abs >= 1e12) return sign + trimNum(abs / 1e12) + "T";
     if (abs >= 1e9) return sign + trimNum(abs / 1e9) + "B";
     if (abs >= 1e6) return sign + trimNum(abs / 1e6) + "M";
     if (abs >= 1e3) return sign + trimNum(abs / 1e3) + "K";
@@ -666,6 +670,7 @@
           fontSize: Number(typography.axis_tick_size || 10)}};
       option.visualMap = {min: dateMin, max: dateMax, calculable: false,
         orient: "horizontal", left: "center", bottom: 4,
+        text: [formatLyValue(dateMax, axisNumberFormat), formatLyValue(dateMin, axisNumberFormat)],
         inRange: {color: display.heatmap_colors || ["#e2e8f0", "#2563eb"]},
         show: showBar,
         textStyle: fontStyle(typography, "body", typography.axis_tick_size || 10, valueLabelColor)};
@@ -931,7 +936,7 @@
         var parts = ["<strong>" + escapeHtml(data.displayName || params.name) + "</strong>"];
         var metricValue = (Array.isArray(data.value) ? data.value[2] : data.value);
         if (metricValue != null && !isNaN(Number(metricValue))) {
-          parts.push(escapeHtml(mapDisplay.map_value_title || "Value") + ": " + escapeHtml(fmtLyNumber(metricValue)));
+          parts.push(escapeHtml(mapDisplay.map_value_title || "Value") + ": " + escapeHtml(formatLyValue(metricValue, tooltipNumberFormat)));
         } else if (metricValue != null) {
           parts.push(escapeHtml(mapDisplay.map_value_title || "Value") + ": " + escapeHtml(metricValue));
         }
@@ -939,7 +944,7 @@
           if (details[key] == null) return;
           var dv = details[key];
           parts.push(escapeHtml(key) + ": " +
-            escapeHtml(isFinite(Number(dv)) && String(dv).trim() !== "" ? fmtLyNumber(dv) : dv));
+            escapeHtml(isFinite(Number(dv)) && String(dv).trim() !== "" ? formatLyValue(dv, tooltipNumberFormat) : dv));
         });
         return parts.join("<br>");
       }};
@@ -971,7 +976,7 @@
           var tCol = (bi + 0.5) / Math.max(1, breaks.length - 1);
           var cIdx = Math.min(paletteArr.length - 1, Math.floor(tCol * paletteArr.length));
           var piece = {min: b0, max: b1, color: paletteArr[cIdx],
-            label: fmtLyNumber(b0) + " – " + fmtLyNumber(b1)};
+            label: formatLyValue(b0, axisNumberFormat) + " – " + formatLyValue(b1, axisNumberFormat)};
           if (bi === 0) piece.gte = b0;
           pieces.push(piece);
         }
@@ -1006,9 +1011,9 @@
           itemHeight: colorbarVertical ? Math.max(70, height * 0.58) : 10,
           // Top label says "and above" when outliers were folded into the top
           // colour, so the bar cannot be misread as the absolute maximum.
-          text: [String(Number(rampMax.toPrecision(4))) +
+          text: [formatLyValue(rampMax, axisNumberFormat) +
                    (Number(mapDisplay.heatmap_outliers || 0) > 0 ? "+" : ""),
-                 String(Number(rampMin.toPrecision(4)))],
+                 formatLyValue(rampMin, axisNumberFormat)],
           textStyle: fontStyle(typography, "body", mapDisplay.colorbar_tick_size || 10,
             configuredColor(mapDisplay.colorbar_tick_color,
               isDarkMap ? "#f1f5f9" : configuredColor(mapDisplay.text_color, valueLabelColor))),
@@ -1297,7 +1302,7 @@
               var constLow = Number(mapDisplay.heatmap_min);
               var constHigh = Number(mapDisplay.heatmap_max);
               var constMid = (constLow + constHigh) / 2;
-              mapCbTitle += " \u2014 one value (" + fmtLyNumber(constMid) +
+              mapCbTitle += " \u2014 one value (" + formatLyValue(constMid, axisNumberFormat) +
                 "), nothing to scale";
             }
             // The caption is drawn even when the gradient is suppressed: with
@@ -1504,12 +1509,13 @@
       if (sideLegendGutter) {
         if (atLeft) option.grid.left += sideLegendGutter; else option.grid.right += sideLegendGutter;
       }
+      var scatterAxisFmt = function (v) { return formatLyValue(v, axisNumberFormat); };
       option.xAxis = {type: "value", name: display.x_title || "", scale: true,
-        axisLabel: fontStyle(typography, "body", typography.axis_tick_size, axisInk),
+        axisLabel: Object.assign(fontStyle(typography, "body", typography.axis_tick_size, axisInk), {formatter: scatterAxisFmt}),
         nameTextStyle: fontStyle(typography, "body", typography.axis_title_size, axisTitleInk),
         splitLine: {show: display.show_grid !== false, lineStyle: {opacity: 0.18, color: axisInk}}};
       option.yAxis = {type: "value", name: display.y_title || "", scale: true,
-        axisLabel: fontStyle(typography, "body", typography.axis_tick_size, axisInk),
+        axisLabel: Object.assign(fontStyle(typography, "body", typography.axis_tick_size, axisInk), {formatter: scatterAxisFmt}),
         nameTextStyle: fontStyle(typography, "body", typography.axis_title_size, axisTitleInk),
         splitLine: {show: display.show_grid !== false, lineStyle: {opacity: 0.18, color: axisInk}}};
       option.series = series.map(function (s, i) {
@@ -1633,7 +1639,7 @@
         bottom: !colorbarVertical && !colorbarAtTop ? 6 : undefined,
         itemWidth: colorbarVertical ? colorbarBarThickness : colorbarBarLength,
         itemHeight: colorbarVertical ? colorbarBarLength : colorbarBarThickness,
-        text: [formatCompactNumber(colorbarMax), formatCompactNumber(colorbarMin)],
+        text: [formatLyValue(colorbarMax, axisNumberFormat), formatLyValue(colorbarMin, axisNumberFormat)],
         textGap: 6,
         inRange: display.heatmap_colors ? {color: display.heatmap_colors} : undefined,
         borderColor: display.colorbar_border ? "#94a3b8" : "transparent",
@@ -1689,7 +1695,12 @@
             if (!isCorr && Number(value) === 0) return "";
             var precision = Number.isFinite(Number(labels.precision)) ?
               Math.max(0, Math.min(10, Number(labels.precision))) : 2;
-            return Number(value).toFixed(precision);
+            var cellFmt = {
+              units: (labelNumberFormat && labelNumberFormat.units) || "auto",
+              decimals: (labelNumberFormat && labelNumberFormat.decimals !== undefined &&
+                labelNumberFormat.decimals !== "auto") ? labelNumberFormat.decimals : precision
+            };
+            return formatLyValue(value, cellFmt);
           }}),
         itemStyle: (display.show_border || display.colorbar_border) ? {
           borderColor: autoValueColor === "#111827" ? "rgba(15,23,42,0.34)" : "rgba(248,250,252,0.38)",

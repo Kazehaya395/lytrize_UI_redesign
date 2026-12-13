@@ -294,6 +294,7 @@ class EChartsWebView(QWidget):
     render_error = Signal(str)
 
     def __init__(self, parent=None) -> None:
+        """Initialize the instance and its state."""
         super().__init__(parent)
         self._model: Optional[dict] = None
         self._loaded = False
@@ -375,6 +376,7 @@ class EChartsWebView(QWidget):
         self._push_model()
 
     def clear(self) -> None:
+        """Clear the widget."""
         self._model = None
         if self._view is not None and self._loaded:
             self._view.page().runJavaScript("window.lytrizeDispose && window.lytrizeDispose()")
@@ -385,6 +387,7 @@ class EChartsWebView(QWidget):
         self._push_model()
 
     def _sync_theme_mode(self) -> None:
+        """Synchronize theme mode."""
         if not self._model:
             return
         try:
@@ -397,6 +400,7 @@ class EChartsWebView(QWidget):
         self._model["display"] = display
 
     def _on_loaded(self, ok: bool) -> None:
+        """Handle the loaded event."""
         self._loaded = bool(ok)
         if not ok:
             self.render_error.emit("The local ECharts page could not be loaded")
@@ -404,6 +408,7 @@ class EChartsWebView(QWidget):
         self._push_model()
 
     def _push_model(self) -> None:
+        """Perform push model."""
         if self._view is None or not self._loaded or self._model is None:
             return
         asset = None
@@ -420,9 +425,11 @@ class EChartsWebView(QWidget):
         self._send_model()
 
     def _on_map_registered(self, ok) -> None:
+        """Handle the map registered event."""
         self._send_model()
 
     def _send_model(self) -> None:
+        """Perform send model."""
         if self._view is None or not self._loaded or self._model is None:
             return
         payload = json.dumps(self._model, ensure_ascii=False,
@@ -436,6 +443,7 @@ class EChartsWebView(QWidget):
         self._view.page().runJavaScript(script, self._on_render_result)
 
     def _on_render_result(self, result) -> None:
+        """Handle the render result event."""
         if isinstance(result, str) and result:
             self.render_error.emit(result)
 
@@ -448,10 +456,12 @@ class EChartsWebView(QWidget):
             )
 
     def showEvent(self, event) -> None:  # noqa: N802
+        """Handle widget show initialization."""
         super().showEvent(event)
         if self._view is not None and self._loaded and self._model is not None:
             QTimer.singleShot(0, self.ensure_painted)
 
     def closeEvent(self, event) -> None:  # noqa: N802
+        """Handle widget close cleanup."""
         self.clear()
         super().closeEvent(event)

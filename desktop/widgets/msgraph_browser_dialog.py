@@ -32,6 +32,7 @@ log = logging.getLogger(__name__)
 
 
 def _fmt_size(n: int) -> str:
+    """Format size."""
     if n <= 0:
         return "—"
     for unit in ("B", "KB", "MB", "GB"):
@@ -51,6 +52,7 @@ class _GraphListWorker(QThread):
     failed = Signal(str)
 
     def __init__(self, provider, task: str, arg1: str = "", arg2: str = "", parent=None) -> None:
+        """Initialize the instance and its state."""
         super().__init__(parent)
         self._provider = provider
         self._task = task
@@ -58,6 +60,7 @@ class _GraphListWorker(QThread):
         self._arg2 = arg2
 
     def run(self) -> None:
+        """Run the widget."""
         try:
             if self._task == "onedrive_children":
                 items = self._provider.list_onedrive_children(self._arg1 or "root")
@@ -91,15 +94,18 @@ class _GraphDownloadWorker(QThread):
     failed = Signal(str)
 
     def __init__(self, provider, cloud_ref, parent=None) -> None:
+        """Initialize the instance and its state."""
         super().__init__(parent)
         self._provider = provider
         self._ref = cloud_ref
         self._cancel = threading.Event()
 
     def request_cancel(self) -> None:
+        """Perform request cancel."""
         self._cancel.set()
 
     def run(self) -> None:
+        """Run the widget."""
         try:
             def _on_prog(done: int, total: int) -> None:
                 if total > 0:
@@ -119,6 +125,7 @@ class MSGraphBrowserDialog(QDialog):
     """Unified OneDrive & SharePoint Document Library file browser."""
 
     def __init__(self, *, mode: str = "onedrive", parent=None) -> None:
+        """Initialize the instance and its state."""
         super().__init__(parent)
         self._mode = "sharepoint" if mode == "sharepoint" else "onedrive"
         self.setWindowTitle(
@@ -146,6 +153,7 @@ class MSGraphBrowserDialog(QDialog):
         self._start_initial_load()
 
     def _build_ui(self) -> None:
+        """Build ui."""
         root = QVBoxLayout(self)
         root.setContentsMargins(16, 14, 16, 14)
         root.setSpacing(10)
@@ -251,6 +259,7 @@ class MSGraphBrowserDialog(QDialog):
         root.addLayout(footer)
 
     def _set_loading(self, loading: bool, msg: str = "") -> None:
+        """Set loading."""
         self.progress.setVisible(loading)
         if loading:
             self.progress.setRange(0, 0)
@@ -259,6 +268,7 @@ class MSGraphBrowserDialog(QDialog):
         self.btn_refresh.setEnabled(not loading)
 
     def _start_initial_load(self) -> None:
+        """Start initial load."""
         if self._mode == "sharepoint":
             self._set_loading(True, "Connecting to SharePoint sites…")
             w = _GraphListWorker(self._provider, "sp_sites", "*", parent=None)
@@ -272,6 +282,7 @@ class MSGraphBrowserDialog(QDialog):
             self._load_onedrive_folder("root")
 
     def _load_onedrive_folder(self, folder_id: str) -> None:
+        """Load onedrive folder."""
         self._set_loading(True, "Loading OneDrive files…")
         w = _GraphListWorker(self._provider, "onedrive_children", folder_id, parent=None)
         w.items_loaded.connect(self._on_items_loaded)
@@ -282,6 +293,7 @@ class MSGraphBrowserDialog(QDialog):
         w.start()
 
     def _on_sites_loaded(self, sites: list) -> None:
+        """Handle the sites loaded event."""
         self.lbl_account.setText(self._provider.get_account_label() or "Connected")
         self._sites = list(sites)
         self.cmb_site.blockSignals(True)
@@ -295,6 +307,7 @@ class MSGraphBrowserDialog(QDialog):
             self._set_loading(False, "No SharePoint sites found for this account.")
 
     def _on_site_changed(self, idx: int) -> None:
+        """Handle the site changed event."""
         if idx < 0 or idx >= len(self._sites):
             return
         self._active_site_id = self._sites[idx].site_id
@@ -307,6 +320,7 @@ class MSGraphBrowserDialog(QDialog):
         w.start()
 
     def _on_drives_loaded(self, drives: list) -> None:
+        """Handle the drives loaded event."""
         self._drives = list(drives)
         self.cmb_drive.blockSignals(True)
         self.cmb_drive.clear()
@@ -319,6 +333,7 @@ class MSGraphBrowserDialog(QDialog):
             self._set_loading(False, "No Document Libraries found in this site.")
 
     def _on_drive_changed(self, idx: int) -> None:
+        """Handle the drive changed event."""
         if idx < 0 or idx >= len(self._drives):
             return
         self._active_drive_id = self._drives[idx].drive_id
@@ -326,6 +341,7 @@ class MSGraphBrowserDialog(QDialog):
         self._load_sp_folder("root")
 
     def _load_sp_folder(self, folder_id: str) -> None:
+        """Load sp folder."""
         self._set_loading(True, "Loading SharePoint files…")
         w = _GraphListWorker(self._provider, "sp_children", self._active_drive_id, folder_id, parent=None)
         w.items_loaded.connect(self._on_items_loaded)
@@ -335,6 +351,7 @@ class MSGraphBrowserDialog(QDialog):
         w.start()
 
     def _on_items_loaded(self, items: list) -> None:
+        """Handle the items loaded event."""
         self.lbl_account.setText(self._provider.get_account_label() or "Connected")
         self._all_items = list(items)
         self._update_breadcrumb()
@@ -342,10 +359,12 @@ class MSGraphBrowserDialog(QDialog):
         self._set_loading(False, f"{len(self._all_items)} items (.csv, .xlsx, .xls, .parquet & folders)")
 
     def _update_breadcrumb(self) -> None:
+        """Update breadcrumb."""
         self.lbl_path.setText(" › ".join(label for _fid, label in self._folder_stack))
         self.btn_up.setEnabled(len(self._folder_stack) > 1)
 
     def _apply_filter(self) -> None:
+        """Apply filter."""
         needle = self.search_input.text().strip().lower()
         visible = [
             it for it in self._all_items
@@ -365,6 +384,7 @@ class MSGraphBrowserDialog(QDialog):
         self.btn_import.setEnabled(False)
 
     def _selected_graph_item(self):
+        """Perform selected graph item."""
         rows = self.table.selectionModel().selectedRows()
         if not rows:
             return None
@@ -372,10 +392,12 @@ class MSGraphBrowserDialog(QDialog):
         return cell.data(Qt.UserRole) if cell is not None else None
 
     def _on_selection_changed(self) -> None:
+        """Handle the selection changed event."""
         it = self._selected_graph_item()
         self.btn_import.setEnabled(bool(it is not None and not it.is_folder))
 
     def _on_item_double_clicked(self, _cell) -> None:
+        """Handle the item double clicked event."""
         it = self._selected_graph_item()
         if it is None:
             return
@@ -386,11 +408,13 @@ class MSGraphBrowserDialog(QDialog):
             self._on_import_selected()
 
     def _on_up(self) -> None:
+        """Handle the up event."""
         if len(self._folder_stack) > 1:
             self._folder_stack.pop()
             self._refresh_current_folder()
 
     def _refresh_current_folder(self) -> None:
+        """Refresh current folder."""
         folder_id = self._folder_stack[-1][0]
         if self._mode == "sharepoint":
             if self._active_drive_id:
@@ -399,6 +423,7 @@ class MSGraphBrowserDialog(QDialog):
             self._load_onedrive_folder(folder_id)
 
     def _on_import_selected(self) -> None:
+        """Handle the import selected event."""
         it = self._selected_graph_item()
         if it is None or it.is_folder:
             return
@@ -417,6 +442,7 @@ class MSGraphBrowserDialog(QDialog):
         w.start()
 
     def _finish_worker(self, attr: str, *, cancel: bool = False) -> None:
+        """Perform finish worker."""
         w = getattr(self, attr, None)
         setattr(self, attr, None)
         if w is None:
@@ -432,6 +458,7 @@ class MSGraphBrowserDialog(QDialog):
             pass
 
     def _on_download_done(self, ref, local_path: str) -> None:
+        """Handle the download done event."""
         self._finish_worker("_dl_worker", cancel=False)
         self._finish_worker("_list_worker", cancel=False)
         self.selected_cloud_ref = ref
@@ -439,20 +466,24 @@ class MSGraphBrowserDialog(QDialog):
         self.accept()
 
     def _on_download_failed(self, error: str) -> None:
+        """Handle the download failed event."""
         self._finish_worker("_dl_worker", cancel=False)
         self._on_list_failed(error)
 
     def reject(self) -> None:
+        """Cancel and close the dialog."""
         self._finish_worker("_dl_worker", cancel=True)
         self._finish_worker("_list_worker", cancel=False)
         super().reject()
 
     def closeEvent(self, event) -> None:  # noqa: N802
+        """Handle widget close cleanup."""
         self._finish_worker("_dl_worker", cancel=True)
         self._finish_worker("_list_worker", cancel=False)
         super().closeEvent(event)
 
     def _on_consent_required(self, msg: str, consent_url: str) -> None:
+        """Handle the consent required event."""
         self._set_loading(False, msg)
         box = QMessageBox(self)
         box.setIcon(QMessageBox.Warning)
@@ -466,6 +497,7 @@ class MSGraphBrowserDialog(QDialog):
             self.lbl_status.setText("Admin consent URL copied to clipboard.")
 
     def _on_list_failed(self, error: str) -> None:
+        """Handle the list failed event."""
         self._set_loading(False, error)
         if "cancelled" not in error.lower():
             QMessageBox.warning(self, self.windowTitle(), error)

@@ -34,8 +34,6 @@ from .time_series import TimeSeriesSettings
 # switch renderer on a live figure without rebuilding it.
 RENDER_MODES = ["svg", "canvas"]
 
-# Trendline kinds, from the old scatter panel. The regression methods map onto
-# Plotly's px.scatter_trendline names; "None" disables the overlay.
 TRENDLINES = ["None", "Linear", "Logarithmic", "Polynomial", "Moving Average"]
 
 
@@ -43,6 +41,7 @@ class ScatterPlotSettings(TimeSeriesSettings):
     """Generate + Layout + Typography settings for the Scatter Plot type."""
 
     def _build(self):
+        """Build the widget."""
         super()._build()
         # The inherited time-series shape is entirely wrong here: a scatter has
         # two independent numeric axes plus optional colour / size encodings and
@@ -126,26 +125,32 @@ class ScatterPlotSettings(TimeSeriesSettings):
         return None if str(text or '') in ('', NONE_SENTINEL) else str(text)
 
     def _on_x(self, text):
+        """Handle the x event."""
         self._pending['x_col'] = str(text) if text else None
         self._mark_dirty(emit=True)
 
     def _on_y(self, text):
+        """Handle the y event."""
         self._pending['y_col'] = str(text) if text else None
         self._mark_dirty(emit=True)
 
     def _on_color(self, text):
+        """Handle the color event."""
         self._pending['color_col'] = self._clean(text)
         self._mark_dirty(emit=True)
 
     def _on_size(self, text):
+        """Handle the size event."""
         self._pending['size_col'] = self._clean(text)
         self._mark_dirty(emit=True)
 
     def _on_trend(self, text):
+        """Handle the trend event."""
         self._pending['trendline'] = str(text)
         self._mark_dirty(emit=True)
 
     def _on_palette(self, text):
+        """Handle the palette event."""
         self._pending['palette'] = str(text)
         self._layout_opts['palette'] = str(text)
         self._sync_layout_palette_widget(str(text))
@@ -246,6 +251,8 @@ class ScatterPlotSettings(TimeSeriesSettings):
         self._cb_rmode.setCurrentText("canvas" if saved_mode == "webgl" else saved_mode)
         self._cb_rmode.currentTextChanged.connect(self._on_render_mode)
         self._add_option_row(root, grid_row('Render mode', self._cb_rmode))
+
+    _mask_number_format = False
 
     def build_layout(self):
         """The inherited line Layout tab plus the scatter-specific rows.

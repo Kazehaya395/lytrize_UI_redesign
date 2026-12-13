@@ -61,6 +61,7 @@ class SessionManager:
 
     def __init__(self) -> None:
         # -- Core state dictionary (replaces st.session_state) --
+        """Initialize the instance and its state."""
         self._state: dict[str, Any] = {}
 
         # -- Polars DataFrame version counter --
@@ -180,6 +181,7 @@ class SessionManager:
 
     @df.setter
     def df(self, value: Optional[pl.DataFrame]) -> None:
+        """Perform df."""
         self.set_df(value)
 
     def set_df(self, df: Optional[pl.DataFrame]) -> None:
@@ -200,12 +202,15 @@ class SessionManager:
     # ── Cache management ──────────────────────────────────────────────
 
     def get_cache(self, key: str, default: Any = None) -> Any:
+        """Return cache."""
         return self._cache.get(key, default)
 
     def set_cache(self, key: str, value: Any) -> None:
+        """Set cache."""
         self._cache[key] = value
 
     def pop_cache(self, key: str, default: Any = None) -> Any:
+        """Perform pop cache."""
         return self._cache.pop(key, default)
 
     def clear_cache(self, key: Optional[str] = None) -> None:

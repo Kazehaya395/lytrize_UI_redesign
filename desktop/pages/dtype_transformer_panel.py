@@ -44,6 +44,7 @@ class DtypeTransformerPanel(QWidget):
     settings_width_changed = Signal(int)
 
     def __init__(self, bridge, parent=None) -> None:
+        """Initialize the instance and its state."""
         super().__init__(parent)
         self.bridge = bridge
         self._df: Optional[pl.DataFrame] = None
@@ -56,6 +57,7 @@ class DtypeTransformerPanel(QWidget):
     # -- UI construction ----------------------------------------------------
 
     def _build_ui(self) -> None:
+        """Build ui."""
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(12)
@@ -210,6 +212,7 @@ class DtypeTransformerPanel(QWidget):
         self.cmb_col.currentTextChanged.connect(self._on_col_changed)
 
     def _on_splitter_moved(self, _pos: int, _index: int) -> None:
+        """Handle the splitter moved event."""
         if self._syncing_splitter:
             return
         sizes = self._body_splitter.sizes()
@@ -231,6 +234,7 @@ class DtypeTransformerPanel(QWidget):
             self._syncing_splitter = False
 
     def showEvent(self, event) -> None:
+        """Handle widget show initialization."""
         super().showEvent(event)
         pending = getattr(self, "_pending_settings_width", None)
         if pending:
@@ -241,6 +245,7 @@ class DtypeTransformerPanel(QWidget):
     def _connect_signals(self) -> None:
         # Changing the target dtype invalidates any shown preview (it was
         # computed for the previous target), so dismiss it.
+        """Connect signals."""
         self.cmb_target_dtype.currentTextChanged.connect(self._on_target_changed)
 
     def _on_target_changed(self, _text: str) -> None:
@@ -248,6 +253,7 @@ class DtypeTransformerPanel(QWidget):
         self._clear_preview()
 
     def _on_output_mode_toggled(self, create_new: bool) -> None:
+        """Handle the output mode toggled event."""
         self.txt_new_col.setVisible(bool(create_new))
         if create_new and not self.txt_new_col.text().strip():
             col = self.cmb_col.currentText()

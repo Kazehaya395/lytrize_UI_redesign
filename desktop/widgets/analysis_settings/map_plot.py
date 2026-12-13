@@ -89,6 +89,7 @@ class _GeoAliasDialog(QDialog):
     """Modal table allowing manual mapping of unmatched region names to keys."""
 
     def __init__(self, unresolved: list[str], existing: dict, parent=None) -> None:
+        """Initialize the instance and its state."""
         super().__init__(parent)
         self.setWindowTitle("Resolve Unmatched Geography")
         self.resize(520, 380)
@@ -127,6 +128,7 @@ class _GeoAliasDialog(QDialog):
         lay.addWidget(buttons)
 
     def aliases(self) -> dict[str, str]:
+        """Perform aliases."""
         out: dict[str, str] = {}
         for r in range(self._table.rowCount()):
             k_item = self._table.item(r, 0)
@@ -142,6 +144,7 @@ class MapPlotSettings(CorrelationSettings):
     """Generate + Layout + Typography settings for the Map Plot type."""
 
     def _build(self):
+        """Build the widget."""
         super()._build()
         self._advanced_open = False
         self._pending = {
@@ -185,6 +188,7 @@ class MapPlotSettings(CorrelationSettings):
                 setattr(self, attr, None)
 
     def _combo_section(self, title, hint, items, current, on_change):
+        """Perform combo section."""
         body = QWidget()
         bl = QVBoxLayout(body)
         bl.setContentsMargins(0, 0, 0, 0)
@@ -201,6 +205,7 @@ class MapPlotSettings(CorrelationSettings):
 
     @staticmethod
     def _clean(text):
+        """Clean the widget."""
         return None if str(text or '') in ('', NONE_SENTINEL) else str(text)
 
     def _filtered_cols(self, role_filter: str) -> list[str]:
@@ -221,6 +226,7 @@ class MapPlotSettings(CorrelationSettings):
         return allc
 
     def build_generate(self):
+        """Build generate."""
         self._build()
         root, rl = page_root()
 
@@ -417,12 +423,14 @@ class MapPlotSettings(CorrelationSettings):
         return root
 
     def _on_toggle_advanced(self, checked: bool) -> None:
+        """Handle the toggle advanced event."""
         self._advanced_open = bool(checked)
         if self._btn_adv is not None:
             self._btn_adv.setText("Advanced ▴" if checked else "Advanced ▾")
         self._sync_mode_sections()
 
     def _apply_recommended_geo(self) -> None:
+        """Apply recommended geo."""
         prof = getattr(self, '_geo_profile', None) or {}
         if not prof:
             return
@@ -445,6 +453,7 @@ class MapPlotSettings(CorrelationSettings):
         self._mark_dirty(emit=True)
 
     def _open_alias_dialog(self) -> None:
+        """Open alias dialog."""
         unresolved = list(getattr(self, '_unresolved_geo', ()) or ())
         existing = dict(self._pending.get('geo_aliases') or {})
         dlg = _GeoAliasDialog(unresolved, existing, parent=self)
@@ -452,6 +461,7 @@ class MapPlotSettings(CorrelationSettings):
             self._set_pending(geo_aliases=dlg.aliases())
 
     def _browse_geojson(self) -> None:
+        """Browse geojson."""
         path, _ = QFileDialog.getOpenFileName(
             self, "Select Local GeoJSON File", "", "GeoJSON (*.geojson *.json);;All Files (*)"
         )
@@ -459,6 +469,7 @@ class MapPlotSettings(CorrelationSettings):
             self._le_geojson_path.setText(path)
 
     def _sync_mode_sections(self) -> None:
+        """Synchronize mode sections."""
         flow = getattr(self, '_gen_flow', None)
         sections = getattr(self, '_gen_sections', None)
         if flow is None or not sections:
@@ -509,10 +520,12 @@ class MapPlotSettings(CorrelationSettings):
             self._btn_aliases.setVisible(not is_flow and not is_route and not is_geom)
 
     def _set_pending(self, **kw):
+        """Set pending."""
         self._pending.update(kw)
         self._mark_dirty(emit=True)
 
     def _on_mode(self, text):
+        """Handle the mode event."""
         mode = str(text)
         self._set_pending(map_mode=mode)
         # When switching into a region-name mode without a Location yet, seed
@@ -529,58 +542,76 @@ class MapPlotSettings(CorrelationSettings):
         self._sync_mode_sections()
 
     def _on_lat(self, text):
+        """Handle the lat event."""
         self._set_pending(lat_col=self._clean(text))
 
     def _on_lon(self, text):
+        """Handle the lon event."""
         self._set_pending(lon_col=self._clean(text))
 
     def _on_loc(self, text):
+        """Handle the loc event."""
         self._set_pending(location_col=self._clean(text))
 
     def _on_color(self, text):
+        """Handle the color event."""
         self._set_pending(color_col=self._clean(text))
 
     def _on_value(self, text):
+        """Handle the value event."""
         self._set_pending(value_col=self._clean(text))
 
     def _on_size(self, text):
+        """Handle the size event."""
         self._set_pending(size_col=self._clean(text))
 
     def _on_agg(self, text):
+        """Handle the agg event."""
         self._set_pending(agg_func=str(text))
 
     def _on_style(self, text):
+        """Handle the style event."""
         self._set_pending(map_style=str(text))
 
     def _on_render(self, text):
+        """Handle the render event."""
         self._set_pending(render_mode=str(text))
         self._sync_mode_sections()
 
     def _on_projection(self, text):
+        """Handle the projection event."""
         self._set_pending(choropleth_projection=str(text))
 
     def _on_scope(self, text):
+        """Handle the scope event."""
         self._set_pending(choropleth_scope=str(text))
 
     def _on_hdim1(self, text):
+        """Handle the hdim1 event."""
         self._set_pending(hover_dim1=self._clean(text))
 
     def _on_hdim2(self, text):
+        """Handle the hdim2 event."""
         self._set_pending(hover_dim2=self._clean(text))
 
     def _on_hval1(self, text):
+        """Handle the hval1 event."""
         self._set_pending(hover_val1=self._clean(text))
 
     def _on_hagg1(self, text):
+        """Handle the hagg1 event."""
         self._set_pending(hover_val1_agg=str(text))
 
     def _on_hval2(self, text):
+        """Handle the hval2 event."""
         self._set_pending(hover_val2=self._clean(text))
 
     def _on_hagg2(self, text):
+        """Handle the hagg2 event."""
         self._set_pending(hover_val2_agg=str(text))
 
     def collect_values(self):
+        """Collect values."""
         p = self._pending
         return {k: p.get(k) for k in (
             'map_mode', 'lat_col', 'lon_col', 'swap_lat_lon',
@@ -598,6 +629,7 @@ class MapPlotSettings(CorrelationSettings):
         )}
 
     def prefill(self, values):
+        """Perform prefill."""
         v = dict(values or {})
         if 'map_style' in v:
             v['map_style'] = _normalize_style_name(v['map_style'])
@@ -690,6 +722,7 @@ class MapPlotSettings(CorrelationSettings):
         self._sync_mode_sections()
 
     def _add_map_rows(self, root):
+        """Add map rows."""
         self._ck_cbar = QCheckBox('Colorbar')
         self._ck_cbar.setChecked(bool(self._layout_opts.get("show_colorbar", True)))
         self._ck_cbar.toggled.connect(lambda v: self._set_layout(show_colorbar=bool(v)))
@@ -732,6 +765,7 @@ class MapPlotSettings(CorrelationSettings):
         self._add_option_row(root, grid_row('M. opacity', mo))
 
     def build_layout(self):
+        """Build layout."""
         root = super().build_layout()
         self._mask_rows(root, ("X-axis", "Y-axis", "Label pos", "Annotations",
                                "Ann size", "Ann color", "Precision"))
@@ -743,6 +777,7 @@ class MapPlotSettings(CorrelationSettings):
         return root
 
     def prefill_layout(self, values):
+        """Perform prefill layout."""
         super().prefill_layout(values)
         ck_leg = getattr(self, '_ck_legend', None)
         if ck_leg is not None:

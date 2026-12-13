@@ -27,6 +27,7 @@ class StatCard(QFrame):
         tooltip: str = "",
         parent=None,
     ) -> None:
+        """Initialize the instance and its state."""
         super().__init__(parent)
         self.setObjectName("stat_card")
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
@@ -39,6 +40,7 @@ class StatCard(QFrame):
         self.setAccessibleName(label)
 
     def _build_ui(self, icon: str | QPixmap | QIcon, value: int, label: str) -> None:
+        """Build ui."""
         self._layout = QHBoxLayout(self)
         self._layout.setContentsMargins(18, 14, 16, 14)
         self._layout.setSpacing(12)
@@ -69,6 +71,7 @@ class StatCard(QFrame):
         self.setMinimumHeight(96)
 
     def _apply_icon(self, icon: str | QPixmap | QIcon, size: int) -> None:
+        """Apply icon."""
         pm: QPixmap | None = None
         if isinstance(icon, QPixmap) and not icon.isNull():
             pm = icon
@@ -91,6 +94,7 @@ class StatCard(QFrame):
             self.lbl_icon.setText(str(icon or ""))
 
     def set_value(self, value: int) -> None:
+        """Set value."""
         self.lbl_value.setText(f"{value:,}")
         self.setAccessibleDescription(f"{self.lbl_label.text()}: {value:,}")
 

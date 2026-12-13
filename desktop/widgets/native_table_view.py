@@ -10,7 +10,76 @@ from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import QHeaderView, QLabel, QTableView, QVBoxLayout, QWidget
 
 
+def _fmt_decimals(fmt: str, decimals: Any) -> int:
+    """Resolve decimal precision from explicit decimals or table_number_format."""
+    if decimals not in (None, "", "auto"):
+        try:
+            return max(0, min(6, int(decimals)))
+        except (TypeError, ValueError):
+            pass
+    for token, prec in ((".4f", 4), (".3f", 3), (".2f", 2), (".1f", 1), (".0f", 0)):
+        if token in str(fmt or ""):
+            return prec
+    return 2
+
+
+def _scaled_number_text(value: int | float, units: str, decimals: int, *, comma: bool = True) -> str:
+    """Scale a numeric value to K/M/B/T according to the selected unit."""
+    num = float(value)
+    av = abs(num)
+    u = str(units or "auto").strip().lower()
+    divisor, suffix = 1.0, ""
+    if u == "auto":
+        if av >= 1e12:
+            divisor, suffix = 1e12, "T"
+        elif av >= 1e9:
+            divisor, suffix = 1e9, "B"
+        elif av >= 1e6:
+            divisor, suffix = 1e6, "M"
+        elif av >= 1e3:
+            divisor, suffix = 1e3, "K"
+    elif u == "trillions" and av >= 1e10:
+        divisor, suffix = 1e12, "T"
+    elif u == "billions":
+        if av >= 1e12:
+            divisor, suffix = 1e12, "T"
+        elif av >= 1e7:
+            divisor, suffix = 1e9, "B"
+    elif u == "millions":
+        if av >= 1e12:
+            divisor, suffix = 1e12, "T"
+        elif av >= 1e9:
+            divisor, suffix = 1e9, "B"
+        elif av >= 1e4:
+            divisor, suffix = 1e6, "M"
+    elif u == "thousands":
+        if av >= 1e12:
+            divisor, suffix = 1e12, "T"
+        elif av >= 1e9:
+            divisor, suffix = 1e9, "B"
+        elif av >= 1e6:
+            divisor, suffix = 1e6, "M"
+        elif av >= 1e1:
+            divisor, suffix = 1e3, "K"
+    if suffix:
+        scaled = num / divisor
+        if abs(round(scaled, decimals)) >= 1000:
+            if suffix == "K":
+                scaled, suffix = scaled / 1e3, "M"
+            elif suffix == "M":
+                scaled, suffix = scaled / 1e3, "B"
+            elif suffix == "B":
+                scaled, suffix = scaled / 1e3, "T"
+        spec = f",.{decimals}f" if comma else f".{decimals}f"
+        return f"{format(scaled, spec)}{suffix}"
+    if isinstance(value, int) and not isinstance(value, bool) and decimals == 0:
+        return format(value, "," if comma else "")
+    spec = f",.{decimals}f" if comma else f".{decimals}f"
+    return format(num, spec)
+
+
 def _compact_number_text(value: int | float) -> str:
+    """Perform compact number text."""
     num = float(value)
     av = abs(num)
     if av >= 1e12:
@@ -26,7 +95,8 @@ def _compact_number_text(value: int | float) -> str:
     return format(num, ",.4f")
 
 
-def _number_text(value: Any, fmt: str) -> str:
+def _number_text(value: Any, fmt: str, number_format: dict | None = None) -> str:
+    """Format numeric cell values with optional K/M/B/T units; leave non-numeric text untouched."""
     if value is None:
         return "—"
     if isinstance(value, bool):
@@ -34,8 +104,19 @@ def _number_text(value: Any, fmt: str) -> str:
     if isinstance(value, (int, float)):
         if isinstance(value, float) and not math.isfinite(value):
             return "—"
-        if fmt == "compact":
+        nf = number_format if isinstance(number_format, dict) else {}
+        units = str(nf.get("units") or "").strip().lower()
+        raw_dec = nf.get("decimals")
+        comma = not str(fmt or "").startswith(".")
+        if units in {"auto", "thousands", "millions", "billions", "trillions"}:
+            dec = _fmt_decimals(fmt, raw_dec)
+            return _scaled_number_text(value, units, dec, comma=comma)
+        if fmt == "compact" and units != "none":
             return _compact_number_text(value)
+        if raw_dec not in (None, "", "auto"):
+            dec = _fmt_decimals(fmt, raw_dec)
+            spec = f",.{dec}f" if comma else f".{dec}f"
+            return format(float(value), spec)
         if isinstance(value, int) and not isinstance(value, bool):
             return format(value, ",")
         patterns = {",.4f": ",.4f", ",.3f": ",.3f", ",.2f": ",.2f",
@@ -49,6 +130,7 @@ def _number_text(value: Any, fmt: str) -> str:
 
 
 def _theme_color(value: Any, role: str, mode: str) -> str:
+    """Apply theme styling to color."""
     value = str(value or "auto").strip()
     light = mode != "dark"
     defaults = {
@@ -67,6 +149,7 @@ def _theme_color(value: Any, role: str, mode: str) -> str:
 
 class _TableModel(QAbstractTableModel):
     def __init__(self, parent=None):
+        """Initialize the instance and its state."""
         super().__init__(parent)
         self.headers: list[str] = []
         self.rows: list[list[Any]] = []
@@ -77,6 +160,7 @@ class _TableModel(QAbstractTableModel):
         self._visible: list[int] = []
 
     def replace(self, model: dict) -> None:
+        """Perform replace."""
         self.beginResetModel()
         self.headers = [str(value) for value in (model.get("data", {}).get("dimensions") or [])]
         series = model.get("data", {}).get("series") or []
@@ -96,17 +180,21 @@ class _TableModel(QAbstractTableModel):
         self.endResetModel()
 
     def rowCount(self, parent=QModelIndex()):  # noqa: N802
+        """Return the number of visible table rows."""
         return 0 if parent.isValid() else len(self._visible)
 
     def columnCount(self, parent=QModelIndex()):  # noqa: N802
+        """Return the number of table columns."""
         return 0 if parent.isValid() else len(self.headers)
 
     def headerData(self, section, orientation, role=Qt.ItemDataRole.DisplayRole):  # noqa: N802
+        """Return header labels for the table model."""
         if role == Qt.ItemDataRole.DisplayRole and orientation == Qt.Orientation.Horizontal:
             return self.headers[section] if 0 <= section < len(self.headers) else ""
         return None
 
     def data(self, index, role=Qt.ItemDataRole.DisplayRole):
+        """Return display, styling, or metadata for a table cell."""
         if not index.isValid() or index.row() >= len(self._visible):
             return None
         row, column = self._visible[index.row()], index.column()
@@ -115,19 +203,23 @@ class _TableModel(QAbstractTableModel):
         even = _theme_color(self.display.get("table_stripe_even_color", "auto"), "even", mode)
         odd = _theme_color(self.display.get("table_stripe_odd_color", "auto"), "odd", mode)
         base = even if row % 2 == 0 else odd
+        nf = self.display.get("number_format")
         if role == Qt.ItemDataRole.DisplayRole:
             if column == 0 and row < len(self.hierarchy):
                 meta = self.hierarchy[row]
                 depth = max(0, int(meta.get("depth", 0)))
                 marker = ("▾ " if row in self._expanded else "▸ ") if meta.get("has_children") else "  "
                 return ("  " * depth) + marker + _number_text(
-                    value, str(self.display.get("table_number_format", ",.2f")))
-            return _number_text(value, str(self.display.get("table_number_format", ",.2f")))
+                    value, str(self.display.get("table_number_format", ",.2f")), nf)
+            return _number_text(value, str(self.display.get("table_number_format", ",.2f")), nf)
         if role == Qt.ItemDataRole.ToolTipRole:
             if column == 0 and row < len(self.hierarchy):
                 return ("Click or press Enter to collapse this group" if row in self._expanded
                         else "Click or press Enter to expand this group") if self.hierarchy[row].get("has_children") else None
-            if (str(self.display.get("table_number_format", "")) == "compact"
+            nf_units = str((nf or {}).get("units") or "").strip().lower() if isinstance(nf, dict) else ""
+            is_scaled = (str(self.display.get("table_number_format", "")) == "compact"
+                         or nf_units in {"auto", "thousands", "millions", "billions", "trillions"})
+            if (is_scaled
                     and isinstance(value, (int, float))
                     and not isinstance(value, bool)
                     and math.isfinite(float(value))):
@@ -211,6 +303,7 @@ class _TableModel(QAbstractTableModel):
         return None
 
     def _refresh_visible(self):
+        """Refresh visible."""
         if not self.hierarchy or len(self.hierarchy) != len(self.rows):
             self._visible = list(range(len(self.rows)))
             return
@@ -227,6 +320,7 @@ class _TableModel(QAbstractTableModel):
         self._visible = visible
 
     def toggle_hierarchy(self, visible_row: int) -> None:
+        """Toggle hierarchy."""
         if not (0 <= visible_row < len(self._visible)):
             return
         row = self._visible[visible_row]
@@ -245,6 +339,7 @@ class NativeTableView(QWidget):
     """Scrollable table widget backed by a virtualized QAbstractTableModel."""
 
     def __init__(self, parent=None):
+        """Initialize the instance and its state."""
         super().__init__(parent)
         self._model = _TableModel(self)
         self._title = QLabel()
@@ -272,6 +367,7 @@ class NativeTableView(QWidget):
         layout.addWidget(self._table, 1)
 
     def set_chart_model(self, model: dict) -> None:
+        """Set chart model."""
         model = dict(model)
         display = dict(model.get("display") or {})
         try:
@@ -312,6 +408,7 @@ class NativeTableView(QWidget):
         self._table.horizontalHeader().viewport().update()
 
     def _apply_styles(self, display: dict, model: dict) -> None:
+        """Apply styles."""
         try:
             from desktop.theme import current_mode as _cm
             _title_mode = str(display.get("theme_mode") or _cm())
@@ -377,6 +474,7 @@ class NativeTableView(QWidget):
             for row in self._model.rows[:100]:
                 if column < len(row):
                     longest = max(longest, len(_number_text(
-                        row[column], str(display.get("table_number_format", ",.2f")))))
+                        row[column], str(display.get("table_number_format", ",.2f")),
+                        display.get("number_format"))))
             self._table.setColumnWidth(column, max(72, min(320, longest * 8 + 22)))
 

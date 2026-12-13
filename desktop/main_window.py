@@ -41,6 +41,7 @@ class MainWindow(QMainWindow):
     """Main application window."""
 
     def __init__(self, bridge: SessionBridge, parent=None) -> None:
+        """Initialize the instance and its state."""
         super().__init__(parent)
         self.bridge = bridge
 
@@ -95,6 +96,7 @@ class MainWindow(QMainWindow):
         return None
 
     def _build_ui(self) -> None:
+        """Build ui."""
         central = QWidget()
         self.setCentralWidget(central)
 
@@ -245,6 +247,7 @@ class MainWindow(QMainWindow):
         self.pages["profile"] = self.profile_page
 
     def _build_nav(self) -> None:
+        """Build nav."""
         self.nav_list.currentRowChanged.connect(self._on_nav_changed)
         self.nav_list.setCurrentRow(0)
 
@@ -252,6 +255,7 @@ class MainWindow(QMainWindow):
         # The rail itself (☰ + theme icon) is created in _build_ui. This hook
         # just syncs the theme glyph + tooltip from the saved mode and wires
         # the app-wide Ctrl+T shortcut. Called once from __init__.
+        """Build top rail."""
         from desktop import theme as _theme_mod
         self.theme_btn.setIcon(self._icon_for_current())
         self.theme_btn.setToolTip(
@@ -377,13 +381,15 @@ class MainWindow(QMainWindow):
             self.sidebar.setFixedWidth(0)
 
     def _build_statusbar(self) -> None:
+        """Build statusbar."""
         self.status = QStatusBar()
         self.setStatusBar(self.status)
-        self.status_version = QLabel("v2.0")
+        self.status_version = QLabel("v2.0.0")
         self.status_version.setObjectName("version")
         self.status.addWidget(self.status_version)
 
     def _connect_signals(self) -> None:
+        """Connect signals."""
         self.bridge.user_changed.connect(self._on_user_changed)
 
     # -- Session initialisation ----------------------------------------------
@@ -394,10 +400,6 @@ class MainWindow(QMainWindow):
             init_db()
         except Exception as exc:
             log.warning("init_db failed: %s", exc)
-            # Silent failure was the "Home counters / Sessions show zero on a
-            # fresh install" report: every DB-backed card reads 0 with nothing
-            # on screen to say why. Stash it on the bridge; Home shows the
-            # reason instead of a mystery zero.
             self.bridge.set("db_init_error", str(exc))
             try:
                 self.status.showMessage(
@@ -468,6 +470,7 @@ class MainWindow(QMainWindow):
     # -- Slots ---------------------------------------------------------------
 
     def _on_nav_changed(self, row: int) -> None:
+        """Handle the nav changed event."""
         if row < 0 or row >= len(self.nav_items):
             return
         key = self.nav_items[row][0]
@@ -485,6 +488,7 @@ class MainWindow(QMainWindow):
             self.profile_page.refresh()
 
     def _on_user_changed(self, user_id) -> None:
+        """Handle the user changed event."""
         if hasattr(self, "home_page"):
             try:
                 self.home_page.refresh()
@@ -526,6 +530,7 @@ class MainWindow(QMainWindow):
         return False
 
     def _on_global_undo(self) -> None:
+        """Handle the global undo event."""
         if self._focused_text_undo_redo("undo"):
             return
         if hasattr(self.bridge, "undo_pipeline") and self.bridge.undo_pipeline():
@@ -537,6 +542,7 @@ class MainWindow(QMainWindow):
             self.status.showMessage("Nothing to undo", 2500)
 
     def _on_global_redo(self) -> None:
+        """Handle the global redo event."""
         if self._focused_text_undo_redo("redo"):
             return
         if hasattr(self.bridge, "redo_pipeline") and self.bridge.redo_pipeline():

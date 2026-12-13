@@ -57,16 +57,19 @@ class ResponsiveController(QObject):
     density_changed = Signal(str)
 
     def __init__(self, parent: QObject | None = None) -> None:
+        """Initialize the instance and its state."""
         super().__init__(parent)
         self._mode: str = ResponsiveMode.STANDARD
         self._density: str = HeightDensity.COMFORTABLE
 
     @property
     def mode(self) -> str:
+        """Perform mode."""
         return self._mode
 
     @property
     def density(self) -> str:
+        """Perform density."""
         return self._density
 
     def update_for_size(self, size: QSize) -> tuple[bool, bool]:

@@ -36,6 +36,7 @@ class DistributionSettings(StatisticalSettings):
     """Generate + Layout + Typography settings for the distribution type."""
 
     def _build(self):
+        """Build the widget."""
         super()._build()
         # The distribution form stores the colour-by column under "color"
         # (the key WIDGET_SPEC declares for this type) rather than
@@ -47,6 +48,7 @@ class DistributionSettings(StatisticalSettings):
                 setattr(self, attr, None)
 
     def prefill(self, values):
+        """Perform prefill."""
         v = values or {}
         # Snap the stored values to options that actually exist BEFORE pushing
         # them into the widgets. A chart saved against a different dataset (or
@@ -89,20 +91,24 @@ class DistributionSettings(StatisticalSettings):
         self._sync_layout_palette_widget(self._pending.get('palette'))
 
     def _on_numeric(self, sel):
+        """Handle the numeric event."""
         self._pending['x'] = list(sel or [])
         self._mark_dirty(emit=True)
 
     def _on_color(self, text):
+        """Handle the color event."""
         self._pending['color'] = None if text in ('', NONE_SENTINEL) else text
         self._mark_dirty(emit=True)
 
     def _on_palette(self, text):
+        """Handle the palette event."""
         self._pending['palette'] = text
         self._layout_opts['palette'] = text
         self._sync_layout_palette_widget(text)
         self._mark_dirty(emit=True)
 
     def collect_values(self):
+        """Collect values."""
         try:
             return {'x': list(self._pending.get('x') or []),
                     'color': self._pending.get('color'),
@@ -110,6 +116,7 @@ class DistributionSettings(StatisticalSettings):
         except Exception:
             return {'x': [], 'color': None, 'palette': None}
     def build_generate(self):
+        """Build generate."""
         self._build()
         root, rl = page_root()
         rl.addWidget(hint_label('Adjust options below. All selections are live \u2014 no submit needed until Generate.'))
@@ -187,6 +194,7 @@ class DistributionSettings(StatisticalSettings):
 
 
     def build_layout(self):
+        """Build layout."""
         root, rl = page_root()
         cols = QWidget()
         cl = QHBoxLayout(cols)
@@ -283,6 +291,7 @@ class DistributionSettings(StatisticalSettings):
         return root
 
     def prefill_layout(self, values):
+        """Perform prefill layout."""
         super().prefill_layout(values)
         # The two histogram controls are the only rows statistical does not
         # already know how to restore, so they are handled here.

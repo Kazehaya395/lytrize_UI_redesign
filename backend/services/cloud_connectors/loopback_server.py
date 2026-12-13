@@ -46,6 +46,7 @@ _SUCCESS_HTML = """<!doctype html>
 
 
 def _render_status_page(title: str, body: str) -> bytes:
+    """Render status page."""
     return (
         _SUCCESS_HTML
         .replace("__TITLE__", html.escape(title))
@@ -129,6 +130,7 @@ def run_oauth_loopback(
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     server.timeout = 0.5
     port = server.server_address[1]
+    allowed_hosts.update({f"localhost:{port}", f"127.0.0.1:{port}"})
     redirect_uri = f"http://127.0.0.1:{port}/oauth/callback"
 
     serve_thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -297,20 +299,38 @@ def run_google_picker_loopback(
     done = threading.Event()
     payload_holder: Dict[str, Any] = {}
 
+    def _safe_js_json(val: Any) -> str:
+        return (
+            json.dumps(val)
+            .replace("<", "\u003c")
+            .replace(">", "\u003e")
+            .replace("&", "\u0026")
+        )
+
     page_bytes = (
         _PICKER_HTML
-        .replace("__ACCESS_TOKEN__", json.dumps(access_token))
-        .replace("__API_KEY__", json.dumps(api_key))
-        .replace("__APP_ID__", json.dumps(app_id or ""))
-        .replace("__NONCE__", json.dumps(nonce))
+        .replace("__ACCESS_TOKEN__", _safe_js_json(access_token))
+        .replace("__API_KEY__", _safe_js_json(api_key))
+        .replace("__APP_ID__", _safe_js_json(app_id or ""))
+        .replace("__NONCE__", _safe_js_json(nonce))
         .encode("utf-8")
     )
+
+    allowed_hosts: set[str] = set()
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
 
+        def _is_valid_host(self) -> bool:
+            host = (self.headers.get("Host") or "").strip().lower()
+            return bool(host and host in allowed_hosts)
+
         def do_GET(self) -> None:  # noqa: N802
+            if not self._is_valid_host():
+                self.send_response(403)
+                self.end_headers()
+                return
             parsed = urllib.parse.urlsplit(self.path)
             if parsed.path != "/picker":
                 self.send_response(404)
@@ -319,21 +339,37 @@ def run_google_picker_loopback(
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
             self.end_headers()
             self.wfile.write(page_bytes)
 
         def do_POST(self) -> None:  # noqa: N802
+            if not self._is_valid_host():
+                self.send_response(403)
+                self.end_headers()
+                return
+            origin = (self.headers.get("Origin") or "").strip().lower()
+            if origin and origin not in {f"http://{h}" for h in allowed_hosts}:
+                self.send_response(403)
+                self.end_headers()
+                return
             parsed = urllib.parse.urlsplit(self.path)
             if parsed.path != "/picker/result":
                 self.send_response(404)
                 self.end_headers()
                 return
-            if self.headers.get("X-Lytrize-Nonce") != nonce:
+            if not secrets.compare_digest(self.headers.get("X-Lytrize-Nonce") or "", nonce):
                 self.send_response(403)
                 self.end_headers()
                 return
-            length = int(self.headers.get("Content-Length") or "0")
-            raw = self.rfile.read(min(length, 256 * 1024))
+            try:
+                length = int(self.headers.get("Content-Length") or "0")
+            except ValueError:
+                length = 0
+            length = max(0, min(length, 256 * 1024))
+            raw = self.rfile.read(length)
             try:
                 payload_holder["data"] = json.loads(raw.decode("utf-8"))
             except Exception:

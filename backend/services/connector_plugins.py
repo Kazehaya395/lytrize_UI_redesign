@@ -112,6 +112,7 @@ class ConnectorSpec:
     source_path: str = field(default="<built-in>", compare=False)
 
     def __post_init__(self) -> None:
+        """Implement Python `post_init` behavior."""
         if not _KIND_RE.match(str(self.kind or "")):
             raise ValueError(
                 f"connector kind {self.kind!r} must match {_KIND_RE.pattern}")
@@ -141,6 +142,7 @@ class PluginLoadResult:
 
     @property
     def kinds(self) -> list[str]:
+        """Perform kinds."""
         return sorted(spec.kind for spec in self.specs)
 
 
@@ -224,6 +226,7 @@ def driver_status(spec: ConnectorSpec) -> str:
 
 
 def _load_one(path: Path) -> ConnectorSpec:
+    """Load one."""
     name = f"lytrize_connector_{path.stem}_{abs(hash(str(path))) % 10**8}"
     spec = importlib.util.spec_from_file_location(name, path)
     if spec is None or spec.loader is None:

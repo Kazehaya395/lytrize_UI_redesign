@@ -37,6 +37,7 @@ class _ClassifyList(QListWidget):
     moved = Signal()
 
     def __init__(self, owner, *args, **kwargs) -> None:
+        """Initialize the instance and its state."""
         super().__init__(*args, **kwargs)
         self._owner = owner
         self.setDragEnabled(True)
@@ -48,9 +49,11 @@ class _ClassifyList(QListWidget):
 
     # -- drag: package all selected item texts --
     def mimeTypes(self):
+        """Perform mime types."""
         return ["application/x-lytrize-columns"]
 
     def mimeData(self, items) -> QMimeData:
+        """Perform mime data."""
         mime = QMimeData()
         payload = "\x1f".join(it.text() for it in items)
         mime.setData("application/x-lytrize-columns", payload.encode("utf-8"))
@@ -58,6 +61,7 @@ class _ClassifyList(QListWidget):
 
     # -- drop: move the dragged columns into THIS list --
     def dropEvent(self, event):
+        """Handle dropped files or items."""
         if not event.mimeData().hasFormat("application/x-lytrize-columns"):
             event.ignore()
             return
@@ -100,6 +104,7 @@ class ColumnClassifierPanel(QWidget):
     classification_confirmed = Signal(dict)  # emits {"numeric": [...], "categorical": [...], "datetime": [...]}
 
     def __init__(self, bridge, parent=None) -> None:
+        """Initialize the instance and its state."""
         super().__init__(parent)
         self.bridge = bridge
         self._df: Optional[pl.DataFrame] = None
@@ -113,6 +118,7 @@ class ColumnClassifierPanel(QWidget):
     # -- UI construction ----------------------------------------------------
 
     def _build_ui(self) -> None:
+        """Build ui."""
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(12)
@@ -222,6 +228,7 @@ class ColumnClassifierPanel(QWidget):
     # -- Signal connections -------------------------------------------------
 
     def _connect_signals(self) -> None:
+        """Connect signals."""
         self.list_num.itemSelectionChanged.connect(self._on_selection_changed)
         self.list_cat.itemSelectionChanged.connect(self._on_selection_changed)
         self.list_dt.itemSelectionChanged.connect(self._on_selection_changed)
@@ -300,6 +307,7 @@ class ColumnClassifierPanel(QWidget):
     # -- Slots --------------------------------------------------------------
 
     def _on_selection_changed(self) -> None:
+        """Handle the selection changed event."""
         self._check_overlap()
 
     def _on_move_done(self) -> None:
@@ -309,6 +317,7 @@ class ColumnClassifierPanel(QWidget):
         self._update_confirm_state()
 
     def _on_confirm(self) -> None:
+        """Handle the confirm event."""
         if not self._df_is_valid():
             return
         classification = self.get_classification()
@@ -428,6 +437,7 @@ class ColumnClassifierPanel(QWidget):
         return True
 
     def _clear_lists(self) -> None:
+        """Clear lists."""
         self.list_num.clear()
         self.list_cat.clear()
         self.list_dt.clear()

@@ -59,6 +59,8 @@ KPI_SPECS: list[dict[str, Any]] = [
      "fields": ["col", "filter_col"]},
     {"key": "vs_mean", "label": "% vs Column Average", "icon": "\u2696\uFE0F",
      "fields": ["col", "group_col", "filter_val"]},
+    {"key": "metric", "label": "Model Metric", "icon": "\U0001F4D0",
+     "fields": ["metric_id"]},
     {"key": "custom", "label": "Custom Expression", "icon": "\u270F\uFE0F",
      "fields": ["formula"]},
 ]
@@ -82,12 +84,14 @@ def kpi_icons() -> dict[str, str]:
 
 
 def _require_col(df: pl.DataFrame, col: Optional[str]) -> Optional[str]:
+    """Perform require col."""
     if col is None or col not in df.columns:
         return None
     return col
 
 
 def _numeric_expr(col: str) -> pl.Expr:
+    """Perform numeric expr."""
     return pl.col(col).cast(pl.Float64, strict=False)
 
 
@@ -259,6 +263,7 @@ def _as_frame(df):
 
 
 def numeric_columns(df):
+    """Perform numeric columns."""
     frame = _as_frame(df)
     if frame is None:
         try:
@@ -279,6 +284,7 @@ def numeric_columns(df):
 
 
 def category_columns(df):
+    """Perform category columns."""
     frame = _as_frame(df)
     if frame is None:
         try:
@@ -299,6 +305,7 @@ def category_columns(df):
 
 
 def date_columns(df):
+    """Perform date columns."""
     frame = _as_frame(df)
     if frame is None:
         try:
@@ -326,6 +333,7 @@ def date_columns(df):
 
 
 def distinct_values(df, col, limit=2000):
+    """Perform distinct values."""
     frame = _as_frame(df)
     if frame is None:
         return []
@@ -345,48 +353,59 @@ def distinct_values(df, col, limit=2000):
 # =========================================================================
 
 def _kpi_sum(df: pl.DataFrame, col: str) -> Any:
+    """Perform kpi sum."""
     return df.select(_numeric_expr(col).sum()).item()
 
 
 def _kpi_mean(df: pl.DataFrame, col: str) -> Any:
+    """Perform kpi mean."""
     return df.select(_numeric_expr(col).mean()).item()
 
 
 def _kpi_median(df: pl.DataFrame, col: str) -> Any:
+    """Perform kpi median."""
     return df.select(_numeric_expr(col).median()).item()
 
 
 def _kpi_count(df: pl.DataFrame) -> Any:
+    """Perform kpi count."""
     return df.height
 
 
 def _kpi_count_nonnull(df: pl.DataFrame, col: str) -> Any:
     # 2b: .count() counts non-null values directly; .drop_nulls().len()
     # materialises a filtered copy of the column first.
+    """Perform kpi count nonnull."""
     return df.select(pl.col(col).count()).item()
 
 
 def _kpi_min(df: pl.DataFrame, col: str) -> Any:
+    """Perform kpi min."""
     return df.select(_numeric_expr(col).min()).item()
 
 
 def _kpi_max(df: pl.DataFrame, col: str) -> Any:
+    """Perform kpi max."""
     return df.select(_numeric_expr(col).max()).item()
 
 
 def _kpi_std(df: pl.DataFrame, col: str) -> Any:
+    """Perform kpi std."""
     return df.select(_numeric_expr(col).std()).item()
 
 
 def _kpi_nunique(df: pl.DataFrame, col: str) -> Any:
+    """Perform kpi nunique."""
     return df.select(pl.col(col).n_unique()).item()
 
 
 def _kpi_missing(df: pl.DataFrame, col: str) -> Any:
+    """Perform kpi missing."""
     return df.select(pl.col(col).null_count()).item()
 
 
 def _kpi_date_range(df: pl.DataFrame, col: str) -> Any:
+    """Perform kpi date range."""
     if df[col].dtype in (pl.Date, pl.Datetime):
         min_v = df.select(pl.col(col).min()).item()
         max_v = df.select(pl.col(col).max()).item()
@@ -408,6 +427,7 @@ def _filtered(df: pl.DataFrame, col: Optional[str], val: Any) -> pl.DataFrame:
 
 
 def _kpi_share(df: pl.DataFrame, col: str, group_col: str, filter_val: Any) -> Any:
+    """Perform kpi share."""
     if group_col and group_col in df.columns:
         total = df.select(_numeric_expr(col).sum()).item()
         if total == 0 or total is None:
@@ -422,10 +442,12 @@ def _kpi_share(df: pl.DataFrame, col: str, group_col: str, filter_val: Any) -> A
 
 
 def _kpi_top_cat(df: pl.DataFrame, group_col: str, metric_col: str) -> Any:
+    """Perform kpi top cat."""
     return _kpi_extreme_cat(df, group_col, metric_col, top=True)
 
 
 def _kpi_bottom_cat(df: pl.DataFrame, group_col: str, metric_col: str) -> Any:
+    """Perform kpi bottom cat."""
     return _kpi_extreme_cat(df, group_col, metric_col, top=False)
 
 
@@ -555,11 +577,13 @@ _KPI_CALCS = {
 
 
 def _extreme_label(key: str, group_col: Optional[str]) -> str:
+    """Perform extreme label."""
     word = "Top" if key == "top_cat" else "Bottom"
     return f"{word} {group_col}" if group_col else word
 
 
 def _period_label(key: str, col: Optional[str], baseline_period: str) -> str:
+    """Perform period label."""
     if key == "yoy":
         return f"YoY {col}"
     if key == "mom_given" and baseline_period:
@@ -592,6 +616,7 @@ _GRANULARITY_BUCKET = {
 
 
 def _date_col_expr_for_schema(date_col: str, dtype: Any) -> pl.Expr:
+    """Perform date col expr for schema."""
     if dtype == pl.Date:
         return pl.col(date_col).cast(pl.Datetime)
     if dtype in (pl.Utf8, pl.String):
@@ -606,6 +631,7 @@ def _date_col_expr_for_schema(date_col: str, dtype: Any) -> pl.Expr:
 
 
 def _infer_date_col(frame, schema: dict, preferred: Optional[str]) -> Optional[str]:
+    """Infer date col."""
     if preferred and preferred in schema:
         return preferred
     temporal = [name for name, dtype in schema.items()
@@ -763,7 +789,43 @@ def _attach_trend(result: dict, data, kpi_type: str, kwargs: dict) -> dict:
             if hasattr(schema[measure], "is_float") and schema[measure].is_float():
                 miss = miss | pl.col(measure).is_nan()
             agg_expr = miss.sum().cast(pl.Float64).alias("__value")
-        elif key == "custom":
+        elif key in ("metric", "custom"):
+            _expr_text = str(kwargs.get("metric_id") or "") if key == "metric" else str(kwargs.get("formula") or "")
+            _use_semantic = (key == "metric")
+            if not _use_semantic and _expr_text.strip():
+                try:
+                    from services.metric_engine import has_aggregate_syntax
+                    _use_semantic = has_aggregate_syntax(_expr_text)
+                except Exception:
+                    _use_semantic = False
+            if _use_semantic and _expr_text.strip():
+                try:
+                    from services.semantic_query_planner import AnalyticalQuery, execute_semantic_query
+                    _src_frame = scoped.collect() if isinstance(scoped, pl.LazyFrame) else scoped
+                    _qres = execute_semantic_query(
+                        _src_frame,
+                        AnalyticalQuery(
+                            metrics=[_expr_text],
+                            dimensions=[bucket_col],
+                            sort_by=bucket_col,
+                            descending=False,
+                        ),
+                        catalog=kwargs.get("semantic_catalog"),
+                    )
+                    if _qres.df is not None and _qres.df.height > 0:
+                        _mcol = _qres.metric_columns[0]
+                        _pts = [
+                            [str(row[0]), float(row[1])]
+                            for row in _qres.df.select([bucket_col, _mcol]).iter_rows()
+                            if row[0] is not None and row[1] is not None and math.isfinite(float(row[1]))
+                        ]
+                        trend = _pts[-tail_cap:]
+                        if len(trend) >= 2:
+                            result["trend"] = trend
+                        return result
+                except Exception:
+                    log.debug("Semantic trend failed for %r", _expr_text, exc_info=True)
+                    return result
             from services.polars_engine import compile_numeric_formula
             agg_expr = compile_numeric_formula(scoped, str(kwargs.get("formula") or "")).sum().alias("__value")
         elif key == "mean":
@@ -850,6 +912,23 @@ def calc_kpi(df, kpi_type: str, **kwargs) -> dict:
     error text.  A dashboard with one bad KPI should still render the other
     nine.
     """
+    # Semantic Layer fast-path: saved Model Metrics and aggregate custom formulas
+    # (e.g. SUM(Exited) / COUNT_ROWS() * 100) route through the relationship-aware
+    # semantic query planner so ratios never suffer from sum-of-ratios distortion.
+    _early_spec = kpi_spec(kpi_type)
+    _early_key = _early_spec["key"]
+    _early_formula = str(kwargs.get("formula") or "").strip()
+    _early_metric_id = str(kwargs.get("metric_id") or "").strip()
+    _route_semantic = (_early_key == "metric")
+    if not _route_semantic and _early_key == "custom" and _early_formula:
+        try:
+            from services.metric_engine import has_aggregate_syntax
+            _route_semantic = has_aggregate_syntax(_early_formula)
+        except Exception:
+            _route_semantic = False
+    if _route_semantic:
+        return _calc_semantic_kpi(df, kpi_type, _early_spec, kwargs)
+
     # Explicitly dispatch PolarsDataset to the Polars-native implementation.
     # This must come before any access to df.height in _evaluate().
     if hasattr(df, "frame") and getattr(df, "frame", None) is not None and getattr(df, "frame") is not df:
@@ -948,6 +1027,98 @@ def calc_kpi(df, kpi_type: str, **kwargs) -> dict:
 # decision. A module-local set for the duration of one evaluation is the same
 # trade the codebase already makes for the report style, and it is reset in a
 # finally so a failure cannot leak a unit into the next card.
+def _calc_semantic_kpi(df, kpi_type: str, spec: dict, kwargs: dict) -> dict:
+    """Evaluate a saved Model Metric or aggregate custom expression via the semantic planner."""
+    from services.semantic_model import format_scalar
+    from services.semantic_query_planner import evaluate_metric_scalar
+
+    key = spec["key"]
+    metric_id = str(kwargs.get("metric_id") or "").strip()
+    formula = str(kwargs.get("formula") or "").strip()
+    label = kwargs.get("label")
+    unit = str(kwargs.get("unit") or "auto")
+    data_model = kwargs.get("data_model")
+    catalog = kwargs.get("semantic_catalog")
+    if catalog is None and data_model is not None and hasattr(data_model, "semantic_catalog"):
+        catalog = data_model.semantic_catalog
+    active_filters = kwargs.get("active_filters")
+
+    target_ref = metric_id if key == "metric" else formula
+    metric_spec = catalog.get_metric(metric_id) if (key == "metric" and catalog is not None and metric_id) else None
+    out_label = label or (metric_spec.name if metric_spec is not None else spec["label"])
+
+    recipe = {
+        "kpi_type": kpi_type,
+        "kpi_key": key,
+        "metric_id": metric_id,
+        "formula": formula,
+        "label": label,
+        "unit": unit,
+        "trend_date_col": kwargs.get("trend_date_col"),
+    }
+    if isinstance(kwargs.get("sparkline"), dict):
+        recipe["sparkline"] = dict(kwargs["sparkline"])
+    if kwargs.get("invert_polarity") is not None:
+        recipe["invert_polarity"] = bool(kwargs["invert_polarity"])
+
+    prefix = ""
+    suffix = ""
+    value_text = "--"
+    try:
+        if not target_ref:
+            raise ValueError("Select a Model Metric" if key == "metric" else "Enter a formula")
+        source = data_model if data_model is not None else _as_frame(df)
+        scalar = evaluate_metric_scalar(
+            source,
+            target_ref,
+            filters=active_filters,
+            catalog=catalog,
+        )
+        effective_spec = metric_spec
+        if effective_spec is not None and not label:
+            out_label = effective_spec.name
+        if scalar is None:
+            value_text = "--"
+        elif effective_spec is not None:
+            eff_unit = unit if unit != "auto" else (effective_spec.unit or "auto")
+            value_text = format_scalar(
+                scalar,
+                fmt=effective_spec.number_format,
+                decimals=effective_spec.decimals,
+                unit=eff_unit,
+                prefix=effective_spec.prefix,
+                suffix=effective_spec.suffix,
+            )
+        else:
+            global _CURRENT_UNIT
+            _prev_u = _CURRENT_UNIT
+            _CURRENT_UNIT = unit
+            try:
+                value_text = fmt_num(scalar)
+            finally:
+                _CURRENT_UNIT = _prev_u
+    except Exception as exc:
+        log.debug("Semantic KPI %r failed: %s", target_ref, exc, exc_info=True)
+        value_text = "Err: %s" % (str(exc)[:60] or exc.__class__.__name__)
+
+    result = {
+        "uid": str(kwargs.get("uid") or new_kpi_uid()),
+        "icon": spec["icon"],
+        "label": out_label,
+        "value": value_text,
+        "prefix": prefix,
+        "suffix": suffix,
+        "change_pct": None,
+        "_recipe": recipe,
+    }
+    if isinstance(kwargs.get("sparkline"), dict):
+        result["sparkline"] = dict(kwargs["sparkline"])
+    try:
+        return _attach_trend(result, df, kpi_type, kwargs)
+    except Exception:
+        return result
+
+
 _CURRENT_UNIT = "auto"
 
 
@@ -1116,8 +1287,15 @@ def _kpi_month_pair(df: pl.DataFrame, filter_col, col, baseline_period):
         return None, None
 
 
-def recompute(recipe: dict, df: pl.DataFrame) -> dict:
-    """Recompute a KPI from its stored ``_recipe`` against *df*.
+def recompute(
+    recipe: dict,
+    df: pl.DataFrame,
+    *,
+    data_model: Any = None,
+    semantic_catalog: Any = None,
+    active_filters: Any = None,
+) -> dict:
+    """Recompute a KPI from its stored ``_recipe`` against *df* or *data_model*.
 
     This is the "re-open a saved dashboard after re-uploading the file" path.
     A column that no longer exists is dropped from the recipe rather than
@@ -1125,13 +1303,16 @@ def recompute(recipe: dict, df: pl.DataFrame) -> dict:
     taking the dashboard down.
     """
     r = dict(recipe or {})
-    cols = set(str(c) for c in df.columns)
+    cols = set(str(c) for c in df.columns) if df is not None and hasattr(df, "columns") else set()
 
     def _alive(name):
         return name if (name and str(name) in cols) else None
 
-    stale = [str(r.get(k)) for k in ("col", "group_col", "metric_col", "filter_col")
-             if r.get(k) and str(r.get(k)) not in cols]
+    is_metric = str(r.get("kpi_key") or "").lower() == "metric" or str(r.get("kpi_type") or "") == "Model Metric"
+    stale = [] if is_metric else [
+        str(r.get(k)) for k in ("col", "group_col", "metric_col", "filter_col")
+        if r.get(k) and str(r.get(k)) not in cols
+    ]
 
     out = calc_kpi(
         df,
@@ -1143,9 +1324,15 @@ def recompute(recipe: dict, df: pl.DataFrame) -> dict:
         filter_val=r.get("filter_val"),
         label=r.get("label"),
         formula=r.get("formula", ""),
+        metric_id=r.get("metric_id", ""),
         baseline_period=r.get("baseline_period", ""),
+        unit=r.get("unit", "auto"),
         trend_date_col=_alive(r.get("trend_date_col")),
         sparkline=r.get("sparkline"),
+        invert_polarity=r.get("invert_polarity"),
+        data_model=data_model,
+        semantic_catalog=semantic_catalog,
+        active_filters=active_filters,
     )
     if stale:
         out["stale"] = ", ".join(stale)
@@ -1154,7 +1341,14 @@ def recompute(recipe: dict, df: pl.DataFrame) -> dict:
     return out
 
 
-def recompute_all(kpis: list, df: pl.DataFrame) -> list:
+def recompute_all(
+    kpis: list,
+    df: pl.DataFrame,
+    *,
+    data_model: Any = None,
+    semantic_catalog: Any = None,
+    active_filters: Any = None,
+) -> list:
     """Recompute a whole KPI list."""
     out = []
     for k in list(kpis or []):
@@ -1164,7 +1358,13 @@ def recompute_all(kpis: list, df: pl.DataFrame) -> list:
             if k.get("sparkline") and "sparkline" not in recipe:
                 recipe["sparkline"] = dict(k["sparkline"])
             try:
-                fresh = recompute(recipe, df)
+                fresh = recompute(
+                    recipe,
+                    df,
+                    data_model=data_model,
+                    semantic_catalog=semantic_catalog,
+                    active_filters=active_filters,
+                )
                 if k.get("label"):
                     fresh["label"] = k["label"]
                 if k.get("style"):

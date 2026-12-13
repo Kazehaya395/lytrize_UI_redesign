@@ -93,6 +93,7 @@ class DataSourceError(ValueError):
 
 
 def _require_polars() -> None:
+    """Perform require polars."""
     if pl is None:
         raise DataSourceError(
             "polars is required for data sources. "
@@ -101,6 +102,7 @@ def _require_polars() -> None:
 
 
 def _with_row_id(lazy) -> Any:
+    """Perform with row id."""
     _require_polars()
     names = set(lazy.collect_schema().names())
     row_id = ROW_ID
@@ -128,12 +130,15 @@ class DataSource(Protocol):
     label: str
 
     def lazy_frame(self) -> Any:      # pl.LazyFrame with the row-id column
+        """Perform lazy frame."""
         ...
 
     def fingerprint(self) -> str:
+        """Perform fingerprint."""
         ...
 
     def describe(self) -> dict:
+        """Perform describe."""
         ...
 
     def to_dataset(self):
@@ -142,11 +147,13 @@ class DataSource(Protocol):
 
 
 def _dataset_from(lazy, *, source: str, revision: str, row_id: str):
+    """Perform dataset from."""
     from services.polars_engine import PolarsDataset
     return PolarsDataset(lazy, source, revision, row_id)
 
 
 def _fingerprint_file(path: Path, tag: str) -> str:
+    """Perform fingerprint file."""
     try:
         stat = path.stat()
         material = f"{tag}:{path.resolve()}:{stat.st_size}:{stat.st_mtime_ns}"
@@ -161,6 +168,7 @@ class ParquetSource:
     kind = "parquet"
 
     def __init__(self, path: str | Path) -> None:
+        """Initialize the instance and its state."""
         _require_polars()
         self.path = Path(path).expanduser().resolve()
         if not self.path.is_file():
@@ -168,18 +176,22 @@ class ParquetSource:
         self.label = self.path.name
 
     def lazy_frame(self):
+        """Perform lazy frame."""
         lazy, row_id = _with_row_id(pl.scan_parquet(self.path))
         self._row_id = row_id
         return lazy
 
     def fingerprint(self) -> str:
+        """Perform fingerprint."""
         return _fingerprint_file(self.path, "parquet")
 
     def describe(self) -> dict:
+        """Perform describe."""
         return {"kind": self.kind, "label": self.label,
                 "uri": str(self.path), "fingerprint": self.fingerprint()}
 
     def to_dataset(self):
+        """Perform to dataset."""
         lazy = self.lazy_frame()
         return _dataset_from(lazy, source=str(self.path),
                              revision=self.fingerprint(), row_id=self._row_id)
@@ -191,6 +203,7 @@ class CsvSource:
     kind = "csv"
 
     def __init__(self, path: str | Path, *, separator: str = ",") -> None:
+        """Initialize the instance and its state."""
         _require_polars()
         self.path = Path(path).expanduser().resolve()
         if not self.path.is_file():
@@ -199,7 +212,9 @@ class CsvSource:
         self.label = self.path.name
 
     def lazy_frame(self):
-        lazy = pl.scan_csv(
+        """Perform lazy frame."""
+        from services.polars_engine import scan_csv_resilient
+        lazy = scan_csv_resilient(
             self.path,
             separator=self.separator,
             has_header=True,
@@ -212,13 +227,16 @@ class CsvSource:
         return lazy
 
     def fingerprint(self) -> str:
+        """Perform fingerprint."""
         return _fingerprint_file(self.path, "csv")
 
     def describe(self) -> dict:
+        """Perform describe."""
         return {"kind": self.kind, "label": self.label,
                 "uri": str(self.path), "fingerprint": self.fingerprint()}
 
     def to_dataset(self):
+        """Perform to dataset."""
         lazy = self.lazy_frame()
         return _dataset_from(lazy, source=str(self.path),
                              revision=self.fingerprint(), row_id=self._row_id)
@@ -230,6 +248,7 @@ _SIMPLE_IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_$]*$")
 
 
 def _quote_ident(name: str) -> str:
+    """Quote ident."""
     return '"' + str(name).replace('"', '""') + '"'
 
 
@@ -252,6 +271,7 @@ class SqlSource:
     def __init__(self, *, connection: Any = None, uri: str = "",
                  query: str = "", table: str = "",
                  limit: Optional[int] = None, engine: str = "") -> None:
+        """Initialize the instance and its state."""
         _require_polars()
         query = re.sub(r"[\s;]+$", "", query or "").strip()
         table = (table or "").strip()
@@ -302,6 +322,7 @@ class SqlSource:
         return self.query
 
     def _resolve_sqlite_path(self) -> Optional[Path]:
+        """Resolve sqlite path."""
         raw = self.uri
         m = re.match(r"^sqlite:///(.+)$", raw)
         if not m:
@@ -310,13 +331,17 @@ class SqlSource:
         return target if target.is_file() else None
 
     def _read(self):
+        """Read the widget."""
         query = self.effective_query()
         if self.connection is not None:
             return pl.read_database(query, self.connection)
         sqlite_path = self._resolve_sqlite_path()
         if sqlite_path is not None:
-            conn = sqlite3.connect(str(sqlite_path))
+            from urllib.parse import quote as _url_quote
+            ro_uri = f"file:{_url_quote(str(sqlite_path.resolve()))}?mode=ro"
+            conn = sqlite3.connect(ro_uri, uri=True)
             try:
+                conn.execute("PRAGMA query_only = ON")
                 return pl.read_database(query, conn)
             finally:
                 conn.close()
@@ -325,7 +350,7 @@ class SqlSource:
             return pl.read_database_uri(query, self.uri, **kwargs)
         except Exception as exc:
             raise DataSourceError(
-                f"Could not read from {_redact(self.uri)}: {exc}. "
+                f"Could not read from {_redact(self.uri)}: {_redact(str(exc))}. "
                 "Install the driver for this engine (e.g. connectorx or an "
                 "ADBC driver), or register a custom source with "
                 "register_source().") from exc
@@ -348,7 +373,6 @@ class SqlSource:
     #     pattern and quoted, never interpolated from raw user text;
     #   * an aggregate not in the allow-list is rejected, not guessed;
     #   * an engine that cannot do it simply falls back to the extract path,
-    #     which is what every source did before this existed.
     PUSHDOWN_ENGINES = ("connectorx", "adbc")
     PUSHDOWN_AGGS = ("sum", "avg", "min", "max", "count")
 
@@ -410,7 +434,7 @@ class SqlSource:
             else:
                 sqlite_path = self._resolve_sqlite_path()
                 if sqlite_path is not None:
-                    conn = sqlite3.connect(str(sqlite_path))
+                    conn = sqlite3.connect(f"file:{sqlite_path.resolve()}?mode=ro", uri=True)
                     try:
                         frame = pl.read_database(sql, conn)
                     finally:
@@ -431,18 +455,21 @@ class SqlSource:
         # swapping the row-level path for an aggregated one would silently
         # change what every chart sees. DirectQuery is opted into explicitly
         # via aggregate_frame(), which returns one row per group.
+        """Perform lazy frame."""
         eager = self._read()
         lazy, row_id = _with_row_id(eager.lazy())
         self._row_id = row_id
         return lazy
 
     def fingerprint(self) -> str:
+        """Perform fingerprint."""
         material = (f"{self.kind}:{self.uri}|{self.query}"
                     f"|limit={self.limit}|engine={self.engine}")
         return (self.kind + ":"
                 + hashlib.sha256(material.encode("utf-8")).hexdigest()[:24])
 
     def describe(self) -> dict:
+        """Perform describe."""
         described = {"kind": self.kind, "label": self.label,
                      "uri": _redact(self.uri) or "connection",
                      "query": self.effective_query(),
@@ -454,6 +481,7 @@ class SqlSource:
         return described
 
     def to_dataset(self):
+        """Perform to dataset."""
         lazy = self.lazy_frame()
         source_id = _redact(self.uri) or "connection"
         return _dataset_from(lazy, source=source_id,

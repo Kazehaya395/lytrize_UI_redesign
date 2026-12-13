@@ -42,8 +42,6 @@ from .statistical import StatisticalSettings, NONE_SENTINEL
 PIE_TEXTINFO = ["label", "percent", "value", "label+percent", "label+value"]
 PIE_DIRECTION = ["clockwise", "counterclockwise"]
 
-# Generate-row options, from the old pie panel (screenshot pie1.png) and the
-# matching _WIDGET_SPEC entries.
 PIE_SORTS = ["Value ↓", "Value ↑", "Category A→Z", "Category Z→A"]
 TOP_N_RANGE = (0, 200)
 
@@ -59,6 +57,7 @@ class PieChartSettings(StatisticalSettings):
     """Generate + Layout + Typography settings for the Pie & Donut type."""
 
     def _build(self):
+        """Build the widget."""
         super()._build()
         # The template's x/y/palette shape does not describe this form: the pie
         # takes ONE dimension and ONE optional metric (the runner still receives
@@ -164,28 +163,34 @@ class PieChartSettings(StatisticalSettings):
 
     # -- Generate handlers -------------------------------------------------
     def _on_dim(self, text):
+        """Handle the dim event."""
         self._pending['x'] = str(text) if text else None
         self._mark_dirty(emit=True)
 
     def _on_metric(self, text):
+        """Handle the metric event."""
         self._pending['y'] = None if str(text or '') in ('', NONE_SENTINEL) else str(text)
         self._mark_dirty(emit=True)
 
     def _on_agg(self, text):
+        """Handle the agg event."""
         self._pending['agg'] = str(text)
         self._mark_dirty(emit=True)
 
     def _on_sort(self, text):
+        """Handle the sort event."""
         self._pending['sort'] = str(text)
         self._mark_dirty(emit=True)
 
     def _on_palette(self, text):
+        """Handle the palette event."""
         self._pending['palette'] = str(text)
         self._layout_opts['palette'] = str(text)
         self._sync_layout_palette_widget(str(text))
         self._mark_dirty(emit=True)
 
     def _on_topn(self, value):
+        """Handle the topn event."""
         self._pending['top_n'] = int(value or 0)
         self._mark_dirty(emit=True)
 
@@ -329,12 +334,17 @@ class PieChartSettings(StatisticalSettings):
         except (TypeError, ValueError):
             checkbox.setEnabled(False)
 
+    _mask_number_format = True
+
     def build_layout(self):
         """The shared Layout tab plus the pie-only rows, minus the bar rows."""
         root = super().build_layout()
         # A pie has no axes and no bars, so those controls are removed rather
         # than left in place doing nothing.
-        self._mask_rows(root, ("X-axis", "Y-axis", "Bar mode", "Bar gap", "Show grid", "Show border"))
+        masked = ("X-axis", "Y-axis", "Bar mode", "Bar gap", "Show grid", "Show border")
+        if self._mask_number_format:
+            masked = masked + ("Units", "Decimals")
+        self._mask_rows(root, masked)
         self._add_pie_rows(root)
         return root
 
@@ -390,6 +400,7 @@ class PieChartSettings(StatisticalSettings):
         return root
 
     def prefill_typography(self, values):
+        """Perform prefill typography."""
         super().prefill_typography(values)
         values = dict(values or {})
         slice_size = getattr(self, "_slice_size", None)
@@ -432,6 +443,7 @@ class PieChartSettings(StatisticalSettings):
                 pass
 
     def collect_typography(self):
+        """Collect typography."""
         opts = super().collect_typography()
         slice_size = getattr(self, "_slice_size", None)
         if slice_size is not None:

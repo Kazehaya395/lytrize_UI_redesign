@@ -56,6 +56,7 @@ import pathlib as _pathlib
 import tempfile as _tempfile
 
 def _resolve_db_path() -> str:
+    """Resolve db path."""
     env_path = os.environ.get("LYTRIZE_DB_PATH")
     if env_path:
         return env_path
@@ -107,6 +108,10 @@ def _connect():
 
 
     conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+    try:
+        os.chmod(DB_PATH, 0o600)
+    except OSError:
+        pass
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute("PRAGMA cache_size=-8000")
@@ -389,10 +394,6 @@ def init_db() -> None:
         c.execute("""CREATE INDEX IF NOT EXISTS idx_analysed_user
                      ON analysed_datasets(user_id)""")
 
-        # Home page counter: one row per finished dashboard export the user
-        # saved to a file (HTML or PNG) -- i.e. a report that was actually
-        # BUILT, not one that was merely saved as a session. Started in
-        # 2026-11; no reliable history exists before this, so no backfill.
         c.execute("""CREATE TABLE IF NOT EXISTS report_builds (
             id             INTEGER PRIMARY KEY AUTOINCREMENT,
             user_id        INTEGER NOT NULL,

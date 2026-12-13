@@ -26,6 +26,7 @@ class DataFrameModel(QAbstractTableModel):
     """
 
     def __init__(self, df: Optional[pl.DataFrame] = None, parent=None) -> None:
+        """Initialize the instance and its state."""
         super().__init__(parent)
         if df is not None and not isinstance(df, pl.DataFrame):
             try:
@@ -112,6 +113,7 @@ class DataFrameModel(QAbstractTableModel):
     # -- QAbstractTableModel overrides --------------------------------------
 
     def rowCount(self, parent=QModelIndex()) -> int:  # noqa: N802
+        """Return the number of visible table rows."""
         if parent.isValid():
             return 0
         n = getattr(self._df, "height", None)
@@ -122,11 +124,13 @@ class DataFrameModel(QAbstractTableModel):
         return n
 
     def columnCount(self, parent=QModelIndex()) -> int:  # noqa: N802
+        """Return the number of table columns."""
         if parent.isValid():
             return 0
         return len(self._df.columns)
 
     def data(self, index: QModelIndex, role: int = Qt.DisplayRole) -> Any:  # noqa: N802
+        """Return display, styling, or metadata for a table cell."""
         if not index.isValid():
             return None
         row = index.row()
@@ -167,6 +171,7 @@ class DataFrameModel(QAbstractTableModel):
         # so the header reads correctly in both dark and light modes).
         # Colors are cached per mode to avoid repeated resolve_color calls
         # during the relayout storm triggered by a theme toggle.
+        """Return header labels for the table model."""
         if role in (Qt.FontRole, Qt.ForegroundRole, Qt.BackgroundRole) and orientation in (Qt.Horizontal, Qt.Vertical):
             colors = self._header_colors
             if orientation == Qt.Horizontal and role in (Qt.FontRole, Qt.ForegroundRole):

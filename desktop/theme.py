@@ -131,10 +131,6 @@ THEMES = {
         "border_subtle": "#e2e8f0",
         "text": "#0f172a",
         "text_muted": "#475569",
-        # Light-mode "faint" text (placeholders, disabled states, hint
-        # labels) must stay readable on the near-white surfaces: #94a3b8
-        # was ~2.3:1 against #ffffff (the "unreadable tiles" report), while
-        # slate-500 clears 4.5:1 AA.
         "text_faint": "#64748b",
         "text_bright": "#4f46e5",
         "brand": "#475569",
@@ -195,6 +191,7 @@ def app_font() -> QFont:
     # UI font independently -- on some Windows 10 installs that lands on a
     # legacy bitmap-style face with no curly quotes/em dash and no smoothing,
     # which is what made the app look like it was from the XP era.
+    """Perform app font."""
     font = QFont()
     # A family LIST, not a single family: Inter has no emoji glyphs, so a
     # machine without a system emoji font (minimal Linux, some Windows 10
@@ -210,15 +207,18 @@ def app_font() -> QFont:
 
 
 def current_mode() -> str:
+    """Perform current mode."""
     return _current_mode
 
 
 def mode_tokens(mode=None):
+    """Perform mode tokens."""
     mode = mode or _current_mode
     return THEMES.get(mode, THEMES[_DEFAULT_MODE])
 
 
 def resolve_color(name, mode=None):
+    """Resolve color."""
     tokens = mode_tokens(mode)
     if name in tokens:
         return tokens[name]
@@ -228,6 +228,7 @@ def resolve_color(name, mode=None):
 
 # QPalette (covers native widgets not reached by QSS)
 def build_palette(mode=None):
+    """Build palette."""
     t = mode_tokens(mode)
     pal = QPalette()
     c = QColor
@@ -270,6 +271,7 @@ def build_qss(mode=None):
     # The main stylesheet uses palette() role references so that changing
     # QPalette (cheap) updates all colors without re-parsing the QSS (expensive).
     # Accent/danger/warning fills use hardcoded rgba that work on both modes.
+    """Build qss."""
     qss = f"""
 /* ---- Window shell ---- */
 QMainWindow, QStackedWidget#stack {{ background: palette(window); }}
@@ -324,10 +326,12 @@ QLabel[class="iconEmoji"] {{ font-size: 18px; }}
 
 
 def _statusbar_qss():
+    """Perform statusbar qss."""
     return f"""QStatusBar {{ background: palette(window); color: palette(window-text); border-top: 1px solid palette(midlight); }}"""
 
 
 def _buttons_qss():
+    """Perform buttons qss."""
     return f"""
 QPushButton {{ background: transparent; color: palette(window-text); border: 1.5px solid palette(mid); border-radius: 8px; padding: 7px 14px; font-weight: 700; font-size: {BASE_FONT_PT}dpt; }}
 QPushButton:hover {{ background: {ACCENT_RGBA_HOVER}; border-color: {ACCENT_LIGHT}; color: palette(window-text); }}
@@ -360,6 +364,7 @@ QPushButton[kind="icon"]:disabled {{ color: palette(mid); background: transparen
 
 
 def _inputs_qss():
+    """Perform inputs qss."""
     return f"""
 QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QDateEdit, QTimeEdit {{ background: palette(base); color: palette(window-text); border: 1px solid palette(mid); border-radius: 6px; padding: 6px 10px; font-size: {BASE_FONT_PT}dpt; selection-background-color: {ACCENT}; selection-color: #ffffff; }}
 QLineEdit:hover, QComboBox:hover, QSpinBox:hover, QDoubleSpinBox:hover {{ border-color: {ACCENT_LIGHT}; }}
@@ -371,6 +376,7 @@ QComboBox QAbstractItemView {{ background: palette(base); color: palette(window-
 
 
 def _tables_qss():
+    """Perform tables qss."""
     return f"""
 QTableView, QTableWidget {{ background: palette(window); color: palette(window-text); border: 1px solid palette(mid); border-radius: 8px; gridline-color: palette(mid); font-size: {BASE_FONT_PT}dpt; alternate-background-color: palette(alternate-base); }}
 QTableView::item, QTableWidget::item {{ padding: 4px 6px; }}
@@ -382,6 +388,7 @@ QTableCornerButton::section {{ background: palette(highlight); border: none; }}
 
 
 def _lists_qss():
+    """Perform lists qss."""
     return f"""
 QListWidget, QListView {{ background: palette(window); color: palette(window-text); border: 1px solid palette(midlight); border-radius: 8px; font-size: {BASE_FONT_PT}dpt; outline: none; }}
 QListWidget::item, QListView::item {{ padding: 6px 10px; border-radius: 4px; }}
@@ -391,6 +398,7 @@ QListWidget::item:selected, QListView::item:selected {{ background: {ACCENT_RGBA
 
 
 def _tabs_qss():
+    """Perform tabs qss."""
     return f"""
 QTabWidget::pane {{ border: 1px solid palette(midlight); border-radius: 6px; background: palette(window); top: -1px; }}
 QTabBar::tab {{ background: transparent; color: palette(window-text); padding: 8px 14px; border: none; border-bottom: 2px solid transparent; font-weight: 700; font-size: {BASE_FONT_PT}dpt; }}
@@ -400,6 +408,7 @@ QTabBar::tab:selected {{ color: {ACCENT}; border-bottom: 2px solid {ACCENT}; }}
 
 
 def _groupbox_qss():
+    """Perform groupbox qss."""
     return """
 QGroupBox { background: palette(alternate-base); border: 1px solid palette(mid); border-radius: 8px; margin-top: 10px; padding-top: 8px; font-weight: 700; color: palette(window-text); }
 QGroupBox::title { subcontrol-origin: margin; left: 12px; padding: 0 6px; color: palette(window-text); }
@@ -407,6 +416,7 @@ QGroupBox::title { subcontrol-origin: margin; left: 12px; padding: 0 6px; color:
 
 
 def _cards_qss(mode=None):
+    """Perform cards qss."""
     t = mode_tokens(mode)
     # The chart card is the surface the Plotly canvas is painted onto, so
     # it has to use the SAME colour the figure's paper/plot background
@@ -414,7 +424,6 @@ def _cards_qss(mode=None):
     # palette(alternate-base) = card_bg, which in dark mode is #111c33
     # against a #0f172a canvas -- a visible lighter rectangle framing the
     # chart. Matching the canvas makes the card read as one seamless
-    # surface (the "BG should be transparent" report). The values are
     # duplicated from chart_display on purpose: the QSS is a static string
     # built per mode, and importing the backend module here would create a
     # desktop -> backend dependency for two hex values. Keep them in sync.
@@ -472,6 +481,7 @@ QLabel#card_resize_right:hover, QLabel#card_resize_bottom:hover, QLabel#card_res
 
 
 def _scroll_split_qss():
+    """Scroll split qss."""
     return """
 QScrollArea { background: transparent; border: none; }
 QSplitter::handle { background: palette(midlight); }
@@ -496,6 +506,7 @@ def _chrome_qss(mode=None):
     # in light mode (and vice versa). A literal is baked into the new QSS, so
     # the next tooltip built after a toggle is correct, and an already-open
     # one is repainted by the re-polish that the stylesheet swap does trigger.
+    """Perform chrome qss."""
     t = mode_tokens(mode)
     return f"""
 QScrollBar:vertical {{ background: palette(window); width: 12px; margin: 0; }}
@@ -521,6 +532,7 @@ QTextEdit#chart_notes {{ background: palette(base); color: palette(window-text);
 
 
 def _misc_qss():
+    """Perform misc qss."""
     return f"""
 QCheckBox, QRadioButton {{ color: palette(window-text); font-size: {BASE_FONT_PT}dpt; spacing: 6px; }}
 QCheckBox::indicator, QRadioButton::indicator {{ width: 16px; height: 16px; }}
@@ -689,6 +701,7 @@ def _make_theme_aware_fusion_style():
 
 
 def apply_theme(app, mode=None):
+    """Apply theme."""
     global _current_mode, _last_applied_font, _last_applied_qss_mode, _STYLE_INSTANCE
     mode = mode if mode in THEMES else _DEFAULT_MODE
     _current_mode = mode
@@ -737,6 +750,7 @@ def apply_theme(app, mode=None):
 
 # ---- Reusable per-widget style builders (theme-aware, runtime-live) ----
 def input_style(mode=None):
+    """Perform input style."""
     t = mode_tokens(mode)
     return (
         "QComboBox, QSpinBox, QDoubleSpinBox, QLineEdit {"
@@ -754,6 +768,7 @@ def input_style(mode=None):
 
 
 def label_style(mode=None):
+    """Label style."""
     t = mode_tokens(mode)
     # 13px/600 body: UI review (Image 3) flagged every Generate/Layout/
     # Typography caption as "extreme small, unreadable" -- 12px/500 sits
@@ -762,6 +777,7 @@ def label_style(mode=None):
 
 
 def group_label_style(mode=None):
+    """Perform group label style."""
     t = mode_tokens(mode)
     # 13px section headers to match (same Image 3 review -- the old 11px
     # accent caps were the worst offenders). Colour follows the mode:
@@ -774,11 +790,13 @@ def group_label_style(mode=None):
 
 
 def hr_style(mode=None):
+    """Perform hr style."""
     t = mode_tokens(mode)
     return f"color: {t['border_subtle']};"
 
 # Persistence via QSettings (per-machine, not per-session)
 def load_saved_mode():
+    """Load saved mode."""
     from PySide6.QtCore import QSettings
     try:
         s = QSettings()
@@ -789,6 +807,7 @@ def load_saved_mode():
 
 
 def save_mode(mode):
+    """Save mode."""
     from PySide6.QtCore import QSettings
     try:
         s = QSettings()

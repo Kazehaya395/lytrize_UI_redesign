@@ -55,10 +55,12 @@ class PipelineStep:
     last_error: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
+        """Perform to dict."""
         return asdict(self)
 
     @classmethod
     def from_dict(cls, raw: Dict[str, Any]) -> "PipelineStep":
+        """Perform from dict."""
         return cls(
             id=str(raw.get("id") or uuid.uuid4().hex[:10]),
             step_type=str(raw.get("step_type") or ""),
@@ -257,6 +259,7 @@ class TransformationPipeline:
     """In-memory transformation log + bounded Undo/Redo + deterministic replay."""
 
     def __init__(self, max_checkpoints: int = MAX_CHECKPOINTS) -> None:
+        """Initialize the instance and its state."""
         self.max_checkpoints = max(1, int(max_checkpoints))
         self.base_df: Optional[pl.DataFrame] = None
         self.steps: List[PipelineStep] = []
@@ -272,12 +275,15 @@ class TransformationPipeline:
         self._redo_stack.clear()
 
     def _snapshot_steps(self) -> List[PipelineStep]:
+        """Perform snapshot steps."""
         return [PipelineStep.from_dict(s.to_dict()) for s in self.steps]
 
     def can_undo(self) -> bool:
+        """Return whether undo."""
         return bool(self._undo_stack)
 
     def can_redo(self) -> bool:
+        """Return whether redo."""
         return bool(self._redo_stack)
 
     def record_step(
@@ -325,6 +331,7 @@ class TransformationPipeline:
         return next_df
 
     def toggle_step(self, step_id: str) -> Optional[bool]:
+        """Toggle step."""
         for s in self.steps:
             if s.id == step_id:
                 s.enabled = not s.enabled
@@ -332,6 +339,7 @@ class TransformationPipeline:
         return None
 
     def rename_step(self, step_id: str, new_label: str) -> bool:
+        """Rename step."""
         clean = str(new_label or "").strip()
         if not clean:
             return False
@@ -342,6 +350,7 @@ class TransformationPipeline:
         return False
 
     def delete_step(self, step_id: str, prev_df: Optional[pl.DataFrame] = None) -> bool:
+        """Delete step."""
         idx = next((i for i, s in enumerate(self.steps) if s.id == step_id), -1)
         if idx < 0:
             return False

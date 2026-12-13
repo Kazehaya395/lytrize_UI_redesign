@@ -32,6 +32,7 @@ from desktop.widgets.resizable_table import apply_table_defaults, fit_columns_to
 from desktop.workers import ImportWorker, DatabaseLoadWorker, DatasetComposeWorker
 from desktop.pages.column_classifier_panel import ColumnClassifierPanel
 from desktop.pages.column_manager_panel import ColumnManagerPanel
+from desktop.pages.metrics_panel import MetricsPanel
 from desktop.pages.data_cleaner_panel import DataCleanerPanel
 from desktop.pages.dtype_transformer_panel import DtypeTransformerPanel
 from desktop.pages.excel_loader_panel import ExcelLoaderPanel
@@ -51,6 +52,7 @@ class UploadPage(QWidget):
     classification_ready = Signal(dict)
 
     def __init__(self, bridge: SessionBridge, parent=None) -> None:
+        """Initialize the instance and its state."""
         super().__init__(parent)
         self.bridge = bridge
         # Drop-in database connectors (plugins/*.py) register their kinds at
@@ -103,6 +105,7 @@ class UploadPage(QWidget):
     # -- UI construction ----------------------------------------------------
 
     def _build_ui(self) -> None:
+        """Build ui."""
         root = QVBoxLayout(self)
         root.setContentsMargins(*PAGE_MARGINS)
         root.setSpacing(12)
@@ -279,7 +282,11 @@ class UploadPage(QWidget):
         self.lbl_model_meta.setStyleSheet("font-size: 12px;")
         mb_lay.addWidget(self.lbl_model_meta)
         mb_lay.addStretch()
-        self.btn_edit_relationships = QPushButton("✏️ Edit Relationships")
+        self.btn_edit_relationships = QPushButton("Edit Relationships")
+        _ico_rel_edit = get_icon("hub.session_rename")
+        if not _ico_rel_edit.isNull():
+            self.btn_edit_relationships.setIcon(_ico_rel_edit)
+            self.btn_edit_relationships.setIconSize(QSize(16, 16))
         self.btn_edit_relationships.setProperty("kind", "ghost")
         self.btn_edit_relationships.setToolTip("Re-open the Relationship Model canvas to edit links, keys, or add tables.")
         self.btn_edit_relationships.clicked.connect(self._on_edit_relationships)
@@ -301,19 +308,7 @@ class UploadPage(QWidget):
         self.table.setModel(self._model)
         self.table.setAlternatingRowColors(True)
         self.table.setSortingEnabled(True)
-        # Columns are INTERACTIVE and scrollable, not Stretch. Stretch divided
-        # the viewport by the column count and force-fit every column, so a
-        # 23-column dataset squeezed each cell to ~30px with no horizontal
-        # scrollbar -- the "can't read the preview" report. apply_table_defaults
-        # keeps a readable default/minimum width, enables drag-resize, and
-        # turns on pixel scrolling. See desktop/widgets/resizable_table.py.
         apply_table_defaults(self.table)
-        # Compact index gutter: a narrow, digit-driven fixed width. The
-        # 149,116-row screenshot overflows a roomy gutter, but a fully
-        # hidden header would also remove the only positional row cue.
-        # Fixed + minimumSectionSize avoids section-sizeHint churn on the
-        # large-table resize path, and _auto_fit_index_width() widens it
-        # only as far as the loaded row count's digit width requires.
         self.table.verticalHeader().setSectionResizeMode(QHeaderView.Fixed)
         self.table.verticalHeader().setDefaultSectionSize(28)
         self.table.verticalHeader().setDefaultAlignment(Qt.AlignCenter)
@@ -344,6 +339,11 @@ class UploadPage(QWidget):
             lambda w: self._sync_transform_settings_width(self._column_manager_panel, w)
         )
         self._transform_tabs.addTab(self._column_manager_panel, "🛠️ Column Manager")
+
+        # Semantic Metrics Studio tab
+        self._metrics_panel = MetricsPanel(self.bridge)
+        self._metrics_panel.metric_changed.connect(self._on_operation_applied)
+        self._transform_tabs.addTab(self._metrics_panel, "📐 Metrics")
 
         # Data Cleaner tab
         self._data_cleaner_panel = DataCleanerPanel(self.bridge)
@@ -415,6 +415,7 @@ class UploadPage(QWidget):
     # -- Signal connections -------------------------------------------------
 
     def _connect_signals(self) -> None:
+        """Connect signals."""
         self.btn_import.clicked.connect(self._on_import)
         self.btn_combine.clicked.connect(self._on_combine_datasets)
         self.btn_db.clicked.connect(self._on_db_import)
@@ -429,17 +430,21 @@ class UploadPage(QWidget):
         self.cmb_model_table.currentIndexChanged.connect(self._on_model_table_selected)
 
     def _on_undo_pipeline(self) -> None:
+        """Handle the undo pipeline event."""
         if hasattr(self.bridge, "undo_pipeline") and self.bridge.undo_pipeline():
             self._on_operation_applied("↩️ Undid last transformation step")
 
     def _on_redo_pipeline(self) -> None:
+        """Handle the redo pipeline event."""
         if hasattr(self.bridge, "redo_pipeline") and self.bridge.redo_pipeline():
             self._on_operation_applied("↪️ Redid transformation step")
 
     def _on_main_splitter_moved(self, _pos: int, _index: int) -> None:
+        """Handle the main splitter moved event."""
         self._user_resized_splitter = True
 
     def resizeEvent(self, event) -> None:  # noqa: N802
+        """Handle widget resize adjustments."""
         super().resizeEvent(event)
         if not getattr(self, "_user_resized_splitter", False) and getattr(self, "_transform_scroll", None) is not None:
             if self._transform_scroll.isVisible():
@@ -582,6 +587,7 @@ class UploadPage(QWidget):
         self._update_cloud_sync_bar(cloud_ref, synced_note="Synced just now")
 
     def _ensure_auto_sync_ctrl(self):
+        """Ensure auto sync ctrl."""
         if self._auto_sync_ctrl is None:
             from services.cloud_connectors.sync_engine import CloudAutoSyncController
 
@@ -610,6 +616,7 @@ class UploadPage(QWidget):
                 pass
 
     def _compose_cloud_label(self, compose_spec: Optional[dict]) -> str:
+        """Perform compose cloud label."""
         cs = (compose_spec or {}).get("cloud_sources") or {}
         if not isinstance(cs, dict) or not cs:
             return "Cloud"
@@ -635,6 +642,7 @@ class UploadPage(QWidget):
         synced_note: str = "",
         compose_spec: Optional[dict] = None,
     ) -> None:
+        """Update cloud sync bar."""
         if cloud_ref is None:
             if isinstance(compose_spec, dict) and compose_spec.get("cloud_sources"):
                 if getattr(self, "_auto_sync_ctrl", None) is not None:
@@ -682,6 +690,7 @@ class UploadPage(QWidget):
             )
 
     def _on_auto_sync_changed(self, _index: int) -> None:
+        """Handle the auto sync changed event."""
         cloud_ref = getattr(self, "_active_cloud_ref", None)
         if cloud_ref is None:
             return
@@ -703,6 +712,7 @@ class UploadPage(QWidget):
             self._on_auto_sync_status("Auto-Sync off")
 
     def _on_auto_sync_status(self, note: str) -> None:
+        """Handle the auto sync status event."""
         cloud_ref = getattr(self, "_active_cloud_ref", None)
         if cloud_ref is None:
             return
@@ -714,13 +724,16 @@ class UploadPage(QWidget):
         self.lbl_cloud_status.setText(f"☁️ {prov_label} · {note}")
 
     def _on_auto_sync_apply(self, _ref) -> None:
+        """Handle the auto sync apply event."""
         if getattr(self, "_cloud_sync_worker", None) is None:
             self._on_sync_now()
 
     def _on_auto_sync_notify(self, _ref) -> None:
+        """Handle the auto sync notify event."""
         self.btn_apply_cloud_update.setVisible(True)
 
     def _on_auto_sync_auth_required(self, _msg: str) -> None:
+        """Handle the auto sync auth required event."""
         self.cmb_auto_sync.blockSignals(True)
         self.cmb_auto_sync.setCurrentIndex(0)
         self.cmb_auto_sync.blockSignals(False)
@@ -761,6 +774,7 @@ class UploadPage(QWidget):
         worker.start()
 
     def _finish_cloud_sync_worker(self) -> None:
+        """Perform finish cloud sync worker."""
         w = getattr(self, "_cloud_sync_worker", None)
         self._cloud_sync_worker = None
         if getattr(self, "_auto_sync_ctrl", None) is not None:
@@ -774,6 +788,7 @@ class UploadPage(QWidget):
                 pass
 
     def _on_cloud_sync_up_to_date(self, cloud_ref) -> None:
+        """Handle the cloud sync up to date event."""
         from datetime import datetime
 
         self._finish_cloud_sync_worker()
@@ -785,11 +800,13 @@ class UploadPage(QWidget):
         self._update_cloud_sync_bar(cloud_ref, synced_note=f"Up to date ({stamp})")
 
     def _on_cloud_sync_downloaded(self, cloud_ref, local_path: str) -> None:
+        """Handle the cloud sync downloaded event."""
         self._finish_cloud_sync_worker()
         self.progress.setRange(0, 100)
         self._start_file_import(local_path, cloud_ref=cloud_ref)
 
     def _on_cloud_sync_failed(self, error: str) -> None:
+        """Handle the cloud sync failed event."""
         self._finish_cloud_sync_worker()
         self.progress.setRange(0, 100)
         self.progress.setVisible(False)
@@ -831,6 +848,7 @@ class UploadPage(QWidget):
         worker.start()
 
     def _on_multi_cloud_sync_up_to_date(self, compose_spec: dict) -> None:
+        """Handle the multi cloud sync up to date event."""
         from datetime import datetime
 
         self._finish_cloud_sync_worker()
@@ -848,6 +866,7 @@ class UploadPage(QWidget):
         )
 
     def _on_multi_cloud_sync_synced(self, updated_spec: dict, changed_names: list) -> None:
+        """Handle the multi cloud sync synced event."""
         from services.dataset_composer import ComposeSource
 
         self._finish_cloud_sync_worker()
@@ -922,6 +941,7 @@ class UploadPage(QWidget):
         worker.start()
 
     def _on_db_loaded(self, df: pl.DataFrame) -> None:
+        """Handle the db loaded event."""
         if hasattr(self.bridge, "set_data_model") and self.bridge.data_model is not None:
             self.bridge.set_data_model(None)
         """Route a successful database load through the common ingest path."""
@@ -960,6 +980,7 @@ class UploadPage(QWidget):
         self.btn_import.setEnabled(True)
 
     def _on_db_failed(self, error: str) -> None:
+        """Handle the db failed event."""
         from services.data_source import _redact
         log.error("database load failed: %s", _redact(str(error)))
         QMessageBox.critical(self, "Database Error",
@@ -1091,6 +1112,7 @@ class UploadPage(QWidget):
         worker.start()
 
     def _on_compose_finished(self, df: pl.DataFrame, summary: str, label: str) -> None:
+        """Handle the compose finished event."""
         self.progress.setRange(0, 100)
         self.btn_import.setEnabled(True)
         self.btn_combine.setEnabled(True)
@@ -1138,6 +1160,7 @@ class UploadPage(QWidget):
         )
 
     def _on_compose_failed(self, error: str) -> None:
+        """Handle the compose failed event."""
         self.progress.setRange(0, 100)
         self.progress.setVisible(False)
         self.btn_import.setEnabled(True)
@@ -1570,6 +1593,7 @@ class UploadPage(QWidget):
             self.cmb_filter_col.blockSignals(False)
 
     def _active_filter_columns(self, df: pl.DataFrame) -> Optional[list[str]]:
+        """Perform active filter columns."""
         if not hasattr(self, "cmb_filter_col"):
             return None
         col = self.cmb_filter_col.currentText()

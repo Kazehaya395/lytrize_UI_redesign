@@ -26,6 +26,151 @@ from services.polars_engine import (
 )
 
 
+
+# ---------------------------------------------------------------------------
+# Semantic Layer Metric resolution for charts
+# ---------------------------------------------------------------------------
+
+_METRIC_CONFIG_KEYS = (
+    "y", "y_cols", "metric", "metrics", "value", "val", "val_col",
+    "size", "z", "color_metric",
+)
+_DIM_CONFIG_KEYS = (
+    "x", "x_cols", "dim", "dimension", "dimensions", "color", "group",
+    "group_by", "rows", "cols", "row", "col", "date", "date_col",
+    "location", "lat", "lon", "source", "target", "path", "stage",
+)
+
+
+def resolve_semantic_metric_chart(
+    dataset: Any,
+    config: dict,
+    layout: Optional[dict] = None,
+    *,
+    data_model: Any = None,
+    semantic_catalog: Any = None,
+    active_filters: Any = None,
+) -> tuple[Any, dict, dict, Optional[dict]]:
+    """Detect ``metric:<id>`` bindings in *config* and evaluate them via the
+    relationship-aware semantic query planner.
+
+    Returns ``(effective_dataset, updated_config, updated_layout, semantic_meta)``.
+    When *config* references no semantic metrics, returns inputs unchanged with
+    ``semantic_meta = None`` at zero runtime cost.
+    """
+    from services.semantic_model import is_metric_ref, metric_id_from_ref
+    from services.semantic_query_planner import AnalyticalQuery, execute_semantic_query
+    from services.polars_engine import ensure_dataset
+
+    cfg = dict(config or {})
+    lay = dict(layout or {})
+
+    # 1. Discover any metric:<id> references in config
+    metric_refs: list[str] = []
+    seen_m: set[str] = set()
+
+    def _scan_val(v: Any) -> None:
+        if isinstance(v, str) and is_metric_ref(v):
+            if v not in seen_m:
+                seen_m.add(v)
+                metric_refs.append(v)
+        elif isinstance(v, (list, tuple)):
+            for item in v:
+                if isinstance(item, str) and is_metric_ref(item) and item not in seen_m:
+                    seen_m.add(item)
+                    metric_refs.append(item)
+
+    for k in _METRIC_CONFIG_KEYS:
+        if k in cfg:
+            _scan_val(cfg[k])
+
+    if not metric_refs:
+        return dataset, cfg, lay, None
+
+    # 2. Gather grouping dimensions from config (excluding metric refs / "None")
+    dims: list[str] = []
+    seen_d: set[str] = set()
+
+    def _collect_dim(v: Any) -> None:
+        if isinstance(v, str):
+            s = v.strip()
+            if s and s != "None" and not is_metric_ref(s) and s not in seen_d:
+                seen_d.add(s)
+                dims.append(s)
+        elif isinstance(v, (list, tuple)):
+            for item in v:
+                if isinstance(item, str):
+                    s = item.strip()
+                    if s and s != "None" and not is_metric_ref(s) and s not in seen_d:
+                        seen_d.add(s)
+                        dims.append(s)
+
+    for k in _DIM_CONFIG_KEYS:
+        if k in cfg:
+            _collect_dim(cfg[k])
+
+    # 3. Execute multi-grain / filter-aware semantic query
+    catalog = semantic_catalog
+    if catalog is None and data_model is not None and hasattr(data_model, "semantic_catalog"):
+        catalog = data_model.semantic_catalog
+    source = data_model if data_model is not None else (
+        dataset.frame.collect() if hasattr(dataset, "frame") and hasattr(dataset.frame, "collect") else dataset
+    )
+
+    qres = execute_semantic_query(
+        source,
+        AnalyticalQuery(
+            metrics=metric_refs,
+            dimensions=dims,
+            filters=active_filters,
+        ),
+        catalog=catalog,
+    )
+
+    # 4. Map metric:<id> -> clean display column name in the pre-aggregated frame
+    ref_to_col: dict[str, str] = {}
+    first_spec = None
+    for ref, col_name in zip(metric_refs, qres.metric_columns):
+        ref_to_col[ref] = col_name
+        if first_spec is None and catalog is not None:
+            first_spec = catalog.get_metric(ref)
+
+    def _replace_val(v: Any) -> Any:
+        if isinstance(v, str) and v in ref_to_col:
+            return ref_to_col[v]
+        if isinstance(v, list):
+            return [ref_to_col.get(x, x) if isinstance(x, str) else x for x in v]
+        return v
+
+    for k in _METRIC_CONFIG_KEYS:
+        if k in cfg:
+            cfg[k] = _replace_val(cfg[k])
+
+    # Since the semantic query already evaluated the exact aggregate per dimension
+    # tuple (1 row per group), Sum is the identity aggregation for downstream builders.
+    if "agg" in cfg or "aggregation" in cfg:
+        cfg["agg"] = "Sum"
+        if "aggregation" in cfg:
+            cfg["aggregation"] = "Sum"
+
+    # Apply metric default formatting if user left layout unit/decimals at default
+    if first_spec is not None:
+        if first_spec.unit and first_spec.unit != "auto" and not lay.get("value_unit"):
+            lay["value_unit"] = first_spec.unit
+        if first_spec.decimals is not None and "value_decimals" not in lay:
+            lay["value_decimals"] = int(first_spec.decimals)
+
+    preagg_ds = ensure_dataset(qres.df, source="semantic-query")
+    semantic_meta = {
+        "metric_ids": [metric_id_from_ref(r) for r in metric_refs],
+        "metric_refs": list(metric_refs),
+        "metric_columns": list(qres.metric_columns),
+        "dimensions": list(dims),
+        "grain_tables": list(qres.grains_used),
+    }
+    return preagg_ds, cfg, lay, semantic_meta
+
+
 _AGGREGATIONS = {
     "avg": "mean", "average": "mean", "mean": "mean",
     "sum": "sum", "median": "median", "count": "count",
@@ -117,6 +262,7 @@ def _numeric_values_expr(name: str, schema) -> "pl.Expr":
 
 
 def _palette(name: Any) -> list[str]:
+    """Perform palette."""
     if isinstance(name, (list, tuple)) and name:
         return [str(c) for c in name if c]
     try:
@@ -157,6 +303,7 @@ def _robust_colour_bounds(values: list[float]) -> tuple[float, float]:
 
 
 def _heatmap_palette(name: Any, diverging: bool) -> list[str]:
+    """Perform heatmap palette."""
     scales = {
         "rdbu": ["#2166ac", "#f7f7f7", "#b2182b"],
         "rdylbu": ["#2c7bb6", "#ffffbf", "#d7191c"],
@@ -301,11 +448,13 @@ def _heatmap_display_options(layout: Optional[dict], typography: Optional[dict],
             "precision": int(pick("heatmap_annotation_precision",
                                   prev_labels.get("precision", 2))),
         },
+        "number_format": _number_format(layout) if layout.get("number_format") is not None else (previous.get("number_format") or _number_format(layout)),
     }
     return options
 
 
 def _display(layout: Optional[dict], typography: Optional[dict], palette) -> dict:
+    """Perform display."""
     layout = dict(layout or {})
     typography = dict(typography or {})
     legend_position = str(layout.get("legend_position", "Bottom Center"))
@@ -399,14 +548,6 @@ def build_pie_chart(dataset: PolarsDataset, config: dict, *,
     operation = _AGGREGATIONS.get(raw_agg, "mean") if metric else "count"
     sort = _SORTS.get(str(config.get("sort", "Value ↓")).strip().lower(),
                       "value_desc")
-    # A pie is the chart where this matters most: one slice per category means
-    # 233 hairline wedges and a paged legend. Auto folds the tail.
-    # Auto ALWAYS folds. A previous draft bailed out of folding when the tail
-    # was heavy, on the grounds that a 95% "Other" wedge is a poor summary --
-    # but not folding brings back the 233-entry legend and the "1/233" pager,
-    # which is the defect being fixed. A certain regression is worse than a
-    # label that needs reading, and the bucket is drawn with its own count
-    # ("Other (221)") so the reader is told exactly what it stands for.
     top_n = _resolve_top_n(config.get("top_n", 0))
     palette = _palette((layout or {}).get("palette") or config.get("palette"))
     result = dataset.aggregate(
@@ -1154,6 +1295,7 @@ def build_matrix_table_chart(dataset: PolarsDataset, config: dict, *,
         "table_index_align": str(layout.get("table_index_align", "left")),
         "table_data_align": str(layout.get("table_data_align", "right")),
         "table_number_format": str(layout.get("table_number_format", ",.2f")),
+        "number_format": _number_format(layout),
         "table_font_color": str(layout.get("table_font_color", "auto")),
         "table_header_color": str(layout.get("table_header_color", "#6163df")),
         "table_stripe_even_color": str(layout.get("table_stripe_even_color", "auto")),
@@ -1256,6 +1398,7 @@ def build_descriptive_table_chart(dataset: PolarsDataset, *,
             "table_header_height": int(layout.get("table_header_height", 28)),
             "table_index_align": "left", "table_data_align": "right",
             "table_number_format": str(layout.get("table_number_format", "compact")),
+            "number_format": _number_format(layout),
             "table_font_color": str(layout.get("table_font_color", "auto")),
             "table_header_color": str(layout.get("table_header_color", "transparent")),
             "table_stripe_even_color": str(layout.get("table_stripe_even_color", "transparent")),
@@ -1565,6 +1708,7 @@ def build_data_quality_charts(dataset: PolarsDataset, *,
 
 @lru_cache(maxsize=1)
 def _natural_earth_lookup() -> dict:
+    """Perform natural earth lookup."""
     asset = (_ASSETS_ROOT / "echarts" / "maps" / "natural-earth" /
              "lookup.json")
     try:
@@ -1662,6 +1806,7 @@ def _resolve_place_lookup(
 
 
 def _geo_norm(value: Any) -> str:
+    """Perform geo norm."""
     text = unicodedata.normalize("NFKD", str(value or ""))
     text = text.encode("ascii", "ignore").decode("ascii").lower()
     return re.sub(r"[^a-z0-9]+", " ", text).strip()
@@ -2253,6 +2398,7 @@ def build_choropleth_chart(dataset: PolarsDataset, config: dict, *,
 
 
 def _haversine_km(lon1: float, lat1: float, lon2: float, lat2: float) -> float:
+    """Perform haversine km."""
     r = 6371.0
     phi1, phi2 = math.radians(lat1), math.radians(lat2)
     dphi = math.radians(lat2 - lat1)
@@ -3717,6 +3863,7 @@ def build_map_plot_chart(dataset: PolarsDataset, config: dict, *,
 
 def _categorical_display(layout: Optional[dict], typography: Optional[dict],
                          palette: list[str], *, theme_mode: Optional[str] = None) -> dict:
+    """Perform categorical display."""
     layout, typography = dict(layout or {}), dict(typography or {})
     position = str(layout.get("legend_position", "Top Right")).lower()
     orientation = str(layout.get("legend_orientation", "Auto")).lower()
@@ -3784,7 +3931,7 @@ def _number_format(layout: Optional[dict]) -> dict:
     if not isinstance(raw, dict):
         raw = {}
     units = str(raw.get("units") or "auto").strip().lower()
-    if units not in {"auto", "none", "thousands", "millions", "billions"}:
+    if units not in {"auto", "none", "thousands", "millions", "billions", "trillions"}:
         units = "auto"
     decimals = raw.get("decimals")
     if decimals in (None, "", "auto"):
@@ -4647,6 +4794,7 @@ def apply_chart_model_display_options(model: dict, layout: dict,
             "map_marker_size": int(layout.get("marker_size", previous.get("map_marker_size", 6))),
             "map_marker_opacity": float(layout.get("marker_opacity", previous.get("map_marker_opacity", 0.82))),
             "map_size_by_value": bool(layout.get("size_by_value") or recipe_config.get("size_col") or previous.get("map_size_by_value", False)),
+            "number_format": _number_format(layout),
         }
         title = str(layout.get("title") or "").strip()
         if title:
@@ -4723,6 +4871,7 @@ def apply_chart_model_display_options(model: dict, layout: dict,
             "table_index_align": str(layout.get("table_index_align", previous.get("table_index_align", "left"))),
             "table_data_align": str(layout.get("table_data_align", previous.get("table_data_align", "right"))),
             "table_number_format": str(layout.get("table_number_format", previous.get("table_number_format", ",.2f"))),
+            "number_format": _number_format(layout) if layout.get("number_format") is not None else (previous.get("number_format") or _number_format(layout)),
             "table_font_color": str(layout.get("table_font_color", previous.get("table_font_color", "auto"))),
             "table_header_color": str(layout.get("table_header_color", previous.get("table_header_color", "#6163df"))),
             "table_stripe_even_color": str(layout.get("table_stripe_even_color", previous.get("table_stripe_even_color", "auto"))),

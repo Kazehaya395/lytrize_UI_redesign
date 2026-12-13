@@ -63,6 +63,7 @@ class AnalysisConfigPanel(QFrame):
     regenerate_requested = Signal()       # user pressed Re-Generate (in place)
 
     def __init__(self, parent=None) -> None:
+        """Initialize the instance and its state."""
         super().__init__(parent)
         self.setObjectName("analysis_config_panel")
 
@@ -88,6 +89,7 @@ class AnalysisConfigPanel(QFrame):
     # -- UI construction -------------------------------------------------
 
     def _build_ui(self) -> None:
+        """Build ui."""
         root = QVBoxLayout(self)
         root.setContentsMargins(10, 8, 10, 8)
         root.setSpacing(6)
@@ -211,6 +213,7 @@ class AnalysisConfigPanel(QFrame):
     # -- Builder delegation ------------------------------------------------
 
     def collect_values(self) -> dict:
+        """Collect values."""
         if self._builder is not None:
             try:
                 return dict(self._builder.collect_values())
@@ -219,6 +222,7 @@ class AnalysisConfigPanel(QFrame):
         return {}
 
     def collect_layout(self) -> dict:
+        """Collect layout."""
         if self._builder is not None:
             try:
                 return dict(self._builder.collect_layout())
@@ -227,6 +231,7 @@ class AnalysisConfigPanel(QFrame):
         return dict(default_layout_opts())
 
     def collect_typography(self) -> dict:
+        """Collect typography."""
         if self._builder is not None:
             try:
                 return dict(self._builder.collect_typography())
@@ -235,6 +240,7 @@ class AnalysisConfigPanel(QFrame):
         return dict(default_typo_opts())
 
     def prefill(self, values: dict) -> None:
+        """Perform prefill."""
         if self._builder is not None:
             self._suppress_signals = True
             try:
@@ -245,6 +251,7 @@ class AnalysisConfigPanel(QFrame):
                 self._suppress_signals = False
 
     def prefill_layout(self, values: dict) -> None:
+        """Perform prefill layout."""
         if self._builder is not None:
             self._suppress_signals = True
             try:
@@ -255,6 +262,7 @@ class AnalysisConfigPanel(QFrame):
                 self._suppress_signals = False
 
     def prefill_typography(self, values: dict) -> None:
+        """Perform prefill typography."""
         if self._builder is not None:
             self._suppress_signals = True
             try:
@@ -265,6 +273,7 @@ class AnalysisConfigPanel(QFrame):
                 self._suppress_signals = False
 
     def is_dirty(self) -> bool:
+        """Return whether dirty."""
         if self._builder is not None:
             try:
                 return bool(self._builder.dirty())
@@ -273,6 +282,7 @@ class AnalysisConfigPanel(QFrame):
         return False
 
     def reset_dirty(self) -> None:
+        """Reset dirty."""
         if self._builder is not None:
             try:
                 self._builder.reset_dirty()
@@ -280,17 +290,21 @@ class AnalysisConfigPanel(QFrame):
                 pass
 
     def has_builder(self) -> bool:
+        """Return whether builder."""
         return self._builder is not None
 
     # -- Action row (Generate / Re-Generate) --------------------------------
 
     def action_button(self) -> Optional[QPushButton]:
+        """Perform action button."""
         return getattr(self, "btn_generate", None)
 
     def regenerate_button(self) -> Optional[QPushButton]:
+        """Perform regenerate button."""
         return getattr(self, "btn_regenerate", None)
 
     def set_regenerate_enabled(self, enabled: bool) -> None:
+        """Set regenerate enabled."""
         btn = getattr(self, "btn_regenerate", None)
         if btn is None or self._actions_busy:
             return
@@ -323,6 +337,7 @@ class AnalysisConfigPanel(QFrame):
             regen.setStyleSheet(_REGENERATE_QSS)
 
     def _build_action_row(self) -> QWidget:
+        """Build action row."""
         row = QWidget()
         hl = QHBoxLayout(row)
         hl.setContentsMargins(0, 0, 0, 0)
@@ -353,15 +368,18 @@ class AnalysisConfigPanel(QFrame):
     # -- Style passthrough ---------------------------------------------------
 
     def current_style(self) -> dict:
+        """Perform current style."""
         return dict(self._style)
 
     def set_style(self, style: dict) -> None:
+        """Set style."""
         self._style = {**default_style(), **(style or {})}
 
     # -- Internal builders -----------------------------------------------
 
     @staticmethod
     def _make_scroll(inner: QWidget) -> QScrollArea:
+        """Build scroll."""
         sc = QScrollArea()
         sc.setWidget(inner)
         sc.setWidgetResizable(True)
@@ -383,6 +401,7 @@ class AnalysisConfigPanel(QFrame):
         self.row1.setCurrentIndex(index)
 
     def _clear_page(self, page: QWidget) -> None:
+        """Clear page."""
         lay = page.layout()
         if lay is None:
             return
@@ -412,6 +431,7 @@ class AnalysisConfigPanel(QFrame):
         self.value_changed.emit(payload)
 
     def _rebuild(self) -> None:
+        """Perform rebuild."""
         for _page in (self.body_generate, self.body_layout, self.body_typo):
             self._clear_page(_page)
         self._builder = None
@@ -490,6 +510,7 @@ class AnalysisConfigPanel(QFrame):
             self._on_collapse()
 
     def _on_collapse(self) -> None:
+        """Handle the collapse event."""
         self._collapsed = not self._collapsed
         self.row1.setVisible(not self._collapsed)
         self.btn_collapse.setText("v" if self._collapsed else "^")

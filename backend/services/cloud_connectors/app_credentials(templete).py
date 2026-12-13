@@ -34,14 +34,17 @@ DEFAULT_MS_CLIENT_ID: str = ""
 
 
 def get_google_client_id() -> str:
+    """Return google client id."""
     return (os.environ.get("LYTRIZE_GOOGLE_CLIENT_ID") or DEFAULT_GOOGLE_CLIENT_ID).strip()
 
 
 def get_google_client_secret() -> str:
+    """Return google client secret."""
     return (os.environ.get("LYTRIZE_GOOGLE_CLIENT_SECRET") or DEFAULT_GOOGLE_CLIENT_SECRET).strip()
 
 
 def get_google_picker_api_key() -> str:
+    """Return google picker api key."""
     return (os.environ.get("LYTRIZE_GOOGLE_PICKER_API_KEY") or DEFAULT_GOOGLE_PICKER_API_KEY).strip()
 
 
@@ -61,12 +64,15 @@ def get_google_app_id() -> str:
 
 
 def get_ms_client_id() -> str:
+    """Return ms client id."""
     return (os.environ.get("LYTRIZE_MS_CLIENT_ID") or DEFAULT_MS_CLIENT_ID).strip()
 
 
 def is_google_configured() -> bool:
+    """Return whether google configured."""
     return bool(get_google_client_id() and get_google_picker_api_key())
 
 
 def is_microsoft_configured() -> bool:
+    """Return whether microsoft configured."""
     return bool(get_ms_client_id())

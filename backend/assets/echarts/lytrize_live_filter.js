@@ -247,6 +247,60 @@ function activeFor(slicers, sel, uid, page) {
 function hasActive(slicers, sel) {
   return (slicers || []).some(function (s) { return isActive(s, sel); });
 }
+function _hydrateOneTable(tbl, name) {
+  if (!tbl || typeof tbl !== "object") return tbl;
+  if (name && !tbl._tableName) tbl._tableName = String(name);
+  var dicts = tbl.dicts;
+  if (dicts && typeof dicts === "object" && Array.isArray(tbl.columns) && Array.isArray(tbl.rows)) {
+    for (var i = 0; i < tbl.columns.length; i++) {
+      var colName = tbl.columns[i];
+      var vocab = dicts[colName];
+      if (!Array.isArray(vocab)) continue;
+      var encoded = tbl.rows[i];
+      if (!Array.isArray(encoded)) continue;
+      var expanded = new Array(encoded.length);
+      for (var r = 0; r < encoded.length; r++) {
+        var code = encoded[r];
+        expanded[r] = (typeof code === "number" && code >= 0 && code < vocab.length) ? vocab[code] : null;
+      }
+      tbl.rows[i] = expanded;
+    }
+    delete tbl.dicts;
+  }
+  return tbl;
+}
+function hydratePayload(payload) {
+  if (!payload || typeof payload !== "object") return payload;
+  if (payload.tables && typeof payload.tables === "object") {
+    Object.keys(payload.tables).forEach(function (tName) {
+      _hydrateOneTable(payload.tables[tName], tName);
+    });
+  }
+  _hydrateOneTable(payload, payload.default_table || "");
+  return payload;
+}
+function resolveTablePayload(payload, tableName, columnHint) {
+  if (!payload || typeof payload !== "object") return payload;
+  if (!payload.tables || typeof payload.tables !== "object") return payload;
+  var tables = payload.tables;
+  if (tableName && tables[tableName]) return tables[tableName];
+  if (columnHint) {
+    var defName = payload.default_table;
+    if (defName && tables[defName] && (tables[defName].columns || []).indexOf(columnHint) >= 0) {
+      return tables[defName];
+    }
+    var keys = Object.keys(tables);
+    for (var i = 0; i < keys.length; i++) {
+      var cand = tables[keys[i]];
+      if (cand && Array.isArray(cand.columns) && cand.columns.indexOf(columnHint) >= 0) {
+        return cand;
+      }
+    }
+  }
+  if (payload.default_table && tables[payload.default_table]) return tables[payload.default_table];
+  var firstKey = Object.keys(tables)[0];
+  return firstKey ? tables[firstKey] : payload;
+}
 function filterIdx(payload, slicers, sel, uid, cache, page) {
   var n = payload.total_rows || 0;
   if (!n || !payload.columns) return [];
@@ -256,7 +310,7 @@ function filterIdx(payload, slicers, sel, uid, cache, page) {
   // so a million-row mask is built once per distinct scope, not per card.
   var cacheKey = null;
   if (cache) {
-    cacheKey = act.map(function (s) {
+    cacheKey = String(payload._tableName || "") + "::" + act.map(function (s) {
       var id = String(s.uid || "");
       return id + "=" + JSON.stringify(sel && sel[id] !== undefined ? sel[id] : null);
     }).join("|");
@@ -290,7 +344,20 @@ function filterIdx(payload, slicers, sel, uid, cache, page) {
         if (x !== null && x !== undefined && String(x) !== "") want[normStr(x)] = true;
       });
       var neg = kind === "not_in";
-      for (i = 0; i < n; i++) { if (keep[i]) keep[i] = neg ? !want[normStr(col[i])] : !!want[normStr(col[i])]; }
+      for (i = 0; i < n; i++) {
+        if (!keep[i]) continue;
+        var cellIn = col[i];
+        var matched;
+        if (Array.isArray(cellIn)) {
+          matched = false;
+          for (var si = 0; si < cellIn.length; si++) {
+            if (want[normStr(cellIn[si])]) { matched = true; break; }
+          }
+        } else {
+          matched = !!want[normStr(cellIn)];
+        }
+        keep[i] = neg ? !matched : matched;
+      }
     } else if (kind === "range") {
       var lo0 = v && v.low !== undefined ? v.low : spec.low;
       var hi0 = v && v.high !== undefined ? v.high : spec.high;
@@ -317,6 +384,16 @@ function filterIdx(payload, slicers, sel, uid, cache, page) {
         for (j = 0; j < n; j++) {
           if (!keep[j]) continue;
           var cell = col[j];
+          if (Array.isArray(cell)) {
+            var anyOk = false;
+            for (var sj = 0; sj < cell.length; sj++) {
+              var qItem = numVal(cell[sj]);
+              if (qItem === null) continue;
+              if ((lo === null || qItem >= lo) && (hi === null || qItem <= hi)) { anyOk = true; break; }
+            }
+            if (!anyOk) keep[j] = false;
+            continue;
+          }
           if (cell === null || cell === undefined || cell === "") { keep[j] = false; continue; }
           var q = numVal(cell);
           if (q === null) { keep[j] = false; continue; }
@@ -327,7 +404,17 @@ function filterIdx(payload, slicers, sel, uid, cache, page) {
     } else if (kind === "search") {
       var matcher = compileSearchMatcher(v !== null ? v : spec.value);
       if (!matcher) return;
-      for (k = 0; k < n; k++) { if (keep[k] && !matcher(col[k])) keep[k] = false; }
+      for (k = 0; k < n; k++) {
+        if (!keep[k]) continue;
+        var cellS = col[k];
+        if (Array.isArray(cellS)) {
+          var sHit = false;
+          for (var sk = 0; sk < cellS.length; sk++) { if (matcher(cellS[sk])) { sHit = true; break; } }
+          if (!sHit) keep[k] = false;
+        } else if (!matcher(cellS)) {
+          keep[k] = false;
+        }
+      }
     }
   });
   var res = [];
@@ -417,36 +504,34 @@ function sortP(pairs, sort, topN) {
 }
 function distinctSlicerOptions(payload, slicer, limit, allowedIndexes, preserveSelected) {
   var column = String((slicer || {}).column || "");
-  var ci = (payload.columns || []).indexOf(column);
+  var tbl = resolveTablePayload(payload, slicer && slicer.table, column);
+  var ci = (tbl && tbl.columns ? tbl.columns : []).indexOf(column);
   if (ci < 0) return [];
-  var values = payload.rows[ci] || [], dtype = (payload.dtypes || {})[column] || "string";
+  var values = tbl.rows[ci] || [], dtype = (tbl.dtypes || {})[column] || "string";
   var cap = Math.max(1, parseInt(limit, 10) || 5000);
   if (dtype === "boolean" && !Array.isArray(allowedIndexes)) return ["True", "False"];
   var counts = Object.create(null), first = [], rawByKey = Object.create(null);
+  function _addVal(val) {
+    if (val === null || val === undefined || val === "") return;
+    if (Array.isArray(val)) {
+      for (var ai = 0; ai < val.length; ai++) _addVal(val[ai]);
+      return;
+    }
+    var k = String(val);
+    if (!Object.prototype.hasOwnProperty.call(counts, k)) {
+      counts[k] = 0;
+      rawByKey[k] = val;
+      first.push(k);
+    }
+    counts[k]++;
+  }
   if (Array.isArray(allowedIndexes)) {
     for (var j = 0; j < allowedIndexes.length; j++) {
-      var rIdx = allowedIndexes[j];
-      var valA = values[rIdx];
-      if (valA === null || valA === undefined || valA === "") continue;
-      var keyA = String(valA);
-      if (!Object.prototype.hasOwnProperty.call(counts, keyA)) {
-        counts[keyA] = 0;
-        rawByKey[keyA] = valA;
-        first.push(keyA);
-      }
-      counts[keyA]++;
+      _addVal(values[allowedIndexes[j]]);
     }
   } else {
     for (var i = 0; i < values.length; i++) {
-      var value = values[i];
-      if (value === null || value === undefined || value === "") continue;
-      var key = String(value);
-      if (!Object.prototype.hasOwnProperty.call(counts, key)) {
-        counts[key] = 0;
-        rawByKey[key] = value;
-        first.push(key);
-      }
-      counts[key]++;
+      _addVal(values[i]);
     }
   }
   if (Array.isArray(preserveSelected)) {
@@ -488,11 +573,13 @@ function cascadingSlicerOptions(payload, slicers, selection, limit, cache) {
     var otherActive = activeFor(others, sel, targetUid, page);
     var curSel = sel[s.uid];
     var preserve = Array.isArray(curSel) ? curSel : (curSel ? [curSel] : []);
+    var sTblName = (targetUid && targetUid !== "__any__" && payload && payload.chart_tables && payload.chart_tables[targetUid]) || s.table;
+    var sTbl = resolveTablePayload(payload, sTblName, s.column);
     if (!otherActive.length) {
-      out[String(s.uid)] = distinctSlicerOptions(payload, s, limit || 5000, null, preserve);
+      out[String(s.uid)] = distinctSlicerOptions(sTbl, s, limit || 5000, null, preserve);
     } else {
-      var rows = filterIdx(payload, others, sel, targetUid, cache || null, page);
-      out[String(s.uid)] = distinctSlicerOptions(payload, s, limit || 5000, rows, preserve);
+      var rows = filterIdx(sTbl, others, sel, targetUid, cache || null, page);
+      out[String(s.uid)] = distinctSlicerOptions(sTbl, s, limit || 5000, rows, preserve);
     }
   });
   return out;
@@ -1780,8 +1867,357 @@ function evalRowFormula(formula, payload, idx) {
   }
   return any ? total : 0;
 }
+
+/* ---------------------------------------------------------------------------
+ * Lytrize Semantic Layer -- Client-Side Metric Evaluator (Phase 5 HTML Parity)
+ * Evaluates compiled AST specs emitted by backend/services/metric_engine.py
+ * across single-table or multi-grain (payload.tables) exports with zero fan-out.
+ * -------------------------------------------------------------------------*/
+function _semResolveTable(payload, tableName) {
+  if (payload && payload.tables && typeof payload.tables === "object") {
+    if (tableName && tableName !== "__default__" && payload.tables[tableName]) {
+      return { name: tableName, tbl: payload.tables[tableName] };
+    }
+    var defName = payload.default_table || Object.keys(payload.tables)[0];
+    if (defName && payload.tables[defName]) {
+      return { name: defName, tbl: payload.tables[defName] };
+    }
+  }
+  return { name: tableName || "__default__", tbl: payload };
+}
+function _semColIdx(tbl, colName, tableName) {
+  if (!tbl || !tbl.columns) return -1;
+  var idx = tbl.columns.indexOf(colName);
+  if (idx >= 0) return idx;
+  if (tableName && tableName !== "__default__") {
+    idx = tbl.columns.indexOf(tableName + "." + colName);
+    if (idx >= 0) return idx;
+  }
+  var dot = String(colName || "").indexOf(".");
+  if (dot >= 0) {
+    idx = tbl.columns.indexOf(String(colName).slice(dot + 1));
+    if (idx >= 0) return idx;
+  }
+  return -1;
+}
+function _semCellVal(tbl, colIdx, rowIdx) {
+  if (!tbl || colIdx < 0 || !tbl.rows || !tbl.rows[colIdx]) return null;
+  var raw = tbl.rows[colIdx][rowIdx];
+  if (tbl.dicts && tbl.columns && tbl.dicts[tbl.columns[colIdx]]) {
+    var d = tbl.dicts[tbl.columns[colIdx]];
+    if (typeof raw === "number" && raw >= 0 && raw < d.length) return d[raw];
+  }
+  return raw;
+}
+function _semAllIdx(tbl) {
+  var n = (tbl && tbl.total_rows) || (tbl && tbl.rows && tbl.rows[0] ? tbl.rows[0].length : 0);
+  var out = new Array(n);
+  for (var i = 0; i < n; i++) out[i] = i;
+  return out;
+}
+function _semEvalRowExpr(node, tbl, rowIdx, tableName) {
+  if (!node || typeof node !== "object") return null;
+  var op = node.op;
+  if (op === "lit") return node.value;
+  if (op === "col") {
+    var ci = _semColIdx(tbl, node.column, node.table || tableName);
+    return ci < 0 ? null : _semCellVal(tbl, ci, rowIdx);
+  }
+  if (op === "unary") {
+    var uv = _semEvalRowExpr(node.arg, tbl, rowIdx, tableName);
+    if (node.unary === "not" || node.unary === "NOT") return !uv;
+    var un = numVal(uv);
+    if (un === null) return null;
+    return node.unary === "-" ? -un : un;
+  }
+  if (op === "logic") {
+    var lf = String(node.func || "").toLowerCase();
+    var la = (node.args || []).map(function (a) { return Boolean(_semEvalRowExpr(a, tbl, rowIdx, tableName)); });
+    if (lf === "not") return !la[0];
+    if (lf === "and") return la.every(Boolean);
+    if (lf === "or") return la.some(Boolean);
+    return false;
+  }
+  if (op === "cmp") {
+    var lv = _semEvalRowExpr(node.left, tbl, rowIdx, tableName);
+    var rv = _semEvalRowExpr(node.right, tbl, rowIdx, tableName);
+    var cmp = node.cmp;
+    if (cmp === "==" || cmp === "=") return String(lv) === String(rv) || (numVal(lv) !== null && numVal(rv) !== null && numVal(lv) === numVal(rv));
+    if (cmp === "!=" || cmp === "<>") return !(String(lv) === String(rv) || (numVal(lv) !== null && numVal(rv) !== null && numVal(lv) === numVal(rv)));
+    var ln = numVal(lv), rn = numVal(rv);
+    if (ln === null || rn === null) return false;
+    if (cmp === "<") return ln < rn;
+    if (cmp === "<=") return ln <= rn;
+    if (cmp === ">") return ln > rn;
+    if (cmp === ">=") return ln >= rn;
+    return false;
+  }
+  if (op === "bin") {
+    var bl = numVal(_semEvalRowExpr(node.left, tbl, rowIdx, tableName));
+    var br = numVal(_semEvalRowExpr(node.right, tbl, rowIdx, tableName));
+    if (bl === null || br === null) return null;
+    if (node.arith === "+") return bl + br;
+    if (node.arith === "-") return bl - br;
+    if (node.arith === "*") return bl * br;
+    if (node.arith === "/") return br === 0 ? null : bl / br;
+    return null;
+  }
+  if (op === "call") {
+    var fn = String(node.func || "").toUpperCase();
+    var args = (node.args || []).map(function (a) { return _semEvalRowExpr(a, tbl, rowIdx, tableName); });
+    if (fn === "DIVIDE") {
+      var a0 = numVal(args[0]), a1 = numVal(args[1]), alt = args.length >= 3 ? numVal(args[2]) : null;
+      return (a0 === null || a1 === null || a1 === 0) ? alt : (a0 / a1);
+    }
+    if (fn === "IF") return args[0] ? args[1] : (args.length >= 3 ? args[2] : null);
+    if (fn === "COALESCE") {
+      for (var i = 0; i < args.length; i++) if (args[i] !== null && args[i] !== undefined) return args[i];
+      return null;
+    }
+    var n0 = numVal(args[0]);
+    if (n0 === null) return null;
+    if (fn === "ABS") return Math.abs(n0);
+    if (fn === "CEIL") return Math.ceil(n0);
+    if (fn === "FLOOR") return Math.floor(n0);
+    if (fn === "SQRT") return n0 < 0 ? null : Math.sqrt(n0);
+    if (fn === "ROUND") {
+      var d = args.length >= 2 && numVal(args[1]) !== null ? numVal(args[1]) : 0;
+      var f = Math.pow(10, d);
+      return Math.round(n0 * f) / f;
+    }
+    if (fn === "POWER") {
+      var p1 = numVal(args[1]);
+      return p1 === null ? null : Math.pow(n0, p1);
+    }
+  }
+  return null;
+}
+function _semComputeLeaf(leaf, tbl, rowIndices, tableName) {
+  var fn = String(leaf.func || "sum").toLowerCase();
+  var cond = leaf.condition || null;
+  if (fn === "count_rows") {
+    if (!cond) return rowIndices.length;
+    var cIf = 0;
+    for (var i = 0; i < rowIndices.length; i++) {
+      if (_semEvalRowExpr(cond, tbl, rowIndices[i], tableName)) cIf++;
+    }
+    return cIf;
+  }
+  var ci = leaf.column ? _semColIdx(tbl, leaf.column, leaf.table || tableName) : -1;
+  if (ci < 0) return (fn === "sum" || fn === "count" || fn === "n_unique") ? 0 : null;
+  if (fn === "count" || fn === "n_unique" || fn === "count_distinct") {
+    var seen = Object.create(null), cnt = 0;
+    for (var j = 0; j < rowIndices.length; j++) {
+      var r = rowIndices[j];
+      if (cond && !_semEvalRowExpr(cond, tbl, r, tableName)) continue;
+      var v = _semCellVal(tbl, ci, r);
+      if (v === null || v === undefined || String(v) === "") continue;
+      if (fn === "count") cnt++;
+      else seen[String(v)] = true;
+    }
+    return fn === "count" ? cnt : Object.keys(seen).length;
+  }
+  var vals = [];
+  for (var k = 0; k < rowIndices.length; k++) {
+    var rr = rowIndices[k];
+    if (cond && !_semEvalRowExpr(cond, tbl, rr, tableName)) continue;
+    var nv = numVal(_semCellVal(tbl, ci, rr));
+    if (nv !== null) vals.push(nv);
+  }
+  if (!vals.length) return fn === "sum" ? 0 : null;
+  if (fn === "sum") {
+    var s = 0;
+    for (var m = 0; m < vals.length; m++) s += vals[m];
+    return s;
+  }
+  if (fn === "mean" || fn === "avg") {
+    var sa = 0;
+    for (var m2 = 0; m2 < vals.length; m2++) sa += vals[m2];
+    return sa / vals.length;
+  }
+  if (fn === "min") {
+    var mn = vals[0];
+    for (var m3 = 1; m3 < vals.length; m3++) if (vals[m3] < mn) mn = vals[m3];
+    return mn;
+  }
+  if (fn === "max") {
+    var mx = vals[0];
+    for (var m4 = 1; m4 < vals.length; m4++) if (vals[m4] > mx) mx = vals[m4];
+    return mx;
+  }
+  if (fn === "median") {
+    vals.sort(function (a, b) { return a - b; });
+    var mid = Math.floor(vals.length / 2);
+    return vals.length % 2 ? vals[mid] : (vals[mid - 1] + vals[mid]) / 2;
+  }
+  return null;
+}
+function _semEvalPostNode(node, leafMap) {
+  if (!node || typeof node !== "object") return null;
+  var op = node.op;
+  if (op === "lit") return node.value;
+  if (op === "leaf") return Object.prototype.hasOwnProperty.call(leafMap, node.alias) ? leafMap[node.alias] : null;
+  if (op === "unary") {
+    var v = _semEvalPostNode(node.arg, leafMap);
+    if (node.unary === "not" || node.unary === "NOT") return !v;
+    var vn = numVal(v);
+    if (vn === null) return null;
+    return node.unary === "-" ? -vn : vn;
+  }
+  if (op === "logic") {
+    var lf = String(node.func || "").toLowerCase();
+    var la = (node.args || []).map(function (a) { return Boolean(_semEvalPostNode(a, leafMap)); });
+    if (lf === "not") return !la[0];
+    if (lf === "and") return la.every(Boolean);
+    if (lf === "or") return la.some(Boolean);
+    return false;
+  }
+  if (op === "cmp") {
+    var cl = _semEvalPostNode(node.left, leafMap);
+    var cr = _semEvalPostNode(node.right, leafMap);
+    var cmp = node.cmp;
+    if (cmp === "==" || cmp === "=") return cl === cr;
+    if (cmp === "!=" || cmp === "<>") return cl !== cr;
+    var cn1 = numVal(cl), cn2 = numVal(cr);
+    if (cn1 === null || cn2 === null) return false;
+    if (cmp === "<") return cn1 < cn2;
+    if (cmp === "<=") return cn1 <= cn2;
+    if (cmp === ">") return cn1 > cn2;
+    if (cmp === ">=") return cn1 >= cn2;
+    return false;
+  }
+  if (op === "bin") {
+    var ln = numVal(_semEvalPostNode(node.left, leafMap));
+    var rn = numVal(_semEvalPostNode(node.right, leafMap));
+    if (ln === null || rn === null) return null;
+    if (node.arith === "+") return ln + rn;
+    if (node.arith === "-") return ln - rn;
+    if (node.arith === "*") return ln * rn;
+    if (node.arith === "/") return rn === 0 ? null : ln / rn;
+    return null;
+  }
+  if (op === "call") {
+    var fn = String(node.func || "").toUpperCase();
+    var args = (node.args || []).map(function (a) { return _semEvalPostNode(a, leafMap); });
+    if (fn === "DIVIDE") {
+      var a0 = numVal(args[0]), a1 = numVal(args[1]), alt = args.length >= 3 ? numVal(args[2]) : null;
+      return (a0 === null || a1 === null || a1 === 0) ? alt : (a0 / a1);
+    }
+    if (fn === "IF") return args[0] ? args[1] : (args.length >= 3 ? args[2] : null);
+    if (fn === "COALESCE") {
+      for (var i = 0; i < args.length; i++) if (args[i] !== null && args[i] !== undefined) return args[i];
+      return null;
+    }
+    var n0 = numVal(args[0]);
+    if (n0 === null) return null;
+    if (fn === "ABS") return Math.abs(n0);
+    if (fn === "CEIL") return Math.ceil(n0);
+    if (fn === "FLOOR") return Math.floor(n0);
+    if (fn === "SQRT") return n0 < 0 ? null : Math.sqrt(n0);
+    if (fn === "ROUND") {
+      var d = args.length >= 2 && numVal(args[1]) !== null ? numVal(args[1]) : 0;
+      var f = Math.pow(10, d);
+      return Math.round(n0 * f) / f;
+    }
+    if (fn === "POWER") {
+      var p1 = numVal(args[1]);
+      return p1 === null ? null : Math.pow(n0, p1);
+    }
+  }
+  return null;
+}
+function evalSemanticMetric(metricSpec, payload, idxByTable, allIdxByTable, dims) {
+  /* Evaluate a compiled semantic metric (scalar when dims empty, or grouped map). */
+  if (!metricSpec || !metricSpec.post_ast) return null;
+  var leaves = metricSpec.leaves || [];
+  var dimList = Array.isArray(dims) ? dims.filter(Boolean) : [];
+  if (!dimList.length) {
+    var leafVals = Object.create(null);
+    for (var i = 0; i < leaves.length; i++) {
+      var lf = leaves[i];
+      var res = _semResolveTable(payload, lf.table);
+      var rows = lf.ignore_all
+        ? ((allIdxByTable && allIdxByTable[res.name]) || _semAllIdx(res.tbl))
+        : ((idxByTable && idxByTable[res.name]) || (Array.isArray(idxByTable) ? idxByTable : _semAllIdx(res.tbl)));
+      leafVals[lf.alias] = _semComputeLeaf(lf, res.tbl, rows, res.name);
+    }
+    return _semEvalPostNode(metricSpec.post_ast, leafVals);
+  }
+  // Grouped multi-grain evaluation: bucket each leaf on its own grain table, then stitch by key.
+  var allKeys = Object.create(null);
+  var keyTuples = Object.create(null);
+  var perLeafByKey = Object.create(null);
+  var scalarLeaves = Object.create(null);
+  for (var li = 0; li < leaves.length; li++) {
+    var leaf = leaves[li];
+    var rtbl = _semResolveTable(payload, leaf.table);
+    var rowIds = leaf.ignore_all
+      ? ((allIdxByTable && allIdxByTable[rtbl.name]) || _semAllIdx(rtbl.tbl))
+      : ((idxByTable && idxByTable[rtbl.name]) || (Array.isArray(idxByTable) ? idxByTable : _semAllIdx(rtbl.tbl)));
+    if (leaf.ignore_all) {
+      scalarLeaves[leaf.alias] = _semComputeLeaf(leaf, rtbl.tbl, rowIds, rtbl.name);
+      continue;
+    }
+    var dimColIdxs = dimList.map(function (d) { return _semColIdx(rtbl.tbl, d, rtbl.name); });
+    if (dimColIdxs.some(function (c) { return c < 0; })) {
+      scalarLeaves[leaf.alias] = _semComputeLeaf(leaf, rtbl.tbl, rowIds, rtbl.name);
+      continue;
+    }
+    var buckets = Object.create(null);
+    for (var ri = 0; ri < rowIds.length; ri++) {
+      var rIdx = rowIds[ri];
+      var tup = dimColIdxs.map(function (ci) {
+        var cv = _semCellVal(rtbl.tbl, ci, rIdx);
+        return cv === null || cv === undefined ? "" : String(cv);
+      });
+      var kStr = tup.join("\u001f");
+      if (!buckets[kStr]) buckets[kStr] = [];
+      buckets[kStr].push(rIdx);
+      if (!allKeys[kStr]) { allKeys[kStr] = true; keyTuples[kStr] = tup; }
+    }
+    var mapForLeaf = Object.create(null);
+    Object.keys(buckets).forEach(function (kStr) {
+      mapForLeaf[kStr] = _semComputeLeaf(leaf, rtbl.tbl, buckets[kStr], rtbl.name);
+    });
+    perLeafByKey[leaf.alias] = mapForLeaf;
+  }
+  var groups = [], values = [];
+  Object.keys(allKeys).forEach(function (kStr) {
+    var lm = Object.create(null);
+    for (var j = 0; j < leaves.length; j++) {
+      var al = leaves[j].alias;
+      if (Object.prototype.hasOwnProperty.call(scalarLeaves, al)) lm[al] = scalarLeaves[al];
+      else lm[al] = (perLeafByKey[al] && Object.prototype.hasOwnProperty.call(perLeafByKey[al], kStr)) ? perLeafByKey[al][kStr] : null;
+    }
+    groups.push(keyTuples[kStr]);
+    values.push(_semEvalPostNode(metricSpec.post_ast, lm));
+  });
+  return { groups: groups, values: values };
+}
+function formatSemanticScalar(val, spec) {
+  if (val === null || val === undefined || !isFinite(Number(val))) return "--";
+  var num = Number(val);
+  spec = spec || {};
+  var fmt = String(spec.number_format || "auto").toLowerCase();
+  var dec = typeof spec.decimals === "number" ? Math.max(0, Math.min(6, spec.decimals)) : 2;
+  var unit = String(spec.unit || "auto").toUpperCase();
+  var prefix = String(spec.prefix || "");
+  var suffix = String(spec.suffix || "");
+  if (fmt === "percent" && !suffix) suffix = "%";
+  if (fmt === "integer") dec = 0;
+  var uDiv = 1, uTag = "";
+  if (unit === "T") { uDiv = 1e12; uTag = "T"; }
+  else if (unit === "B") { uDiv = 1e9; uTag = "B"; }
+  else if (unit === "M") { uDiv = 1e6; uTag = "M"; }
+  else if (unit === "K") { uDiv = 1e3; uTag = "K"; }
+  var scaled = num / uDiv;
+  var body = fN(scaled, dec);
+  return prefix + body + uTag + suffix;
+}
+
 function kpiKeyOf(recipe) {
   var raw = String((recipe && (recipe.kpi_key || recipe.kpi_type || recipe.type)) || "sum").trim().toLowerCase();
+  if (raw === "metric" || raw === "model metric") return "metric";
   if (raw === "vs_mean" || raw.indexOf("vs column average") >= 0 || raw.indexOf("vs mean") >= 0 || raw.indexOf("vs avg") >= 0 || raw.indexOf("vs. mean") >= 0) return "vs_mean";
   if (raw === "share" || raw.indexOf("category share") >= 0 || raw.indexOf("% of total") >= 0 || raw.indexOf("share") >= 0) return "share";
   if (raw === "top_cat" || raw.indexOf("top category") >= 0) return "top_cat";
@@ -1808,6 +2244,14 @@ function kpiMain(recipe, payload, idx) {
   var t = kpiKeyOf(recipe);
   var emp = {value: "--", delta: null};
   var col = recipe.col || null;
+  if (t === "metric") {
+    var rootPayload = (typeof window !== "undefined" && window.__LYTRIZE_DATA__) || payload;
+    var semMap = (rootPayload && rootPayload.semantic_metrics) || (payload && payload.semantic_metrics) || {};
+    var mSpec = semMap[recipe.metric_id];
+    if (!mSpec) return emp;
+    var mVal = evalSemanticMetric(mSpec, rootPayload, idx, null, []);
+    return {value: formatSemanticScalar(mVal, mSpec), delta: null};
+  }
   if (t === "count") return {value: fN(idx.length, 0), delta: null};
   if (t === "count_nonnull") return {value: fN(nnCount(payload, idx, col), 0), delta: null};
   if (t === "nunique") {
@@ -2105,5 +2549,14 @@ global.LytrizeLiveFilter = {filterRowIndexes: filterIdx, activeSlicersForChart: 
   hasActiveSlicers: hasActive, aggregate: aggr, sortPairs: sortP, rebuildModel: rebuild,
   recomputeKpi: recomputeKpi, distinctSlicerOptions: distinctSlicerOptions,
   cascadingSlicerOptions: cascadingSlicerOptions, matchSearchSuggestions: matchSearchSuggestions,
-  compileSearchMatcher: compileSearchMatcher};
+  compileSearchMatcher: compileSearchMatcher, hydratePayload: hydratePayload,
+  resolveTablePayload: resolveTablePayload};
+
+if (typeof window !== "undefined") {
+  window.__lytrizeEvalSemanticMetric = evalSemanticMetric;
+  window.__lytrizeFormatSemanticScalar = formatSemanticScalar;
+}
+if (typeof module !== "undefined" && module.exports) {
+  module.exports = { evalSemanticMetric: evalSemanticMetric, formatSemanticScalar: formatSemanticScalar };
+}
 })(typeof self !== "undefined" ? self : window);

@@ -62,6 +62,7 @@ class OutputSpec:
     replace_confirmed: bool = False
 
     def to_dict(self) -> dict[str, Any]:
+        """Perform to dict."""
         return {
             "mode": self.mode,
             "name": self.name,
@@ -72,6 +73,7 @@ class OutputSpec:
 
     @classmethod
     def from_dict(cls, raw: Optional[dict[str, Any]]) -> "OutputSpec":
+        """Perform from dict."""
         d = dict(raw or {})
         mode = "replace_column" if d.get("mode") == "replace_column" else "new_column"
         return cls(
@@ -95,6 +97,7 @@ class TransformationSpec:
     transformation_id: str = field(default_factory=lambda: str(uuid.uuid4()))
 
     def to_dict(self) -> dict[str, Any]:
+        """Perform to dict."""
         return {
             "version": self.version,
             "transformation_id": self.transformation_id,
@@ -106,6 +109,7 @@ class TransformationSpec:
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> "TransformationSpec":
+        """Perform from dict."""
         d = dict(raw or {})
         return cls(
             version=int(d.get("version") or 1),

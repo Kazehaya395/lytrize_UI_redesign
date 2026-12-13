@@ -96,6 +96,7 @@ class _StripAuthRedirectHandler(urllib.request.HTTPRedirectHandler):
     """
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
+        """Perform redirect request."""
         new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
         if new_req is not None:
             old_host = urllib.parse.urlsplit(req.full_url).hostname or ""
@@ -110,10 +111,12 @@ _REDIRECT_OPENER = urllib.request.build_opener(_StripAuthRedirectHandler())
 
 
 def _is_network_error(exc: Exception) -> bool:
+    """Return whether network error."""
     return isinstance(exc, (urllib.error.URLError, socket.gaierror, TimeoutError, ConnectionError))
 
 
 def _parse_http_error(exc: urllib.error.HTTPError) -> tuple[int, str, Dict[str, Any]]:
+    """Parse http error."""
     status = int(getattr(exc, "code", 0) or 0)
     raw = b""
     try:
@@ -144,12 +147,14 @@ class MSGraphProvider(CloudProvider):
         *,
         client_id: Optional[str] = None,
     ) -> None:
+        """Initialize the instance and its state."""
         self.provider_id = "sharepoint" if provider_id == "sharepoint" else "onedrive"
         self.display_name = "SharePoint" if self.provider_id == "sharepoint" else "Microsoft OneDrive"
         self._store = token_store or LocalTokenStore()
         self._client_id = client_id if client_id is not None else creds.get_ms_client_id()
 
     def _require_configured(self) -> None:
+        """Perform require configured."""
         if not self._client_id:
             raise CloudNotConfiguredError(
                 "Microsoft Application (Client) ID is not configured in "
@@ -158,6 +163,7 @@ class MSGraphProvider(CloudProvider):
             )
 
     def _load_msal_app(self):
+        """Load msal app."""
         self._require_configured()
         try:
             import msal  # type: ignore
@@ -183,6 +189,7 @@ class MSGraphProvider(CloudProvider):
         return app, cache
 
     def _save_msal_cache(self, cache, *, account: Optional[Dict[str, Any]] = None) -> None:
+        """Save msal cache."""
         existing = self._store.get_tokens(_TOKEN_STORE_KEY) or {}
         if getattr(cache, "has_state_changed", False) or account:
             existing["msal_cache"] = cache.serialize()
@@ -192,19 +199,23 @@ class MSGraphProvider(CloudProvider):
             self._store.set_tokens(_TOKEN_STORE_KEY, existing)
 
     def is_authenticated(self) -> bool:
+        """Return whether authenticated."""
         stored = self._store.get_tokens(_TOKEN_STORE_KEY) or {}
         return bool(stored.get("msal_cache"))
 
     def get_account_label(self) -> str:
+        """Return account label."""
         stored = self._store.get_tokens(_TOKEN_STORE_KEY) or {}
         return str(stored.get("account_email") or "")
 
     def is_personal_account(self) -> bool:
+        """Return whether personal account."""
         stored = self._store.get_tokens(_TOKEN_STORE_KEY) or {}
         tid = str(stored.get("tenant_id") or "").strip().lower()
         return tid in (_MSA_TENANT_ID, "consumers")
 
     def sign_out(self) -> None:
+        """Perform sign out."""
         self._store.delete_tokens(_TOKEN_STORE_KEY)
 
     # ------------------------------------------------------------------
@@ -218,6 +229,7 @@ class MSGraphProvider(CloudProvider):
         cancel_event: Optional[threading.Event] = None,
         scopes: Optional[List[str]] = None,
     ) -> str:
+        """Perform authenticate."""
         req_scopes = list(scopes or (SHAREPOINT_SCOPES if self.provider_id == "sharepoint" else ONEDRIVE_SCOPES))
         app, cache = self._load_msal_app()
         accounts = app.get_accounts()
@@ -284,6 +296,7 @@ class MSGraphProvider(CloudProvider):
         extra_headers: Optional[Dict[str, str]] = None,
         _retried: bool = False,
     ) -> tuple[int, Dict[str, Any]]:
+        """Perform graph get json."""
         token = self.authenticate(scopes=scopes)
         headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
         if extra_headers:
@@ -321,6 +334,7 @@ class MSGraphProvider(CloudProvider):
         drive_id: str = "",
         site_id: str = "",
     ) -> List[GraphItem]:
+        """Parse graph items."""
         out: List[GraphItem] = []
         for it in raw_items:
             name = str(it.get("name") or "")
@@ -355,6 +369,7 @@ class MSGraphProvider(CloudProvider):
     # ------------------------------------------------------------------
 
     def list_onedrive_children(self, folder_id: str = "root") -> List[GraphItem]:
+        """List onedrive children."""
         select = "$select=id,name,size,lastModifiedDateTime,eTag,file,folder,parentReference,webUrl&$top=200"
         if folder_id == "root":
             url = f"{_GRAPH_V1}/me/drive/root/children?{select}"
@@ -365,6 +380,7 @@ class MSGraphProvider(CloudProvider):
 
     def list_sharepoint_sites(self, query: str = "*") -> List[GraphSite]:
         # Ensure SharePoint scope is acquired (incremental consent)
+        """List sharepoint sites."""
         self.authenticate(scopes=SHAREPOINT_SCOPES)
         if self.is_personal_account():
             raise CloudAuthError(
@@ -417,6 +433,7 @@ class MSGraphProvider(CloudProvider):
         return sites
 
     def list_site_drives(self, site_id: str) -> List[GraphDrive]:
+        """List site drives."""
         url = f"{_GRAPH_V1}/sites/{urllib.parse.quote(site_id, safe='')}/drives?$select=id,name,driveType,webUrl"
         _st, data = self._graph_get_json(url, scopes=SHAREPOINT_SCOPES)
         drives = [
@@ -433,6 +450,7 @@ class MSGraphProvider(CloudProvider):
         return drives
 
     def list_drive_children(self, drive_id: str, folder_id: str = "root", *, site_id: str = "") -> List[GraphItem]:
+        """List drive children."""
         select = "$select=id,name,size,lastModifiedDateTime,eTag,file,folder,parentReference,webUrl&$top=200"
         q_drive = urllib.parse.quote(drive_id, safe="")
         if folder_id == "root":
@@ -444,6 +462,7 @@ class MSGraphProvider(CloudProvider):
         return self._parse_graph_items(list(data.get("value") or []), drive_id=drive_id, site_id=site_id)
 
     def item_to_cloud_ref(self, item: GraphItem) -> CloudFileRef:
+        """Perform item to cloud ref."""
         prov = "sharepoint" if (item.site_id or self.provider_id == "sharepoint") else "onedrive"
         return CloudFileRef(
             provider=prov,
@@ -464,6 +483,7 @@ class MSGraphProvider(CloudProvider):
     # ------------------------------------------------------------------
 
     def _item_base_url(self, file_ref: CloudFileRef) -> str:
+        """Perform item base url."""
         fid = urllib.parse.quote(file_ref.file_id, safe="")
         if file_ref.drive_id:
             did = urllib.parse.quote(file_ref.drive_id, safe="")
@@ -471,9 +491,11 @@ class MSGraphProvider(CloudProvider):
         return f"{_GRAPH_V1}/me/drive/items/{fid}"
 
     def _scopes_for_ref(self, file_ref: CloudFileRef) -> List[str]:
+        """Perform scopes for ref."""
         return SHAREPOINT_SCOPES if (file_ref.provider == "sharepoint" or file_ref.site_id) else ONEDRIVE_SCOPES
 
     def check_metadata(self, file_ref: CloudFileRef) -> RemoteChangeResult:
+        """Check metadata."""
         url = f"{self._item_base_url(file_ref)}?$select=id,name,size,lastModifiedDateTime,eTag,file"
         extra = {"If-None-Match": file_ref.etag} if file_ref.etag else None
         status, data = self._graph_get_json(url, scopes=self._scopes_for_ref(file_ref), extra_headers=extra)
@@ -520,6 +542,7 @@ class MSGraphProvider(CloudProvider):
         cancel_event: Optional[threading.Event] = None,
         _retried: bool = False,
     ) -> pathlib.Path:
+        """Download to cache."""
         scopes = self._scopes_for_ref(file_ref)
         token = self.authenticate(scopes=scopes, cancel_event=cancel_event)
         prov = file_ref.provider or self.provider_id
@@ -578,6 +601,7 @@ class MSGraphProvider(CloudProvider):
 
     @staticmethod
     def _safe_unlink(path: pathlib.Path) -> None:
+        """Perform safe unlink."""
         try:
             if path.exists():
                 path.unlink()

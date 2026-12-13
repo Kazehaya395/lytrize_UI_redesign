@@ -86,6 +86,7 @@ class CategoricalSettings(StatisticalSettings):
     """Generate + Layout + Typography settings for the categorical type."""
 
     def _build(self):
+        """Build the widget."""
         super()._build()
         # The template's x/y/pending shape does not describe this form: the
         # dimension and the metric are each a single column (the runner still
@@ -118,6 +119,7 @@ class CategoricalSettings(StatisticalSettings):
         return section_box(title, body, hint), cb
 
     def build_generate(self):
+        """Build generate."""
         self._build()
         root, rl = page_root()
         rl.addWidget(hint_label('Adjust options below. All selections are live — no submit needed until Generate.'))
@@ -210,30 +212,37 @@ class CategoricalSettings(StatisticalSettings):
 
     # -- Generate handlers -------------------------------------------------
     def _on_dim(self, text):
+        """Handle the dim event."""
         self._pending['x'] = [text] if text else []
         self._mark_dirty(emit=True)
 
     def _on_metric(self, text):
+        """Handle the metric event."""
         self._pending['y'] = [text] if text else []
         self._mark_dirty(emit=True)
 
     def _on_agg(self, text):
+        """Handle the agg event."""
         self._pending['agg'] = text if text in AGGS else AGGS[0]
         self._mark_dirty(emit=True)
 
     def _on_sort(self, text):
+        """Handle the sort event."""
         self._pending['sort_by'] = text if text in SORTS else SORTS[0]
         self._mark_dirty(emit=True)
 
     def _on_topn(self, value):
+        """Handle the topn event."""
         self._pending['top_n'] = int(value)
         self._mark_dirty(emit=True)
 
     def _on_direction(self, text):
+        """Handle the direction event."""
         self._pending['direction'] = text if text in DIRECTIONS else DIRECTIONS[0]
         self._mark_dirty(emit=True)
 
     def _on_dual_y(self, text):
+        """Handle the dual y event."""
         self._pending['dual_y'] = text if text else ''
         visible = bool(self._pending['dual_y'])
         row = getattr(self, '_row_secondary_labels', None)
@@ -242,10 +251,12 @@ class CategoricalSettings(StatisticalSettings):
         self._mark_dirty(emit=True)
 
     def _on_dual_agg(self, text):
+        """Handle the dual agg event."""
         self._pending['dual_y_agg'] = text if text in AGGS else AGGS[0]
         self._mark_dirty(emit=True)
 
     def collect_values(self):
+        """Collect values."""
         p = self._pending
         return {'x': list(p.get('x') or []),
                 'y': list(p.get('y') or []),
@@ -258,6 +269,7 @@ class CategoricalSettings(StatisticalSettings):
                 'palette': p.get('palette')}
 
     def prefill(self, values):
+        """Perform prefill."""
         v = values or {}
         dims = list(self._group_cols or [])
         nums = list(self._num_cols or [])
@@ -398,6 +410,7 @@ class CategoricalSettings(StatisticalSettings):
         return root
 
     def prefill_layout(self, values):
+        """Perform prefill layout."""
         super().prefill_layout(values)
         # Prefill blocks signals on the Generate combo, so synchronize the
         # secondary-label row explicitly when switching between saved charts.
@@ -444,6 +457,7 @@ class CategoricalSettings(StatisticalSettings):
                 pass
 
     def collect_layout(self):
+        """Collect layout."""
         opts = super().collect_layout()
         primary = getattr(self, '_ck_primary_values', None)
         secondary = getattr(self, '_ck_secondary_values', None)
@@ -487,9 +501,10 @@ class CategoricalSettings(StatisticalSettings):
 # "Auto" is the old short form; the explicit units force one scale. The
 # spinbox's special value is -1 so "Auto" is its own position rather than
 # masquerading as "0 decimals" -- those two are different requests.
-NUMBER_UNITS = ['Auto', 'Plain', 'Thousands (K)', 'Millions (M)', 'Billions (B)']
+NUMBER_UNITS = ['Auto', 'Plain', 'Thousands (K)', 'Millions (M)', 'Billions (B)', 'Trillions (T)']
 NUMBER_UNIT_KEYS = {'auto': 'auto', 'plain': 'none', 'thousands (k)': 'thousands',
-                    'millions (m)': 'millions', 'billions (b)': 'billions'}
+                    'millions (m)': 'millions', 'billions (b)': 'billions',
+                    'trillions (t)': 'trillions'}
 # label <-> stored key, so a saved chart reopens on the option it was saved
 # with. Without the inverse map a chart saved as "millions" reopened showing
 # "Plain", because setCurrentText() was handed the stored key, not the label.

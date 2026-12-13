@@ -89,6 +89,7 @@ class _SessionRowWidget(QWidget):
         compact: bool = False,
         parent=None,
     ) -> None:
+        """Initialize the instance and its state."""
         super().__init__(parent)
         self._raw_name = str(name or "")
         self._raw_meta = str(meta_text or "")
@@ -168,6 +169,7 @@ class _SessionRowWidget(QWidget):
         self._relayout_text()
 
     def _open_overflow_menu(self) -> None:
+        """Open overflow menu."""
         menu = QMenu(self)
         act_open = menu.addAction("📂 Open")
         act_rename = menu.addAction("✏️ Rename")
@@ -181,6 +183,7 @@ class _SessionRowWidget(QWidget):
             self._on_delete()
 
     def set_compact(self, compact: bool) -> None:
+        """Set compact."""
         self._compact = bool(compact)
         self.btn_rename.setVisible(not self._compact)
         self.btn_delete.setVisible(not self._compact)
@@ -188,6 +191,7 @@ class _SessionRowWidget(QWidget):
         self._relayout_text()
 
     def _relayout_text(self) -> None:
+        """Recompute layout for text."""
         avail = max(180, self.width() - (92 if self._compact else 132))
         fm_name = self.name_lbl.fontMetrics()
         fm_meta = self.meta_lbl.fontMetrics()
@@ -195,6 +199,7 @@ class _SessionRowWidget(QWidget):
         self.meta_lbl.setText(fm_meta.elidedText(self._raw_meta, Qt.ElideRight, avail))
 
     def resizeEvent(self, event) -> None:
+        """Handle widget resize adjustments."""
         super().resizeEvent(event)
         self._relayout_text()
 
@@ -205,6 +210,7 @@ class HomePage(QWidget):
     navigate_requested = Signal(str)
 
     def __init__(self, bridge: SessionBridge, parent=None) -> None:
+        """Initialize the instance and its state."""
         super().__init__(parent)
         self.bridge = bridge
         self._sessions: list = []
@@ -224,6 +230,7 @@ class HomePage(QWidget):
     # -- UI construction ----------------------------------------------------
 
     def _build_ui(self) -> None:
+        """Build ui."""
         outer_root = QVBoxLayout(self)
         outer_root.setContentsMargins(0, 0, 0, 0)
         outer_root.setSpacing(0)
@@ -403,12 +410,14 @@ class HomePage(QWidget):
         self._content_lay.addWidget(self.sessions_card, 1)
 
     def _start_new_analysis(self) -> None:
+        """Start new analysis."""
         self.bridge.clear_session()
         self.navigate_requested.emit("upload")
 
     # -- Signal connections -------------------------------------------------
 
     def _connect_signals(self) -> None:
+        """Connect signals."""
         self.bridge.user_changed.connect(lambda _uid: self.refresh())
         self.btn_new.clicked.connect(self._start_new_analysis)
         self.session_list.itemDoubleClicked.connect(self._on_session_open)
@@ -418,6 +427,7 @@ class HomePage(QWidget):
     # -- Responsive adaptation ----------------------------------------------
 
     def _reflow_kpi_grid(self, cols: int) -> None:
+        """Perform reflow kpi grid."""
         cols = max(1, min(4, int(cols)))
         if cols == self._kpi_cols:
             return
@@ -435,6 +445,7 @@ class HomePage(QWidget):
             self._kpi_grid.addWidget(card, r, c)
 
     def _apply_responsive_layout(self, *, force: bool = False) -> None:
+        """Apply responsive layout."""
         w = max(0, self.contentsRect().width() or self.width())
         mode = self._responsive.mode
         density = self._responsive.density
@@ -464,6 +475,7 @@ class HomePage(QWidget):
             self._content_lay.setSpacing(16)
 
     def resizeEvent(self, event) -> None:
+        """Handle widget resize adjustments."""
         super().resizeEvent(event)
         mode_ch, dens_ch = self._responsive.update_for_size(self.contentsRect().size())
         # Also catch single-col <-> 2-col KPI threshold inside compact mode without recreating cards
@@ -473,6 +485,7 @@ class HomePage(QWidget):
                 self._reflow_kpi_grid(target_cols)
 
     def showEvent(self, event) -> None:
+        """Handle widget show initialization."""
         super().showEvent(event)
         self._responsive.update_for_size(self.contentsRect().size())
         self._apply_responsive_layout()
@@ -603,6 +616,7 @@ class HomePage(QWidget):
         return
 
     def _on_session_open(self, item: QListWidgetItem) -> None:
+        """Handle the session open event."""
         sid = item.data(Qt.UserRole)
         if isinstance(sid, bool):  # Qt may convert int 0 -> False
             sid = int(sid)
@@ -611,6 +625,7 @@ class HomePage(QWidget):
         self._open_session(sid, self._sid_name.get(sid) or "Untitled Session")
 
     def _on_context_menu(self, position) -> None:
+        """Handle the context menu event."""
         item = self.session_list.itemAt(position)
         if not item:
             return
@@ -629,6 +644,7 @@ class HomePage(QWidget):
             self._on_session_delete(item)
 
     def _on_session_rename(self, item: QListWidgetItem | None = None) -> None:
+        """Handle the session rename event."""
         if item is None:
             item = self.session_list.currentItem()
         if item is None:
@@ -641,6 +657,7 @@ class HomePage(QWidget):
         self._rename_session(sid, self._sid_name.get(sid) or "Untitled Session")
 
     def _on_session_delete(self, item: QListWidgetItem | None = None) -> None:
+        """Handle the session delete event."""
         if item is None:
             item = self.session_list.currentItem()
         if item is None:
@@ -653,6 +670,7 @@ class HomePage(QWidget):
         self._delete_session(sid, self._sid_name.get(sid) or "Untitled Session")
 
     def _open_session(self, sid, name: str) -> None:
+        """Open session."""
         self.bridge.set("view_session_id", sid)
         self.bridge.set("view_session_name", name)
         self.bridge.set("editing_session_id", sid)
@@ -660,6 +678,7 @@ class HomePage(QWidget):
         self.navigate_requested.emit("dashboard")
 
     def _rename_session(self, sid, name: str) -> None:
+        """Rename session."""
         if sid is None:
             return
         new_name, ok = QInputDialog.getText(
@@ -759,6 +778,7 @@ class HomePage(QWidget):
                 )
 
     def _delete_session(self, sid, name: str) -> None:
+        """Delete session."""
         if sid is None:
             return
 
@@ -929,12 +949,14 @@ class HomePage(QWidget):
         self.resume_bar.setVisible(True)
 
     def _on_resume(self) -> None:
+        """Handle the resume event."""
         target = self._resume_target or "dashboard"
         self._resume_target = ""
         self.resume_bar.setVisible(False)
         self.navigate_requested.emit(target)
 
     def _dismiss_resume(self) -> None:
+        """Perform dismiss resume."""
         self._resume_target = ""
         self.resume_bar.setVisible(False)
 

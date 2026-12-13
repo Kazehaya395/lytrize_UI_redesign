@@ -36,6 +36,7 @@ class LineAreaSettings(StatisticalSettings):
     """Generate + Layout + Typography settings for Line & Area Chart."""
 
     def _build(self):
+        """Build the widget."""
         super()._build()
         self._pending = {
             "x": None,
@@ -73,6 +74,7 @@ class LineAreaSettings(StatisticalSettings):
     # -- Generate ----------------------------------------------------------
 
     def _combo_section(self, title, hint, items, current, on_change):
+        """Perform combo section."""
         body = QWidget()
         bl = QVBoxLayout(body)
         bl.setContentsMargins(0, 0, 0, 0)
@@ -88,6 +90,7 @@ class LineAreaSettings(StatisticalSettings):
         return section_box(title, body, hint), cb
 
     def _x_column_pool(self) -> list[str]:
+        """Perform x column pool."""
         pool: list[str] = []
         for src in (self._dt_cols or [], self._group_cols or [], self._num_cols or []):
             for c in src:
@@ -96,6 +99,7 @@ class LineAreaSettings(StatisticalSettings):
         return pool
 
     def build_generate(self):
+        """Build generate."""
         self._build()
         root, rl = page_root()
         rl.addWidget(hint_label(
@@ -194,6 +198,7 @@ class LineAreaSettings(StatisticalSettings):
         return root
 
     def _sync_pending(self):
+        """Synchronize pending."""
         try:
             self._on_x(self._combo_x.currentText())
             if self._combo_metrics is not None:
@@ -212,18 +217,22 @@ class LineAreaSettings(StatisticalSettings):
     # -- Generate handlers -------------------------------------------------
 
     def _on_x(self, text):
+        """Handle the x event."""
         self._pending["x"] = str(text) if text else None
         self._mark_dirty(emit=True)
 
     def _on_metrics(self, cols):
+        """Handle the metrics event."""
         self._pending["y"] = list(cols or [])
         self._mark_dirty(emit=True)
 
     def _on_color_col(self, text):
+        """Handle the color col event."""
         self._pending["color_col"] = NONE_SENTINEL if not text else str(text)
         self._mark_dirty(emit=True)
 
     def _on_gen_area_mode(self, text):
+        """Handle the gen area mode event."""
         mode = _AREA_MODE_DISPLAY.get(str(text or "").strip().lower(), str(text or AREA_MODES[0]))
         self._pending["area_mode"] = mode
         self._layout_opts["area_mode"] = mode
@@ -238,6 +247,7 @@ class LineAreaSettings(StatisticalSettings):
         self._mark_dirty(emit=True)
 
     def _on_layout_area_mode(self, text):
+        """Handle the layout area mode event."""
         mode = _AREA_MODE_DISPLAY.get(str(text or "").strip().lower(), str(text or AREA_MODES[0]))
         self._pending["area_mode"] = mode
         w = getattr(self, "_combo_area_mode", None)
@@ -251,32 +261,39 @@ class LineAreaSettings(StatisticalSettings):
         self._set_layout(discrete=True, area_mode=mode)
 
     def _on_agg(self, text):
+        """Handle the agg event."""
         self._pending["agg"] = str(text)
         self._mark_dirty(emit=True)
 
     def _on_sort(self, text):
+        """Handle the sort event."""
         self._pending["sort_by"] = str(text)
         self._mark_dirty(emit=True)
 
     def _on_topn(self, val):
+        """Handle the topn event."""
         self._pending["top_n"] = int(val)
         self._mark_dirty(emit=True)
 
     def _on_dual(self, text):
+        """Handle the dual event."""
         self._pending["dual_y"] = NONE_SENTINEL if not text else str(text)
         self._mark_dirty(emit=True)
 
     def _on_dual_agg(self, text):
+        """Handle the dual agg event."""
         self._pending["dual_y_agg"] = str(text)
         self._mark_dirty(emit=True)
 
     def _on_palette(self, text):
+        """Handle the palette event."""
         self._pending["palette"] = str(text)
         self._layout_opts["palette"] = str(text)
         self._sync_layout_palette_widget(str(text))
         self._mark_dirty(emit=True)
 
     def collect_values(self):
+        """Collect values."""
         p = self._pending
         return {
             "x": p.get("x"),
@@ -292,6 +309,7 @@ class LineAreaSettings(StatisticalSettings):
         }
 
     def prefill(self, values):
+        """Perform prefill."""
         v = values or {}
         p = self._pending
         raw_x = v.get("x", v.get("x_cols", ""))
@@ -363,6 +381,7 @@ class LineAreaSettings(StatisticalSettings):
     # -- Layout ------------------------------------------------------------
 
     def build_layout(self):
+        """Build layout."""
         root = super().build_layout()
         self._mask_rows(root, ("Bar mode", "Bar gap"))
 
@@ -452,6 +471,7 @@ class LineAreaSettings(StatisticalSettings):
         return root
 
     def prefill_layout(self, opts):
+        """Perform prefill layout."""
         super().prefill_layout(opts)
         d = dict(opts or {})
         mode = _AREA_MODE_DISPLAY.get(
@@ -496,6 +516,7 @@ class LineAreaSettings(StatisticalSettings):
                 pass
 
     def collect_layout(self):
+        """Collect layout."""
         opts = super().collect_layout()
         if self._cb_area_mode is not None:
             try:

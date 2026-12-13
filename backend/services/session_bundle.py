@@ -50,6 +50,7 @@ _SUBDIR = "datasets"
 
 
 def _bundle_dir() -> Path:
+    """Perform bundle dir."""
     from modules.database import DB_PATH
     root = Path(DB_PATH).resolve().parent / _SUBDIR
     root.mkdir(parents=True, exist_ok=True)
@@ -89,6 +90,7 @@ _LAST_SAVE: dict = {"key": None, "digest": "", "uri": ""}
 
 
 def _save_memo_key(frame, kind: str) -> tuple:
+    """Save memo key."""
     try:
         shape = getattr(frame, "shape", None)
         if shape is None:

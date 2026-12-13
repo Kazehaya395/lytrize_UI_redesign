@@ -286,6 +286,7 @@ WIDGET_SPEC = {
 
 def _roles_for(df: pd.DataFrame, roles=None, explicit=None,
                value_sig_map=None) -> dict:
+    """Perform roles for."""
     if roles is not None:
         return roles
     return resolve_roles(df, explicit, value_sig_map)
@@ -768,6 +769,23 @@ def run_analysis(aid: str, df: pd.DataFrame, roles: Optional[dict] = None,
         config = dict(kwargs)
         layout = dict(config.pop("layout", {}) or {})
         typography = dict(config.pop("typography", {}) or {})
+        data_model = config.pop("data_model", None)
+        semantic_catalog = config.pop("semantic_catalog", None)
+        active_filters = config.pop("active_filters", None)
+        semantic_meta = None
+        if aid not in {"descriptive", "data_quality", "outlier"}:
+            try:
+                dataset, config, layout, semantic_meta = builders.resolve_semantic_metric_chart(
+                    dataset,
+                    config,
+                    layout,
+                    data_model=data_model,
+                    semantic_catalog=semantic_catalog,
+                    active_filters=active_filters,
+                )
+            except Exception as _sem_exc:
+                import logging as _log
+                _log.getLogger(__name__).warning("Semantic metric chart resolution failed: %s", _sem_exc)
         try:
             from font_bundle import resolve
             for key in ("family", "header_family"):
@@ -818,6 +836,10 @@ def run_analysis(aid: str, df: pd.DataFrame, roles: Optional[dict] = None,
                 continue
             uid = str(model.get("uid") or uuid.uuid4())
             model["uid"] = uid
+            if semantic_meta:
+                rec = model.setdefault("recipe", {})
+                if isinstance(rec, dict):
+                    rec["semantic"] = dict(semantic_meta)
             results.append((uid, str(model.get("title") or aid), model))
         return results
     except Exception as e:
@@ -828,7 +850,11 @@ def run_analysis(aid: str, df: pd.DataFrame, roles: Optional[dict] = None,
 
 def run_analysis_with_config(aid: str, df: pd.DataFrame,
                               widget_values: dict[str, Any],
-                              roles: Optional[dict] = None
+                              roles: Optional[dict] = None,
+                              *,
+                              data_model: Any = None,
+                              semantic_catalog: Any = None,
+                              active_filters: Any = None,
                               ) -> list[tuple[str, str, Any]]:
     """Convenience: build config from widget values and run analysis in one call.
 
@@ -837,4 +863,10 @@ def run_analysis_with_config(aid: str, df: pd.DataFrame,
     the chart's own column fallbacks agree with those defaults.
     """
     kwargs = build_analysis_config(aid, df, widget_values, roles=roles)
-    return run_analysis(aid, df, roles=roles, **kwargs)
+    return run_analysis(
+        aid, df, roles=roles,
+        data_model=data_model,
+        semantic_catalog=semantic_catalog,
+        active_filters=active_filters,
+        **kwargs,
+    )

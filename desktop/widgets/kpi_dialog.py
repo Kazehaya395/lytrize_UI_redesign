@@ -91,6 +91,7 @@ class _KpiPreviewTask(QRunnable):
     """Calculate one debounced KPI preview without blocking the dialog."""
 
     def __init__(self, revision: int, data, kpi_type: str, args: dict) -> None:
+        """Initialize the instance and its state."""
         super().__init__()
         self.revision = revision
         self.data = data
@@ -99,6 +100,7 @@ class _KpiPreviewTask(QRunnable):
         self.signals = _KpiPreviewSignals()
 
     def run(self) -> None:
+        """Run the widget."""
         try:
             value = kpi_svc.calc_kpi(self.data, self.kpi_type, **self.args)
         except Exception:
@@ -131,13 +133,20 @@ class KpiDialog(QDialog):
 
     def __init__(self, df: pd.DataFrame, parent=None,
                  existing: Optional[dict] = None,
-                 calculation_data=None) -> None:
+                 calculation_data=None,
+                 data_model=None,
+                 semantic_catalog=None) -> None:
+        """Initialize the instance and its state."""
         super().__init__(parent)
         self.setWindowTitle("Edit KPI" if existing else "Add KPI")
         self.setMinimumWidth(580)
         self._df = df
         self._calculation_data = (calculation_data
                                   if calculation_data is not None else df)
+        self._data_model = data_model
+        self._semantic_catalog = semantic_catalog or (
+            getattr(data_model, "semantic_catalog", None) if data_model is not None else None
+        )
         self._existing = dict(existing or {})
         self._uid = str(self._existing.get("uid") or kpi_svc.new_kpi_uid())
         self._recipe = dict(self._existing.get("_recipe") or {})
@@ -209,6 +218,7 @@ class KpiDialog(QDialog):
     # -- Tab builders -----------------------------------------------------
 
     def _build_metric_tab(self) -> QWidget:
+        """Build metric tab."""
         page = QWidget()
         page.setObjectName("kpi_tab_metric")
         lay = QVBoxLayout(page)
@@ -229,8 +239,14 @@ class KpiDialog(QDialog):
         self.cb_value.setEditable(True)
         self.le_period = QLineEdit()
         self.le_period.setPlaceholderText("e.g. 2024-01")
+        self.cb_semantic_metric = QComboBox()
+        if self._semantic_catalog is not None:
+            for _m in self._semantic_catalog.list_metrics():
+                self.cb_semantic_metric.addItem(f"📐 {_m.name}", _m.id)
+        if self.cb_semantic_metric.count() == 0:
+            self.cb_semantic_metric.addItem("(No saved metrics — create in Data Studio → Metrics)", "")
         self.le_formula = QLineEdit()
-        self.le_formula.setPlaceholderText("`Revenue` / `Units`")
+        self.le_formula.setPlaceholderText("SUM(Exited) / COUNT_ROWS() * 100  or  `Revenue` / `Units`")
         self.le_label = QLineEdit()
         self.le_label.setPlaceholderText("Leave blank for an automatic label")
 
@@ -264,9 +280,10 @@ class KpiDialog(QDialog):
             "baseline_period": _field_row("Baseline", self.le_period,
                                           "The baseline month. The card reports "
                                           "the month AFTER it."),
+            "metric_id": _field_row("Model Metric", self.cb_semantic_metric,
+                                    "Pick a reusable semantic metric defined in Data Studio → Metrics."),
             "formula": _field_row("Formula", self.le_formula,
-                                  "Arithmetic over numeric columns. Wrap each "
-                                  "column name in `backticks`."),
+                                  "Aggregate or arithmetic formula, e.g. SUM(Exited) / COUNT_ROWS() * 100."),
         }
         for r in self.rows.values():
             lay.addWidget(r)
@@ -275,6 +292,7 @@ class KpiDialog(QDialog):
         return page
 
     def _build_sparkline_tab(self) -> QWidget:
+        """Build sparkline tab."""
         page = QWidget()
         page.setObjectName("kpi_tab_sparkline")
         lay = QVBoxLayout(page)
@@ -395,6 +413,7 @@ class KpiDialog(QDialog):
         return page
 
     def _build_appearance_tab(self) -> QWidget:
+        """Build appearance tab."""
         style_box = QFrame()
         style_box.setObjectName("kpi_style_override")
         style_lay = QVBoxLayout(style_box)
@@ -531,6 +550,7 @@ class KpiDialog(QDialog):
     # -- Style & Sparkline helpers ----------------------------------------
 
     def _make_swatch(self, key: str, text: str) -> QWidget:
+        """Build swatch."""
         wrap = QWidget()
         v = QVBoxLayout(wrap)
         v.setContentsMargins(0, 0, 0, 0)
@@ -550,6 +570,7 @@ class KpiDialog(QDialog):
         return wrap
 
     def _refresh_swatch(self, key: str) -> None:
+        """Refresh swatch."""
         btn = self._style_buttons[key]
         value = str(self._style_override.get(key) or "")
         if value:
@@ -564,6 +585,7 @@ class KpiDialog(QDialog):
             btn.setText("Auto")
 
     def _pick_style_color(self, key: str) -> None:
+        """Open a picker to select style color."""
         current = str(self._style_override.get(key) or "#38bdf8")
         color = QColorDialog.getColor(QColor(current), self)
         if color.isValid():
@@ -572,6 +594,7 @@ class KpiDialog(QDialog):
             self._paint_preview_from_last()
 
     def _sync_style_controls_from_override(self) -> None:
+        """Synchronize style controls from override."""
         ov = self._style_override
         widgets = (
             self.sp_val_size, self.sp_label_size, self.cb_label_upper,
@@ -607,6 +630,7 @@ class KpiDialog(QDialog):
             self._refresh_swatch(key)
 
     def _on_style_widget_changed(self) -> None:
+        """Handle the style widget changed event."""
         def _put(key: str, val) -> None:
             if val in (None, ""):
                 self._style_override.pop(key, None)
@@ -627,11 +651,13 @@ class KpiDialog(QDialog):
         self._paint_preview_from_last()
 
     def _reset_style_override(self) -> None:
+        """Reset style override."""
         self._style_override.clear()
         self._sync_style_controls_from_override()
         self._paint_preview_from_last()
 
     def _refresh_spark_color_btn(self) -> None:
+        """Refresh spark color btn."""
         mode = self.cb_spark_color_mode.currentData()
         col = str(self._sparkline_override.get("line_color") or "#38bdf8")
         if mode == "custom":
@@ -647,6 +673,7 @@ class KpiDialog(QDialog):
             self.btn_spark_color.setText("Auto")
 
     def _pick_spark_color(self) -> None:
+        """Open a picker to select spark color."""
         current = str(self._sparkline_override.get("line_color") or "#38bdf8")
         color = QColorDialog.getColor(QColor(current), self)
         if color.isValid():
@@ -662,6 +689,7 @@ class KpiDialog(QDialog):
             self._paint_preview_from_last()
 
     def _sync_sparkline_controls_from_override(self) -> None:
+        """Synchronize sparkline controls from override."""
         sp = self._sparkline_override
         widgets = (
             self.chk_spark_enabled, self.chk_spark_delta, self.chk_spark_invert,
@@ -704,6 +732,7 @@ class KpiDialog(QDialog):
         self._refresh_spark_color_btn()
 
     def _collect_sparkline_dict(self) -> dict:
+        """Collect sparkline dict."""
         mode = str(self.cb_spark_color_mode.currentData() or "auto")
         line_col = str(self._sparkline_override.get("line_color") or "#38bdf8")
         return {
@@ -723,6 +752,7 @@ class KpiDialog(QDialog):
         }
 
     def _on_sparkline_changed(self, needs_recalc: bool = False) -> None:
+        """Handle the sparkline changed event."""
         self._sparkline_dirty = True
         self._sparkline_override.update(self._collect_sparkline_dict())
         self._refresh_spark_color_btn()
@@ -732,6 +762,7 @@ class KpiDialog(QDialog):
             self._paint_preview_from_last()
 
     def _reset_sparkline_override(self) -> None:
+        """Reset sparkline override."""
         self._sparkline_override.clear()
         self._sparkline_dirty = False
         self._recipe.pop("trend_date_col", None)
@@ -743,6 +774,7 @@ class KpiDialog(QDialog):
     # -- Live preview -----------------------------------------------------
 
     def _build_preview(self) -> QWidget:
+        """Build preview."""
         box = QFrame()
         box.setObjectName("kpi_preview")
         lay = QVBoxLayout(box)
@@ -811,6 +843,7 @@ class KpiDialog(QDialog):
         self.lbl_preview_error.setVisible(True)
 
     def _hide_preview_error(self) -> None:
+        """Hide preview error."""
         if self.lbl_preview_error.isVisible() or not self.lbl_preview_value.isVisible():
             self.lbl_preview_error.setVisible(False)
             for w in (self.lbl_preview_label, self.lbl_preview_value,
@@ -818,11 +851,13 @@ class KpiDialog(QDialog):
                 w.setVisible(True)
 
     def _wire(self) -> None:
+        """Connect UI signals for the widget."""
         self.cb_type.currentTextChanged.connect(self._on_type_changed)
         self.cb_group.currentTextChanged.connect(self._on_group_changed)
         for w in (self.cb_col, self.cb_metric, self.cb_date, self.cb_value):
             w.currentTextChanged.connect(lambda _t: self._refresh())
         self.le_period.textChanged.connect(lambda _t: self._refresh())
+        self.cb_semantic_metric.currentIndexChanged.connect(lambda _i: self._refresh())
         self.le_formula.textChanged.connect(lambda _t: self._refresh())
         # The label is TEXT ONLY: it is not an input to calc_kpi, and the
         # preview paints it from the value, not the other way round. Routing it
@@ -862,6 +897,7 @@ class KpiDialog(QDialog):
 
     @staticmethod
     def _fill(combo: QComboBox, items: list) -> None:
+        """Populate the widget."""
         want = combo.currentText()
         texts = [str(i) for i in items]
         combo.blockSignals(True)
@@ -874,6 +910,7 @@ class KpiDialog(QDialog):
     # -- Behaviour ---------------------------------------------------------
 
     def _load_existing(self) -> None:
+        """Load existing."""
         r = self._recipe
         label = str(r.get("kpi_type") or "")
         if label in kpi_svc.KPI_TYPES:
@@ -892,10 +929,12 @@ class KpiDialog(QDialog):
             self.cb_type.setCurrentText("Total (Sum)")
 
     def _on_group_changed(self, _text: str) -> None:
+        """Handle the group changed event."""
         self._reload_values()
         self._refresh()
 
     def _reload_values(self) -> None:
+        """Perform reload values."""
         col = self.cb_group.currentText()
         if not col:
             self.cb_value.clear()
@@ -907,6 +946,7 @@ class KpiDialog(QDialog):
             self.cb_value.clear()
 
     def _on_type_changed(self, type_label: str) -> None:
+        """Handle the type changed event."""
         fields = kpi_svc.kpi_spec(type_label)["fields"]
         for name, pool in (("col", self._num), ("col_any", self._any),
                            ("col_date", self._dates)):
@@ -929,6 +969,7 @@ class KpiDialog(QDialog):
         self._refresh()
 
     def _restore_recipe(self) -> None:
+        """Restore recipe."""
         r = self._recipe
         if not r:
             return
@@ -946,6 +987,12 @@ class KpiDialog(QDialog):
             self.cb_value.blockSignals(True)
             self.cb_value.setCurrentText(str(r["filter_val"]))
             self.cb_value.blockSignals(False)
+        if r.get("metric_id"):
+            idx_m = self.cb_semantic_metric.findData(str(r["metric_id"]))
+            if idx_m >= 0:
+                self.cb_semantic_metric.blockSignals(True)
+                self.cb_semantic_metric.setCurrentIndex(idx_m)
+                self.cb_semantic_metric.blockSignals(False)
         for le, key in ((self.le_formula, "formula"),
                         (self.le_period, "baseline_period"),
                         (self.le_label, "label")):
@@ -955,6 +1002,7 @@ class KpiDialog(QDialog):
                 le.blockSignals(False)
 
     def _current_args(self) -> dict:
+        """Perform current args."""
         def _text(w: QWidget) -> Optional[str]:
             v = w.text().strip() if isinstance(w, QLineEdit) else w.currentText().strip()
             return v or None
@@ -965,9 +1013,12 @@ class KpiDialog(QDialog):
             "metric_col": _text(self.cb_metric),
             "filter_col": _text(self.cb_date),
             "filter_val": _text(self.cb_value),
+            "metric_id": str(self.cb_semantic_metric.currentData() or ""),
             "formula": self.le_formula.text().strip(),
             "baseline_period": self.le_period.text().strip(),
             "label": _text(self.le_label),
+            "data_model": self._data_model,
+            "semantic_catalog": self._semantic_catalog,
         }
         if self._sparkline_dirty:
             sp = self._collect_sparkline_dict()
@@ -1003,6 +1054,7 @@ class KpiDialog(QDialog):
             self._paint_preview(fresh)
 
     def _refresh(self) -> None:
+        """Refresh the widget."""
         self._preview_revision += 1
         self._pending_preview = (
             self._preview_revision, self.cb_type.currentText(),
@@ -1013,6 +1065,7 @@ class KpiDialog(QDialog):
         self._preview_timer.start()
 
     def _start_preview(self) -> None:
+        """Start preview."""
         if self._preview_active or self._pending_preview is None:
             return
         revision, kpi_type, args = self._pending_preview
@@ -1030,6 +1083,7 @@ class KpiDialog(QDialog):
         self._preview_pool.start(task)
 
     def _on_preview_ready(self, revision: int, kpi: dict) -> None:
+        """Handle the preview ready event."""
         self._preview_active = False
         self._preview_task = None
         if revision == self._preview_revision:
@@ -1041,10 +1095,12 @@ class KpiDialog(QDialog):
             self._preview_timer.start(0)
 
     def _paint_preview_from_last(self) -> None:
+        """Paint preview from last."""
         if self._last_preview and self._last_preview[1]:
             self._paint_preview(self._last_preview[1])
 
     def _paint_preview(self, kpi: dict) -> None:
+        """Paint preview."""
         bad = str(kpi.get("value", "")).startswith("Err:")
         if bad:
             # Route the engine's message to the friendly notice and stop:
@@ -1146,12 +1202,6 @@ class KpiDialog(QDialog):
             self.lbl_preview_spark.setVisible(False)
             return
         self.lbl_preview_spark.setVisible(True)
-        # The pixmap is painted at the label's OWN width, not a fixed 180px
-        # island. A fixed width inside a full-width centred QLabel drew a short
-        # sparkline floating in the middle of the card with an identical dead
-        # band on both sides -- the "fixed gap in left right side" report. The
-        # box below is full-width, so measuring it and painting edge to edge
-        # removes both bands by construction rather than by tuning a number.
         dpr = max(1.0, self.devicePixelRatioF())
         # The label's REAL width, with no upper cap: a capped pixmap is centred
         # in an uncapped label, which puts the dead band straight back. Only a

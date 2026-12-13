@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
@@ -32,6 +33,7 @@ _MAX_WORK_PARQUET_FILES = 6
 
 
 def fastexcel_available() -> bool:
+    """Perform fastexcel available."""
     try:
         import fastexcel  # noqa: F401
         return True
@@ -40,6 +42,7 @@ def fastexcel_available() -> bool:
 
 
 def duckdb_available() -> bool:
+    """Perform duckdb available."""
     try:
         import duckdb  # noqa: F401
         return True
@@ -52,6 +55,7 @@ def duckdb_available() -> bool:
 # ---------------------------------------------------------------------------
 
 def _fastexcel_reader(source: Any):
+    """Perform fastexcel reader."""
     import fastexcel
 
     if isinstance(source, (str, Path)):
@@ -129,6 +133,7 @@ def read_excel_fast(
 # ---------------------------------------------------------------------------
 
 def _safe_ident(name: str) -> str:
+    """Perform safe ident."""
     return '"' + str(name).replace('"', '""') + '"'
 
 
@@ -146,7 +151,10 @@ def duckdb_connection(
     spill.mkdir(parents=True, exist_ok=True)
     con = duckdb.connect(":memory:")
     try:
-        con.execute(f"SET memory_limit = '{memory_limit}'")
+        safe_mem = str(memory_limit or "2GB").strip()
+        if not re.fullmatch(r"\d+(?:\.\d+)?\s*(?:B|KB|MB|GB|TB|KiB|MiB|GiB|TiB)", safe_mem, re.I):
+            safe_mem = "2GB"
+        con.execute(f"SET memory_limit = '{safe_mem}'")
         escaped_spill = str(spill).replace("'", "''")
         con.execute(f"SET temp_directory = '{escaped_spill}'")
         n_threads = threads or max(1, min(8, (os.cpu_count() or 2)))
@@ -188,7 +196,9 @@ def register_duckdb_sources(con: Any, sources: dict[str, Any]) -> None:
             if ext == ".parquet":
                 con.execute(f"CREATE OR REPLACE TEMP VIEW {ident} AS SELECT * FROM read_parquet('{p}')")
             elif ext == ".csv":
-                con.execute(f"CREATE OR REPLACE TEMP VIEW {ident} AS SELECT * FROM read_csv_auto('{p}')")
+                from services.polars_engine import ensure_utf8_csv
+                safe_p = str(ensure_utf8_csv(obj)).replace("'", "''")
+                con.execute(f"CREATE OR REPLACE TEMP VIEW {ident} AS SELECT * FROM read_csv_auto('{safe_p}')")
             else:
                 raise ValueError(f"Unsupported file source for DuckDB: {obj}")
         else:
@@ -214,6 +224,7 @@ def duckdb_query_polars(
 # ---------------------------------------------------------------------------
 
 def _prune_work_parquet(keep: Optional[Path] = None) -> None:
+    """Perform prune work parquet."""
     try:
         if not _WORK_PARQUET_DIR.is_dir():
             return
@@ -242,7 +253,7 @@ def import_csv_fast(
     - Files > 150 MiB: stream CSV -> LZ4/ZSTD Parquet cache via ``sink_parquet``,
       and return PolarsDataset backed by ``pl.scan_parquet`` + collected UI frame.
     """
-    from services.polars_engine import PolarsDataset, ROW_ID, compute_file_signature
+    from services.polars_engine import PolarsDataset, ROW_ID, compute_file_signature, scan_csv_resilient
 
     file_path = Path(path).expanduser().resolve()
     if not file_path.is_file():
@@ -255,7 +266,7 @@ def import_csv_fast(
         _WORK_PARQUET_DIR.mkdir(parents=True, exist_ok=True)
         pq_path = _WORK_PARQUET_DIR / f"csv_{sig[:20]}.parquet"
         if not pq_path.exists():
-            lazy = pl.scan_csv(
+            lazy = scan_csv_resilient(
                 file_path,
                 separator=separator,
                 has_header=True,
@@ -283,7 +294,7 @@ def import_csv_fast(
         df_user = scan.collect()
         return df_user, dataset
 
-    lazy = pl.scan_csv(
+    lazy = scan_csv_resilient(
         file_path,
         separator=separator,
         has_header=True,

@@ -38,6 +38,7 @@ _CACHE_LOCK = threading.RLock()
 
 
 def _cached_file_text(path):
+    """Perform cached file text."""
     try:
         stat = path.stat()
     except OSError:
@@ -106,6 +107,7 @@ def _dumps_payload_cached(payload):
 
 
 def _notices_cached(source, map_notice):
+    """Perform notices cached."""
     key = tuple(sorted(source)) + (hash(map_notice),)
     with _CACHE_LOCK:
         hit = _NOTICES_CACHE.get(key)
@@ -217,6 +219,7 @@ def _map_geojson_for_models(models) -> dict:
 def _map_register_script(assets: dict) -> str:
     # Each asset registers under the current id AND the legacy id saved
     # models may reference, so old sessions render unchanged.
+    """Map register script."""
     ids = {"countries-50m": ("lytrize_ne_countries_50m", "lytrize_ne_countries_110m"),
            "admin1-10m": ("lytrize_ne_admin1_10m", "lytrize_ne_admin1_50m"),
            "countries-110m": ("lytrize_ne_countries_50m", "lytrize_ne_countries_110m"),
@@ -231,6 +234,7 @@ def _map_register_script(assets: dict) -> str:
 
 
 def _map_dataset_notice() -> str:
+    """Map dataset notice."""
     metadata = assets_root() / "echarts" / "maps" / "natural-earth" / "metadata.json"
     try:
         details = json.loads(metadata.read_text(encoding="utf-8"))
@@ -448,27 +452,84 @@ def _table_model_fragment(model: dict, *, key: Optional[str] = None) -> str:
     if align_data not in {"left", "center", "right"}:
         align_data = "right"
 
+    nf_dict = display.get("number_format") if isinstance(display.get("number_format"), dict) else {}
+    nf_units = str(nf_dict.get("units") or "").strip().lower()
+    if nf_units not in {"auto", "none", "thousands", "millions", "billions", "trillions"}:
+        nf_units = ""
+    nf_dec = nf_dict.get("decimals", "auto")
+    if nf_dec in (None, "", "auto"):
+        nf_dec_int = None
+        for _tok, _p in ((".4f", 4), (".3f", 3), (".2f", 2), (".1f", 1), (".0f", 0)):
+            if _tok in number_format:
+                nf_dec_int = _p
+                break
+        if nf_dec_int is None:
+            nf_dec_int = 2
+    else:
+        try:
+            nf_dec_int = max(0, min(6, int(nf_dec)))
+        except (TypeError, ValueError):
+            nf_dec_int = 2
+    _comma = not number_format.startswith(".")
+
     def cell_text(value):
         if value is None:
             return "—"
         if isinstance(value, bool):
             return str(value)
-        if number_format == "compact" and isinstance(value, (int, float)):
-            av = abs(float(value))
-            if av >= 1e12:
-                return f"{float(value) / 1e12:,.2f}T"
-            if av >= 1e9:
-                return f"{float(value) / 1e9:,.2f}B"
-            if av >= 1e6:
-                return f"{float(value) / 1e6:,.2f}M"
-            if av >= 1e3:
-                return f"{float(value) / 1e3:,.2f}K"
+        if isinstance(value, (int, float)):
+            num = float(value)
+            if not (num == num and abs(num) != float("inf")):
+                return "—"
+            av = abs(num)
+            if nf_units in {"auto", "thousands", "millions", "billions", "trillions"}:
+                div, suf = 1.0, ""
+                if nf_units == "auto":
+                    if av >= 1e12: div, suf = 1e12, "T"
+                    elif av >= 1e9: div, suf = 1e9, "B"
+                    elif av >= 1e6: div, suf = 1e6, "M"
+                    elif av >= 1e3: div, suf = 1e3, "K"
+                elif nf_units == "trillions" and av >= 1e10:
+                    div, suf = 1e12, "T"
+                elif nf_units == "billions":
+                    if av >= 1e12: div, suf = 1e12, "T"
+                    elif av >= 1e7: div, suf = 1e9, "B"
+                elif nf_units == "millions":
+                    if av >= 1e12: div, suf = 1e12, "T"
+                    elif av >= 1e9: div, suf = 1e9, "B"
+                    elif av >= 1e4: div, suf = 1e6, "M"
+                elif nf_units == "thousands":
+                    if av >= 1e12: div, suf = 1e12, "T"
+                    elif av >= 1e9: div, suf = 1e9, "B"
+                    elif av >= 1e6: div, suf = 1e6, "M"
+                    elif av >= 1e1: div, suf = 1e3, "K"
+                if suf:
+                    sc = num / div
+                    if abs(round(sc, nf_dec_int)) >= 1000:
+                        if suf == "K": sc, suf = sc / 1e3, "M"
+                        elif suf == "M": sc, suf = sc / 1e3, "B"
+                        elif suf == "B": sc, suf = sc / 1e3, "T"
+                    spec = f",.{nf_dec_int}f" if _comma else f".{nf_dec_int}f"
+                    return f"{format(sc, spec)}{suf}"
+                spec = f",.{nf_dec_int}f" if _comma else f".{nf_dec_int}f"
+                return format(num, spec)
+            if number_format == "compact" and nf_units != "none":
+                if av >= 1e12:
+                    return f"{num / 1e12:,.2f}T"
+                if av >= 1e9:
+                    return f"{num / 1e9:,.2f}B"
+                if av >= 1e6:
+                    return f"{num / 1e6:,.2f}M"
+                if av >= 1e3:
+                    return f"{num / 1e3:,.2f}K"
+                if isinstance(value, int):
+                    return format(value, ",")
+                return format(num, ",.4f")
+            if nf_dec not in (None, "", "auto"):
+                spec = f",.{nf_dec_int}f" if _comma else f".{nf_dec_int}f"
+                return format(num, spec)
             if isinstance(value, int):
                 return format(value, ",")
-            return format(float(value), ",.4f")
-        if isinstance(value, int):
-            return format(value, ",")
-        if isinstance(value, (int, float)):
             try:
                 return format(value, number_format)
             except (TypeError, ValueError):
@@ -515,7 +576,7 @@ def _table_model_fragment(model: dict, *, key: Optional[str] = None) -> str:
         hidden = ' hidden' if hierarchy and depth > 0 else ''
         body_rows.append(f'<tr data-row="{index}" data-depth="{depth}"{hidden}>' + "".join(cells) + "</tr>")
     table_id_attr = f' id="table-{escape(str(key))}"' if key is not None else ""
-    num_fmt_attr = f' data-numfmt="{escape(number_format)}"'
+    num_fmt_attr = f' data-numfmt="{escape(number_format)}" data-numunits="{escape(nf_units)}" data-numdec="{escape(str(nf_dec))}"'
     stripe_attr = f' data-even="{even_color}" data-odd="{odd_color}" data-ialign="{align_first}" data-dalign="{align_data}"'
     return (
         f'<div class="table-model"{table_id_attr}{num_fmt_attr}{stripe_attr} style="color:{font_color};font-size:{font_size}px;font-family:\'{table_font}\',sans-serif">'
@@ -678,6 +739,7 @@ _IMAGE_WARNINGS_TLS = threading.local()
 
 
 def _get_image_warnings() -> list:
+    """Return image warnings."""
     warnings = getattr(_IMAGE_WARNINGS_TLS, "items", None)
     if warnings is None:
         warnings = []
@@ -1092,7 +1154,10 @@ var lyPayload=null,lyMeta=null,lyModels=null;
 self.onmessage=function(event){
   var message=event.data||{};
   if(message.type==='init'){
-    try{lyPayload=JSON.parse(message.payload);lyMeta=JSON.parse(message.meta);lyModels=JSON.parse(message.models);}
+    try{
+      lyPayload=JSON.parse(message.payload);lyMeta=JSON.parse(message.meta);lyModels=JSON.parse(message.models);
+      if(self.LytrizeLiveFilter&&self.LytrizeLiveFilter.hydratePayload)self.LytrizeLiveFilter.hydratePayload(lyPayload);
+    }
     catch(error){self.postMessage({type:'error',message:'Dashboard data could not be read.'});return;}
     self.postMessage({type:'ready',total:lyPayload.total_rows||0});return;
   }
@@ -1143,9 +1208,11 @@ self.onmessage=function(event){
     var chartActive=LF.activeSlicersForChart(chartSlicers,effSelection,uid,page).length>0;
     if(!anyActive){charts[key]=original;return;}
     if(!chartActive){charts[key]=original;return;}
-    try{indexes=LF.filterRowIndexes(lyPayload,chartSlicers,effSelection,uid,cache,page);}
+    var chartTblName=(lyPayload.chart_tables&&lyPayload.chart_tables[uid])||lyPayload.default_table;
+    var chartPay=(LF.resolveTablePayload?LF.resolveTablePayload(lyPayload,chartTblName):lyPayload);
+    try{indexes=LF.filterRowIndexes(chartPay,chartSlicers,effSelection,uid,cache,page);}
     catch(error){indexes=[];}
-    try{charts[key]=LF.rebuildModel(original,lyPayload,indexes)||original;}
+    try{charts[key]=LF.rebuildModel(original,chartPay,indexes)||original;}
     catch(error){charts[key]=original;}
   });
   (lyMeta.kpis||[]).forEach(function(kpi,index){
@@ -1154,7 +1221,9 @@ self.onmessage=function(event){
     var recipeObj=Object.assign({},kpi._recipe||kpi);
     if(kpi.sparkline&&!recipeObj.sparkline)recipeObj.sparkline=kpi.sparkline;
     if(LF.activeSlicersForChart(effSlicers,effSelection,'__kpi__',kpiPage).length){
-      try{var indexes=LF.filterRowIndexes(lyPayload,effSlicers,effSelection,'__kpi__',cache,kpiPage);result=LF.recomputeKpi(recipeObj,lyPayload,indexes);}
+      var kpiTblName=recipeObj.base_table||(lyPayload.kpi_tables&&lyPayload.kpi_tables[String(index)])||lyPayload.default_table;
+      var kpiPay=(LF.resolveTablePayload?LF.resolveTablePayload(lyPayload,kpiTblName):lyPayload);
+      try{var indexes=LF.filterRowIndexes(kpiPay,effSlicers,effSelection,'__kpi__',cache,kpiPage);result=LF.recomputeKpi(recipeObj,kpiPay,indexes);}
       catch(error){}
     }else result={value:kpi.value==null?'--':kpi.value,delta:kpi.delta==null?null:kpi.delta,
       trend:kpi.trend==null?null:kpi.trend,trend_direction:kpi.trend_direction||null,
@@ -1169,7 +1238,8 @@ self.onmessage=function(event){
       sparkline:kpi.sparkline||null});
   });
   var count=0;
-  try{count=LF.filterRowIndexes(lyPayload,effSlicers,effSelection,'__any__',cache,null).length;}catch(error){}
+  var defPay=(LF.resolveTablePayload?LF.resolveTablePayload(lyPayload,lyPayload.default_table):lyPayload);
+  try{count=LF.filterRowIndexes(defPay,effSlicers,effSelection,'__any__',cache,null).length;}catch(error){}
   var slicerOptions=LF.cascadingSlicerOptions?LF.cascadingSlicerOptions(lyPayload,lyMeta.slicers,selection,5000,cache):null;
   self.postMessage({type:'result',request:message.request,charts:charts,kpis:kpis,
     slicerOptions:slicerOptions,selected:count,total:lyPayload.total_rows||0});
@@ -1260,8 +1330,8 @@ function applySlicerOptions(options){Object.keys(options||{}).forEach(function(u
 function smoothSvgPath(coords){if(!coords.length)return '';var d='M '+coords[0][0].toFixed(1)+' '+coords[0][1].toFixed(1);for(var i=0;i<coords.length-1;i++){var x0=coords[i][0],y0=coords[i][1],x1=coords[i+1][0],y1=coords[i+1][1],cx=(x0+x1)*0.5;d+=' C '+cx.toFixed(1)+' '+y0.toFixed(1)+', '+cx.toFixed(1)+' '+y1.toFixed(1)+', '+x1.toFixed(1)+' '+y1.toFixed(1);}return d;}
 function paintKpiTrend(card,trend,delta,direction,sparkCfg,valText){var svg=card.querySelector('.kpi-sparkline');if(!svg)return;while(svg.firstChild)svg.removeChild(svg.firstChild);var cfg=sparkCfg;if(!cfg){try{cfg=JSON.parse(svg.getAttribute('data-ly-sparkline')||'{}');}catch(e){cfg={};}}cfg=cfg||{};if(cfg.enabled===false||!Array.isArray(trend)||trend.length<2){svg.style.display='none';return;}svg.style.display='block';var vals=trend.map(function(p){return Number(p[1]);}).filter(function(n){return isFinite(n);});if(vals.length<2){svg.style.display='none';return;}var lo=Math.min.apply(null,vals),hi=Math.max.apply(null,vals),span=hi-lo||1,n=vals.length;var coords=vals.map(function(v,i){return [4+i*112/(n-1),27-(v-lo)*21/span];});var vStr=String(valText||(card.querySelector('.kpi-value')&&card.querySelector('.kpi-value').textContent)||'').trim();var headNeg=vStr.indexOf('-')===0||vStr.indexOf('\u2212')===0;var numUp=(delta===null||delta===undefined)?vals[n-1]>=vals[0]:Number(delta)>=0;var effUp=(direction==='up'||direction==='down')?direction==='up':((!headNeg)&&numUp);var cMode=String(cfg.color_mode||'auto').toLowerCase();var color=(cMode==='custom'&&cfg.line_color)?String(cfg.line_color):(effUp?'#22c55e':'#ef4444');var sType=String(cfg.type||'line').toLowerCase(),lw=Math.max(1,Math.min(5,Number(cfg.line_width||2.3)));var ns='http://www.w3.org/2000/svg';if(sType==='column'){var slot=112/Math.max(1,n),bw=Math.max(1.5,Math.min(10,slot*0.72)),hiI=vals.indexOf(hi),loI=vals.indexOf(lo);vals.forEach(function(v,i){var bx=4+i*slot+(slot-bw)*0.5,bh=hi!==lo?Math.max(2.5,((v-lo)/span)*23):12,by=29-bh,bc=color;if(cfg.marker_high&&i===hiI)bc='#22c55e';else if(cfg.marker_low&&i===loI)bc='#ef4444';var r=document.createElementNS(ns,'rect');r.setAttribute('x',bx.toFixed(1));r.setAttribute('y',by.toFixed(1));r.setAttribute('width',bw.toFixed(1));r.setAttribute('height',bh.toFixed(1));r.setAttribute('rx','1.2');r.setAttribute('fill',bc);r.setAttribute('fill-opacity','0.88');svg.appendChild(r);});}else{if(cfg.smooth){var d=smoothSvgPath(coords);if(sType==='area'){var ap=document.createElementNS(ns,'path');ap.setAttribute('d',d+' L '+coords[n-1][0].toFixed(1)+' 30.0 L '+coords[0][0].toFixed(1)+' 30.0 Z');ap.setAttribute('fill',color);ap.setAttribute('fill-opacity','0.20');svg.appendChild(ap);}var lp=document.createElementNS(ns,'path');lp.setAttribute('d',d);lp.setAttribute('fill','none');lp.setAttribute('stroke',color);lp.setAttribute('stroke-width',String(lw));lp.setAttribute('stroke-linecap','round');lp.setAttribute('stroke-linejoin','round');svg.appendChild(lp);}else{var pts=coords.map(function(c){return c[0].toFixed(1)+','+c[1].toFixed(1);}).join(' ');if(sType==='area'){var poly=document.createElementNS(ns,'polygon');poly.setAttribute('points',coords[0][0].toFixed(1)+',30.0 '+pts+' '+coords[n-1][0].toFixed(1)+',30.0');poly.setAttribute('fill',color);poly.setAttribute('fill-opacity','0.20');svg.appendChild(poly);}var line=document.createElementNS(ns,'polyline');line.setAttribute('points',pts);line.setAttribute('fill','none');line.setAttribute('stroke',color);line.setAttribute('stroke-width',String(lw));line.setAttribute('stroke-linecap','round');line.setAttribute('stroke-linejoin','round');svg.appendChild(line);}if(cfg.marker_high){var hiIdx=vals.indexOf(hi),hc=document.createElementNS(ns,'circle');hc.setAttribute('cx',coords[hiIdx][0].toFixed(1));hc.setAttribute('cy',coords[hiIdx][1].toFixed(1));hc.setAttribute('r','2.8');hc.setAttribute('fill','#22c55e');hc.setAttribute('stroke','#0f172a');hc.setAttribute('stroke-width','0.8');svg.appendChild(hc);}if(cfg.marker_low){var loIdx=vals.indexOf(lo),lc=document.createElementNS(ns,'circle');lc.setAttribute('cx',coords[loIdx][0].toFixed(1));lc.setAttribute('cy',coords[loIdx][1].toFixed(1));lc.setAttribute('r','2.8');lc.setAttribute('fill','#ef4444');lc.setAttribute('stroke','#0f172a');lc.setAttribute('stroke-width','0.8');svg.appendChild(lc);}if(cfg.marker_last){var ec=document.createElementNS(ns,'circle');ec.setAttribute('cx',coords[n-1][0].toFixed(1));ec.setAttribute('cy',coords[n-1][1].toFixed(1));ec.setAttribute('r','2.8');ec.setAttribute('fill',color);ec.setAttribute('stroke','#ffffff');ec.setAttribute('stroke-width','0.9');svg.appendChild(ec);}}svg.setAttribute('aria-label',(effUp?'Positive':'Negative')+' trend'+(delta==null?'':': '+Math.abs(Number(delta)).toFixed(1)+' percent'));}
 window.__lytrizePaintKpiTrend=paintKpiTrend;
-function fmtTableCell(v,fmt){if(v===null||v===undefined)return '—';if(typeof v==='boolean')return String(v);if(typeof v==='number'&&isFinite(v)){var m=/(,)?\\.(\\d+)f/.exec(String(fmt||',.2f'));var dec=m?parseInt(m[2],10):2,comma=!!(m&&m[1]);if(Number.isInteger(v)&&String(fmt||'').indexOf('.0f')>=0)dec=0;return comma?v.toLocaleString('en-US',{minimumFractionDigits:dec,maximumFractionDigits:dec}):v.toFixed(dec);}return String(v);}
-function paintTable(troot,model){var tbl=troot.querySelector('table');if(!tbl)return;var headers=(model.data&&model.data.dimensions)||[],s0=(model.data&&model.data.series&&model.data.series[0])||{},rows=s0.values||[];var fmt=troot.getAttribute('data-numfmt')||',.2f',even=troot.getAttribute('data-even')||'transparent',odd=troot.getAttribute('data-odd')||'transparent',ia=troot.getAttribute('data-ialign')||'left',da=troot.getAttribute('data-dalign')||'right';var thead=tbl.tHead||tbl.querySelector('thead'),tbody=tbl.tBodies[0]||tbl.querySelector('tbody');if(thead){var tr=thead.rows[0]||thead.appendChild(document.createElement('tr'));while(tr.firstChild)tr.removeChild(tr.firstChild);headers.forEach(function(h,i){var th=document.createElement('th');th.scope='col';th.tabIndex=0;th.setAttribute('data-sort-column',String(i));th.setAttribute('aria-sort','none');th.textContent=String(h);var sp=document.createElement('span');sp.className='sort-indicator';sp.setAttribute('aria-hidden','true');th.appendChild(sp);tr.appendChild(th);});}if(tbody){while(tbody.firstChild)tbody.removeChild(tbody.firstChild);rows.forEach(function(r,ri){var tr=document.createElement('tr');tr.setAttribute('data-row',String(ri));tr.setAttribute('data-depth','0');var bg=(ri%2===0)?even:odd;(r||[]).forEach(function(cell,ci){var td=document.createElement('td');td.style.textAlign=(ci===0)?ia:da;td.style.background=bg;td.textContent=fmtTableCell(cell,fmt);tr.appendChild(td);});tbody.appendChild(tr);});}}
+function fmtTableCell(v,fmt,units,rawDec){if(v===null||v===undefined)return '—';if(typeof v==='boolean')return String(v);if(typeof v==='number'&&isFinite(v)){var m=/(,)?\\.(\\d+)f/.exec(String(fmt||',.2f'));var dec=m?parseInt(m[2],10):2,comma=!!(m&&m[1]);if(rawDec!==undefined&&rawDec!==null&&rawDec!==''&&String(rawDec).toLowerCase()!=='auto'){var pd=parseInt(rawDec,10);if(isFinite(pd))dec=Math.max(0,Math.min(6,pd));}var u=String(units||'').toLowerCase();if(!u&&fmt==='compact')u='auto';if(u==='auto'||u==='thousands'||u==='millions'||u==='billions'||u==='trillions'){var av=Math.abs(v),div=1,suf='';if(u==='auto'){if(av>=1e12){div=1e12;suf='T';}else if(av>=1e9){div=1e9;suf='B';}else if(av>=1e6){div=1e6;suf='M';}else if(av>=1e3){div=1e3;suf='K';}}else if(u==='trillions'&&av>=1e10){div=1e12;suf='T';}else if(u==='billions'){if(av>=1e12){div=1e12;suf='T';}else if(av>=1e7){div=1e9;suf='B';}}else if(u==='millions'){if(av>=1e12){div=1e12;suf='T';}else if(av>=1e9){div=1e9;suf='B';}else if(av>=1e4){div=1e6;suf='M';}}else if(u==='thousands'){if(av>=1e12){div=1e12;suf='T';}else if(av>=1e9){div=1e9;suf='B';}else if(av>=1e6){div=1e6;suf='M';}else if(av>=1e1){div=1e3;suf='K';}}if(suf){var sc=v/div;if(Math.abs(Number(sc.toFixed(dec)))>=1000){if(suf==='K'){sc/=1e3;suf='M';}else if(suf==='M'){sc/=1e3;suf='B';}else if(suf==='B'){sc/=1e3;suf='T';}}return (comma?sc.toLocaleString('en-US',{minimumFractionDigits:dec,maximumFractionDigits:dec}):sc.toFixed(dec))+suf;}}if(Number.isInteger(v)&&String(fmt||'').indexOf('.0f')>=0)dec=0;return comma?v.toLocaleString('en-US',{minimumFractionDigits:dec,maximumFractionDigits:dec}):v.toFixed(dec);}return String(v);}
+function paintTable(troot,model){var tbl=troot.querySelector('table');if(!tbl)return;var headers=(model.data&&model.data.dimensions)||[],s0=(model.data&&model.data.series&&model.data.series[0])||{},rows=s0.values||[];var fmt=troot.getAttribute('data-numfmt')||',.2f',units=troot.getAttribute('data-numunits')||'',rawDec=troot.getAttribute('data-numdec')||'auto',even=troot.getAttribute('data-even')||'transparent',odd=troot.getAttribute('data-odd')||'transparent',ia=troot.getAttribute('data-ialign')||'left',da=troot.getAttribute('data-dalign')||'right';var thead=tbl.tHead||tbl.querySelector('thead'),tbody=tbl.tBodies[0]||tbl.querySelector('tbody');if(thead){var tr=thead.rows[0]||thead.appendChild(document.createElement('tr'));while(tr.firstChild)tr.removeChild(tr.firstChild);headers.forEach(function(h,i){var th=document.createElement('th');th.scope='col';th.tabIndex=0;th.setAttribute('data-sort-column',String(i));th.setAttribute('aria-sort','none');th.textContent=String(h);var sp=document.createElement('span');sp.className='sort-indicator';sp.setAttribute('aria-hidden','true');th.appendChild(sp);tr.appendChild(th);});}if(tbody){while(tbody.firstChild)tbody.removeChild(tbody.firstChild);rows.forEach(function(r,ri){var tr=document.createElement('tr');tr.setAttribute('data-row',String(ri));tr.setAttribute('data-depth','0');var bg=(ri%2===0)?even:odd;(r||[]).forEach(function(cell,ci){var td=document.createElement('td');td.style.textAlign=(ci===0)?ia:da;td.style.background=bg;td.textContent=fmtTableCell(cell,fmt,units,rawDec);tr.appendChild(td);});tbody.appendChild(tr);});}}
 function paint(result){if(result.slicerOptions)applySlicerOptions(result.slicerOptions);var keys=Object.keys(result.charts||{});requestAnimationFrame(function(){keys.forEach(function(key){var model=result.charts[key];if(model&&model.chart_type==='data_table'){var troot=document.getElementById('table-'+key);if(troot)paintTable(troot,model);return;}if(window.__lytrizeApplyModel){window.__lytrizeApplyModel(key,model);return;}var root=document.getElementById('chart-'+key);if(!root||!window.LytrizeEChartsAdapter)return;var view=String((model.display&&model.display.map_visualization)||'').toLowerCase();if(view==='globe'||view==='extruded'){root.__lytrize3dModel=model;var old=echarts.getInstanceByDom(root);if(old)old.dispose();var registered=echarts.getMap(model.data.map.id);if(registered&&window.Lytrize3DMap)Lytrize3DMap.render(root,model,registered.geoJSON||registered.geoJson||registered);return;}var oldCanvas=root.querySelector('canvas.lytrize-map-3d');if(oldCanvas){oldCanvas.remove();var oldTip=root.querySelector('.lytrize-map-3d-tip');if(oldTip)oldTip.remove();}var chart=echarts.getInstanceByDom(root);if(!chart){var renderer=model.display&&model.display.renderer==='svg'?'svg':'canvas';try{chart=echarts.init(root,null,{renderer:renderer});}catch(error){return;}}chart.__lytrizeModel=model;try{chart.setOption(window.LytrizeEChartsAdapter.buildOption(model,root.clientWidth||600,root.clientHeight||320,root),{notMerge:false,replaceMerge:['series'],lazyUpdate:true});window.LytrizeEChartsAdapter.applySatelliteBasemap(chart,model,root);}catch(error){}});(result.kpis||[]).forEach(function(kpi){var card=document.querySelector('[data-ly-kpi="'+kpi.index+'"]');if(!card)return;var value=card.querySelector('.kpi-value');var fullVal=kpi.prefix+kpi.value+kpi.suffix;if(value)value.textContent=fullVal;var sCfg=kpi.sparkline||null;var delta=card.querySelector('[data-ly-kpi-delta]');if(delta){var hideD=sCfg&&sCfg.show_delta===false;delta.textContent=hideD?'':(kpi.delta||'');var isDown=(kpi.trend_direction==='down'||String(kpi.value||'').trim().indexOf('-')===0||(kpi.delta&&(String(kpi.delta).indexOf('\u25bc')===0||kpi.delta[0]==='-')));delta.style.color=isDown?'#f87171':'#34d399';delta.title=isDown?'Negative trend':'Positive trend';}paintKpiTrend(card,kpi.trend,kpi.trend_change_pct,kpi.trend_direction,sCfg,fullVal);});var banner=document.getElementById('ly-live-banner');if(banner)banner.textContent='Interactive: '+result.selected+' / '+result.total+' rows';});}
 if(worker){
 worker.onmessage=function(event){var message=event.data||{};if(message.type==='ready'){ready=true;var hadPending=false;if(pendingCols.length){pendingCols.forEach(function(c){worker.postMessage({type:'append-columns',columns:c.columns,rows:c.rows,dtypes:c.dtypes,total_rows:c.total_rows,selection:selection()});});pendingCols=[];hadPending=true;}if(pendingModels){worker.postMessage({type:'models',models:pendingModels});pendingModels=null;}if(pendingSlicers){worker.postMessage({type:'slicers',revision:pendingSlicers.revision,slicers:pendingSlicers.slicers,selection:selection()});pendingSlicers=null;hadPending=true;}if(pendingKpis){worker.postMessage({type:'kpis',kpis:pendingKpis});pendingKpis=null;hadPending=true;}if(!hadPending)update();}else if(message.type==='columns-ready'){if(message.total)metaData.total_rows=message.total;if(message.options)applySlicerOptions(message.options);hadActiveSelection=true;update(10);}else if(message.type==='slicers-ready'){if(message.revision===slicerSyncRevision){applySlicerOptions(message.options);hadActiveSelection=true;update(10);}}else if(message.type==='models-ready'){if(window.__lytrizeHasActiveSlicers&&window.__lytrizeHasActiveSlicers()){hadActiveSelection=true;update(10);}}else if(message.type==='kpis-ready'){hadActiveSelection=true;update(10);}else if(message.type==='result'&&message.request===request)paint(message);else if(message.type==='error'){var banner=document.getElementById('ly-live-banner');if(banner)banner.textContent=message.message;}};
@@ -1671,6 +1741,7 @@ window.addEventListener('beforeunload',function(){Object.keys(charts).forEach(fu
 
 
 def _chart_runtime_script(map_register: str) -> str:
+    """Perform chart runtime script."""
     return _CHART_RUNTIME_JS.replace("__MAP_REGISTER__", map_register)
 
 
@@ -1814,6 +1885,7 @@ def _hex_rgb(value):
 
 
 def _rel_luminance(rgb):
+    """Perform rel luminance."""
     def chan(c):
         c = c / 255.0
         return c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4
@@ -1822,6 +1894,7 @@ def _rel_luminance(rgb):
 
 
 def _border_contrast_ratio(fg, bg):
+    """Perform border contrast ratio."""
     l1, l2 = _rel_luminance(fg), _rel_luminance(bg)
     hi, lo = max(l1, l2), min(l1, l2)
     return (hi + 0.05) / (lo + 0.05)
@@ -2127,7 +2200,9 @@ def _page_tiles(board, *, width, text_color, index_offset=0, page_id=None,
             except (TypeError, ValueError):
                 pass
         if slicer_label_font:
-            st_css.append(f"font-family:'{escape(slicer_label_font)}',sans-serif")
+            safe_lf = re.sub(r"[^A-Za-z0-9 _,-]", "", slicer_label_font).strip()
+            if safe_lf:
+                st_css.append(f"font-family:'{escape(safe_lf)}',sans-serif")
         if slicer_label_style:
             st_css.append(f"font-weight:{'700' if 'bold' in slicer_label_style else '400'}")
             st_css.append(f"font-style:{'italic' if 'italic' in slicer_label_style else 'normal'}")
@@ -2152,7 +2227,9 @@ def _page_tiles(board, *, width, text_color, index_offset=0, page_id=None,
             except (TypeError, ValueError):
                 pass
         if slicer_value_font:
-            _vf = f"font-family:'{escape(slicer_value_font)}',sans-serif"
+            safe_vf = re.sub(r"[^A-Za-z0-9 _,-]", "", slicer_value_font).strip()
+            _vf = f"font-family:'{escape(safe_vf)}',sans-serif" if safe_vf else ""
+        if slicer_value_font and _vf:
             sc_css.append(_vf)
             sb_css.append(_vf)
         if slicer_value_style:
@@ -2734,7 +2811,7 @@ def board_to_html(document: dict = None, *, editor: bool = False,
     source = {}
     for name, path in files.items():
         source[name] = _cached_file_text(path)
-    live = bool(report_payload and (report_payload.get("columns")
+    live = bool(report_payload and (report_payload.get("columns") or report_payload.get("tables")
                                      or report_payload.get("pushdown")
                                      or report_slicers
                                      or (editor and report_payload.get("total_rows"))))
@@ -2954,7 +3031,7 @@ def board_to_html(document: dict = None, *, editor: bool = False,
         )
         if (ml_dir / "LICENSE.txt").is_file():
             notices += "\n\n--- MapLibre GL JS License ---\n" + _cached_file_text(ml_dir / "LICENSE.txt")
-    live = bool(report_payload and (report_payload.get("columns")
+    live = bool(report_payload and (report_payload.get("columns") or report_payload.get("tables")
                                      or report_payload.get("pushdown")
                                      or report_slicers
                                      or (editor and report_payload.get("total_rows"))))

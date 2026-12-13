@@ -26,6 +26,7 @@ class HomeHero(QFrame):
     """Dedicated responsive hero surface with headline, subtitle, and scaled artwork.""" 
 
     def __init__(self, username: str, banner_path: str, parent=None) -> None:
+        """Initialize the instance and its state."""
         super().__init__(parent)
         self.setObjectName("home_hero")
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
@@ -35,6 +36,7 @@ class HomeHero(QFrame):
         self.apply_layout_mode(self._mode, self._density)
 
     def _build_ui(self, username: str, banner_path: str) -> None:
+        """Build ui."""
         self._root = QBoxLayout(QBoxLayout.LeftToRight, self)
         self._root.setContentsMargins(24, 18, 24, 18)
         self._root.setSpacing(20)

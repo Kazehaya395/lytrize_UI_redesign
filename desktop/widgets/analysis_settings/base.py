@@ -10,6 +10,7 @@ from desktop.theme import group_label_style, label_style, resolve_color, input_s
 log = logging.getLogger(__name__)
 
 def _fallback(mode):
+    """Perform fallback."""
     return None
 CTA_TEXT = '\u25b6 Generate Charts'
 CTA_TEXT_EDIT = '\U0001f4be Update Chart'
@@ -39,23 +40,27 @@ CHECK_ROW_H = 28
 MAX_VISIBLE_ROWS = 8
 POPUP_MIN_W = 260
 def section_label(text):
+    """Perform section label."""
     lbl = QLabel(text)
     lbl.setStyleSheet(group_label_style())
     lbl.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
     lbl.setProperty('theme_role', 'section')
     return lbl
 def hint_label(text):
+    """Perform hint label."""
     lbl = QLabel(text)
     lbl.setWordWrap(True)
     lbl.setStyleSheet(label_style())
     lbl.setProperty('theme_role', 'label')
     return lbl
 def cap_widget(w, width=COMPACT_W):
+    """Perform cap widget."""
     w.setFixedWidth(width)
     w.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
     w.setProperty('capped', True)
     return w
 def _row_pen(option):
+    """Perform row pen."""
     try:
         return option.widget.palette().color(QPalette.Text)
     except Exception:
@@ -65,6 +70,7 @@ def _row_pen(option):
             return QColor('#e2e8f0')
 class _CheckDelegate(QStyledItemDelegate):
     def paint(self, painter, option, index):
+        """Paint the widget."""
         painter.save()
         try:
             checked = bool(index.data(_CHECKED_ROLE))
@@ -84,10 +90,12 @@ class _CheckDelegate(QStyledItemDelegate):
         finally:
             painter.restore()
     def sizeHint(self, option, index):
+        """Return the preferred widget size."""
         return QSize(200, CHECK_ROW_H)
 class _MultiSelectPopup(QWidget):
     selection_changed = Signal(list)
     def __init__(self, items=None, parent=None):
+        """Initialize the instance and its state."""
         super().__init__(parent, Qt.Popup)
         self.setObjectName('multi_select_popup')
         self._items = list(items or [])
@@ -126,6 +134,7 @@ class _MultiSelectPopup(QWidget):
         lay.addLayout(foot)
         self._sync_footer()
     def current_selected(self):
+        """Perform current selected."""
         out = []
         for i in range(self.list.count()):
             li = self.list.item(i)
@@ -133,12 +142,14 @@ class _MultiSelectPopup(QWidget):
                 out.append(li.text())
         return out
     def set_checked(self, values):
+        """Set checked."""
         want = set(values or [])
         for i in range(self.list.count()):
             li = self.list.item(i)
             li.setData(_CHECKED_ROLE, li.text() in want)
         self._sync_footer()
     def _on_row_pressed(self, item):
+        """Handle the row pressed event."""
         try:
             item.setData(_CHECKED_ROLE, not bool(item.data(_CHECKED_ROLE)))
         except Exception:
@@ -146,14 +157,17 @@ class _MultiSelectPopup(QWidget):
         self._sync_footer()
         self.selection_changed.emit(self.current_selected())
     def _clear(self):
+        """Clear the widget."""
         self.set_checked([])
         self.selection_changed.emit([])
     def _sync_footer(self):
+        """Synchronize footer."""
         try:
             self.lbl_count.setText(f'{len(self.current_selected())} selected')
         except Exception:
             pass
     def show_below(self, anchor):
+        """Display below."""
         try:
             pt = anchor.mapToGlobal(QPoint(0, anchor.height()))
             self.setMinimumWidth(max(POPUP_MIN_W, anchor.width()))
@@ -169,6 +183,7 @@ class MultiSelectCombo(QComboBox):
     # looked like a real choice sitting in the field.
     PLACEHOLDER = ''
     def __init__(self, items=None, parent=None):
+        """Initialize the instance and its state."""
         super().__init__(parent)
         self._items = list(items or [])
         self._popup = None
@@ -179,6 +194,7 @@ class MultiSelectCombo(QComboBox):
             pass
         self._update_text()
     def showPopup(self):
+        """Display popup."""
         try:
             if self._popup is None:
                 self._popup = _MultiSelectPopup(self._items, self)
@@ -190,13 +206,16 @@ class MultiSelectCombo(QComboBox):
         except Exception:
             super().showPopup()
     def hidePopup(self):
+        """Hide popup."""
         try:
             super().hidePopup()
         except Exception:
             pass
     def keyPressEvent(self, e):
+        """Handle keyboard shortcuts and key presses."""
         super().keyPressEvent(e)
     def current_selected(self):
+        """Perform current selected."""
         if self._popup is not None:
             try:
                 return self._popup.current_selected()
@@ -204,6 +223,7 @@ class MultiSelectCombo(QComboBox):
                 pass
         return list(getattr(self, '_sel', []))
     def set_selection(self, values):
+        """Set selection."""
         self._sel = list(values or [])
         if self._popup is not None:
             try:
@@ -212,6 +232,7 @@ class MultiSelectCombo(QComboBox):
                 pass
         self._update_text()
     def set_item_checked(self, name, checked):
+        """Set item checked."""
         cur = self.current_selected()
         if checked and name not in cur:
             cur.append(name)
@@ -219,14 +240,17 @@ class MultiSelectCombo(QComboBox):
             cur = [c for c in cur if c != name]
         self.set_selection(cur)
     def clear_all(self):
+        """Clear all."""
         self.set_selection([])
     def _after_change(self):
+        """Perform after change."""
         self._update_text()
         try:
             self.selection_changed.emit(self.current_selected())
         except Exception:
             pass
     def _on_popup_changed(self, sel):
+        """Handle the popup changed event."""
         self._sel = list(sel)
         self._update_text()
         try:
@@ -234,6 +258,7 @@ class MultiSelectCombo(QComboBox):
         except Exception:
             pass
     def _update_text(self):
+        """Update text."""
         sel = list(getattr(self, '_sel', []))
         try:
             self.clear()
@@ -246,8 +271,10 @@ class MultiSelectCombo(QComboBox):
         except Exception:
             pass
 def multi_select_combo(items):
+    """Perform multi select combo."""
     return MultiSelectCombo(list(items or []))
 def page_root():
+    """Perform page root."""
     root = QWidget()
     rl = QVBoxLayout(root)
     rl.setContentsMargins(*PAGE_MARGINS)
@@ -303,6 +330,7 @@ class FlowGrid(QWidget):
     """
 
     def __init__(self, min_col=FLOW_MIN_COL, gap=SECTION_GAP, parent=None):
+        """Initialize the instance and its state."""
         super().__init__(parent)
         self._min_col = int(min_col)
         self._gap = int(gap)
@@ -322,6 +350,7 @@ class FlowGrid(QWidget):
 
     @staticmethod
     def _is_alive(widget):
+        """Return whether alive."""
         try:
             import shiboken6
             return bool(shiboken6.isValid(widget))
@@ -377,10 +406,12 @@ class FlowGrid(QWidget):
         return tuple(w for w in self._items if self._is_alive(w))
 
     def line_count(self):
+        """Perform line count."""
         return self._rows
 
     # -- Layout ------------------------------------------------------------
     def _col_count(self):
+        """Perform col count."""
         n = len(self.visible_sections())
         if n <= 0:
             return 1
@@ -391,14 +422,17 @@ class FlowGrid(QWidget):
         return max(1, min(int(fit), n))
 
     def resizeEvent(self, event):
+        """Handle widget resize adjustments."""
         super().resizeEvent(event)
         self._relayout()
 
     def showEvent(self, event):
+        """Handle widget show initialization."""
         super().showEvent(event)
         self._relayout(force=True)
 
     def _relayout(self, force=False):
+        """Recompute layout for the widget."""
         items = self.visible_sections()
         n = len(items)
         cols = self._col_count() if n > 0 else 0
@@ -429,6 +463,7 @@ class FlowGrid(QWidget):
 
 
 def grid_row(label, widget, label_w=PILL_W):
+    """Perform grid row."""
     row = QWidget()
     row.setProperty('grid_row', True)
     hl = QHBoxLayout(row)
@@ -448,6 +483,7 @@ def grid_row(label, widget, label_w=PILL_W):
 # headless builder), and a missing backend must degrade to a still-usable UI
 # rather than an ImportError at module load.
 def _chart_option_list(name, fallback):
+    """Perform chart option list."""
     try:
         from chart_display import LEGEND_POSITIONS, LEGEND_ORIENTATIONS, LEGEND_ORDERS, COLORBAR_POSITIONS
         return {'legend_position': LEGEND_POSITIONS,
@@ -640,6 +676,7 @@ def exp_slider_with_readout(maximum, value, k=2.0, readout_width=60, decimals=2)
 
 
 def slider_with_readout(minimum, maximum, value, is_int=True, step=1, readout_width=60):
+    """Perform slider with readout."""
     wrap = QWidget()
     hl = QHBoxLayout(wrap)
     hl.setContentsMargins(0, 0, 0, 0)
@@ -699,6 +736,7 @@ def _chip_style(col):
 
 
 def color_swatch(current, on_pick):
+    """Perform color swatch."""
     btn = QPushButton()
     btn.setFixedSize(56, 24)
     btn.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
@@ -738,6 +776,7 @@ def color_swatch(current, on_pick):
     btn._pick = _pick
     return btn
 def live_preview_label(text='Preview - 123 Inter'):
+    """Perform live preview label."""
     lbl = QLabel(text)
     try:
         lbl.setStyleSheet(label_style())
@@ -746,6 +785,7 @@ def live_preview_label(text='Preview - 123 Inter'):
     lbl.setProperty('theme_role', 'preview')
     return lbl
 def apply_preview_font(lbl, family, style, size=13):
+    """Apply preview font."""
     fam = str(family or 'Inter')
     st = str(style or 'Normal')
     s = st.lower()
@@ -786,6 +826,7 @@ class AnalysisSettingsBase(QWidget):
     generate_requested = Signal()
     built = Signal()
     def __init__(self, parent=None):
+        """Initialize the instance and its state."""
         super().__init__(parent)
         self._num_cols = []
         self._cat_cols = []
@@ -809,6 +850,7 @@ class AnalysisSettingsBase(QWidget):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
     def set_context(self, num_cols=None, cat_cols=None, dt_cols=None, palette_names=None, all_cols=None, trace_names=None, group_cols=None, dim_cols=None, geo_profile=None):
+        """Set context."""
         self._num_cols = list(num_cols or [])
         self._cat_cols = list(cat_cols or [])
         self._dt_cols = list(dt_cols or [])
@@ -830,16 +872,22 @@ class AnalysisSettingsBase(QWidget):
             self._group_cols = list(self._cat_cols) + [
                 c for c in self._dt_cols if c not in self._cat_cols]
     def _ensure_context(self):
+        """Ensure context."""
         pass
     def _build(self):
+        """Build the widget."""
         pass
     def build_generate(self):
+        """Build generate."""
         return QWidget()
     def build_layout(self):
+        """Build layout."""
         return QWidget()
     def build_typography(self):
+        """Build typography."""
         return QWidget()
     def build_action_row(self, on_generate=None):
+        """Build action row."""
         if getattr(self, 'btn_action', None) is not None:
             try:
                 if on_generate is not None:
@@ -863,8 +911,10 @@ class AnalysisSettingsBase(QWidget):
         self.btn_action = btn
         return row
     def action_button(self):
+        """Perform action button."""
         return getattr(self, 'btn_action', None)
     def set_action_state(self, text=None, enabled=True):
+        """Set action state."""
         btn = getattr(self, 'btn_action', None)
         if btn is None:
             return
@@ -872,6 +922,7 @@ class AnalysisSettingsBase(QWidget):
             btn.setText(text)
         btn.setEnabled(bool(enabled))
     def _mark_dirty(self, emit=True):
+        """Mark dirty."""
         self._dirty = True
         if emit and not getattr(self, "_suppress", False):
             try:
@@ -879,20 +930,28 @@ class AnalysisSettingsBase(QWidget):
             except Exception:
                 pass
     def collect_values(self):
+        """Collect values."""
         return {}
     def collect_layout(self):
+        """Collect layout."""
         return dict(self._layout_opts)
     def collect_typography(self):
+        """Collect typography."""
         return dict(self._typo_opts)
     def prefill(self, values):
+        """Perform prefill."""
         pass
     def prefill_layout(self, values):
+        """Perform prefill layout."""
         pass
     def prefill_typography(self, values):
+        """Perform prefill typography."""
         pass
     def dirty(self):
+        """Perform dirty."""
         return self._dirty
     def reset_dirty(self):
+        """Reset dirty."""
         self._dirty = False
     def _mask_rows(self, root, labels):
         """Delete the rows whose label text is in *labels*.
@@ -1054,6 +1113,7 @@ class AnalysisSettingsBase(QWidget):
             return False
 
 def restyle_tree(root):
+    """Re-apply theme styles to tree."""
     try:
         from desktop.theme import current_mode
         mode = current_mode()

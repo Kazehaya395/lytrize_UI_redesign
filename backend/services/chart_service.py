@@ -56,6 +56,7 @@ _RECIPE_CACHE: "OrderedDict[str, tuple]" = None  # lazily created
 
 
 def _recipe_cache():
+    """Perform recipe cache."""
     global _RECIPE_CACHE
     with _RECIPE_CACHE_LOCK:
         if _RECIPE_CACHE is None:
@@ -65,6 +66,7 @@ def _recipe_cache():
 
 
 def _canonical_json(obj: Any) -> str:
+    """Perform canonical json."""
     try:
         return json.dumps(obj, sort_keys=True, separators=(",", ":"),
                           ensure_ascii=False, default=str)
@@ -113,6 +115,7 @@ def recipe_cache_key(df_fingerprint: str, applicable_slicers, recipe) -> str:
 
 
 def recipe_cache_get(key: str):
+    """Perform recipe cache get."""
     with _RECIPE_CACHE_LOCK:
         cache = _recipe_cache()
         entry = cache.pop(key, None)
@@ -122,6 +125,7 @@ def recipe_cache_get(key: str):
 
 
 def recipe_cache_put(key: str, value) -> None:
+    """Perform recipe cache put."""
     if value is None:
         return
     with _RECIPE_CACHE_LOCK:
@@ -506,7 +510,10 @@ def recipe_columns(recipe: dict) -> set:
 
 
 def run_chart_recipe(recipe: dict, df: Any, *,
-                     roles: Optional[dict] = None) -> Optional[tuple]:
+                     roles: Optional[dict] = None,
+                     data_model: Any = None,
+                     semantic_catalog: Any = None,
+                     active_filters: Any = None) -> Optional[tuple]:
     """Re-execute one saved chart against a (possibly filtered) DataFrame.
 
     This is what a slicer calls when its selection changes. It exists because
@@ -601,11 +608,20 @@ def run_chart_recipe(recipe: dict, df: Any, *,
             return None
         model["uid"] = str(recipe.get("uid") or model["uid"])
         return model["uid"], model["title"], model
-    return _rebuild_one(recipe, chart_type, df, roles=roles)
+    return _rebuild_one(
+        recipe, chart_type, df,
+        roles=roles,
+        data_model=data_model,
+        semantic_catalog=semantic_catalog,
+        active_filters=active_filters,
+    )
 
 
 def _rebuild_one(recipe: dict, chart_type: str, df: Any, *,
-                 roles: Optional[dict] = None) -> Optional[tuple]:
+                 roles: Optional[dict] = None,
+                 data_model: Any = None,
+                 semantic_catalog: Any = None,
+                 active_filters: Any = None) -> Optional[tuple]:
     """Build one semantic model from *recipe*, preserving the chart's uid.
 
     The uid is the whole point. ``run_analysis`` mints a **fresh random uid**
@@ -658,12 +674,14 @@ def _rebuild_one(recipe: dict, chart_type: str, df: Any, *,
 
     stale = []
 
+    from services.semantic_model import is_metric_ref
+
     def _prune(values):
         """Drop column names this frame does not have; return (kept, dropped)."""
         kept, dropped = [], []
         for value in values or []:
             text = str(value)
-            if text and text not in alive and text not in ("None",):
+            if text and text not in alive and text not in ("None",) and not is_metric_ref(text):
                 dropped.append(text)
             else:
                 kept.append(value)
@@ -691,7 +709,10 @@ def _rebuild_one(recipe: dict, chart_type: str, df: Any, *,
         raw = run_analysis(
             chart_type, df, roles=roles, **runner_config,
             layout=dict(recipe.get("layout") or {}),
-            typography=dict(recipe.get("typography") or {}))
+            typography=dict(recipe.get("typography") or {}),
+            data_model=data_model,
+            semantic_catalog=semantic_catalog,
+            active_filters=active_filters)
     except Exception as exc:
         log.warning("run_chart_recipe: %s failed for %r: %s",
                     chart_type, uid, exc)

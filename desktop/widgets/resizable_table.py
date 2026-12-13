@@ -164,6 +164,7 @@ class ResizableTableView(QTableView):
     """
 
     def __init__(self, df=None, parent=None) -> None:
+        """Initialize the instance and its state."""
         super().__init__(parent)
         self._model = DataFrameModel(df)
         self.setModel(self._model)
@@ -186,6 +187,7 @@ class ResizableTableView(QTableView):
         self.refresh_layout()
 
     def dataframe(self):
+        """Perform dataframe."""
         return self._model.dataframe()
 
     def refresh_layout(self) -> None:
@@ -197,6 +199,7 @@ class ResizableTableView(QTableView):
         fit_columns_to_content(self)
 
     def on_theme_changed(self) -> None:
+        """Handle the theme changed event."""
         try:
             self._model.on_theme_changed()
         except Exception:  # pragma: no cover - defensive

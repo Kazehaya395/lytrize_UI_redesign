@@ -23,6 +23,7 @@ class AppliedStepsPanel(QWidget):
     status_message = Signal(str)
 
     def __init__(self, bridge, parent=None) -> None:
+        """Initialize the instance and its state."""
         super().__init__(parent)
         self.bridge = bridge
         self._build_ui()
@@ -31,6 +32,7 @@ class AppliedStepsPanel(QWidget):
         self.refresh()
 
     def _build_ui(self) -> None:
+        """Build ui."""
         root = QVBoxLayout(self)
         root.setContentsMargins(6, 6, 6, 6)
         root.setSpacing(6)
@@ -107,24 +109,29 @@ class AppliedStepsPanel(QWidget):
         self._update_buttons()
 
     def _selected_step_id(self) -> str:
+        """Perform selected step id."""
         item = self.list_steps.currentItem()
         return str(item.data(Qt.UserRole)) if item is not None else ""
 
     def _update_buttons(self) -> None:
+        """Update buttons."""
         has_sel = self.list_steps.currentItem() is not None
         self.btn_toggle.setEnabled(has_sel)
         self.btn_rename.setEnabled(has_sel)
         self.btn_delete.setEnabled(has_sel)
 
     def _on_undo(self) -> None:
+        """Handle the undo event."""
         if hasattr(self.bridge, "undo_pipeline") and self.bridge.undo_pipeline():
             self.status_message.emit("↩️ Undid last transformation step")
 
     def _on_redo(self) -> None:
+        """Handle the redo event."""
         if hasattr(self.bridge, "redo_pipeline") and self.bridge.redo_pipeline():
             self.status_message.emit("↪️ Redid transformation step")
 
     def _on_toggle(self) -> None:
+        """Handle the toggle event."""
         step_id = self._selected_step_id()
         if not step_id or not hasattr(self.bridge, "toggle_pipeline_step"):
             return
@@ -135,6 +142,7 @@ class AppliedStepsPanel(QWidget):
             self.status_message.emit("⏯️ Toggled step and replayed pipeline")
 
     def _on_rename(self) -> None:
+        """Handle the rename event."""
         step_id = self._selected_step_id()
         pipe = getattr(self.bridge, "pipeline", None)
         if not step_id or pipe is None:
@@ -146,6 +154,7 @@ class AppliedStepsPanel(QWidget):
             self.bridge.pipeline_changed.emit()
 
     def _on_delete(self) -> None:
+        """Handle the delete event."""
         step_id = self._selected_step_id()
         if not step_id or not hasattr(self.bridge, "delete_pipeline_step"):
             return
@@ -165,6 +174,7 @@ class AppliedStepsPanel(QWidget):
             self.status_message.emit("🗑️ Removed step from pipeline")
 
     def _on_export(self) -> None:
+        """Handle the export event."""
         pipe = getattr(self.bridge, "pipeline", None)
         if pipe is None or not pipe.steps:
             return
@@ -178,6 +188,7 @@ class AppliedStepsPanel(QWidget):
         self.status_message.emit(f"📤 Exported {len(pipe.steps)} step(s) to recipe")
 
     def _on_import(self) -> None:
+        """Handle the import event."""
         pipe = getattr(self.bridge, "pipeline", None)
         if pipe is None:
             return

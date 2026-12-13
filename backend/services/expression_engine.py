@@ -67,6 +67,7 @@ ALLOWED_FORMULA_FUNCTIONS: dict[str, str] = {
 
 
 def _dtype_is_numeric(dt: Optional[pl.DataType]) -> bool:
+    """Perform dtype is numeric."""
     if dt is None or dt == pl.Boolean:
         return False
     try:
@@ -75,7 +76,57 @@ def _dtype_is_numeric(dt: Optional[pl.DataType]) -> bool:
         return dt == pl.Decimal or str(dt).startswith("Decimal")
 
 
+_CURRENCY_CLEAN_RE = r"[^\d.\-+eE]"
+
+
+def _dtype_is_string_like(dt: Optional[pl.DataType]) -> bool:
+    """Return True when *dt* is a string/categorical/enum Polars dtype."""
+    if dt is None:
+        return False
+    if dt in (pl.String, pl.Utf8, pl.Categorical, pl.Enum):
+        return True
+    s = str(dt)
+    return s in ("String", "Utf8", "Categorical") or s.startswith("Enum")
+
+
+def _to_numeric_expr(
+    expr: pl.Expr,
+    dt: Optional[pl.DataType],
+    target: pl.DataType = pl.Float64,
+) -> pl.Expr:
+    """Cast *expr* to *target*, stripping currency symbols/commas for string columns."""
+    if _dtype_is_numeric(dt):
+        return expr.cast(target, strict=False)
+    if _dtype_is_string_like(dt):
+        cleaned = (
+            expr.cast(pl.String, strict=False)
+            .str.strip_chars()
+            .str.replace_all(r"^\((.*)\)$", "-$1")
+            .str.replace_all(_CURRENCY_CLEAN_RE, "")
+        )
+        return cleaned.cast(target, strict=False)
+    return expr.cast(target, strict=False)
+
+
+def _try_parse_float(val: Any) -> Optional[float]:
+    """Return float(val) for numeric literals or numeric strings (excluding bools)."""
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, (int, float)):
+        return float(val)
+    if isinstance(val, str):
+        s = val.strip().replace(",", "")
+        if not s:
+            return None
+        try:
+            return float(s)
+        except ValueError:
+            return None
+    return None
+
+
 def _dtype_is_temporal(dt: Optional[pl.DataType]) -> bool:
+    """Perform dtype is temporal."""
     if dt is None:
         return False
     try:
@@ -85,6 +136,7 @@ def _dtype_is_temporal(dt: Optional[pl.DataType]) -> bool:
 
 
 def _ensure_temporal_expr(expr: pl.Expr, dt: Optional[pl.DataType]) -> pl.Expr:
+    """Ensure temporal expr."""
     if _dtype_is_temporal(dt):
         return expr
     # Parse ISO / common string dates cleanly when string columns are passed
@@ -92,6 +144,7 @@ def _ensure_temporal_expr(expr: pl.Expr, dt: Optional[pl.DataType]) -> pl.Expr:
 
 
 def _coerce_literal_for_dtype(value: Any, target_dtype: Optional[pl.DataType]) -> Any:
+    """Convert literal for dtype."""
     if value is None:
         return None
     if target_dtype is None:
@@ -125,6 +178,7 @@ def _coerce_literal_for_dtype(value: Any, target_dtype: Optional[pl.DataType]) -
 
 
 def _cast_expr_to_dtype(expr: pl.Expr, dtype_name: Optional[str]) -> pl.Expr:
+    """Perform cast expr to dtype."""
     if not dtype_name or str(dtype_name).lower() in ("auto", "default", ""):
         return expr
     dt = str(dtype_name).strip().lower()
@@ -326,6 +380,7 @@ def _infer_comparison_expr(
     df: Optional[pl.DataFrame],
     case_sensitive: bool,
 ) -> tuple[pl.Expr, list[str]]:
+    """Infer comparison expr."""
     left_expr, w1, meta_l = compile_node(left_node, schema, df)
     left_dtype = meta_l.get("dtype")
     warnings = list(w1)
@@ -404,11 +459,29 @@ def _infer_comparison_expr(
         return (lt < rt if func == "date_before" else lt > rt), warnings
 
     # Standard binary comparison
-    if not case_sensitive and left_dtype in (pl.String, pl.Utf8, pl.Categorical):
+    _rhs_is_num_lit = (
+        right_node is not None
+        and right_node.get("op") in ("literal", None)
+        and "value" in right_node
+        and (
+            (isinstance(right_node["value"], (int, float)) and not isinstance(right_node["value"], bool))
+            or (func in ("gt", "gte", "lt", "lte") and _try_parse_float(right_node["value"]) is not None)
+        )
+    )
+    if _dtype_is_string_like(left_dtype) and (_dtype_is_numeric(_rdt) or _rhs_is_num_lit):
+        left_expr = _to_numeric_expr(left_expr, left_dtype, pl.Float64)
+        if _rhs_is_num_lit:
+            rhs_expr = pl.lit(_try_parse_float(right_node["value"]), dtype=pl.Float64)
+        else:
+            rhs_expr = _to_numeric_expr(rhs_expr, _rdt, pl.Float64)
+    elif _dtype_is_numeric(left_dtype) and _dtype_is_string_like(_rdt):
+        left_expr = _to_numeric_expr(left_expr, left_dtype, pl.Float64)
+        rhs_expr = _to_numeric_expr(rhs_expr, _rdt, pl.Float64)
+    elif not case_sensitive and _dtype_is_string_like(left_dtype):
         if right_node and right_node.get("op") in ("literal", None) and "value" in right_node:
             left_expr = left_expr.cast(pl.String).str.to_lowercase()
             rhs_expr = pl.lit(str(right_node["value"]).lower())
-        elif _rdt in (pl.String, pl.Utf8, pl.Categorical):
+        elif _dtype_is_string_like(_rdt):
             left_expr = left_expr.cast(pl.String).str.to_lowercase()
             rhs_expr = rhs_expr.cast(pl.String).str.to_lowercase()
 
@@ -634,10 +707,20 @@ def compile_map_values(
             mapped_keys_str.update(str_vals)
             cond = norm_expr.is_in(str_vals)
         else:
-            typed_vals = [_coerce_literal_for_dtype(v, dt) for v in vals]
-            mapped_keys_str.update(str(v) for v in typed_vals)
-            cond = src_expr.is_in(typed_vals)
-        chain = pl.when(cond).then(pl.lit(lbl)) if chain is None else chain.when(cond).then(pl.lit(lbl))
+            try:
+                typed_vals = [_coerce_literal_for_dtype(v, dt) for v in vals]
+                mapped_keys_str.update(str(v) for v in typed_vals)
+                cond = src_expr.is_in(typed_vals)
+            except ValueError:
+                # Non-numeric / mixed / emoji values in source list: fall back to string comparison
+                str_vals = [str(v).strip().lower() if case_insensitive else str(v).strip() for v in vals]
+                mapped_keys_str.update(str_vals)
+                cond = norm_expr.is_in(str_vals)
+        chain = (
+            pl.when(cond).then(pl.lit(lbl, dtype=pl.String))
+            if chain is None
+            else chain.when(cond).then(pl.lit(lbl, dtype=pl.String))
+        )
 
     if chain is None:
         raise ValueError("Provide at least one source value inside a mapping group.")
@@ -647,7 +730,7 @@ def compile_map_values(
     elif unmapped_mode == "keep":
         default_expr = src_expr.cast(pl.String)
     else:
-        default_expr = pl.lit(other_label)
+        default_expr = pl.lit(other_label, dtype=pl.String)
 
     out_expr = chain.otherwise(default_expr)
     unmapped_count = 0
@@ -719,11 +802,11 @@ def compile_node(
             and fn in ("add", "sub", "mul", "floordiv", "mod")
         )
         if not both_int:
-            le = le.cast(pl.Float64, strict=False)
-            rexp = rexp.cast(pl.Float64, strict=False)
+            le = _to_numeric_expr(le, ldt, pl.Float64)
+            rexp = _to_numeric_expr(rexp, rdt, pl.Float64)
         else:
-            le = le.cast(pl.Int64, strict=False)
-            rexp = rexp.cast(pl.Int64, strict=False)
+            le = _to_numeric_expr(le, ldt, pl.Int64)
+            rexp = _to_numeric_expr(rexp, rdt, pl.Int64)
 
         if fn == "add":
             return le + rexp, warnings, {"dtype": pl.Int64 if both_int else pl.Float64}
@@ -755,6 +838,10 @@ def compile_node(
         fn = str(node.get("func") or "pos").lower()
         oe, ow, ometa = compile_node(node["operand"], schema, df)
         warnings.extend(ow)
+        odt = ometa.get("dtype")
+        if _dtype_is_string_like(odt):
+            oe = _to_numeric_expr(oe, odt, pl.Float64)
+            ometa = {"dtype": pl.Float64}
         return (-oe if fn == "neg" else oe), warnings, ometa
 
     if op == "comparison":
@@ -898,8 +985,10 @@ def compile_node(
         for _e, w, _m in args:
             warnings.extend(w)
         exprs = [e for e, _w, _m in args]
-        num0 = exprs[0].cast(pl.Float64, strict=False)
+        num0 = _to_numeric_expr(exprs[0], args[0][2].get("dtype"), pl.Float64)
         if fn == "ABS":
+            if _dtype_is_string_like(args[0][2].get("dtype")):
+                return num0.abs(), warnings, {"dtype": pl.Float64}
             return exprs[0].abs(), warnings, {}
         if fn == "ROUND":
             dp = int((node.get("args") or [{}])[1].get("value", 0)) if len(exprs) > 1 else 0
@@ -1027,7 +1116,7 @@ def compile_node(
         parts = [c for c in (node.get("partition_by") or []) if c in schema]
         order_col = node.get("order_by")
         desc = bool(node.get("descending", False))
-        num_e = pl.col(col).cast(pl.Float64, strict=False)
+        num_e = _to_numeric_expr(pl.col(col), schema.get(col), pl.Float64)
         if fn in ("sum", "mean", "avg", "min", "max", "count"):
             agg_e = (
                 num_e.sum() if fn == "sum"
@@ -1066,7 +1155,7 @@ def compile_node(
             shifted_over = shifted.over(parts) if parts else shifted
             if fn in ("lag", "lead"):
                 return shifted_over, warnings, {}
-            prev_num = shifted_over.cast(pl.Float64, strict=False)
+            prev_num = _to_numeric_expr(shifted_over, schema.get(col), pl.Float64)
             if fn == "diff_prev":
                 return (num_e - prev_num), warnings, {"dtype": pl.Float64}
             return pl.when(prev_num == 0).then(None).otherwise(((num_e - prev_num) * 100.0) / prev_num), warnings, {"dtype": pl.Float64}

@@ -80,6 +80,7 @@ class CorrelationSettings(StatisticalSettings):
     """Generate + Layout + Typography settings for the correlation type."""
 
     def _build(self):
+        """Build the widget."""
         super()._build()
         # One field only: Columns (the numeric multi-select). WIDGET_SPEC
         # also declares "palette" for this type, but it is inert -- the
@@ -98,6 +99,7 @@ class CorrelationSettings(StatisticalSettings):
                 setattr(self, attr, None)
 
     def prefill(self, values):
+        """Perform prefill."""
         v = values or {}
         # Snap to options that actually exist BEFORE pushing them into the
         # widgets: a chart saved against another dataset can name a column or
@@ -116,6 +118,7 @@ class CorrelationSettings(StatisticalSettings):
             pass
 
     def _on_columns(self, sel):
+        """Handle the columns event."""
         self._pending['x'] = list(sel or [])
         self._mark_dirty(emit=True)
 
@@ -123,12 +126,14 @@ class CorrelationSettings(StatisticalSettings):
         # No 'palette' key: the control is masked, so returning one would put
         # a value back into the saved config that the UI can no longer show or
         # change.
+        """Collect values."""
         try:
             return {'x': list(self._pending.get('x') or [])}
         except Exception:
             return {'x': []}
 
     def build_generate(self):
+        """Build generate."""
         self._build()
         root, rl = page_root()
         rl.addWidget(hint_label('Adjust options below. All selections are live \u2014 no submit needed until Generate.'))
@@ -299,6 +304,9 @@ class CorrelationSettings(StatisticalSettings):
         self._ck_border.setToolTip('Border around the legend, colour bar / colour range')
         self._ck_border.toggled.connect(lambda v: self._set_layout(show_border=bool(v)))
         rr.addWidget(self._check_row(self._ck_border))
+        _u_row, _d_row = self._build_number_format_rows()
+        rr.addWidget(_u_row)
+        rr.addWidget(_d_row)
         rr.addStretch()
         cl.addWidget(left, stretch=1)
         cl.addWidget(right, stretch=1)
@@ -307,6 +315,7 @@ class CorrelationSettings(StatisticalSettings):
         return root
 
     def prefill_layout(self, values):
+        """Perform prefill layout."""
         super().prefill_layout(values)
         try:
             from chart_display import default_layout_opts

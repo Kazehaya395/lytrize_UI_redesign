@@ -184,7 +184,6 @@ def available_widgets(df, column: str, roles: Optional[dict] = None) -> list:
     # ``_series_is_datetime_text`` extends that to a date stored as TEXT (a
     # CSV's "2019-04-22 16:02:01" before the Dtype Transformer runs): it is a
     # dimension by dtype but has a real temporal range, so it must also offer
-    # the slider -- the "slicer missing slider for continuous & date" report.
     series = df[column]
     is_temporal = (
         series.dtype.is_temporal()

@@ -16,12 +16,14 @@ class AdvancedChartSettings(CategoricalSettings):
     family = ""
 
     def __init__(self, parent=None):
+        """Initialize the instance and its state."""
         super().__init__(parent)
         self._extra_fields = {}
         self._extra_layout_fields = {}
         self._extra_layout_defaults = {}
 
     def _palette_choices(self):
+        """Perform palette choices."""
         pals = [str(p) for p in (getattr(self, "_palette_names", None) or []) if str(p).strip()]
         if pals:
             return pals
@@ -34,6 +36,7 @@ class AdvancedChartSettings(CategoricalSettings):
         return list(_DFLT_PALS)
 
     def _choices(self):
+        """Perform choices."""
         dims = list(self._group_cols or [])
         all_cols = list(self._all_cols or dims)
         nums = list(self._num_cols or [])
@@ -164,12 +167,14 @@ class AdvancedChartSettings(CategoricalSettings):
         # categorical bar. Building the inherited eight-field form and hiding
         # it leaves stale controls in the object tree and makes collect/prefill
         # disagree with what the user sees.
+        """Build generate."""
         self._build()
         self._extra_fields = {}
         root = self._build_advanced_generate()
         return root
 
     def _on_extra(self, key, value):
+        """Handle the extra event."""
         self._pending[key] = list(value) if key == "path_cols" else value
         if key in {"palette", "heatmap_colorscale"}:
             self._layout_opts[key] = self._pending[key]
@@ -205,6 +210,7 @@ class AdvancedChartSettings(CategoricalSettings):
         self._mark_dirty(emit=True)
 
     def collect_values(self):
+        """Collect values."""
         values = dict(super().collect_values())
         for key in ("source_col", "target_col", "stage3_col", "stage4_col",
                     "value_col", "agg", "entity_col", "null_policy",
@@ -219,6 +225,7 @@ class AdvancedChartSettings(CategoricalSettings):
         return values
 
     def prefill(self, values):
+        """Perform prefill."""
         super().prefill(values)
         values = dict(values or {})
         for key, widget in self._extra_fields.items():
@@ -271,6 +278,7 @@ class AdvancedChartSettings(CategoricalSettings):
                     pass
 
     def prefill_layout(self, values):
+        """Perform prefill layout."""
         super().prefill_layout(values)
         values = dict(values or {})
         defaults = getattr(self, "_extra_layout_defaults", {})
@@ -472,12 +480,14 @@ class AdvancedChartSettings(CategoricalSettings):
         return root
 
     def build_typography(self):
+        """Build typography."""
         root = super().build_typography()
         self._mask_rows(root, {"Title size", "Title color", "Axis size", "Axis color",
                                "Legend size", "Legend color"})
         return root
 
     def _set_extra_layout(self, key, value):
+        """Set extra layout."""
         self._layout_opts[key] = value
         if key in {"palette", "heatmap_colorscale"}:
             self._pending[key] = value
@@ -496,6 +506,7 @@ class AdvancedChartSettings(CategoricalSettings):
         self.values_changed.emit({"layout": dict(self._layout_opts), "discrete": True})
 
     def collect_layout(self):
+        """Collect layout."""
         opts = super().collect_layout()
         for key, widget in getattr(self, "_extra_layout_fields", {}).items():
             try:
@@ -521,8 +532,10 @@ class WaterfallSettings(AdvancedChartSettings): family = "waterfall"
 class FunnelSettings(AdvancedChartSettings): family = "funnel"
 class RoseSettings(PieChartSettings):
     family = "nightingale_rose"
+    _mask_number_format = False
 
     def build_layout(self):
+        """Build layout."""
         root = super().build_layout()
         self._mask_rows(root, {"Donut", "Centre total"})
         self._layout_opts["donut_hole"] = 0.0
@@ -539,11 +552,13 @@ class RoseSettings(PieChartSettings):
         return root
 
     def build_typography(self):
+        """Build typography."""
         root = super().build_typography()
         self._mask_rows(root, {"Donut total size", "Donut total color"})
         return root
 
     def prefill_layout(self, values):
+        """Perform prefill layout."""
         sanitized = {**dict(values or {}), "donut_hole": 0.0, "donut_center_total": False}
         super().prefill_layout(sanitized)
         mode = str(sanitized.get("rose_type", "area"))
@@ -563,6 +578,7 @@ class RoseSettings(PieChartSettings):
         self._layout_opts["donut_center_total"] = False
 
     def collect_layout(self):
+        """Collect layout."""
         opts = super().collect_layout()
         opts["donut_hole"] = 0.0
         opts["donut_center_total"] = False

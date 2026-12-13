@@ -122,9 +122,11 @@ def _json_column(vals: list) -> list:
 
 
 def _json_cell(value: Any) -> Any:
-    """One cell value, JSON-safe."""
+    """One cell value, JSON-safe (supports nested lists for 1:N set-valued columns)."""
     if value is None:
         return None
+    if isinstance(value, (list, tuple)):
+        return [_json_cell(item) for item in value]
     try:
         import pandas as pd  # local: module must import without pandas
         if value is pd.NaT or (isinstance(value, float) and value != value):
@@ -206,7 +208,9 @@ def build_report_payload(df, recipes: dict, slicers: Optional[list],
                 dt = df[col].dtype
                 if hasattr(dt, "is_numeric"):
                     import polars as pl
-                    if dt.is_numeric():
+                    if isinstance(dt, pl.List):
+                        dtypes[col] = "list"
+                    elif dt.is_numeric():
                         dtypes[col] = "number"
                     elif dt.is_temporal():
                         dtypes[col] = "datetime"
@@ -243,6 +247,7 @@ def _payload_cache_key(source_id, schema_sig, cols):
     # The frame itself is UNHASHABLE, so it can never sit in the key; use its
     # id plus the stored length, and keep a strong reference to the frame
     # inside the cache entry so the id cannot be recycled while it lives.
+    """Perform payload cache key."""
     frame = source_id[0] if isinstance(source_id, tuple) else source_id
     extra = source_id[1] if isinstance(source_id, tuple) and len(source_id) > 1 else 0
     try:
@@ -254,6 +259,7 @@ def _payload_cache_key(source_id, schema_sig, cols):
 
 
 def _payload_cache_get(source_id, schema_sig, cols):
+    """Perform payload cache get."""
     frame = source_id[0] if isinstance(source_id, tuple) else source_id
     key = _payload_cache_key(source_id, schema_sig, cols)
     with _PAYLOAD_CACHE_LOCK:
@@ -270,6 +276,7 @@ def _payload_cache_get(source_id, schema_sig, cols):
 
 
 def _payload_cache_put(source_id, schema_sig, cols, payload):
+    """Perform payload cache put."""
     frame = source_id[0] if isinstance(source_id, tuple) else source_id
     key = _payload_cache_key(source_id, schema_sig, cols)
     # Keep a strong reference to the source object alongside the payload so
@@ -535,6 +542,8 @@ def payload_json_size(payload: dict) -> int:
     if not isinstance(payload, dict):
         return 0
     try:
+        if isinstance(payload.get("tables"), dict) and payload["tables"]:
+            return sum(payload_json_size(t) for t in payload["tables"].values()) + 512
         cols = payload.get("columns") or []
         rows = payload.get("rows") or []
         total = payload.get("total_rows")
@@ -596,3 +605,177 @@ def payload_json_size(payload: dict) -> int:
         return int(header_bytes + per_row * row_total)
     except Exception:
         return 0
+
+
+def _dict_encode_table_payload(entry: dict) -> dict:
+    """Dictionary-encode repeated string columns to shrink HTML JSON and speed V8 parse."""
+    cols = entry.get("columns") or []
+    rows = entry.get("rows") or []
+    dtypes = entry.get("dtypes") or {}
+    total = int(entry.get("total_rows") or 0)
+    if total < 500 or not cols or len(rows) != len(cols):
+        return entry
+
+    dicts: dict[str, list[str]] = {}
+    new_rows = list(rows)
+    for idx, col in enumerate(cols):
+        if dtypes.get(col) not in ("string", "datetime"):
+            continue
+        arr = rows[idx]
+        if not isinstance(arr, list) or not arr:
+            continue
+        # Only encode when cardinality is <= 50% of rows
+        vocab: list[str] = []
+        lookup: dict[str, int] = {}
+        encoded: list[Any] = []
+        max_vocab = max(64, total // 2)
+        abort = False
+        for v in arr:
+            if v is None:
+                encoded.append(-1)
+            elif isinstance(v, str):
+                code = lookup.get(v)
+                if code is None:
+                    code = len(vocab)
+                    if code > max_vocab:
+                        abort = True
+                        break
+                    lookup[v] = code
+                    vocab.append(v)
+                encoded.append(code)
+            else:
+                abort = True
+                break
+        if not abort and vocab:
+            dicts[col] = vocab
+            new_rows[idx] = encoded
+
+    if not dicts:
+        return entry
+    out = dict(entry)
+    out["rows"] = new_rows
+    out["dicts"] = dicts
+    return out
+
+
+
+def serialize_semantic_metrics(
+    catalog: Any,
+    *,
+    table_columns: Optional[dict[str, list[str]]] = None,
+    default_table: str = "",
+    table_aliases: Optional[dict[str, str]] = None,
+) -> dict[str, dict]:
+    """Compile all ``MetricSpec`` entries in *catalog* to compact JS-ready AST specs."""
+    if catalog is None or not hasattr(catalog, "list_metrics"):
+        return {}
+    metrics = catalog.list_metrics()
+    if not metrics:
+        return {}
+    try:
+        from services.metric_engine import compile_metric
+    except Exception:
+        return {}
+    out: dict[str, dict] = {}
+    for m in metrics:
+        try:
+            compiled = compile_metric(
+                m.formula,
+                catalog=catalog,
+                table_columns=table_columns,
+                default_table=default_table,
+                table_aliases=table_aliases,
+                metric_id=m.id,
+                metric_name=m.name,
+            )
+            spec = compiled.to_js_spec()
+            spec.update({
+                "number_format": m.number_format,
+                "decimals": int(m.decimals),
+                "unit": m.unit,
+                "prefix": m.prefix,
+                "suffix": m.suffix,
+                "description": m.description,
+            })
+            out[m.id] = spec
+        except Exception as exc:
+            log.debug("serialize_semantic_metrics skipped '%s': %s", getattr(m, "name", ""), exc)
+    return out
+
+
+def build_model_report_payload(
+    data_model: Any,
+    recipes: dict,
+    slicers: Optional[list],
+    kpis: Optional[list] = None,
+    meta_map: Optional[dict] = None,
+) -> dict:
+    """Build a multi-grain ``LYTRIZE_DATA`` payload for a Relationship Model HTML export.
+
+    Each distinct base table used by charts/KPIs is flattened independently via
+    ``data_model.build_export_grain_tables()`` (preserving native grain with
+    zero fan-out and encoding 1:N slicer hops as set-valued columns), then
+    column-pruned and dictionary-encoded for fast offline browser slicing.
+    """
+    empty = {"columns": [], "rows": [], "dtypes": {},
+             "truncated": False, "total_rows": 0}
+    if data_model is None:
+        return empty
+    try:
+        grain = data_model.build_export_grain_tables(
+            recipes or {}, slicers or [], kpis or [], meta_map=meta_map or {}
+        )
+        frames = grain.get("frames") or {}
+        default_tbl = str(grain.get("default_table") or "")
+        chart_tables = dict(grain.get("chart_tables") or {})
+        kpi_tables = dict(grain.get("kpi_tables") or {})
+        if not frames:
+            return empty
+
+        tables_payload: dict[str, dict] = {}
+        for tbl_name, frame in frames.items():
+            tbl_recipes = {
+                uid: rec for uid, rec in (recipes or {}).items()
+                if chart_tables.get(str(uid), default_tbl) == tbl_name
+            }
+            tbl_kpis = [
+                k for idx, k in enumerate(kpis or [])
+                if kpi_tables.get(str(idx), default_tbl) == tbl_name
+            ]
+            # Include all cross-filterable recipe columns that exist on this table too
+            entry = build_report_payload(
+                frame, recipes or tbl_recipes, slicers, kpis or tbl_kpis
+            )
+            entry = _dict_encode_table_payload(entry)
+            tables_payload[tbl_name] = entry
+
+        def_entry = tables_payload.get(default_tbl) or next(iter(tables_payload.values()))
+        _tbl_cols = {t: list(meta.columns or []) for t, meta in (getattr(model, "tables", None) or {}).items()}
+        _tbl_aliases = {
+            meta.display_name: t
+            for t, meta in (getattr(model, "tables", None) or {}).items()
+            if (getattr(meta, "display_name", "") or "").strip()
+        }
+        _sem_metrics = serialize_semantic_metrics(
+            getattr(model, "semantic_catalog", None),
+            table_columns=_tbl_cols,
+            default_table=default_tbl,
+            table_aliases=_tbl_aliases,
+        )
+        _payload_out = {
+            "tables": tables_payload,
+            "default_table": default_tbl,
+            "chart_tables": chart_tables,
+            "kpi_tables": kpi_tables,
+            "columns": list(def_entry.get("columns") or []),
+            "rows": [],
+            "dtypes": dict(def_entry.get("dtypes") or {}),
+            "total_rows": int(def_entry.get("total_rows") or 0),
+            "truncated": False,
+        }
+        if _sem_metrics:
+            _payload_out["semantic_metrics"] = _sem_metrics
+        return _payload_out
+    except Exception:
+        log.warning("build_model_report_payload failed; static export", exc_info=True)
+        return empty

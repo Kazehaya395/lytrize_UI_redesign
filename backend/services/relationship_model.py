@@ -41,10 +41,12 @@ VALID_ROLES = ("fact", "dim")
 
 
 def _new_rel_id() -> str:
+    """Perform new rel id."""
     return f"rel_{uuid.uuid4().hex[:8]}"
 
 
 def _dtype_family(dtype: Any) -> str:
+    """Perform dtype family."""
     text = str(dtype or "").strip().lower()
     if any(t in text for t in ("int", "uint", "float", "decimal")):
         return "numeric"
@@ -58,6 +60,7 @@ def _dtype_family(dtype: Any) -> str:
 
 
 def _strip_internal_cols(df: Any) -> Any:
+    """Strip internal cols."""
     cols = list(getattr(df, "columns", []))
     drop = [c for c in cols if c == "__ly_row_id" or str(c).endswith("__ly_row_id")]
     if drop:
@@ -80,9 +83,15 @@ class ModelTable:
     columns: List[str] = field(default_factory=list)
     dtypes: Dict[str, str] = field(default_factory=dict)
     position: Tuple[float, float] = (0.0, 0.0)
+    display_name: str = ""
+
+    @property
+    def label(self) -> str:
+        return (self.display_name or "").strip() or self.name
 
     def to_dict(self) -> dict:
-        return {
+        """Perform to dict."""
+        out = {
             "name": self.name,
             "role": self.role if self.role in VALID_ROLES else "fact",
             "source_path": self.source_path,
@@ -95,9 +104,13 @@ class ModelTable:
             "dtypes": dict(self.dtypes),
             "position": [float(self.position[0]), float(self.position[1])],
         }
+        if (self.display_name or "").strip():
+            out["display_name"] = self.display_name.strip()
+        return out
 
     @classmethod
     def from_dict(cls, raw: dict) -> "ModelTable":
+        """Perform from dict."""
         pos = raw.get("position") or [0.0, 0.0]
         px = float(pos[0]) if isinstance(pos, (list, tuple)) and len(pos) >= 2 else 0.0
         py = float(pos[1]) if isinstance(pos, (list, tuple)) and len(pos) >= 2 else 0.0
@@ -113,6 +126,7 @@ class ModelTable:
             columns=[str(c) for c in (raw.get("columns") or [])],
             dtypes={str(k): str(v) for k, v in (raw.get("dtypes") or {}).items()},
             position=(px, py),
+            display_name=str(raw.get("display_name") or ""),
         )
 
 
@@ -129,6 +143,7 @@ class Relationship:
     id: str = field(default_factory=_new_rel_id)
 
     def to_dict(self) -> dict:
+        """Perform to dict."""
         return {
             "id": self.id,
             "from_table": self.from_table,
@@ -141,6 +156,7 @@ class Relationship:
 
     @classmethod
     def from_dict(cls, raw: dict) -> "Relationship":
+        """Perform from dict."""
         return cls(
             id=str(raw.get("id") or _new_rel_id()),
             from_table=str(raw.get("from_table") or ""),
@@ -166,6 +182,7 @@ class RelationshipDiagnostics:
     message: str = ""
 
     def to_dict(self) -> dict:
+        """Perform to dict."""
         return {
             "relationship_id": self.relationship_id,
             "detected_cardinality": self.detected_cardinality,
@@ -190,7 +207,11 @@ class RelationshipModel:
         relationships: Optional[List[Relationship]] = None,
         default_table: str = "",
         frames: Optional[Dict[str, Any]] = None,
+        semantic_catalog: Any = None,
     ) -> None:
+        """Initialize the instance and its state."""
+        from services.semantic_model import SemanticCatalog
+
         self.tables: Dict[str, ModelTable] = dict(tables or {})
         self.relationships: List[Relationship] = list(relationships or [])
         self.frames: Dict[str, Any] = {}
@@ -202,6 +223,12 @@ class RelationshipModel:
             if default_table in self.tables
             else (next(iter(self.tables), "") if self.tables else "")
         )
+        if isinstance(semantic_catalog, SemanticCatalog):
+            self.semantic_catalog: SemanticCatalog = semantic_catalog
+        elif isinstance(semantic_catalog, dict):
+            self.semantic_catalog = SemanticCatalog.from_dict(semantic_catalog)
+        else:
+            self.semantic_catalog = SemanticCatalog()
 
     # -- Table & frame accessors --------------------------------------------
 
@@ -215,6 +242,7 @@ class RelationshipModel:
         sheet_name: Any = None,
         position: Tuple[float, float] = (0.0, 0.0),
     ) -> ModelTable:
+        """Add table."""
         meta = ModelTable(
             name=name,
             role=role if role in VALID_ROLES else "fact",
@@ -230,6 +258,7 @@ class RelationshipModel:
         return meta
 
     def set_frame(self, name: str, df: Any) -> None:
+        """Set frame."""
         cleaned = _strip_internal_cols(df)
         self.frames[name] = cleaned
         if name not in self.tables:
@@ -256,19 +285,23 @@ class RelationshipModel:
         return None
 
     def default_frame(self) -> Any:
+        """Perform default frame."""
         if not self.default_table and self.tables:
             self.default_table = next(iter(self.tables))
         return self.get_frame(self.default_table) if self.default_table else None
 
     def add_relationship(self, rel: Relationship) -> None:
+        """Add relationship."""
         self.relationships.append(rel)
 
     def remove_relationship(self, rel_id: str) -> bool:
+        """Remove relationship."""
         before = len(self.relationships)
         self.relationships = [r for r in self.relationships if r.id != rel_id]
         return len(self.relationships) < before
 
     def active_relationships(self) -> List[Relationship]:
+        """Perform active relationships."""
         return [r for r in self.relationships if r.active]
 
     # -- Persistence --------------------------------------------------------
@@ -288,13 +321,49 @@ class RelationshipModel:
             saved[name] = (dhash, duri)
         return saved
 
+    # -- Semantic Layer (Reusable Metrics & Display Aliases) ----------------
+
+    def add_metric(self, metric: Any) -> Any:
+        """Add or update a ``MetricSpec`` in this model's semantic catalog."""
+        return self.semantic_catalog.add_metric(metric)
+
+    def remove_metric(self, metric_id: str) -> bool:
+        """Remove a metric by id from this model's semantic catalog."""
+        return self.semantic_catalog.remove_metric(metric_id)
+
+    def get_metric(self, metric_id_or_name: str) -> Any:
+        """Lookup a metric by id, ``metric:<id>`` ref, or case-insensitive name."""
+        return self.semantic_catalog.get_metric(metric_id_or_name)
+
+    def list_metrics(self) -> List[Any]:
+        """Return all registered ``MetricSpec`` objects in insertion order."""
+        return self.semantic_catalog.list_metrics()
+
+    def display_name_for_table(self, table_name: str) -> str:
+        """Return the user-facing alias for *table_name* (or the raw name)."""
+        tbl = self.tables.get(table_name)
+        return tbl.label if tbl is not None else str(table_name or "")
+
+    def display_label_for_column(self, col_name: str) -> str:
+        """Format a qualified ``Table.Column`` using the table's display alias."""
+        text = str(col_name or "")
+        if "." in text:
+            t, c = text.split(".", 1)
+            if t in self.tables:
+                return f"{self.display_name_for_table(t)} › {c}"
+        return text
+
     def to_dict(self) -> dict:
-        return {
+        """Perform to dict."""
+        out = {
             "version": self.VERSION,
             "default_table": self.default_table,
             "tables": {name: tbl.to_dict() for name, tbl in self.tables.items()},
             "relationships": [r.to_dict() for r in self.relationships],
         }
+        if self.semantic_catalog and not self.semantic_catalog.is_empty():
+            out["semantic"] = self.semantic_catalog.to_dict()
+        return out
 
     def persist_all_tables(self) -> Dict[str, str]:
         """Persist every loaded table frame to ``session_bundle`` as content-addressed Parquet.
@@ -307,7 +376,7 @@ class RelationshipModel:
 
         saved: Dict[str, str] = {}
         for name, meta in self.tables.items():
-            df = self._frames.get(name)
+            df = self.frames.get(name)
             if df is None and meta.dataset_uri:
                 saved[name] = meta.dataset_uri
                 continue
@@ -323,10 +392,12 @@ class RelationshipModel:
         return saved
 
     def to_json(self) -> str:
+        """Perform to json."""
         return json.dumps(self.to_dict(), ensure_ascii=False)
 
     @classmethod
     def from_dict(cls, raw: Optional[dict]) -> Optional["RelationshipModel"]:
+        """Perform from dict."""
         if not isinstance(raw, dict) or not raw.get("tables"):
             return None
         tables = {
@@ -340,10 +411,17 @@ class RelationshipModel:
             if isinstance(r, dict)
         ]
         default_table = str(raw.get("default_table") or "")
-        return cls(tables=tables, relationships=rels, default_table=default_table)
+        semantic_raw = raw.get("semantic") if isinstance(raw.get("semantic"), dict) else None
+        return cls(
+            tables=tables,
+            relationships=rels,
+            default_table=default_table,
+            semantic_catalog=semantic_raw,
+        )
 
     @classmethod
     def from_json(cls, text: Optional[str]) -> Optional["RelationshipModel"]:
+        """Perform from json."""
         if not text:
             return None
         try:
@@ -562,6 +640,7 @@ class RelationshipModel:
         required_columns: Optional[Dict[str, Sequence[str]]] = None,
         filters: Optional[Dict[str, List[dict]]] = None,
         deduplicate_lookups: bool = True,
+        qualify_linked_columns: bool = False,
     ) -> Any:
         """Build a minimal Polars DataFrame at *base_table*'s native grain.
 
@@ -761,12 +840,13 @@ class RelationshipModel:
                     else:
                         right_lf = right_lf.unique(subset=[dst_key], keep="first")
 
-                # Rename non-key columns that collide with cur_cols or appear in 2+ joined tables
+                # Rename non-key columns consistently when qualify_linked_columns is True,
+                # or when they collide with cur_cols / appear in 2+ joined tables.
                 rename_map: Dict[str, str] = {}
                 for c in proj:
                     if c == dst_key:
                         continue
-                    needs_qual = (c in cur_cols) or (col_table_counts.get(c, 0) > 1)
+                    needs_qual = bool(qualify_linked_columns) or (c in cur_cols) or (col_table_counts.get(c, 0) > 1)
                     target_name = f"{dst_tbl}.{c}" if needs_qual else c
                     if target_name != c:
                         rename_map[c] = target_name
@@ -817,15 +897,12 @@ class RelationshipModel:
     # ------------------------------------------------------------------
 
     def lookup_tables_for(self, base_table: str) -> List[str]:
-        """Return linked tables whose columns can be brought into *base_table*'s grain.
+        """Return all transitively reachable linked tables for *base_table*'s grain.
 
-        Includes:
-        1. All directly linked tables (1 hop away), whether DIM or FACT — so
-           directly linked multi-fact models (e.g. daily_data ↔ sleepday_data)
-           can immediately plot columns from both tables without fan-out.
-        2. Transitive snowflake DIM tables (2+ hops where every table reached
-           along the path is a DIM), while avoiding pulling unrelated sibling
-           FACT tables through a shared conformed dimension.
+        Uses shortest-path graph traversal across active relationships so every
+        connected table in a multi-table model (1-hop or multi-hop, DIM or FACT)
+        is consistently available. Fan-out is prevented downstream by deduplicated
+        per-hop left joins in ``resolve_query_frame(..., deduplicate_lookups=True)``.
         """
         if base_table not in self.tables:
             return []
@@ -837,19 +914,8 @@ class RelationshipModel:
             if not path:
                 continue
             hops = len(path)
-            if hops == 1:
-                role_prio = 0 if meta.role == "dim" else 1
-                out.append((hops, role_prio, other_name))
-            else:
-                # Only allow multi-hop traversal along pure snowflake DIM chains
-                all_dim = True
-                for rel, direction in path:
-                    dst = rel.to_table if direction == "forward" else rel.from_table
-                    if self.tables.get(dst) is None or self.tables[dst].role != "dim":
-                        all_dim = False
-                        break
-                if all_dim:
-                    out.append((hops, 0, other_name))
+            role_prio = 0 if meta.role == "dim" else 1
+            out.append((hops, role_prio, other_name))
         out.sort(key=lambda tup: (tup[0], tup[1], tup[2]))
         return [name for _, _, name in out]
 
@@ -859,6 +925,7 @@ class RelationshipModel:
         *,
         include_lookup_dims: bool = True,
         filters: Optional[Dict[str, List[dict]]] = None,
+        qualify_linked_columns: bool = True,
     ) -> Any:
         """Build a Polars DataFrame at *base_table*'s native grain.
 
@@ -891,6 +958,7 @@ class RelationshipModel:
             required_columns=req_cols or None,
             filters=filters or None,
             deduplicate_lookups=True,
+            qualify_linked_columns=qualify_linked_columns,
         )
 
     def find_column_table(
@@ -1057,11 +1125,207 @@ class RelationshipModel:
             frame = self.resolve_slicers_for_table(
                 tbl, kpi_slicers, include_lookup_dims=True
             )
-            recomputed = kpi_svc.recompute_all(sub_kpis, frame)
+            recomputed = kpi_svc.recompute_all(
+                sub_kpis,
+                frame,
+                data_model=self,
+                semantic_catalog=self.semantic_catalog,
+                active_filters=kpi_slicers,
+            )
             for (orig_idx, _), updated in zip(items, recomputed):
                 results[orig_idx] = updated
 
         return [r if r is not None else k for r, k in zip(results, kpis)]
+
+
+    def _attach_set_valued_slicer_column(
+        self,
+        base_df: Any,
+        base_table: str,
+        src_table: str,
+        raw_col: str,
+        alias_col: str,
+    ) -> Any:
+        """Attach *src_table.raw_col* onto *base_df* as a list of unique values per row.
+
+        Used when a slicer lives across a 1:N or M:N relationship hop so the
+        exported HTML keeps *base_table*'s exact native grain with zero fan-out.
+        """
+        import polars as pl
+
+        path = self.shortest_path(base_table, src_table)
+        if not path:
+            return base_df
+
+        # Walk backwards from src_table toward base_table, carrying the join key
+        # at each hop and aggregating raw_col into a unique non-null list.
+        src_frame = self.get_frame(src_table)
+        if src_frame is None or raw_col not in src_frame.columns:
+            return base_df
+
+        # Determine the join column on src_table for the final hop
+        last_rel, last_fwd = path[-1]
+        cur_join_col = last_rel.to_col if last_fwd else last_rel.from_col
+        if cur_join_col not in src_frame.columns:
+            return base_df
+
+        work = (
+            src_frame.lazy()
+            .select([pl.col(cur_join_col), pl.col(raw_col)])
+            .group_by(cur_join_col)
+            .agg(pl.col(raw_col).drop_nulls().unique().alias("__ly_set_vals"))
+        )
+
+        # Walk intermediate hops (if multi-hop) back to base_table
+        for hop_idx in range(len(path) - 1, 0, -1):
+            rel, fwd = path[hop_idx]
+            prev_tbl = rel.from_table if fwd else rel.to_table
+            prev_key = rel.from_col if fwd else rel.to_col
+            cur_key = rel.to_col if fwd else rel.from_col
+
+            prev_rel, prev_fwd = path[hop_idx - 1]
+            next_key = prev_rel.to_col if prev_fwd else prev_rel.from_col
+
+            prev_frame = self.get_frame(prev_tbl)
+            if prev_frame is None or prev_key not in prev_frame.columns or next_key not in prev_frame.columns:
+                return base_df
+
+            prev_lf = prev_frame.lazy().select([pl.col(next_key), pl.col(prev_key)]).unique()
+            work_df = work.collect()
+            prev_df = prev_lf.collect()
+            if prev_df[prev_key].dtype != work_df[cur_key].dtype:
+                prev_df = prev_df.with_columns(pl.col(prev_key).cast(pl.String))
+                work_df = work_df.with_columns(pl.col(cur_key).cast(pl.String))
+            joined = prev_df.join(work_df, left_on=prev_key, right_on=cur_key, how="inner")
+            work = (
+                joined.lazy()
+                .explode("__ly_set_vals")
+                .group_by(next_key)
+                .agg(pl.col("__ly_set_vals").drop_nulls().unique())
+            )
+            cur_join_col = next_key
+
+        # Final left join onto base_df (strictly 1 row per base key -> zero fan-out)
+        first_rel, first_fwd = path[0]
+        base_key = first_rel.from_col if first_fwd else first_rel.to_col
+        right_key = first_rel.to_col if first_fwd else first_rel.from_col
+        if base_key not in base_df.columns:
+            return base_df
+
+        agg_df = work.collect()
+        if right_key not in agg_df.columns:
+            return base_df
+
+        agg_df = agg_df.rename({"__ly_set_vals": alias_col})
+        left_dt = base_df[base_key].dtype
+        right_dt = agg_df[right_key].dtype
+        if left_dt != right_dt:
+            tmp_key = "__ly_tmp_join_key"
+            base_with_k = base_df.with_columns(pl.col(base_key).cast(pl.String).alias(tmp_key))
+            agg_with_k = agg_df.with_columns(pl.col(right_key).cast(pl.String).alias(tmp_key)).select([tmp_key, alias_col])
+            return base_with_k.join(agg_with_k, on=tmp_key, how="left").drop(tmp_key)
+
+        if right_key == base_key:
+            return base_df.join(agg_df.select([right_key, alias_col]), on=base_key, how="left")
+        return base_df.join(
+            agg_df.select([right_key, alias_col]),
+            left_on=base_key,
+            right_on=right_key,
+            how="left",
+        )
+
+    def build_export_grain_tables(
+        self,
+        recipes: Optional[dict],
+        slicers: Optional[List[dict]],
+        kpis: Optional[List[dict]] = None,
+        *,
+        meta_map: Optional[Dict[str, dict]] = None,
+    ) -> dict:
+        """Build one fan-out-free flat table per distinct base grain for HTML export.
+
+        Each grain table retains its native row count: N:1 / 1:1 lookup columns
+        are left-joined via ``build_analysis_frame()``, and any slicer column
+        reachable only across a 1:N / M:N edge is attached as a set-valued
+        Polars ``List`` column so exported HTML slicers work live with zero
+        duplicate-row distortion.
+        """
+        import polars as pl
+
+        meta_map = meta_map or {}
+        chart_tables: Dict[str, str] = {}
+        kpi_tables: Dict[str, str] = {}
+        needed: List[str] = []
+
+        def _add_needed(tbl_name: str) -> str:
+            t = tbl_name if (tbl_name and tbl_name in self.tables) else self.default_table
+            if t and t not in needed:
+                needed.append(t)
+            return t
+
+        _add_needed(self.default_table)
+
+        for uid, rec in (recipes or {}).items():
+            meta = meta_map.get(uid) or {}
+            rec_dict = rec if isinstance(rec, dict) else {}
+            tbl = str(meta.get("base_table") or rec_dict.get("base_table") or "").strip()
+            chart_tables[str(uid)] = _add_needed(tbl)
+
+        for idx, k in enumerate(kpis or []):
+            if not isinstance(k, dict):
+                kpi_tables[str(idx)] = self.default_table
+                continue
+            rec = k.get("_recipe") if isinstance(k.get("_recipe"), dict) else {}
+            tbl = str(rec.get("base_table") or k.get("base_table") or "").strip()
+            kpi_tables[str(idx)] = _add_needed(tbl)
+
+        frames: Dict[str, Any] = {}
+        for base_tbl in needed:
+            base_df = self.build_analysis_frame(base_tbl, include_lookup_dims=True)
+            if base_df is None:
+                continue
+
+            for s in (slicers or []):
+                if not isinstance(s, dict):
+                    continue
+                s_col = str(s.get("column") or "").strip()
+                if not s_col or s_col in base_df.columns:
+                    continue
+
+                explicit_tbl = str(s.get("table") or "").strip()
+                if explicit_tbl and explicit_tbl in self.tables and s_col in self.tables[explicit_tbl].columns:
+                    src_tbl, raw_col = explicit_tbl, s_col
+                else:
+                    src_tbl, raw_col = self.find_column_table(s_col, preferred_table=base_tbl)
+
+                if not src_tbl:
+                    continue
+
+                # Alias if already present under qualified or unqualified name
+                qual_name = f"{src_tbl}.{raw_col}"
+                if raw_col in base_df.columns:
+                    base_df = base_df.with_columns(pl.col(raw_col).alias(s_col))
+                elif qual_name in base_df.columns:
+                    base_df = base_df.with_columns(pl.col(qual_name).alias(s_col))
+                elif src_tbl != base_tbl:
+                    try:
+                        base_df = self._attach_set_valued_slicer_column(
+                            base_df, base_tbl, src_tbl, raw_col, s_col
+                        )
+                    except Exception:
+                        log.debug(
+                            "Could not attach set-valued slicer %s.%s onto %s",
+                            src_tbl, raw_col, base_tbl, exc_info=True,
+                        )
+
+            frames[base_tbl] = base_df
+
+        return {
+            "frames": frames,
+            "default_table": self.default_table,
+            "chart_tables": chart_tables,
+            "kpi_tables": kpi_tables,
+        }
 
     def distinct_values_for_slicer(
         self,

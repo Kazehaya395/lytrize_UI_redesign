@@ -44,6 +44,7 @@ class MatrixTableSettings(MatrixHeatmapSettings):
     supports_row_hierarchy = True
 
     def _build(self):
+        """Build the widget."""
         super()._build()
         for attr in ('_cb_ialign', '_cb_dalign', '_cb_numfmt', '_rqh_spin',
                      '_rfh_spin', '_tfs_spin', '_thfs_spin', '_sw_tfc',

@@ -299,6 +299,7 @@ def redact_source_spec(spec: Optional[dict], *, df: Any = None) -> dict:
 # ---------------------------------------------------------------------------
 
 def _drop_row_id(frame: Any, row_id: Optional[str]) -> Any:
+    """Perform drop row id."""
     if row_id and row_id in getattr(frame, "columns", []):
         return frame.drop(row_id)
     return frame
@@ -703,6 +704,7 @@ def load_replacement_database(spec: dict) -> Tuple[Any, Any, dict]:
 # ---------------------------------------------------------------------------
 
 def _safe_json_loads(raw: Any, default: Any) -> Any:
+    """Perform safe json loads."""
     if isinstance(raw, (dict, list)):
         return raw
     if not raw:
@@ -829,6 +831,7 @@ def _pipeline_column_effects(pipeline_steps: List[dict]) -> Tuple[set, set, set]
 
 
 def _extract_kpi_columns(kpis: list) -> set[str]:
+    """Extract kpi columns."""
     cols: set[str] = set()
     for k in list(kpis or []):
         if not isinstance(k, dict):
@@ -842,6 +845,7 @@ def _extract_kpi_columns(kpis: list) -> set[str]:
 
 
 def _extract_slicer_columns(slicers: list) -> set[str]:
+    """Extract slicer columns."""
     cols: set[str] = set()
     for s in list(slicers or []):
         if not isinstance(s, dict):
@@ -853,6 +857,7 @@ def _extract_slicer_columns(slicers: list) -> set[str]:
 
 
 def _extract_chart_columns(session_charts: list) -> set[str]:
+    """Extract chart columns."""
     from services.chart_service import recipe_columns
 
     cols: set[str] = set()
@@ -962,6 +967,7 @@ def _classify_scenario(
     new_format: str,
     is_db: bool,
 ) -> str:
+    """Perform classify scenario."""
     same_dims = (old_rows == new_rows and old_cols == new_cols)
     same_fmt = (old_format == new_format and old_format != "unknown")
     if is_db:

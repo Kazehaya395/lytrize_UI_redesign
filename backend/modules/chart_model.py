@@ -27,6 +27,7 @@ def _safe(value: Any, path: str = "model") -> Any:
     # path embedded f"model[{i}]" into EVERY error path) dominated chart
     # build, live-edit and export times. Paths are still reported, just not
     # per-index.
+    """Perform safe."""
     if value is None:
         return value
     t = type(value)
@@ -112,6 +113,7 @@ def chart_model_to_json(value: dict) -> str:
 
 
 def chart_model_from_json(payload: str) -> dict:
+    """Perform chart model from json."""
     try:
         raw = json.loads(payload)
     except (TypeError, ValueError) as exc:

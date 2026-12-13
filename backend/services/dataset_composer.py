@@ -32,6 +32,7 @@ class ComposeSource:
     frame: Any = None  # pl.DataFrame | pl.LazyFrame | PolarsDataset
 
     def __post_init__(self) -> None:
+        """Implement Python `post_init` behavior."""
         if self.path is not None and not isinstance(self.path, Path):
             self.path = Path(self.path).expanduser().resolve()
 
@@ -78,6 +79,7 @@ def coerce_source(spec: Any) -> ComposeSource:
 
 
 def _to_lazy(obj: Any) -> pl.LazyFrame:
+    """Perform to lazy."""
     from services.polars_engine import PolarsDataset
 
     if isinstance(obj, PolarsDataset):
@@ -92,11 +94,14 @@ def _to_lazy(obj: Any) -> pl.LazyFrame:
 
 
 def _detect_csv_separator(path: Path) -> str:
+    """Detect csv separator."""
     ext = path.suffix.lower()
     if ext == ".tsv":
         return "\t"
     try:
-        with path.open("r", encoding="utf-8-sig", errors="replace") as fh:
+        from services.polars_engine import ensure_utf8_csv
+        safe_path = ensure_utf8_csv(path)
+        with safe_path.open("r", encoding="utf-8-sig", errors="replace") as fh:
             first = fh.readline(8192)
         for cand in (",", ";", "\t", "|"):
             if first.count(cand) > 0:
@@ -134,8 +139,9 @@ def inspect_source_schema(spec: Any, *, sample_rows: int = 5) -> dict[str, Any]:
         head = data_engine.read_excel_fast(src.path, sheet, n_rows=sample_rows)
         schema = head.schema if not head.is_empty() else {c: pl.String for c in cols}
     else:
+        from services.polars_engine import scan_csv_resilient
         sep = src.separator if src.separator else _detect_csv_separator(src.path)
-        lf = pl.scan_csv(
+        lf = scan_csv_resilient(
             src.path,
             separator=sep,
             has_header=True,
@@ -187,8 +193,9 @@ def load_source_lazy(
         )
         return df.lazy()
 
+    from services.polars_engine import scan_csv_resilient
     sep = src.separator if src.separator else _detect_csv_separator(src.path)
-    lf = pl.scan_csv(
+    lf = scan_csv_resilient(
         src.path,
         separator=sep,
         has_header=True,
@@ -202,6 +209,7 @@ def load_source_lazy(
 
 
 def _norm_key(name: str) -> str:
+    """Perform norm key."""
     return re.sub(r"[^a-z0-9]", "", str(name).lower())
 
 
@@ -500,8 +508,13 @@ def compose_union_duckdb(
         for idx, p in enumerate(paths):
             if not p.is_file():
                 raise FileNotFoundError(p)
-            esc_path = str(p).replace("'", "''")
             ext = p.suffix.lower()
+            if ext != ".parquet":
+                from services.polars_engine import ensure_utf8_csv
+                p_read = ensure_utf8_csv(p)
+            else:
+                p_read = p
+            esc_path = str(p_read).replace("'", "''")
             reader = (
                 f"read_parquet('{esc_path}')"
                 if ext == ".parquet"

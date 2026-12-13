@@ -31,6 +31,7 @@ from PySide6.QtWidgets import (
 
 
 def _encode_image_file(path: str | Path) -> str:
+    """Encode image file."""
     p = Path(path).expanduser().resolve()
     raw = p.read_bytes()
     mime, _ = mimetypes.guess_type(str(p))
@@ -44,6 +45,7 @@ class StoryCardDialog(QDialog):
     """Dialog to configure a standalone text, image, or combined storytelling card."""
 
     def __init__(self, parent=None, *, existing: Optional[dict] = None) -> None:
+        """Initialize the instance and its state."""
         super().__init__(parent)
         self._existing = dict(existing or {})
         self._uid = str(self._existing.get("uid") or f"card_{uuid.uuid4().hex[:8]}")
@@ -61,6 +63,7 @@ class StoryCardDialog(QDialog):
         self._load_existing()
 
     def _build_ui(self) -> None:
+        """Build ui."""
         root = QVBoxLayout(self)
         root.setSpacing(10)
 
@@ -228,6 +231,7 @@ class StoryCardDialog(QDialog):
         root.addWidget(buttons)
 
     def _load_existing(self) -> None:
+        """Load existing."""
         e = self._existing
         self.txt_title.setText(str(e.get("title") or ""))
         self.txt_body.setPlainText(str(e.get("text") or ""))
@@ -260,6 +264,7 @@ class StoryCardDialog(QDialog):
         self._refresh_accent_color_btn()
 
     def _refresh_image_status(self) -> None:
+        """Refresh image status."""
         if self._image_uri:
             kb = max(1, len(self._image_uri) // 1024)
             self.lbl_img_status.setText(f"✅ Image attached (~{kb} KB)")
@@ -269,12 +274,14 @@ class StoryCardDialog(QDialog):
             self.btn_clear_img.setEnabled(False)
 
     def _refresh_text_color_btn(self) -> None:
+        """Refresh text color btn."""
         if self._custom_text and self._custom_text.lower() != "auto":
             self.btn_text_color.setText(f"Text: {self._custom_text}")
         else:
             self.btn_text_color.setText("Custom Text Colour…")
 
     def _on_pick_image(self) -> None:
+        """Handle the pick image event."""
         fp, _ = QFileDialog.getOpenFileName(
             self,
             "Choose Card Background Image",
@@ -290,16 +297,19 @@ class StoryCardDialog(QDialog):
             QMessageBox.warning(self, "Image Error", f"Could not load image:\n{exc}")
 
     def _on_clear_image(self) -> None:
+        """Handle the clear image event."""
         self._image_uri = ""
         self._refresh_image_status()
 
     def _on_pick_bg_color(self) -> None:
+        """Handle the pick bg color event."""
         picked = QColorDialog.getColor(parent=self, title="Choose Card Background Colour")
         if picked.isValid():
             self._custom_bg = picked.name()
             self.btn_bg_color.setStyleSheet(f"background:{self._custom_bg};")
 
     def _on_pick_text_color(self) -> None:
+        """Handle the pick text color event."""
         picked = QColorDialog.getColor(parent=self, title="Choose Card Text Colour")
         if picked.isValid():
             self._custom_text = picked.name()
@@ -307,11 +317,13 @@ class StoryCardDialog(QDialog):
             self._refresh_text_color_btn()
 
     def _on_reset_text_color(self) -> None:
+        """Handle the reset text color event."""
         self._custom_text = "auto"
         self._custom_title = "auto"
         self._refresh_text_color_btn()
 
     def _refresh_accent_color_btn(self) -> None:
+        """Refresh accent color btn."""
         if self._custom_accent and self._custom_accent.lower() != "auto":
             self.btn_accent_color.setText(f"Accent: {self._custom_accent}")
             self.btn_accent_color.setStyleSheet(
@@ -322,16 +334,19 @@ class StoryCardDialog(QDialog):
             self.btn_accent_color.setStyleSheet("")
 
     def _on_pick_accent_color(self) -> None:
+        """Handle the pick accent color event."""
         picked = QColorDialog.getColor(parent=self, title="Choose Card Accent Colour")
         if picked.isValid():
             self._custom_accent = picked.name()
             self._refresh_accent_color_btn()
 
     def _on_reset_accent_color(self) -> None:
+        """Handle the reset accent color event."""
         self._custom_accent = "auto"
         self._refresh_accent_color_btn()
 
     def _on_accept(self) -> None:
+        """Handle the accept event."""
         title = self.txt_title.text().strip()
         body = self.txt_body.toPlainText().strip()
         if not title and not body and not self._image_uri:
@@ -343,6 +358,7 @@ class StoryCardDialog(QDialog):
         self.accept()
 
     def result_card(self) -> dict[str, Any]:
+        """Perform result card."""
         mode = self.cmb_bg_mode.currentText()
         if mode == "Transparent":
             bg = "transparent"

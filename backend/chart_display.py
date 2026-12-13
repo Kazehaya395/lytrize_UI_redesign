@@ -144,6 +144,7 @@ def available_fonts(prefer: Optional[Iterable[str]] = None) -> list:
 
 
 def _generic_for(name: str) -> str:
+    """Perform generic for."""
     for family, generic in _FONT_CHOICES + _FONT_FALLBACKS:
         if family == name:
             return generic
@@ -186,6 +187,7 @@ def _type_scale(width_px=None, height_px=None):
 
 
 def _scale_size(size, factor):
+    """Perform scale size."""
     return max(7, int(size * factor))
 
 
@@ -313,6 +315,7 @@ def _resolve_family(name: str) -> str:
 
 
 def _font_stack(name: str) -> str:
+    """Perform font stack."""
     key = str(name or "").strip()
     resolved = _resolve_family(key)
     if key in FONT_STACKS and key == resolved:
@@ -321,10 +324,12 @@ def _font_stack(name: str) -> str:
 
 
 def _style_dict(family, font_style):
+    """Style dict."""
     return {"family": family, "style": font_style}
 
 
 def header_font_css(typo_opts):
+    """Perform header font css."""
     family = _resolve_family(typo_opts.get("header_font_family", "Inter"))
     size = typo_opts.get("header_font_size", 20)
     style = typo_opts.get("header_font_style", "Normal")
@@ -334,6 +339,7 @@ def header_font_css(typo_opts):
 
 
 def _font_kwargs(size=None, color=None):
+    """Perform font kwargs."""
     d = {}
     if size is not None:
         d["fontSize"] = size
@@ -343,6 +349,7 @@ def _font_kwargs(size=None, color=None):
 
 
 def _weight_style(font_style):
+    """Perform weight style."""
     weight = "bold" if "Bold" in font_style else "normal"
     style = "italic" if "Italic" in font_style else "normal"
     return weight, style
@@ -498,96 +505,118 @@ def _legend_need_px(names, legend_title="", side="left", axis_px=None):
 
 
 def _legend_plate_px(names, legend_title=""):
+    """Perform legend plate px."""
     return 100
 
 
 def _legend_side_margin(fig, default=LEGEND_AXIS_MARGIN):
+    """Perform legend side margin."""
     return default
 
 
 def _legend_strip(names, legend_title="", side="left", width_px=None,
                   axis_px=None, scale=1.0):
+    """Perform legend strip."""
     return LEGEND_STRIP
 
 
 def _legend_axis_title_px(fig, side):
+    """Perform legend axis title px."""
     return 0
 
 
 def legend_anchor(legend_position):
+    """Perform legend anchor."""
     return {"right": "end", "left": "start", "top": "start", "bottom": "end"}.get(
         str(legend_position).lower(), "end")
 
 
 def _legend_wrap_rows(names, legend_title, fig, width_px, type_scale=1.0):
+    """Perform legend wrap rows."""
     return 1
 
 
 def plan_legend_layout(fig, legend_position, names=None, legend_title="",
                        width_px=None, height_px=None):
+    """Perform plan legend layout."""
     return {"mode": "column", "side": legend_position, "need_px": 120,
             "axis_px": 0, "strip": None}
 
 
 def reserve_legend_band(fig, legend_position, band_px, height_px=None):
+    """Perform reserve legend band."""
     return None
 
 
 def _margin_px(margins, side):
+    """Perform margin px."""
     return 40
 
 
 def _plot_area_width(margin, width_px):
+    """Perform plot area width."""
     return int(width_px * 0.8) if width_px else 400
 
 
 def _domain_edge_paper(fig, side, strip, width_px, axis_px=None):
+    """Perform domain edge paper."""
     return 0.0
 
 
 def _domain_traces(fig) -> list:
+    """Perform domain traces."""
     return []
 
 
 def _domain_square_frac(fig, width_px, height_px=None):
+    """Perform domain square frac."""
     return 1.0
 
 
 def reserve_legend_column(fig, legend_position, strip=None,
                           width_px=None, height_px=None):
+    """Perform reserve legend column."""
     return None
 
 
 def infer_legend_position(fig):
+    """Infer legend position."""
     return "right"
 
 
 def legend_layout_mode(fig):
+    """Perform legend layout mode."""
     return "column"
 
 
 def _record_legend_layout(fig, position, mode, orientation="Auto"):
+    """Perform record legend layout."""
     pass
 
 
 def infer_legend_orientation(fig):
+    """Infer legend orientation."""
     return "vertical"
 
 
 def _restore_legend_reservation(fig):
+    """Restore legend reservation."""
     pass
 
 
 def apply_legend_layout(fig, legend_position, names=None, legend_title="",
                         width_px=None, height_px=None):
+    """Apply legend layout."""
     return None
 
 
 def _reapply_type_scale(fig, width_px, height_px=None):
+    """Perform reapply type scale."""
     pass
 
 
 def refit_legend_width(fig, width_px, height_px=None):
+    """Perform refit legend width."""
     pass
 
 
@@ -595,22 +624,27 @@ LEGEND_BORDER_COLOR = "rgba(148, 163, 184, 0.35)"
 
 
 def _shows_scale(container_json):
+    """Perform shows scale."""
     return False
 
 
 def real_colorbars(fig):
+    """Perform real colorbars."""
     return []
 
 
 def colorbar_json(fig) -> list:
+    """Perform colorbar json."""
     return []
 
 
 def _remap_discrete_map_colours(fig, cs):
+    """Perform remap discrete map colours."""
     pass
 
 
 def _apply_heatmap_options(fig, lo, typo, width_px=None):
+    """Apply heatmap options."""
     pass
 
 
@@ -619,64 +653,79 @@ COLORBAR_GAP_PX = 8
 
 
 def _axis_label_need_px(fig, side="left"):
+    """Perform axis label need px."""
     return 40
 
 
 def _legend_axis_need_px(fig, side):
+    """Perform legend axis need px."""
     return 40
 
 
 def reserve_colorbar_strip(fig, side, traces=(), width_px=None):
+    """Perform reserve colorbar strip."""
     return None
 
 
 def _legend_names(fig):
+    """Perform legend names."""
     return []
 
 
 def _figure_has_legend(fig):
+    """Perform figure has legend."""
     return bool(fig.get("display", {}).get("show_legend", True))
 
 
 def _apply_pie_options(fig, lo, type_scale=1.0):
+    """Apply pie options."""
     pass
 
 
 def _line_mode_with_markers(mode, want):
+    """Perform line mode with markers."""
     return mode
 
 
 def _fmt_cell(v, prec):
+    """Format cell."""
     return str(v)
 
 
 def _retext_at_precision(text, z, prec):
+    """Perform retext at precision."""
     return text
 
 
 def _apply_line_options(fig, lo):
+    """Apply line options."""
     pass
 
 
 def _format_table_number(v, spec):
+    """Format table number."""
     return str(v)
 
 
 def _contrast_on(bg):
+    """Perform contrast on."""
     return "#ffffff"
 
 
 def _apply_table_options(fig, lo, t):
+    """Apply table options."""
     pass
 
 
 def _apply_colorbar_border(fig, show_border):
+    """Apply colorbar border."""
     pass
 
 
 # ── Real colorbars (stub for ECharts) ──────────────────────────────────────
 
 def real_colorbars_v2(fig):
+    """Perform real colorbars v2."""
     return []
 
 

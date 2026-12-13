@@ -14,7 +14,9 @@ import datetime as _dt
 import hashlib
 import math
 import operator
+import logging
 import re
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
@@ -36,6 +38,7 @@ class PolarsEngineError(ValueError):
 
 
 def _require_polars():
+    """Perform require polars."""
     if pl is None:
         raise RuntimeError(
             "Polars is not installed. Install the pinned project dependencies "
@@ -54,6 +57,7 @@ class PolarsDataset:
 
     @property
     def schema(self) -> dict:
+        """Perform schema."""
         _require_polars()
         return dict(self.frame.collect_schema())
 
@@ -371,6 +375,7 @@ class PolarsDataset:
 
 
 def _aggregate_expression(operation: str, column: str):
+    """Perform aggregate expression."""
     _require_polars()
     expr = pl.col(column).cast(pl.Float64, strict=False)
     # Polars keeps IEEE NaN separate from null; pandas numeric coercion
@@ -386,6 +391,7 @@ def _aggregate_expression(operation: str, column: str):
 
 
 def _json_scalar(value: Any) -> Any:
+    """Perform json scalar."""
     if value is None:
         return None
     if hasattr(value, "isoformat"):
@@ -413,6 +419,138 @@ def compute_file_signature(path: str | Path) -> str:
     return h.hexdigest()
 
 
+
+_UTF8_CACHE_DIR = Path(tempfile.gettempdir()) / "lytrize_work_parquet"
+_MAX_UTF8_CACHE_FILES = 16
+
+
+def _prune_utf8_cache(keep: Optional[Path] = None) -> None:
+    """Keep the transcoded UTF-8 CSV cache bounded to recent files."""
+    try:
+        if not _UTF8_CACHE_DIR.is_dir():
+            return
+        files = sorted(
+            (p for p in _UTF8_CACHE_DIR.glob("utf8_*.csv") if p != keep),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        for stale in files[_MAX_UTF8_CACHE_FILES - 1:]:
+            stale.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _detect_csv_non_utf8_encoding(file_path: Path) -> Optional[str]:
+    """Return None if *file_path* is valid UTF-8, otherwise return its fallback encoding."""
+    import codecs
+
+    with file_path.open("rb") as fh:
+        head = fh.read(4)
+        if head.startswith((b"\xff\xfe", b"\xfe\xff")):
+            return "utf-16"
+        fh.seek(0)
+        decoder = codecs.getincrementaldecoder("utf-8")("strict")
+        bad_chunk: Optional[bytes] = None
+        while True:
+            chunk = fh.read(1024 * 1024)
+            if not chunk:
+                try:
+                    decoder.decode(b"", final=True)
+                except UnicodeDecodeError:
+                    bad_chunk = b""
+                break
+            try:
+                decoder.decode(chunk, final=False)
+            except UnicodeDecodeError:
+                bad_chunk = chunk
+                break
+
+    if bad_chunk is None:
+        return None
+
+    for enc in ("cp1252", "latin-1"):
+        try:
+            bad_chunk.decode(enc)
+            return enc
+        except UnicodeDecodeError:
+            continue
+    return "latin-1"
+
+
+def ensure_utf8_csv(path: str | Path) -> Path:
+    """Return *path* unchanged if valid UTF-8, else stream-transcode once to a cached UTF-8 CSV."""
+    file_path = Path(path).expanduser().resolve()
+    if not file_path.is_file():
+        return file_path
+
+    src_enc = _detect_csv_non_utf8_encoding(file_path)
+    if src_enc is None:
+        return file_path
+
+    sig = compute_file_signature(file_path)
+    _UTF8_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    cached = _UTF8_CACHE_DIR / f"utf8_{sig[:20]}.csv"
+    if cached.is_file() and cached.stat().st_size > 0:
+        return cached
+
+    tmp = cached.with_suffix(".csv.tmp")
+    try:
+        has_utf8_bom = False
+        with file_path.open("rb") as fhead:
+            has_utf8_bom = fhead.read(3) == b"\xef\xbb\xbf"
+        with file_path.open("rb") as fraw, tmp.open("w", encoding="utf-8", newline="") as fout:
+            if has_utf8_bom and src_enc not in ("utf-16", "utf-16-le", "utf-16-be"):
+                fraw.seek(3)
+            import io
+            with io.TextIOWrapper(fraw, encoding=src_enc, errors="replace", newline="") as fin:
+                first = True
+                while True:
+                    block = fin.read(1024 * 1024)
+                    if not block:
+                        break
+                    if first:
+                        block = block.lstrip("\ufeff")
+                        first = False
+                    fout.write(block)
+        tmp.replace(cached)
+        _prune_utf8_cache(cached)
+        logging.getLogger(__name__).info("Transcoded non-UTF-8 CSV (%s -> utf-8): %s", src_enc, file_path.name)
+        return cached
+    except OSError:
+        tmp.unlink(missing_ok=True)
+        return file_path
+
+
+def _strip_bom_column_names(lf: "pl.LazyFrame") -> "pl.LazyFrame":
+    """Remove stray UTF-8 BOM or CP1252-decoded BOM prefixes from column headers."""
+    names = list(lf.collect_schema().names())
+    rename_map = {}
+    used = set(names)
+    for col in names:
+        cleaned = col.lstrip("\ufeff")
+        if cleaned.startswith("\u00ef\u00bb\u00bf"):
+            cleaned = cleaned[3:]
+        if cleaned and cleaned != col and cleaned not in used:
+            rename_map[col] = cleaned
+            used.add(cleaned)
+    return lf.rename(rename_map) if rename_map else lf
+
+
+def scan_csv_resilient(path: str | Path, **kwargs) -> "pl.LazyFrame":
+    """Scan a CSV lazily with automatic non-UTF-8 encoding detection and fallback."""
+    _require_polars()
+    safe_path = ensure_utf8_csv(path)
+    try:
+        lf = pl.scan_csv(safe_path, **kwargs)
+        return _strip_bom_column_names(lf)
+    except Exception as exc:
+        if "utf-8" in str(exc).lower() or "utf8" in str(exc).lower():
+            fallback_kwargs = dict(kwargs)
+            fallback_kwargs["encoding"] = "utf8-lossy"
+            return _strip_bom_column_names(pl.scan_csv(safe_path, **fallback_kwargs))
+        raise
+
+
 def open_csv(path: str | Path, *, separator: str = ",",
              schema_overrides: Optional[dict] = None) -> PolarsDataset:
     """Open CSV lazily and attach deterministic source-order row IDs."""
@@ -421,7 +559,7 @@ def open_csv(path: str | Path, *, separator: str = ",",
     if not file_path.is_file():
         raise FileNotFoundError(file_path)
     sig = compute_file_signature(file_path)
-    lazy = pl.scan_csv(
+    lazy = scan_csv_resilient(
         file_path,
         separator=separator,
         has_header=True,
@@ -562,6 +700,7 @@ def period_change(dataset: PolarsDataset, date_column: str, value_column: str,
 
 
 def _parse_dates(dataset: PolarsDataset, column: str):
+    """Parse dates."""
     dtype = dataset.schema[column]
     if dtype == pl.String:
         raw = pl.col(column).str.strip_chars()

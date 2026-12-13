@@ -114,11 +114,6 @@ EXPORT_DEFAULTS = {
     # padding. Empty/0 here matches the pre-settings rendering as closely as
     # the old fixed 14px padding is reduced to a tidier 8px default.
     "ex_kpi_val_align": "left", "ex_kpi_label_align": "left",
-    # The KPI's own padding, in px. 8 was the old default and it is what the
-    # batch 21 report pointed at: on a card whose whole content is a label and
-    # a number, 8px a side is 16px of the card spent on nothing. This is the
-    # setting that actually reached the card (the .kpi CSS rule was being
-    # overridden by this per-card override), so it is the one that matters.
     "ex_kpi_gap": 0, "ex_kpi_pad": 5,
     # Slicer theming (note 3: a slicer has its own design section). Empty
     # means "inherit the KPI chrome", which is what every slicer looked like

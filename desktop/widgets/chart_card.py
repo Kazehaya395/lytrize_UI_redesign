@@ -36,12 +36,14 @@ class _CanvasTooltipGuard(QObject):
     """
 
     def __init__(self, canvas: QWidget) -> None:
+        """Initialize the instance and its state."""
         super().__init__(canvas)
         self._canvas = canvas
         if canvas is not None:
             canvas.installEventFilter(self)
 
     def eventFilter(self, obj, event):  # noqa: N802 (Qt signature)
+        """Intercept and filter Qt events."""
         if event.type() == QEvent.Type.ToolTip:
             return True
         return super().eventFilter(obj, event)
@@ -114,6 +116,7 @@ class ChartCard(QFrame):
                  meta: Optional[dict] = None, parent=None,
                  chart_model: Optional[dict] = None,
                  lazy_view: bool = False) -> None:
+        """Initialize the instance and its state."""
         super().__init__(parent)
         self.uid = uid
         self._title = title
@@ -178,6 +181,7 @@ class ChartCard(QFrame):
         # bar instead lets the plot fill the card; the Plotly modebar is
         # nudged down in CSS (PlotlyWebView._SHELL_TEMPLATE) so the two never
         # overlap.
+        """Build ui."""
         layout = QGridLayout(self)
         self._content_grid = layout
         layout.setContentsMargins(8, 0, 8, 8)
@@ -362,13 +366,16 @@ class ChartCard(QFrame):
     # moving the card is its job, so the card stays a dumb tile.
 
     def _on_grip_pressed(self, event) -> None:
+        """Handle the grip pressed event."""
         self.grip.setCursor(Qt.ClosedHandCursor)
         self.drag_started.emit(self.uid, event.globalPosition().toPoint())
 
     def _on_grip_released(self, _event) -> None:
+        """Handle the grip released event."""
         self.grip.setCursor(Qt.OpenHandCursor)
 
     def _on_resize_pressed(self, event) -> None:
+        """Handle the resize pressed event."""
         self.resize_started.emit(self.uid, event.globalPosition().toPoint())
 
     def _make_resize_press(self, edge: str):
@@ -402,6 +409,7 @@ class ChartCard(QFrame):
 
     @staticmethod
     def _model_view_type(model: dict):
+        """Perform model view type."""
         if model.get("chart_type") == "data_table":
             from desktop.widgets.native_table_view import NativeTableView
             return NativeTableView
@@ -410,6 +418,7 @@ class ChartCard(QFrame):
 
     @classmethod
     def _make_model_view(cls, model: dict):
+        """Build model view."""
         return cls._model_view_type(model)()
 
     def set_figure(self, fig: Any) -> None:
@@ -574,6 +583,7 @@ class ChartCard(QFrame):
     # -- Slots ---------------------------------------------------------------
 
     def _on_notes_changed(self) -> None:
+        """Handle the notes changed event."""
         self.note_changed.emit(self.uid, self.notes.toPlainText())
 
     def _on_open_style_dialog(self) -> None:
@@ -623,6 +633,7 @@ class ChartCard(QFrame):
         self._apply_style_now(style)
 
     def _flush_style(self) -> None:
+        """Flush style."""
         self.flush_style()
 
     def _apply_style_now(self, style: dict) -> None:

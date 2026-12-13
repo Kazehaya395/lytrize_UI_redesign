@@ -26,6 +26,7 @@ _SUPPORTED_ANALYSES = {"pie_chart", "categorical", "statistical", "time_series",
 
 
 def _values(value: Any) -> Optional[list]:
+    """Perform values."""
     if value is None:
         return None
     if isinstance(value, np.ndarray):
@@ -48,6 +49,7 @@ def _values(value: Any) -> Optional[list]:
 
 
 def _scalar(value: Any) -> Any:
+    """Perform scalar."""
     if isinstance(value, np.generic):
         value = value.item()
     if isinstance(value, (dt.datetime, dt.date, dt.time)):
@@ -60,6 +62,7 @@ def _scalar(value: Any) -> Any:
 
 
 def _trace_color(trace: dict) -> Optional[list | str]:
+    """Perform trace color."""
     marker = trace.get("marker") or {}
     color = marker.get("color")
     if color is None:
@@ -75,6 +78,7 @@ def _trace_color(trace: dict) -> Optional[list | str]:
 
 
 def _legend_display(layout: dict) -> dict:
+    """Perform legend display."""
     legend = layout.get("legend") or {}
     orientation = "vertical" if legend.get("orientation") == "v" else "horizontal"
     try:

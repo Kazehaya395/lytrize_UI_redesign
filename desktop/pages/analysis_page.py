@@ -88,6 +88,7 @@ class AnalysisPage(QWidget):
     navigate_requested = Signal(str)
 
     def __init__(self, bridge: SessionBridge, parent=None) -> None:
+        """Initialize the instance and its state."""
         super().__init__(parent)
         self.bridge = bridge
         self._active_analysis: Optional[str] = None
@@ -121,7 +122,6 @@ class AnalysisPage(QWidget):
         # ~40ms of Plotly layout rebuilding on the GUI thread, so those stay
         # debounced. A combo box (font family, legend position, bar mode) is a
         # single deliberate pick, and making the user wait 300ms to see it was
-        # the "font style change is laggy" report -- so discrete choices apply
         # almost immediately instead.
         self._preview_fast_timer = QTimer(self)
         self._preview_fast_timer.setSingleShot(True)
@@ -139,6 +139,7 @@ class AnalysisPage(QWidget):
     # -- UI construction ----------------------------------------------------
 
     def _build_ui(self) -> None:
+        """Build ui."""
         root = QVBoxLayout(self)
         root.setContentsMargins(*PAGE_MARGINS)
         root.setSpacing(12)
@@ -191,7 +192,11 @@ class AnalysisPage(QWidget):
         self.lbl_grain_hint.setStyleSheet("font-size: 12px;")
         mg_lay.addWidget(self.lbl_grain_hint)
         mg_lay.addStretch()
-        self.btn_edit_relationships = QPushButton("✏️ Edit Relationships")
+        self.btn_edit_relationships = QPushButton("Edit Relationships")
+        _ico_rel_edit = get_icon("hub.session_rename")
+        if not _ico_rel_edit.isNull():
+            self.btn_edit_relationships.setIcon(_ico_rel_edit)
+            self.btn_edit_relationships.setIconSize(QSize(16, 16))
         self.btn_edit_relationships.setProperty("kind", "ghost")
         self.btn_edit_relationships.setToolTip("Re-open the Relationship Model canvas to edit links, keys, or add tables.")
         self.btn_edit_relationships.clicked.connect(self._on_edit_relationships)
@@ -339,6 +344,7 @@ class AnalysisPage(QWidget):
     # -- Signal connections -------------------------------------------------
 
     def _connect_signals(self) -> None:
+        """Connect signals."""
         self.analysis_list.currentItemChanged.connect(self._on_analysis_selected)
         self.btn_clear.clicked.connect(self._on_clear_all)
         self.btn_dashboard.clicked.connect(
@@ -353,6 +359,8 @@ class AnalysisPage(QWidget):
         self.bridge.df_changed.connect(self._on_df_changed)
         if hasattr(self.bridge, "data_model_changed"):
             self.bridge.data_model_changed.connect(self._sync_model_grain_bar)
+        if hasattr(self.bridge, "semantic_catalog_changed"):
+            self.bridge.semantic_catalog_changed.connect(self._on_semantic_catalog_changed)
         self.cmb_grain_table.currentIndexChanged.connect(self._on_grain_changed)
         self.chk_include_lookups.toggled.connect(self._on_grain_changed)
         self._sync_model_grain_bar(getattr(self.bridge, "data_model", None))
@@ -395,6 +403,7 @@ class AnalysisPage(QWidget):
         return str(model.default_table) if model.default_table in model.tables else None
 
     def _update_grain_hint(self) -> None:
+        """Update grain hint."""
         model = getattr(self.bridge, "data_model", None)
         tbl = self._selected_grain_table()
         if model is None or not tbl:
@@ -505,6 +514,7 @@ class AnalysisPage(QWidget):
     # -- Analysis selection -------------------------------------------------
 
     def _on_analysis_selected(self, current: QListWidgetItem, previous) -> None:
+        """Handle the analysis selected event."""
         if current is None:
             return
         # A fresh manual selection always starts clean (the edit path
@@ -601,6 +611,47 @@ class AnalysisPage(QWidget):
         self._all_cols = df.columns
         return roles
 
+    def _on_semantic_catalog_changed(self, _catalog) -> None:
+        """Refresh Visual Lab metric dropdowns when reusable Metrics are added/edited."""
+        self._df_context_sig = None
+        if getattr(self, "_active_analysis", None):
+            self._build_config_panel(self._active_analysis, bind=False)
+
+    def _semantic_metric_maps(self) -> tuple[list[str], dict[str, str], dict[str, str]]:
+        """Return ``(display_labels, label_to_ref, ref_to_label)`` for saved Metrics."""
+        from services.semantic_model import make_metric_ref
+        catalog = getattr(self.bridge, "semantic_catalog", None)
+        if catalog is None:
+            return [], {}, {}
+        labels: list[str] = []
+        l2r: dict[str, str] = {}
+        r2l: dict[str, str] = {}
+        for m in catalog.list_metrics():
+            lbl = f"📐 {m.name}"
+            ref = make_metric_ref(m.id)
+            labels.append(lbl)
+            l2r[lbl] = ref
+            r2l[ref] = lbl
+        return labels, l2r, r2l
+
+    def _translate_config_metrics(self, cfg: Optional[dict], *, to_ref: bool) -> dict:
+        """Translate ``📐 <Name>`` <-> ``metric:<id>`` inside a chart config dict."""
+        if not isinstance(cfg, dict):
+            return {}
+        _, l2r, r2l = self._semantic_metric_maps()
+        mapping = l2r if to_ref else r2l
+        if not mapping:
+            return dict(cfg)
+        out: dict = {}
+        for k, v in cfg.items():
+            if isinstance(v, str) and v in mapping:
+                out[k] = mapping[v]
+            elif isinstance(v, list):
+                out[k] = [mapping.get(x, x) if isinstance(x, str) else x for x in v]
+            else:
+                out[k] = v
+        return out
+
     def _build_config_panel(self, aid: str, prefill: Optional[dict] = None,
                             target_uid: Optional[str] = None,
                             bind: bool = True) -> None:
@@ -670,9 +721,12 @@ class AnalysisPage(QWidget):
             except Exception:
                 geo_prof = None
 
+        _sem_labels, _, _ = self._semantic_metric_maps()
+        _num_with_metrics = list(_sem_labels) + list(self._num)
+        _all_with_metrics = list(_sem_labels) + list(self._all_cols)
         self.config_panel.set_context(
-            num_cols=self._num, cat_cols=self._cat, dt_cols=self._dt,
-            palette_names=list(PALETTES.keys()), all_cols=self._all_cols,
+            num_cols=_num_with_metrics, cat_cols=self._cat, dt_cols=self._dt,
+            palette_names=list(PALETTES.keys()), all_cols=_all_with_metrics,
             # "Group by" offers every dimension (text AND datetime), because a
             # date is a legitimate grouping key. Passing all_cols here -- as
             # this used to -- instead advertised raw metrics as grouping
@@ -686,13 +740,17 @@ class AnalysisPage(QWidget):
         if target_uid is not None:
             self._settings_target_uid = target_uid
             meta = self._chart_settings_meta(target_uid)
-            self.config_panel.prefill(prefill if prefill is not None
-                                      else (meta.get("config") or {}))
+            self.config_panel.prefill(
+                self._translate_config_metrics(
+                    prefill if prefill is not None else (meta.get("config") or {}),
+                    to_ref=False,
+                )
+            )
             self.config_panel.prefill_layout(meta.get("layout") or {})
             self.config_panel.prefill_typography(meta.get("typography") or {})
         elif prefill:
             self._settings_target_uid = None
-            self.config_panel.prefill(prefill)
+            self.config_panel.prefill(self._translate_config_metrics(prefill, to_ref=False))
         elif bind:
             self._bind_selected_chart_settings(switch_type=False)
         else:
@@ -748,7 +806,7 @@ class AnalysisPage(QWidget):
         self._preview_fast_timer.stop()
         self._suppress_preview = True
         try:
-            self.config_panel.prefill(meta.get("config") or {})
+            self.config_panel.prefill(self._translate_config_metrics(meta.get("config") or {}, to_ref=False))
             self.config_panel.prefill_layout(meta.get("layout") or {})
             self.config_panel.prefill_typography(meta.get("typography") or {})
         finally:
@@ -800,6 +858,7 @@ class AnalysisPage(QWidget):
         self.config_panel.set_chart_number(n, title)
 
     def _column_scalar_options(self, key: str) -> list:
+        """Perform column scalar options."""
         NONE = "None"
         if key in _NUMERIC_ONLY:
             return [NONE] + self._num
@@ -808,9 +867,11 @@ class AnalysisPage(QWidget):
         return [NONE] + self._num + self._cat
 
     def _field_group_of(self, key: str) -> str:
+        """Perform field group of."""
         return _FIELD_GROUP.get(key, "Options")
 
     def _show_descriptive(self) -> None:
+        """Display descriptive."""
         self._active_analysis = "descriptive"
         self.config_panel.setVisible(False)
         self._show_chart_area(True)
@@ -861,6 +922,7 @@ class AnalysisPage(QWidget):
         worker.start()
 
     def _take_descriptive_placeholder(self):
+        """Perform take descriptive placeholder."""
         while self.descriptive_container_layout.count():
             item = self.descriptive_container_layout.takeAt(0)
             w = item.widget()
@@ -873,6 +935,7 @@ class AnalysisPage(QWidget):
         self._take_descriptive_placeholder()
 
     def _on_descriptive_finished(self, token: int, results) -> None:
+        """Handle the descriptive finished event."""
         if token != getattr(self, "_descriptive_token", 0):
             return  # stale: the user already moved to another type
         self._take_descriptive_placeholder()
@@ -898,6 +961,7 @@ class AnalysisPage(QWidget):
             self.descriptive_container_layout.addWidget(empty_lbl)
 
     def _on_descriptive_failed(self, token: int, error: str) -> None:
+        """Handle the descriptive failed event."""
         if token != getattr(self, "_descriptive_token", 0):
             return
         self._take_descriptive_placeholder()
@@ -945,11 +1009,13 @@ class AnalysisPage(QWidget):
             log.debug("chart stack layout activation failed", exc_info=True)
 
     def _collect_widget_values(self) -> dict:
+        """Collect widget values."""
         return self.config_panel.collect_values()
 
     # -- Config panel hooks (signals) -------------------------------------
 
     def _on_collapse_toggled(self, collapsed: bool) -> None:
+        """Handle the collapse toggled event."""
         if not self.config_panel.isVisible():
             return
         sizes = list(self._v_split.sizes())
@@ -1126,12 +1192,17 @@ class AnalysisPage(QWidget):
             if self._gen_base_table
             else self.bridge.polars_dataset(create_if_missing=False)
         )
+        self._collect_at_generate = self._translate_config_metrics(
+            self._collect_at_generate, to_ref=True
+        )
         self._gen_worker = ChartGenerationWorker(
             self._active_analysis, df, self._collect_at_generate, self,
             layout_opts=self._collect_layout,
             typography_opts=self._collect_typo,
             roles=getattr(self, "_roles", None),
             polars_dataset=p_ds,
+            data_model=getattr(self.bridge, "data_model", None),
+            semantic_catalog=getattr(self.bridge, "semantic_catalog", None),
         )
         self._gen_worker.finished_ok.connect(self._on_generate_finished)
         self._gen_worker.failed.connect(self._on_generate_failed)
@@ -1312,6 +1383,7 @@ class AnalysisPage(QWidget):
         # chart doesn't always bounce the view back to the first tab --
         # tracked by uid, not index, since index alone doesn't survive
         # charts being added/removed/reordered.
+        """Refresh charts locked."""
         pending = self._pending_select_uid
         self._pending_select_uid = None
         prev_uid = pending
@@ -1417,9 +1489,10 @@ class AnalysisPage(QWidget):
                 # user is looking when they decide this ONE chart needs a
                 # filter, so the form opens from here, pre-scoped to it.
                 card.slicer_requested.connect(self._on_add_chart_slicer)
-                # Analysis cards keep only edit + delete on the header: style
-                # lives in the Layout/Typography tabs, reorder via tab drag.
-                for _btn in (card.btn_up, card.btn_down, card.btn_style):
+                # Visual Lab cards omit redundant header action buttons: editing
+                # lives in the top panel, deletion on the tab close (x), reorder via tab drag.
+                for _btn in (card.btn_up, card.btn_down, card.btn_edit,
+                             card.btn_style, card.btn_delete):
                     _btn.setVisible(False)
                 card.note_changed.connect(self._on_note_changed)
                 self._chart_cards[uid] = card
@@ -1531,6 +1604,7 @@ class AnalysisPage(QWidget):
         self._refresh_charts()
 
     def showEvent(self, event) -> None:  # noqa: N802
+        """Handle widget show initialization."""
         super().showEvent(event)
         if getattr(self, "_needs_df_refresh", False):
             self._needs_df_refresh = False
@@ -1572,6 +1646,7 @@ class AnalysisPage(QWidget):
             log.debug("tab-change view refresh failed", exc_info=True)
 
     def _touch_webview_mru(self, uid: str) -> None:
+        """Perform touch webview mru."""
         mru = getattr(self, "_mru_web_uids", None)
         if mru is None:
             mru = []

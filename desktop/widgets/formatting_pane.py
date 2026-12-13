@@ -79,6 +79,7 @@ class CollapsibleSection(QFrame):
         expanded: bool = True,
         icon: QIcon | str | None = None,
     ) -> None:
+        """Initialize the instance and its state."""
         super().__init__(parent)
         self.setObjectName("format_section")
         self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
@@ -118,10 +119,12 @@ class CollapsibleSection(QFrame):
     @staticmethod
     def _caption(title: str, expanded: bool) -> str:
         # Escape '&' so Qt does not render mnemonic underscores (e.g. 'Text _Accent').
+        """Perform caption."""
         safe = str(title).replace("&", "&&")
         return ("▾  " if expanded else "▸  ") + safe
 
     def _on_toggled(self, on: bool) -> None:
+        """Handle the toggled event."""
         self.body.setVisible(bool(on))
         self.btn_head.setText(self._caption(self._title, on))
         # The frame is Maximum-height, so it has to be told to shrink; otherwise
@@ -131,9 +134,11 @@ class CollapsibleSection(QFrame):
         self.toggled_open.emit(bool(on))
 
     def add(self, widget: QWidget) -> None:
+        """Add the widget."""
         self.body_layout.addWidget(widget)
 
     def set_expanded(self, on: bool) -> None:
+        """Set expanded."""
         self.btn_head.setChecked(bool(on))
 
     @property
@@ -151,6 +156,7 @@ class FieldRow(QWidget):
 
     def __init__(self, label: str, control: QWidget, tip: str = "",
                  parent=None) -> None:
+        """Initialize the instance and its state."""
         super().__init__(parent)
         lay = QHBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
@@ -263,6 +269,7 @@ class PresetButton(QPushButton):
     """One quick-theme cell: stretched theme artwork preview plus its NAME."""
 
     def __init__(self, name: str, colors: dict, parent=None) -> None:
+        """Initialize the instance and its state."""
         super().__init__(parent)
         self._name = name
         self._bands = [str(colors.get(key, "#121a2e"))
@@ -281,9 +288,11 @@ class PresetButton(QPushButton):
         self.setAccessibleName(f"Apply the {name} dashboard theme")
 
     def name(self) -> str:
+        """Perform name."""
         return self._name
 
     def paintEvent(self, event) -> None:  # noqa: N802 (Qt naming)
+        """Paint the custom widget appearance."""
         from PySide6.QtGui import QColor, QPainter
 
         p = QPainter(self)
@@ -350,6 +359,7 @@ class PresetGallery(QWidget):
     preset_selected = Signal(str)
 
     def __init__(self, parent=None, columns: int = 3) -> None:
+        """Initialize the instance and its state."""
         super().__init__(parent)
         self.setObjectName("preset_gallery")
         grid = QGridLayout(self)
@@ -366,6 +376,7 @@ class PresetGallery(QWidget):
 
     @staticmethod
     def _swatch_css(colors: dict) -> str:
+        """Perform swatch css."""
         accent = colors.get("ex_accent", "#6163df")
         page = colors.get("ex_bg", "#121a2e")
         fg = "#0f172a" if luminance(page) < 0.5 else "#f8fbff"
@@ -378,11 +389,13 @@ class PresetGallery(QWidget):
         )
 
     def select(self, name: str) -> None:
+        """Select the widget."""
         btn = self._buttons.get(str(name or ""))
         if btn is not None:
             btn.setChecked(True)
 
     def clear(self) -> None:
+        """Clear the widget."""
         for btn in self._buttons.values():
             btn.setAutoExclusive(False)
             btn.setChecked(False)

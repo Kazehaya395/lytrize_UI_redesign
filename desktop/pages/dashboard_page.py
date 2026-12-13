@@ -77,6 +77,7 @@ MIN_TILE_SPAN = 1
 
 
 def _df_is_empty(df) -> bool:
+    """Perform df is empty."""
     if df is None:
         return True
     if hasattr(df, "is_empty"):
@@ -103,6 +104,7 @@ class _ThemeAwareDefaults(dict):
     """
 
     def _src(self):
+        """Perform src."""
         try:
             from desktop.theme import current_mode
             return export_defaults_for(current_mode())
@@ -110,33 +112,43 @@ class _ThemeAwareDefaults(dict):
             return dict(EXPORT_DEFAULTS)
 
     def __getitem__(self, key):
+        """Implement Python `getitem` behavior."""
         return self._src()[key]
 
     def get(self, key, default=None):
+        """Return the widget."""
         return self._src().get(key, default)
 
     def items(self):
+        """Perform items."""
         return self._src().items()
 
     def keys(self):
+        """Perform keys."""
         return self._src().keys()
 
     def values(self):
+        """Perform values."""
         return self._src().values()
 
     def __iter__(self):
+        """Implement Python `iter` behavior."""
         return iter(self._src())
 
     def __len__(self):
+        """Implement Python `len` behavior."""
         return len(self._src())
 
     def __contains__(self, key):
+        """Implement Python `contains` behavior."""
         return key in self._src()
 
     def copy(self):
+        """Copy the widget."""
         return self._src()
 
     def __repr__(self):
+        """Implement Python `repr` behavior."""
         return repr(self._src())
 
 
@@ -439,6 +451,7 @@ class _PageTabBar(QFrame):
 
     @classmethod
     def _qss(cls, accent: str) -> str:
+        """Perform qss."""
         accent = str(accent or cls._DEFAULT_ACCENT).strip() or cls._DEFAULT_ACCENT
         glow = cls._accent_rgba(accent, 0.12)
         softer = cls._accent_rgba(accent, 0.10)
@@ -465,6 +478,7 @@ class _PageTabBar(QFrame):
     """
 
     def __init__(self, parent=None) -> None:
+        """Initialize the instance and its state."""
         super().__init__(parent)
         self.setObjectName("pageTabBar")
         self._accent = self._DEFAULT_ACCENT
@@ -498,6 +512,7 @@ class _PageTabBar(QFrame):
         self.setStyleSheet(self._qss(accent))
 
     def _clear(self) -> None:
+        """Clear the widget."""
         while self._row.count():
             item = self._row.takeAt(0)
             widget = item.widget()
@@ -537,6 +552,7 @@ class _PageTabBar(QFrame):
 
     # -- rename on double-click ------------------------------------------------
     def eventFilter(self, obj, event):  # noqa: N802
+        """Intercept and filter Qt events."""
         from PySide6.QtCore import QEvent
         if event.type() == QEvent.Type.MouseButtonDblClick:
             pid = next((p for p, b in self._tab_buttons.items() if b is obj), None)
@@ -547,6 +563,7 @@ class _PageTabBar(QFrame):
 
     # -- right-click menu -------------------------------------------------------
     def _on_context_menu(self, pos) -> None:
+        """Handle the context menu event."""
         widget = self.childAt(pos)
         pid = next((p for p, b in self._tab_buttons.items() if b is widget), None)
         if pid is None:
@@ -584,6 +601,7 @@ class _SessionAutoLoadWorker(QThread):
         override_path: Optional[str] = None,
         parent=None,
     ) -> None:
+        """Initialize the instance and its state."""
         super().__init__(parent)
         self._token = token
         self._source_spec = dict(source_spec or {})
@@ -593,6 +611,7 @@ class _SessionAutoLoadWorker(QThread):
         self._override_path = override_path
 
     def run(self) -> None:
+        """Run the widget."""
         try:
             from services.session_refresh_service import auto_load_session_dataset
             result = auto_load_session_dataset(
@@ -626,6 +645,7 @@ class DashboardPage(QWidget):
     status_message = Signal(str)
 
     def __init__(self, bridge: SessionBridge, parent=None) -> None:
+        """Initialize the instance and its state."""
         super().__init__(parent)
         self.bridge = bridge
         self._color_swatches: dict[str, QPushButton] = {}
@@ -680,6 +700,7 @@ class DashboardPage(QWidget):
     # -- UI construction ----------------------------------------------------
 
     def _build_ui(self) -> None:
+        """Build ui."""
         root = QVBoxLayout(self)
         root.setContentsMargins(*PAGE_MARGINS)
         root.setSpacing(12)
@@ -1154,6 +1175,7 @@ class DashboardPage(QWidget):
         return " ".join(parts).lower()
 
     def _on_sidebar_filter_changed(self, text: str) -> None:
+        """Handle the sidebar filter changed event."""
         query = str(text or "").strip().lower()
         sections = getattr(self, "_sidebar_sections", [])
         if not sections:
@@ -1194,6 +1216,7 @@ class DashboardPage(QWidget):
         self.sidebar_filter_status.setVisible(True)
 
     def _on_sidebar_fold_all(self, expanded: bool) -> None:
+        """Handle the sidebar fold all event."""
         for section, _rows in getattr(self, "_sidebar_sections", []):
             # isHidden(), not isVisible(): the latter also requires the whole
             # ancestor chain to be shown, which never happens offscreen.
@@ -1442,12 +1465,14 @@ class DashboardPage(QWidget):
         self._sync_card_image_controls()
 
     def _selected_card_image_group(self) -> tuple[str, str]:
+        """Perform selected card image group."""
         group = str(self.card_image_group.currentData() or "charts")
         prefix = next((prefix for key, _label, prefix in self._CARD_IMAGE_GROUPS
                        if key == group), "ex_chart")
         return group, prefix
 
     def _refresh_chart_image_targets(self) -> None:
+        """Refresh chart image targets."""
         if not hasattr(self, "card_image_target"):
             return
         selected = self.card_image_target.currentData()
@@ -1466,6 +1491,7 @@ class DashboardPage(QWidget):
         self.card_image_target.blockSignals(False)
 
     def _selected_card_image_config(self) -> dict:
+        """Perform selected card image config."""
         group, prefix = self._selected_card_image_group()
         if group == "charts":
             target = str(self.card_image_target.currentData() or "*")
@@ -1490,6 +1516,7 @@ class DashboardPage(QWidget):
         }
 
     def _store_selected_card_image_config(self, config: dict) -> tuple[str, ...]:
+        """Perform store selected card image config."""
         group, prefix = self._selected_card_image_group()
         if group == "charts":
             target = str(self.card_image_target.currentData() or "*")
@@ -1541,6 +1568,7 @@ class DashboardPage(QWidget):
         self._refresh_card_image_label()
 
     def _on_card_image_appearance_changed(self) -> None:
+        """Handle the card image appearance changed event."""
         if getattr(self, "_syncing_widgets", False):
             return
         config = self._selected_card_image_config()
@@ -1604,6 +1632,7 @@ class DashboardPage(QWidget):
         self._sync_card_image_enabled()
 
     def _on_choose_card_image(self) -> None:
+        """Handle the choose card image event."""
         path, _ = QFileDialog.getOpenFileName(
             self, "Choose a card background image", str(Path.home()),
             self._BG_FILTER)
@@ -1635,6 +1664,7 @@ class DashboardPage(QWidget):
             self._schedule_regen()
 
     def _on_clear_card_image(self) -> None:
+        """Handle the clear card image event."""
         group, prefix = self._selected_card_image_group()
         config = self._selected_card_image_config()
         if group == "charts" and str(self.card_image_target.currentData() or "*") != "*":
@@ -1676,6 +1706,7 @@ class DashboardPage(QWidget):
         self.btn_bg_clear.setEnabled(True)
 
     def _on_choose_bg_image(self) -> None:
+        """Handle the choose bg image event."""
         path, _ = QFileDialog.getOpenFileName(
             self, "Choose a background image", str(Path.home()),
             self._BG_FILTER)
@@ -1699,6 +1730,7 @@ class DashboardPage(QWidget):
         self._schedule_regen()
 
     def _on_clear_bg_image(self) -> None:
+        """Handle the clear bg image event."""
         if not self.bridge.get("ex_bg_image", ""):
             return
         self.bridge.set("ex_bg_image", "")
@@ -1972,11 +2004,13 @@ class DashboardPage(QWidget):
 
     @staticmethod
     def _input_style() -> str:
+        """Perform input style."""
         return _theme_mod.input_style()
 
     # -- Signal connections -------------------------------------------------
 
     def _connect_signals(self) -> None:
+        """Connect signals."""
         self.btn_export.clicked.connect(self._on_export)
         self.btn_tidy.clicked.connect(self._on_tidy_layout)
         self.btn_export_png.clicked.connect(self._on_export_png)
@@ -2355,6 +2389,7 @@ class DashboardPage(QWidget):
     # -- Multi-page operations --------------------------------------------------
 
     def _refresh_page_tabs(self) -> None:
+        """Refresh page tabs."""
         strip = getattr(self, "page_tabs", None)
         if strip is None:
             return
@@ -2407,6 +2442,7 @@ class DashboardPage(QWidget):
         self._schedule_regen()
 
     def _page_action_add(self) -> None:
+        """Perform page action add."""
         from services import page_state
 
         state = self._page_state()
@@ -2417,6 +2453,7 @@ class DashboardPage(QWidget):
         self._switch_page(pid)
 
     def _page_action_rename(self, pid: str) -> None:
+        """Perform page action rename."""
         state = self._page_state()
         pid = str(pid)
         current = next((p.get("name", "") for p in state["pages"]
@@ -2580,6 +2617,7 @@ class DashboardPage(QWidget):
                  pid, new_pid, len(renamed))
 
     def _page_action_delete(self, pid: str) -> None:
+        """Perform page action delete."""
         from services import page_state
 
         state = self._page_state()
@@ -3124,6 +3162,7 @@ class DashboardPage(QWidget):
 
     @staticmethod
     def _chart_sig_matches(prev: Optional[tuple], cur: tuple) -> bool:
+        """Perform chart sig matches."""
         if prev is None or len(prev) != len(cur):
             return False
         return (
@@ -3135,6 +3174,7 @@ class DashboardPage(QWidget):
         )
 
     def _commit_render(self, snap: dict, *, injected: bool) -> None:
+        """Perform commit render."""
         charts = list(snap.get("charts") or [])
         state = snap.get("state") or {}
         self._rendered_uids = {c[0] for c in charts if c and c[0]}
@@ -3191,6 +3231,7 @@ class DashboardPage(QWidget):
         worker.start()
 
     def _on_payload_columns_ready(self, _token: int, cols: list, payload: dict) -> None:
+        """Handle the payload columns ready event."""
         for c in cols or []:
             self._inflight_payload_cols.discard(str(c))
         cols_list = (payload or {}).get("columns") or []
@@ -3210,10 +3251,12 @@ class DashboardPage(QWidget):
         )
 
     def _on_payload_columns_failed(self, cols: list, _worker=None) -> None:
+        """Handle the payload columns failed event."""
         for c in cols or []:
             self._inflight_payload_cols.discard(str(c))
 
     def _active_page_charts(self) -> list:
+        """Perform active page charts."""
         all_charts = self.bridge.get("charts", []) or []
         page_state = self._page_state()
         active_pid = page_state["active"]
@@ -3392,6 +3435,7 @@ class DashboardPage(QWidget):
         self._commit_render(snap, injected=False)
 
     def _on_preview_failed(self, token: int, error: str) -> None:
+        """Handle the preview failed event."""
         if token != self._regen_token:
             return
         log.error("dashboard preview build failed: %s", error)
@@ -3542,7 +3586,6 @@ class DashboardPage(QWidget):
         # The two groups are auto-placed from SEPARATE maps, so both would put
         # their first card at y=0 on a fresh session -- and because the charts are
         # emitted after the KPIs they would simply cover the KPI row, which is
-        # exactly the "KPI card does not appear" report. Placing the KPIs first
         # and using their height as the floor for the charts keeps the two bands
         # stacked. Only the auto-placed cards move; anything the user (or a saved
         # session) already placed is left alone.
@@ -3594,11 +3637,6 @@ class DashboardPage(QWidget):
                         tile_geometry.canvas_height(slicer_map, gap))
         else:
             slicer_map = {}
-        # A KPI is a label and a number, so it is placed at the KPI floor --
-        # not the 120px CHART floor. 120px of box around 55px of text is the
-        # "why still padding in KPI card" screenshot: dead bands above and
-        # below the value. Taller cards can still be dragged taller; this is
-        # only where a NEW card starts.
         kpi_map = tile_geometry.auto_place(
             [str(i) for i in range(len(kpis))], kpi_map, gap_px=gap,
             h=tile_geometry.KPI_DEFAULT_H,
@@ -3792,6 +3830,7 @@ class DashboardPage(QWidget):
             btn.setEnabled(combo.count() > 0)
 
     def _on_edit_selected_kpi(self) -> None:
+        """Handle the edit selected kpi event."""
         combo = getattr(self, "kpi_selector", None)
         if combo is None:
             return
@@ -3901,6 +3940,7 @@ class DashboardPage(QWidget):
             self._schedule_pushdown_slicers()
 
     def _schedule_pushdown_slicers(self) -> None:
+        """Schedule pushdown slicers."""
         timer = getattr(self, "_pushdown_timer", None)
         if timer is not None:
             timer.start()
@@ -3908,6 +3948,7 @@ class DashboardPage(QWidget):
             self._run_pushdown_slicers()
 
     def _run_pushdown_slicers(self) -> None:
+        """Run pushdown slicers."""
         canvas = getattr(self, "report_canvas", None)
         if canvas is None or not canvas.is_ready():
             return
@@ -3974,6 +4015,7 @@ class DashboardPage(QWidget):
             polars_dataset=dataset,
             df=df,
             data_model=getattr(self.bridge, "data_model", None),
+            semantic_catalog=getattr(self.bridge, "semantic_catalog", None),
             total_rows=self._dataset_row_count(),
             parent=self,
         )
@@ -3983,6 +4025,7 @@ class DashboardPage(QWidget):
         worker.start()
 
     def _on_pushdown_ready(self, token: int, result: dict) -> None:
+        """Handle the pushdown ready event."""
         if token != getattr(self, "_pushdown_token", 0):
             return
         canvas = getattr(self, "report_canvas", None)
@@ -4132,10 +4175,6 @@ class DashboardPage(QWidget):
         panel = ChartStylePanel(chart_type=self.bridge.get(f"chart_type_{uid}", ""),
                                 style=style)
 
-        # Style ticks debounce here (150ms), NOT per tick: the dialog's
-        # sliders stream while dragged, and each tick used to cost one meta
-        # write plus a scheduled rebuild -- the "style dialog freezes the
-        # app" report. flush_pending_style() applies the LAST style once.
         def apply(new_style: dict) -> None:
             self._pending_style = (uid, dict(new_style))
             self._style_debounce.start()
@@ -4301,7 +4340,9 @@ class DashboardPage(QWidget):
                     kpi_df = df
         dialog = KpiDialog(
             kpi_df, parent=self,
-            calculation_data=calc_data)
+            calculation_data=calc_data,
+            data_model=getattr(self.bridge, "data_model", None),
+            semantic_catalog=getattr(self.bridge, "semantic_catalog", None))
         if dialog.exec() != QDialog.Accepted:
             return
         kpi = dialog.result_kpi()
@@ -4368,7 +4409,9 @@ class DashboardPage(QWidget):
             return
         dialog = KpiDialog(
             df, parent=self, existing=kpis[index],
-            calculation_data=self.bridge.polars_dataset(create_if_missing=False))
+            calculation_data=self.bridge.polars_dataset(create_if_missing=False),
+            data_model=getattr(self.bridge, "data_model", None),
+            semantic_catalog=getattr(self.bridge, "semantic_catalog", None))
         if dialog.exec() != QDialog.Accepted:
             return
         updated = dialog.result_kpi()
@@ -4383,6 +4426,7 @@ class DashboardPage(QWidget):
 
 
     def _on_remove_kpi(self, index: int) -> None:
+        """Handle the remove kpi event."""
         kpis = list(self.bridge.get("kpis", []))
         if 0 <= index < len(kpis):
             kpis.pop(index)
@@ -4406,6 +4450,7 @@ class DashboardPage(QWidget):
             self._refresh_kpis()
 
     def _on_move_kpi_down(self, index: int) -> None:
+        """Handle the move kpi down event."""
         kpis = list(self.bridge.get("kpis", []))
         if 0 <= index < len(kpis) - 1:
             kpis[index], kpis[index + 1] = kpis[index + 1], kpis[index]
@@ -4450,6 +4495,7 @@ class DashboardPage(QWidget):
 
     @staticmethod
     def _slicer_signature(slicers: list) -> str:
+        """Perform slicer signature."""
         return json.dumps(slicers or [], sort_keys=True, ensure_ascii=False,
                           separators=(",", ":"), default=str)
 
@@ -4563,6 +4609,7 @@ class DashboardPage(QWidget):
     # -- Standalone Story / Visual Card management -------------------------
 
     def _refresh_story_ui(self) -> None:
+        """Refresh story ui."""
         cards = [c for c in (self.bridge.get("story_cards", []) or [])
                  if isinstance(c, dict) and c.get("uid")]
         lbl = getattr(self, "story_count", None)
@@ -4593,6 +4640,7 @@ class DashboardPage(QWidget):
                 btn.setEnabled(combo.count() > 0)
 
     def _sync_stories_live(self) -> bool:
+        """Synchronize stories live."""
         try:
             canvas = getattr(self, "report_canvas", None)
             if canvas is None or not canvas.is_ready():
@@ -4627,6 +4675,7 @@ class DashboardPage(QWidget):
             return False
 
     def _set_story_cards(self, cards: list[dict], *, new_uid: str = "") -> None:
+        """Set story cards."""
         self.bridge.set("story_cards", list(cards or []))
         self._refresh_story_ui()
         self._schedule_draft_save()
@@ -4637,6 +4686,7 @@ class DashboardPage(QWidget):
         self._schedule_regen()
 
     def _on_add_story_card(self) -> None:
+        """Handle the add story card event."""
         from desktop.widgets.story_card_dialog import StoryCardDialog
 
         dlg = StoryCardDialog(self)
@@ -4648,6 +4698,7 @@ class DashboardPage(QWidget):
         self._set_story_cards(cards, new_uid=str(card["uid"]))
 
     def _on_edit_selected_story_card(self) -> None:
+        """Handle the edit selected story card event."""
         combo = getattr(self, "story_selector", None)
         if combo is None:
             return
@@ -4656,6 +4707,7 @@ class DashboardPage(QWidget):
             self._on_edit_story_card(str(uid))
 
     def _on_edit_story_card(self, uid: str) -> None:
+        """Handle the edit story card event."""
         from desktop.widgets.story_card_dialog import StoryCardDialog
 
         cards = [dict(c) for c in (self.bridge.get("story_cards", []) or []) if isinstance(c, dict)]
@@ -4671,6 +4723,7 @@ class DashboardPage(QWidget):
         self._set_story_cards(cards)
 
     def _on_remove_selected_story_card(self) -> None:
+        """Handle the remove selected story card event."""
         combo = getattr(self, "story_selector", None)
         if combo is None:
             return
@@ -4679,6 +4732,7 @@ class DashboardPage(QWidget):
             self._on_remove_story_card(str(uid))
 
     def _on_remove_story_card(self, uid: str) -> None:
+        """Handle the remove story card event."""
         cards = [dict(c) for c in (self.bridge.get("story_cards", []) or [])
                  if isinstance(c, dict) and str(c.get("uid")) != str(uid)]
         stored = dict(self.bridge.get("tile_geometry", {}) or {})
@@ -4920,6 +4974,7 @@ class DashboardPage(QWidget):
                 self._schedule_regen()
 
     def _on_move_slicer_down(self, index: int) -> None:
+        """Handle the move slicer down event."""
         slicers = list(self.bridge.get("slicers", []) or [])
         if 0 <= index < len(slicers) - 1:
             slicers[index], slicers[index + 1] = slicers[index + 1], slicers[index]
@@ -5210,7 +5265,11 @@ class DashboardPage(QWidget):
         self.btn_export_png.setText("⏳ Rendering…")
         snap = self._snapshot_inputs()
         # Self-contained HTML exports always include embedded pruned payload data
-        snap["pushdown_mode"] = False
+        # (including per-grain flattened tables for Relationship Models); PNG
+        # exports stay on fast static/pushdown rendering.
+        snap["is_html_export"] = (fmt == "html")
+        if fmt == "html":
+            snap["pushdown_mode"] = False
         # 1c: advance ONLY the export counter. The snapshot's token is the
         # preview's; reusing it here is what let a debounced preview regen
         # cancel an in-flight export.
@@ -5570,6 +5629,7 @@ class DashboardPage(QWidget):
         self._finish_png_export(pixmap, safe_file)
 
     def _cleanup_png_render(self) -> None:
+        """Perform cleanup png render."""
         view = getattr(self, "_png_render_view", None)
         self._png_render_view = None
         if view is not None:
@@ -5587,6 +5647,7 @@ class DashboardPage(QWidget):
                 pass
 
     def _finish_png_export(self, pixmap, safe_file: str) -> None:
+        """Perform finish png export."""
         self._reset_export_buttons()
 
         if pixmap is None or pixmap.isNull():
@@ -5884,6 +5945,7 @@ class DashboardPage(QWidget):
         self._refresh_kpis()
 
     def showEvent(self, event) -> None:  # noqa: N802
+        """Handle widget show initialization."""
         super().showEvent(event)
         if getattr(self, "_needs_refresh", False):
             self._needs_refresh = False
@@ -5938,7 +6000,6 @@ class DashboardPage(QWidget):
         # uid nor a KPI key, so the old filter deleted the slicer's placement
         # on EVERY prune -- and prune runs on every _refresh_charts. The next
         # render then auto-placed the slicer back at its default slot, which
-        # is the "slicer won't stay where I put it" report. Slicer list
         # membership is owned by the slicer handlers, not by this pruner.
         #
         # The title band is preserved for the SAME reason. It is not a chart

@@ -33,10 +33,12 @@ class ImportWorker(QThread):
     failed = Signal(str)              # emits error message
 
     def __init__(self, file_path: str, parent=None) -> None:
+        """Initialize the instance and its state."""
         super().__init__(parent)
         self._file_path = file_path
 
     def run(self) -> None:
+        """Run the widget."""
         try:
             from pathlib import Path
 
@@ -127,10 +129,12 @@ class DatabaseLoadWorker(QThread):
     failed = Signal(str)              # redacted error message
 
     def __init__(self, spec: dict, parent=None) -> None:
+        """Initialize the instance and its state."""
         super().__init__(parent)
         self._spec = dict(spec or {})
 
     def run(self) -> None:
+        """Run the widget."""
         try:
             from services import data_source as ds
             spec = self._spec
@@ -176,6 +180,7 @@ class SessionRefreshLoadWorker(QThread):
         target_table: Optional[str] = None,
         parent=None,
     ) -> None:
+        """Initialize the instance and its state."""
         super().__init__(parent)
         self._user_id = user_id
         self._session_id = session_id
@@ -185,6 +190,7 @@ class SessionRefreshLoadWorker(QThread):
         self._target_table = str(target_table).strip() if target_table else None
 
     def run(self) -> None:
+        """Run the widget."""
         try:
             from services.database_service import get_session_charts, get_session_meta
             from services.session_bundle import load_frame
@@ -255,6 +261,7 @@ class SessionRefreshApplyWorker(QThread):
         target_table: Optional[str] = None,
         parent=None,
     ) -> None:
+        """Initialize the instance and its state."""
         super().__init__(parent)
         self._user_id = user_id
         self._session_id = session_id
@@ -265,6 +272,7 @@ class SessionRefreshApplyWorker(QThread):
         self._target_table = str(target_table).strip() if target_table else None
 
     def run(self) -> None:
+        """Run the widget."""
         try:
             from services.session_refresh_service import refresh_session_with_dataset
             result = refresh_session_with_dataset(
@@ -312,7 +320,9 @@ class ChartGenerationWorker(QThread):
     def __init__(self, aid: str, df: pd.DataFrame, widget_values: dict,
                  parent=None, *, layout_opts: Optional[dict] = None,
                  typography_opts: Optional[dict] = None,
-                 roles: Optional[dict] = None, polars_dataset=None) -> None:
+                 roles: Optional[dict] = None, polars_dataset=None,
+                 data_model=None, semantic_catalog=None) -> None:
+        """Initialize the instance and its state."""
         super().__init__(parent)
         self._aid = aid
         self._df = df
@@ -333,6 +343,9 @@ class ChartGenerationWorker(QThread):
         # Classification governs generation as well as the form.
         self._roles = roles
         self._polars_dataset = polars_dataset
+        self._data_model = data_model
+        self._semantic_catalog = semantic_catalog
+        self._semantic_meta = None
 
     def _with_display_options(self, models):
         """Apply the selected ECharts display contract to every built model."""
@@ -341,18 +354,40 @@ class ChartGenerationWorker(QThread):
         for model in models or []:
             if not model:
                 continue
-            result.append(apply_chart_model_display_options(
-                model, self._layout_opts or {}, self._typo_opts or {}))
+            updated = apply_chart_model_display_options(
+                model, self._layout_opts or {}, self._typo_opts or {})
+            if self._semantic_meta and isinstance(updated, dict):
+                rec = updated.setdefault("recipe", {})
+                if isinstance(rec, dict):
+                    rec["semantic"] = dict(self._semantic_meta)
+            result.append(updated)
         return result
 
     def _get_dataset(self):
+        """Return dataset."""
         if self._polars_dataset is not None:
             return self._polars_dataset
         from services.polars_engine import ensure_dataset
         return ensure_dataset(self._df)
 
     def run(self) -> None:
+        """Run the widget."""
         try:
+            if self._aid not in {"descriptive", "data_quality", "outlier"} and isinstance(self._widget_values, dict):
+                from services.polars_chart_service import resolve_semantic_metric_chart
+                _ds, _cfg, _lay, _smeta = resolve_semantic_metric_chart(
+                    self._get_dataset(),
+                    self._widget_values,
+                    self._layout_opts,
+                    data_model=self._data_model,
+                    semantic_catalog=self._semantic_catalog,
+                )
+                if _smeta:
+                    self._polars_dataset = _ds
+                    self._widget_values = _cfg
+                    self._layout_opts = _lay
+                    self._semantic_meta = _smeta
+
             if self._aid == "descriptive":
                 from services.polars_chart_service import build_descriptive_table_chart
                 dataset = self._get_dataset()
@@ -550,9 +585,14 @@ class ChartGenerationWorker(QThread):
 
             from services.analysis_service import run_analysis_with_config
 
-            results = run_analysis_with_config(self._aid, self._df,
-                                                self._widget_values,
-                                                roles=self._roles)
+            results = run_analysis_with_config(
+                self._aid,
+                self._polars_dataset if self._semantic_meta else self._df,
+                self._widget_values,
+                roles=self._roles,
+                data_model=None if self._semantic_meta else self._data_model,
+                semantic_catalog=None if self._semantic_meta else self._semantic_catalog,
+            )
             apply_display = (self._layout_opts is not None
                              or self._typo_opts is not None)
             out = []
@@ -590,6 +630,7 @@ class ExportWorker(QThread):
                  timestamp: Optional[dict] = None,
                  story_cards: Optional[list] = None,
                  parent=None) -> None:
+        """Initialize the instance and its state."""
         super().__init__(parent)
         # ALREADY-BUILT export tuples, not the raw session charts. The session
         # holds bare (uid, title, fig), which carries neither notes nor
@@ -633,6 +674,7 @@ class ExportWorker(QThread):
         self._story_cards = [dict(c) for c in (story_cards or []) if isinstance(c, dict)]
 
     def run(self) -> None:
+        """Run the widget."""
         try:
             from services.export_service import build_export_report
 
@@ -694,6 +736,7 @@ class ReportPreviewWorker(QThread):
                  timestamp: Optional[dict] = None,
                  story_cards: Optional[list] = None,
                  canvas_sidecar: bool = True, parent=None) -> None:
+        """Initialize the instance and its state."""
         super().__init__(parent)
         # ALREADY-BUILT export tuples, exactly as ExportWorker takes them, so
         # the canvas and the saved file are built from the same data. Handing
@@ -764,6 +807,7 @@ class ReportPreviewWorker(QThread):
             return False
 
     def run(self) -> None:
+        """Run the widget."""
         try:
             # A newer regen may have superseded this build while it sat in the
             # queue. Bail before the multi-second build_export_report rather
@@ -837,11 +881,13 @@ class ReportInputsWorker(QThread):
     failed = Signal(int, str)       # emits token, error message
 
     def __init__(self, token: int, snapshot: dict, parent=None) -> None:
+        """Initialize the instance and its state."""
         super().__init__(parent)
         self._token = token
         self._snapshot = snapshot
 
     def run(self) -> None:
+        """Run the widget."""
         try:
             from services.chart_service import run_chart_recipe
             from services.slicer_service import (
@@ -873,7 +919,11 @@ class ReportInputsWorker(QThread):
             # payload present, the already-loaded ECharts document can filter
             # and update itself; Python only needs to rebuild chart snapshots
             # when interactive data is unavailable.
-            pushdown_mode = bool(self._snapshot.get("pushdown_mode")) or (data_model is not None)
+            is_html_export = bool(self._snapshot.get("is_html_export"))
+            pushdown_mode = (
+                False if is_html_export
+                else (bool(self._snapshot.get("pushdown_mode")) or (data_model is not None))
+            )
             total_rows = int(
                 self._snapshot.get("row_count")
                 or (df.height if hasattr(df, "height") else (len(df) if has_df else 0))
@@ -888,6 +938,17 @@ class ReportInputsWorker(QThread):
                     "total_rows": total_rows,
                     "pushdown": True,
                 }
+            elif data_model is not None:
+                try:
+                    from modules.report_data import build_model_report_payload
+                    report_payload = build_model_report_payload(
+                        data_model, payload_recipes, payload_slicers, payload_kpis,
+                        meta_map=meta_map,
+                    )
+                except Exception:
+                    log.debug("model report payload not built; static export",
+                              exc_info=True)
+                    report_payload = None
             elif dataset is not None or has_df:
                 try:
                     from modules.report_data import (
@@ -908,7 +969,7 @@ class ReportInputsWorker(QThread):
                 return
             has_live_data = bool(
                 report_payload
-                and report_payload.get("columns")
+                and (report_payload.get("columns") or report_payload.get("tables"))
                 and not report_payload.get("pushdown")
             )
 
@@ -1052,11 +1113,13 @@ class SnapshotWorker(QThread):
     failed = Signal(str)
 
     def __init__(self, user_id: int, df: pd.DataFrame, parent=None) -> None:
+        """Initialize the instance and its state."""
         super().__init__(parent)
         self._user_id = user_id
         self._df = df
 
     def run(self) -> None:
+        """Run the widget."""
         try:
             from services.session_service import SessionManager
             sm = SessionManager()
@@ -1079,11 +1142,13 @@ class TransformWorker(QThread):
     progress = Signal(int)         # emits percentage (0-100)
 
     def __init__(self, func: Callable, *args, parent=None) -> None:
+        """Initialize the instance and its state."""
         super().__init__(parent)
         self._func = func
         self._args = args
 
     def run(self) -> None:
+        """Run the widget."""
         try:
             self.progress.emit(10)
             result = self._func(*self._args)
@@ -1101,11 +1166,13 @@ class ExcelMergeWorker(QThread):
     failed = Signal(str)           # emits error message
 
     def __init__(self, fact_source, join_configs: list[dict], parent=None) -> None:
+        """Initialize the instance and its state."""
         super().__init__(parent)
         self._fact_source = fact_source
         self._join_configs = list(join_configs or [])
 
     def run(self) -> None:
+        """Run the widget."""
         try:
             from services.dataset_composer import ComposeSource, compose_join
 
@@ -1130,10 +1197,12 @@ class DatasetComposeWorker(QThread):
     failed = Signal(str)
 
     def __init__(self, spec: dict, parent=None) -> None:
+        """Initialize the instance and its state."""
         super().__init__(parent)
         self._spec = dict(spec or {})
 
     def run(self) -> None:
+        """Run the widget."""
         try:
             from services.dataset_composer import (
                 compose_join,
@@ -1226,6 +1295,7 @@ class PayloadColumnsWorker(QThread):
 
     def __init__(self, token: int, columns: list[str],
                  polars_dataset=None, df=None, parent=None) -> None:
+        """Initialize the instance and its state."""
         super().__init__(parent)
         self._token = int(token)
         self._columns = [str(c) for c in (columns or []) if c]
@@ -1233,6 +1303,7 @@ class PayloadColumnsWorker(QThread):
         self._df = df
 
     def run(self) -> None:
+        """Run the widget."""
         try:
             from modules.report_data import build_columns_payload
             payload = build_columns_payload(
@@ -1272,9 +1343,11 @@ class SlicerPushdownWorker(QThread):
         polars_dataset=None,
         df=None,
         data_model=None,
+        semantic_catalog=None,
         total_rows: int = 0,
         parent=None,
     ) -> None:
+        """Initialize the instance and its state."""
         super().__init__(parent)
         self._token = int(token)
         self._charts = list(charts or [])
@@ -1286,9 +1359,13 @@ class SlicerPushdownWorker(QThread):
         self._dataset = polars_dataset
         self._df = df
         self._data_model = data_model
+        self._semantic_catalog = semantic_catalog or (
+            getattr(data_model, "semantic_catalog", None) if data_model is not None else None
+        )
         self._total_rows = int(total_rows or 0)
 
     def run(self) -> None:
+        """Run the widget."""
         try:
             import polars as pl
             from services.chart_service import (
@@ -1352,7 +1429,13 @@ class SlicerPushdownWorker(QThread):
                         if cached is not None:
                             rebuilt_charts.append((uid, chart[1], cached[2], *chart[3:]))
                             continue
-                    rebuilt = run_chart_recipe(self._recipes[uid], frames[uid])
+                    rebuilt = run_chart_recipe(
+                        self._recipes[uid],
+                        frames[uid],
+                        data_model=self._data_model,
+                        semantic_catalog=self._semantic_catalog,
+                        active_filters=eff_slicers,
+                    )
                     if rebuilt is not None:
                         if cache_key:
                             try:
@@ -1399,7 +1482,13 @@ class SlicerPushdownWorker(QThread):
                         kpi_slicers = slicers_for_kpi(self._slicers)
                         kpi_df = filter_frame(df, kpi_slicers) if (active and kpi_slicers) else df
                         from services import kpi_service as kpi_svc
-                        fresh_kpis = kpi_svc.recompute_all(self._kpis, kpi_df)
+                        fresh_kpis = kpi_svc.recompute_all(
+                            self._kpis,
+                            kpi_df,
+                            data_model=self._data_model,
+                            semantic_catalog=self._semantic_catalog,
+                            active_filters=kpi_slicers if active else None,
+                        )
                     for idx, k in enumerate(fresh_kpis):
                         kpi_out.append({
                             "index": idx,

@@ -43,11 +43,6 @@ from .categorical import AGGS
 LINE_SHAPES = ["linear", "spline", "hv", "vh", "hvh", "vhv"]
 LINE_FILLS = ["none", "tozeroy", "tozerox", "tonexty", "tonextx"]
 
-# Generate-row option, from the old time-series panel (screenshot time1.png).
-# The labels come from the SERVICE's own DATE_PARTS table rather than a copy of
-# it, so the combo text and the value it maps to cannot drift apart -- a
-# hand-written list here silently sent "Month" to a table that expects
-# "Month (number)", and the granularity was then ignored.
 try:
     from services.analysis_service import DATE_PARTS as _DATE_PART_MAP
     DATE_PARTS = list(_DATE_PART_MAP.keys())
@@ -60,6 +55,7 @@ class TimeSeriesSettings(StatisticalSettings):
     """Generate + Layout + Typography settings for the Time Series type."""
 
     def _build(self):
+        """Build the widget."""
         super()._build()
         # The template's x/y/palette shape is wrong for a time series: the date
         # column is a single choice (a line needs one x), the metric is one
@@ -161,30 +157,37 @@ class TimeSeriesSettings(StatisticalSettings):
 
     # -- Generate handlers -------------------------------------------------
     def _on_x(self, text):
+        """Handle the x event."""
         self._pending['x'] = str(text) if text else None
         self._mark_dirty(emit=True)
 
     def _on_y(self, text):
+        """Handle the y event."""
         self._pending['y'] = str(text) if text else None
         self._mark_dirty(emit=True)
 
     def _on_date_part(self, text):
+        """Handle the date part event."""
         self._pending['date_part'] = str(text)
         self._mark_dirty(emit=True)
 
     def _on_agg(self, text):
+        """Handle the agg event."""
         self._pending['agg'] = str(text)
         self._mark_dirty(emit=True)
 
     def _on_dual(self, text):
+        """Handle the dual event."""
         self._pending['dual_y_ts'] = '' if text == '' else str(text)
         self._mark_dirty(emit=True)
 
     def _on_dual_agg(self, text):
+        """Handle the dual agg event."""
         self._pending['dual_y_agg'] = str(text)
         self._mark_dirty(emit=True)
 
     def _on_palette(self, text):
+        """Handle the palette event."""
         self._pending['palette'] = str(text)
         self._layout_opts['palette'] = str(text)
         self._sync_layout_palette_widget(str(text))
@@ -273,9 +276,12 @@ class TimeSeriesSettings(StatisticalSettings):
             lambda t: self._set_layout(line_fill=t))
         self._add_option_row(root, grid_row('Fill', self._cb_lfill))
 
+    _mask_number_format = True
+
     def build_layout(self):
         """The shared Layout tab plus the line options, minus the bar rows."""
         root = super().build_layout()
-        self._mask_rows(root, ("Bar mode", "Bar gap", "Units", "Decimals"))
+        masked = ("Bar mode", "Bar gap", "Units", "Decimals") if self._mask_number_format else ("Bar mode", "Bar gap")
+        self._mask_rows(root, masked)
         self._add_line_rows(root)
         return root

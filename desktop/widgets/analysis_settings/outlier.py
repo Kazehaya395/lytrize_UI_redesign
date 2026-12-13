@@ -49,6 +49,7 @@ class OutlierSettings(StatisticalSettings):
     """Generate + Layout + Typography settings for the outlier type."""
 
     def _build(self):
+        """Build the widget."""
         super()._build()
         # The inherited column roles are the wrong shape for this chart: it
         # scans numeric columns. The service's outlier branch reads
@@ -62,6 +63,7 @@ class OutlierSettings(StatisticalSettings):
 
     # -- Generate ----------------------------------------------------------
     def build_generate(self):
+        """Build generate."""
         self._build()
         root, rl = page_root()
         rl.addWidget(hint_label(
@@ -110,10 +112,12 @@ class OutlierSettings(StatisticalSettings):
         return root
 
     def _on_columns(self, sel):
+        """Handle the columns event."""
         self._pending['columns'] = list(sel or [])
         self._mark_dirty(emit=True)
 
     def _on_multiplier(self, v):
+        """Handle the multiplier event."""
         try:
             self._pending['multiplier'] = max(MULTIPLIER_RANGE[0],
                                               min(MULTIPLIER_RANGE[1],
@@ -123,6 +127,7 @@ class OutlierSettings(StatisticalSettings):
         self._mark_dirty(emit=True)
 
     def _on_render_mode(self, text):
+        """Handle the render mode event."""
         text = str(text).lower()
         text = "canvas" if text == "webgl" else text
         self._layout_opts['render_mode'] = text

@@ -35,6 +35,7 @@ class CloudConsentRequiredError(CloudAuthError):
     """Raised when a tenant admin must approve delegated permissions (e.g. SharePoint)."""
 
     def __init__(self, message: str, admin_consent_url: str = "") -> None:
+        """Initialize the instance and its state."""
         super().__init__(message)
         self.admin_consent_url = admin_consent_url
 
@@ -43,6 +44,7 @@ class CloudRateLimitError(CloudError):
     """Raised on HTTP 429 / throttling responses."""
 
     def __init__(self, message: str, retry_after: float = 60.0) -> None:
+        """Initialize the instance and its state."""
         super().__init__(message)
         self.retry_after = max(1.0, float(retry_after))
 
@@ -85,6 +87,7 @@ class CloudFileRef:
 
     @property
     def is_google_sheet(self) -> bool:
+        """Return whether google sheet."""
         return self.mime_type == GOOGLE_SHEET_MIME
 
     def effective_filename(self) -> str:
@@ -109,6 +112,7 @@ class CloudFileRef:
 
     @classmethod
     def from_dict(cls, data: Optional[Dict[str, Any]]) -> "CloudFileRef":
+        """Perform from dict."""
         raw = dict(data or {})
         return cls(
             provider=str(raw.get("provider") or ""),

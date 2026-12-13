@@ -82,6 +82,7 @@ class BannerLabel(QLabel):
                  fill: str = "fit",
                  min_height: int = 120,
                  min_width: int = 160) -> None:
+        """Initialize the instance and its state."""
         super().__init__(parent)
         self._source = QPixmap()
         self._loaded_ok = False
@@ -185,6 +186,7 @@ class BannerLabel(QLabel):
 
     @property
     def has_image(self) -> bool:
+        """Return whether image."""
         return not self._source.isNull()
 
     def set_height_bounds(self, min_height: int, max_height: int, *, min_width: int | None = None) -> None:
@@ -370,6 +372,7 @@ class BannerLabel(QLabel):
         # reason: its pixmap is sized to the box, but integer rounding can still
         # leave it a pixel wider or taller, and a one-pixel overhang onto the page
         # background is still an overhang.
+        """Paint the custom widget appearance."""
         if self._fill not in ("cover", "adapt") or self._source.isNull():
             super().paintEvent(event)
             return
@@ -389,10 +392,12 @@ class BannerLabel(QLabel):
         painter.end()
 
     def resizeEvent(self, event) -> None:  # noqa: N802 (Qt naming)
+        """Handle widget resize adjustments."""
         super().resizeEvent(event)
         self._rescale()
 
     def changeEvent(self, event) -> None:
+        """Perform change event."""
         super().changeEvent(event)
         if event is not None and event.type() == QEvent.DevicePixelRatioChange:
             self._rescale()
@@ -401,5 +406,6 @@ class BannerLabel(QLabel):
         # The first real geometry arrives at show time, not at construction, so
         # without this the banner would keep its unscaled size until the window
         # was resized by hand.
+        """Handle widget show initialization."""
         super().showEvent(event)
         self._rescale()

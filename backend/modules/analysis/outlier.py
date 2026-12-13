@@ -19,6 +19,7 @@ from services.polars_chart_service import (
 
 
 def _dataset(frame) -> PolarsDataset:
+    """Perform dataset."""
     return frame if isinstance(frame, PolarsDataset) else ensure_dataset(frame, source="outlier")
 
 

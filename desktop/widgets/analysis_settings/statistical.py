@@ -46,14 +46,16 @@ BMODES = ['group', 'stack', 'relative', 'overlay']
 # other option lists above.
 HALIGNS = ['left', 'center', 'right']
 HALIGN_LABELS = {'left': 'Left', 'center': 'Center', 'right': 'Right'}
-NUMBER_UNITS = ['Auto', 'Plain', 'Thousands (K)', 'Millions (M)', 'Billions (B)']
+NUMBER_UNITS = ['Auto', 'Plain', 'Thousands (K)', 'Millions (M)', 'Billions (B)', 'Trillions (T)']
 NUMBER_UNIT_KEYS = {'auto': 'auto', 'plain': 'none', 'thousands (k)': 'thousands',
-                    'millions (m)': 'millions', 'billions (b)': 'billions'}
+                    'millions (m)': 'millions', 'billions (b)': 'billions',
+                    'trillions (t)': 'trillions'}
 NUMBER_UNIT_LABELS = {NUMBER_UNIT_KEYS[lbl.lower()]: lbl for lbl in NUMBER_UNITS}
 NUMBER_DECIMALS = (-1, 6)
 NUMBER_DECIMALS_AUTO = -1
 
 def _number_unit_label(stored) -> str:
+    """Perform number unit label."""
     key = str(stored or 'auto').strip().lower()
     if key in NUMBER_UNIT_LABELS:
         return NUMBER_UNIT_LABELS[key]
@@ -65,6 +67,7 @@ def _number_unit_label(stored) -> str:
 class StatisticalSettings(AnalysisSettingsBase):
     """Generate + Layout + Typography settings for the statistical type."""
     def _build(self):
+        """Build the widget."""
         try:
             from chart_display import default_layout_opts, default_typo_opts
             self._layout_opts = default_layout_opts()
@@ -77,6 +80,7 @@ class StatisticalSettings(AnalysisSettingsBase):
             if not hasattr(self, attr):
                 setattr(self, attr, None)
     def prefill(self, values):
+        """Perform prefill."""
         self._suppress = True
         try:
             v = values or {}
@@ -114,6 +118,7 @@ class StatisticalSettings(AnalysisSettingsBase):
         finally:
             self._suppress = False
     def prefill_layout(self, values):
+        """Perform prefill layout."""
         self._suppress = True
         try:
             try:
@@ -252,6 +257,7 @@ class StatisticalSettings(AnalysisSettingsBase):
         return text if text in HALIGNS else 'left'
 
     def prefill_typography(self, values):
+        """Perform prefill typography."""
         self._suppress = True
         try:
             try:
@@ -323,19 +329,23 @@ class StatisticalSettings(AnalysisSettingsBase):
         finally:
             self._suppress = False
     def _on_groupby(self, text):
+        """Handle the groupby event."""
         self._pending['x'] = None if text in ('', NONE_SENTINEL) else text
         # emit=True so the host panel learns the form is dirty (Re-Generate
         # stays disabled until something actually changed).
         self._mark_dirty(emit=True)
     def _on_metrics(self, sel):
+        """Handle the metrics event."""
         self._pending['y'] = list(sel or [])
         self._mark_dirty(emit=True)
     def _on_palette(self, text):
+        """Handle the palette event."""
         self._pending['palette'] = text
         self._layout_opts['palette'] = text
         self._sync_layout_palette_widget(text)
         self._mark_dirty(emit=True)
     def _sync_layout_palette_widget(self, pal):
+        """Synchronize layout palette widget."""
         w = getattr(self, '_cb_layout_palette', None)
         if w is None:
             return
@@ -351,6 +361,7 @@ class StatisticalSettings(AnalysisSettingsBase):
         except Exception:
             pass
     def _on_layout_palette(self, text):
+        """Handle the layout palette event."""
         self._pending['palette'] = text
         gc = getattr(self, '_combo_palette', None)
         if gc is not None:
@@ -363,6 +374,7 @@ class StatisticalSettings(AnalysisSettingsBase):
                 pass
         self._set_layout(discrete=True, palette=str(text))
     def _build_palette_row(self):
+        """Build palette row."""
         pals = [str(p) for p in (getattr(self, '_palette_names', None) or []) if str(p).strip()] or ['Default Blue-Purple']
         self._cb_layout_palette = QComboBox()
         cap_widget(self._cb_layout_palette, 200)
@@ -374,12 +386,13 @@ class StatisticalSettings(AnalysisSettingsBase):
         self._cb_layout_palette.currentTextChanged.connect(self._on_layout_palette)
         return grid_row('Colour palette', self._cb_layout_palette)
     def _build_number_format_rows(self):
+        """Build number format rows."""
         fmt = dict(self._layout_opts.get('number_format') or {})
         self._cb_num_units = QComboBox()
         cap_widget(self._cb_num_units, 160)
         self._cb_num_units.addItems(NUMBER_UNITS)
         self._cb_num_units.setCurrentText(_number_unit_label(fmt.get('units')))
-        self._cb_num_units.setToolTip('K/M/B scaling for axis ticks, value labels, and hover tooltips')
+        self._cb_num_units.setToolTip('K/M/B/T scaling for numeric values (axis ticks, labels, table cells, and tooltips)')
         self._cb_num_units.currentTextChanged.connect(lambda t: self._set_number_format(units=t))
         self._sb_decimals = QSpinBox()
         cap_widget(self._sb_decimals, 160)
@@ -391,6 +404,7 @@ class StatisticalSettings(AnalysisSettingsBase):
         self._sb_decimals.valueChanged.connect(lambda v: self._set_number_format(decimals=v))
         return grid_row('Units', self._cb_num_units), grid_row('Decimals', self._sb_decimals)
     def _prefill_number_format(self, raw_fmt):
+        """Perform prefill number format."""
         fmt = dict(raw_fmt or {}) if isinstance(raw_fmt, dict) else {}
         try:
             u = getattr(self, '_cb_num_units', None)
@@ -410,6 +424,7 @@ class StatisticalSettings(AnalysisSettingsBase):
         except Exception:
             pass
     def _collect_number_format(self):
+        """Collect number format."""
         units = getattr(self, '_cb_num_units', None)
         decimals = getattr(self, '_sb_decimals', None)
         try:
@@ -422,15 +437,17 @@ class StatisticalSettings(AnalysisSettingsBase):
         except Exception:
             return None
     def _set_number_format(self, **kw):
+        """Set number format."""
         current = dict(self._layout_opts.get('number_format') or {})
         if 'units' in kw and kw['units'] is not None:
             u = str(kw['units']).strip().lower()
-            current['units'] = NUMBER_UNIT_KEYS.get(u, u if u in {'auto', 'none', 'thousands', 'millions', 'billions'} else 'auto')
+            current['units'] = NUMBER_UNIT_KEYS.get(u, u if u in {'auto', 'none', 'thousands', 'millions', 'billions', 'trillions'} else 'auto')
         if 'decimals' in kw and kw['decimals'] is not None:
             d = kw['decimals']
             current['decimals'] = 'auto' if (d in ('', 'auto') or int(d) == NUMBER_DECIMALS_AUTO) else int(d)
         self._set_layout(discrete=True, number_format=current)
     def collect_values(self):
+        """Collect values."""
         try:
             x = self._pending.get('x')
             y = list(self._pending.get('y') or [])
@@ -439,6 +456,7 @@ class StatisticalSettings(AnalysisSettingsBase):
             x, y, pal = None, [], None
         return {'x': x, 'y': y, 'palette': pal}
     def build_generate(self):
+        """Build generate."""
         self._build()
         root, rl = page_root()
         rl.addWidget(hint_label('Adjust options below. All selections are live \u2014 no submit needed until Generate.'))
@@ -532,6 +550,7 @@ class StatisticalSettings(AnalysisSettingsBase):
         lay.setSpacing(HINT_GAP)
         return col, lay
     def build_layout(self):
+        """Build layout."""
         root, rl = page_root()
         cols = QWidget()
         cl = QHBoxLayout(cols)
@@ -620,6 +639,7 @@ class StatisticalSettings(AnalysisSettingsBase):
         rl.addStretch()
         return root
     def _set_layout(self, emit=True, discrete=False, **kw):
+        """Set layout."""
         try:
             self._layout_opts.update(kw)
         except Exception:
@@ -634,6 +654,7 @@ class StatisticalSettings(AnalysisSettingsBase):
             except Exception:
                 pass
     def build_typography(self):
+        """Build typography."""
         root, rl = page_root()
         cols = QWidget()
         cl = QHBoxLayout(cols)
@@ -822,6 +843,7 @@ class StatisticalSettings(AnalysisSettingsBase):
             except Exception:
                 pass
     def _refresh_previews(self):
+        """Refresh previews."""
         try:
             if getattr(self, '_prev1', None) is not None:
                 apply_preview_font(self._prev1, str(self._typo_opts.get('family', 'Inter')), str(self._typo_opts.get('font_style', 'Normal')))
@@ -834,6 +856,7 @@ class StatisticalSettings(AnalysisSettingsBase):
             pass
 
     def collect_layout(self):
+        """Collect layout."""
         opts = dict(self._layout_opts)
         for attr, key in (("_le_title", "title"), ("_le_x", "x_label"), ("_le_y", "y_label"),
                           ("_le_y2", "y2_label"), ("_le_leg", "legend_title"),
@@ -923,6 +946,7 @@ class StatisticalSettings(AnalysisSettingsBase):
         return dict(self._layout_opts)
 
     def collect_typography(self):
+        """Collect typography."""
         opts = dict(self._typo_opts)
         for attr, key in (("_cb_fam", "family"), ("_cb_fstyle", "font_style"),
                           ("_cb_hfont", "header_family"), ("_cb_hfstyle", "header_font_style")):

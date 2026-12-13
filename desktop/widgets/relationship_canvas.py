@@ -3,13 +3,15 @@
 Renders logical tables as draggable rounded cards connected by curved cubic
 Bezier "noodle" edges displaying join keys and cardinality (``N:1``, ``1:1``,
 ``1:N``, ``M:N``). Clicking a noodle selects that relationship for editing.
+Adapts dynamically to Light and Dark themes with transparent card bodies that
+inherit the canvas background color.
 """
 
 from __future__ import annotations
 
 from typing import Dict, List, Optional, Tuple
 
-from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPainterPathStroker, QPen
 from PySide6.QtWidgets import (
     QGraphicsItem,
@@ -18,6 +20,67 @@ from PySide6.QtWidgets import (
     QGraphicsScene,
     QGraphicsView,
 )
+
+
+def _is_dark_theme() -> bool:
+    """Return True when the active Lytrize desktop theme is dark."""
+    try:
+        from desktop.theme import current_mode
+        return str(current_mode() or "light").strip().lower() == "dark"
+    except Exception:
+        return False
+
+
+def _canvas_palette(dark: Optional[bool] = None) -> dict[str, str]:
+    """Return theme-aware colours for the Relationship Model canvas, cards, and edges."""
+    is_dark = _is_dark_theme() if dark is None else bool(dark)
+    if is_dark:
+        return {
+            "canvas_bg": "#131824",
+            "canvas_border": "rgba(148,163,184,0.28)",
+            "card_border": "#384259",
+            "card_border_sel": "#818cf8",
+            "fact_hdr_bg": "#4f46e5",
+            "fact_hdr_fg": "#ffffff",
+            "fact_pill_bg": "#ffffff",
+            "fact_pill_alpha": "42",
+            "dim_hdr_bg": "#0d9488",
+            "dim_hdr_fg": "#ffffff",
+            "dim_pill_bg": "#ffffff",
+            "dim_pill_alpha": "42",
+            "hdr_divider": "#384259",
+            "col_fg": "#cbd5e1",
+            "more_fg": "#94a3b8",
+            "edge_active": "#818cf8",
+            "edge_selected": "#f59e0b",
+            "edge_fanout": "#ef4444",
+            "edge_inactive": "#64748b",
+            "pill_bg": "#0f172a",
+            "pill_fg": "#f8fafc",
+        }
+    return {
+        "canvas_bg": "#f4f6fb",
+        "canvas_border": "rgba(100,116,139,0.28)",
+        "card_border": "#cbd5e1",
+        "card_border_sel": "#4f46e5",
+        "fact_hdr_bg": "#e0e7ff",
+        "fact_hdr_fg": "#312e81",
+        "fact_pill_bg": "#4f46e5",
+        "fact_pill_alpha": "34",
+        "dim_hdr_bg": "#ccfbf1",
+        "dim_hdr_fg": "#115e59",
+        "dim_pill_bg": "#0d9488",
+        "dim_pill_alpha": "34",
+        "hdr_divider": "#cbd5e1",
+        "col_fg": "#1e293b",
+        "more_fg": "#64748b",
+        "edge_active": "#4f46e5",
+        "edge_selected": "#d97706",
+        "edge_fanout": "#dc2626",
+        "edge_inactive": "#94a3b8",
+        "pill_bg": "#ffffff",
+        "pill_fg": "#0f172a",
+    }
 
 
 class _TableNode(QGraphicsObject):
@@ -37,6 +100,7 @@ class _TableNode(QGraphicsObject):
         *,
         is_default: bool = False,
     ) -> None:
+        """Initialize the instance and its state."""
         super().__init__()
         self.name = name
         self.role = role if role in ("fact", "dim") else "fact"
@@ -53,49 +117,63 @@ class _TableNode(QGraphicsObject):
         self.setZValue(2.0)
 
     def boundingRect(self) -> QRectF:
+        """Perform bounding rect."""
         return QRectF(0.0, 0.0, self.WIDTH, self._height)
 
     def anchor_left(self) -> QPointF:
+        """Perform anchor left."""
         return self.scenePos() + QPointF(0.0, self._height * 0.5)
 
     def anchor_right(self) -> QPointF:
+        """Perform anchor right."""
         return self.scenePos() + QPointF(self.WIDTH, self._height * 0.5)
 
     def center_scene(self) -> QPointF:
+        """Perform center scene."""
         return self.scenePos() + QPointF(self.WIDTH * 0.5, self._height * 0.5)
 
     def itemChange(self, change, value):
+        """Perform item change."""
         if change == QGraphicsItem.ItemPositionHasChanged:
             self.moved.emit()
         return super().itemChange(change, value)
 
     def paint(self, painter: QPainter, option, widget=None) -> None:
+        """Paint the table card with a theme-aware header and transparent body."""
         painter.setRenderHint(QPainter.Antialiasing, True)
         rect = self.boundingRect()
+        pal = _canvas_palette()
 
-        # Card body
-        body_bg = QColor("#1e2433")
-        border_col = QColor("#818cf8") if self.isSelected() else QColor("#384259")
-        painter.setPen(QPen(border_col, 1.6 if self.isSelected() else 1.1))
-        painter.setBrush(QBrush(body_bg))
-        painter.drawRoundedRect(rect, 8.0, 8.0)
+        # Header band (Indigo for FACT, Teal for DIM — adapts to Light/Dark theme)
+        is_fact = self.role == "fact"
+        hdr_color = QColor(pal["fact_hdr_bg"] if is_fact else pal["dim_hdr_bg"])
+        hdr_fg = QColor(pal["fact_hdr_fg"] if is_fact else pal["dim_hdr_fg"])
+        pill_bg = QColor(pal["fact_pill_bg"] if is_fact else pal["dim_pill_bg"])
+        pill_bg.setAlpha(int(pal["fact_pill_alpha"] if is_fact else pal["dim_pill_alpha"]))
 
-        # Header band (Indigo for FACT, Teal for DIM)
-        hdr_color = QColor("#4f46e5") if self.role == "fact" else QColor("#0d9488")
         hdr_path = QPainterPath()
         hdr_path.addRoundedRect(QRectF(0.0, 0.0, self.WIDTH, self.HEADER_H), 8.0, 8.0)
-        # Square off bottom corners of header band
         hdr_path.addRect(QRectF(0.0, self.HEADER_H - 8.0, self.WIDTH, 8.0))
         painter.setPen(Qt.NoPen)
         painter.setBrush(QBrush(hdr_color))
         painter.drawPath(hdr_path.simplified())
+
+        # Subtle divider below header band
+        painter.setPen(QPen(QColor(pal["hdr_divider"]), 0.9))
+        painter.drawLine(QPointF(0.5, self.HEADER_H), QPointF(self.WIDTH - 0.5, self.HEADER_H))
+
+        # Transparent card body border (inherits canvas background dynamically)
+        border_col = QColor(pal["card_border_sel"] if self.isSelected() else pal["card_border"])
+        painter.setPen(QPen(border_col, 1.6 if self.isSelected() else 1.1))
+        painter.setBrush(Qt.NoBrush)
+        painter.drawRoundedRect(rect, 8.0, 8.0)
 
         # Table title + role pill
         title_font = QFont()
         title_font.setPointSize(9)
         title_font.setBold(True)
         painter.setFont(title_font)
-        painter.setPen(QColor("#ffffff"))
+        painter.setPen(hdr_fg)
         display = self.name if len(self.name) <= 16 else (self.name[:15] + "…")
         painter.drawText(
             QRectF(8.0, 0.0, self.WIDTH - 56.0, self.HEADER_H),
@@ -103,16 +181,16 @@ class _TableNode(QGraphicsObject):
             display,
         )
 
-        pill_text = "FACT" if self.role == "fact" else "DIM"
+        pill_text = "FACT" if is_fact else "DIM"
         pill_rect = QRectF(self.WIDTH - 46.0, 6.0, 38.0, 18.0)
-        painter.setBrush(QBrush(QColor(255, 255, 255, 42)))
+        painter.setBrush(QBrush(pill_bg))
         painter.setPen(Qt.NoPen)
         painter.drawRoundedRect(pill_rect, 4.0, 4.0)
         pill_font = QFont()
         pill_font.setPointSize(7)
         pill_font.setBold(True)
         painter.setFont(pill_font)
-        painter.setPen(QColor("#ffffff"))
+        painter.setPen(hdr_fg)
         painter.drawText(pill_rect, Qt.AlignCenter, pill_text)
 
         # Columns preview
@@ -120,8 +198,9 @@ class _TableNode(QGraphicsObject):
         col_font.setPointSize(8)
         painter.setFont(col_font)
         y = self.HEADER_H + 6.0
+        col_fg = QColor(pal["col_fg"])
         for col in self._preview_cols:
-            painter.setPen(QColor("#cbd5e1"))
+            painter.setPen(col_fg)
             cdisp = col if len(col) <= 22 else (col[:21] + "…")
             painter.drawText(
                 QRectF(10.0, y, self.WIDTH - 20.0, self.ROW_H),
@@ -131,7 +210,7 @@ class _TableNode(QGraphicsObject):
             y += self.ROW_H
 
         if len(self.columns) > 4:
-            painter.setPen(QColor("#94a3b8"))
+            painter.setPen(QColor(pal["more_fg"]))
             painter.drawText(
                 QRectF(10.0, y, self.WIDTH - 20.0, self.ROW_H),
                 Qt.AlignVCenter | Qt.AlignLeft,
@@ -153,6 +232,7 @@ class _NoodleEdge(QGraphicsPathItem):
         fanout_risk: bool = False,
         on_select=None,
     ) -> None:
+        """Initialize the instance and its state."""
         super().__init__()
         self.rel_id = rel_id
         self.src_node = src_node
@@ -170,10 +250,12 @@ class _NoodleEdge(QGraphicsPathItem):
         self.update_geometry()
 
     def set_selected_state(self, selected: bool) -> None:
+        """Set selected state."""
         self._selected = bool(selected)
         self.update()
 
     def update_geometry(self) -> None:
+        """Update geometry."""
         c1 = self.src_node.center_scene()
         c2 = self.dst_node.center_scene()
         if c1.x() <= c2.x():
@@ -195,6 +277,7 @@ class _NoodleEdge(QGraphicsPathItem):
         self.prepareGeometryChange()
 
     def _pill_rect(self) -> QRectF:
+        """Perform pill rect."""
         font = QFont()
         font.setPointSize(8)
         font.setBold(self._selected)
@@ -210,6 +293,7 @@ class _NoodleEdge(QGraphicsPathItem):
         )
 
     def shape(self) -> QPainterPath:
+        """Perform shape."""
         stroker = QPainterPathStroker()
         stroker.setWidth(16.0)
         hit_path = stroker.createStroke(self.path())
@@ -217,27 +301,31 @@ class _NoodleEdge(QGraphicsPathItem):
         return hit_path
 
     def boundingRect(self) -> QRectF:
+        """Perform bounding rect."""
         base = super().boundingRect()
         return base.adjusted(-90.0, -24.0, 90.0, 24.0)
 
     def mousePressEvent(self, event) -> None:
+        """Handle mouse press interaction."""
         if callable(self._on_select):
             self._on_select(self.rel_id)
         event.accept()
 
     def paint(self, painter: QPainter, option, widget=None) -> None:
+        """Paint the curved relationship edge and theme-aware midpoint pill."""
         painter.setRenderHint(QPainter.Antialiasing, True)
+        pal = _canvas_palette()
         if not self.active:
-            color = QColor("#64748b")
+            color = QColor(pal["edge_inactive"])
             style = Qt.DashLine
         elif self._selected:
-            color = QColor("#f59e0b")
+            color = QColor(pal["edge_selected"])
             style = Qt.SolidLine
         elif self.fanout_risk:
-            color = QColor("#ef4444")
+            color = QColor(pal["edge_fanout"])
             style = Qt.SolidLine
         else:
-            color = QColor("#818cf8")
+            color = QColor(pal["edge_active"])
             style = Qt.SolidLine
 
         width = 3.2 if self._selected else 2.2
@@ -261,10 +349,10 @@ class _NoodleEdge(QGraphicsPathItem):
             tw,
             th,
         )
-        painter.setBrush(QBrush(QColor("#0f172a")))
+        painter.setBrush(QBrush(QColor(pal["pill_bg"])))
         painter.setPen(QPen(color, 1.3 if self._selected else 1.0))
         painter.drawRoundedRect(pill, 9.0, 9.0)
-        painter.setPen(QColor("#f8fafc"))
+        painter.setPen(QColor(pal["pill_fg"]))
         painter.drawText(pill, Qt.AlignCenter, text)
 
 
@@ -274,6 +362,7 @@ class RelationshipCanvas(QGraphicsView):
     relationship_selected = Signal(str)
 
     def __init__(self, parent=None) -> None:
+        """Initialize the instance and its state."""
         super().__init__(parent)
         self._scene = QGraphicsScene(self)
         self.setScene(self._scene)
@@ -281,15 +370,39 @@ class RelationshipCanvas(QGraphicsView):
         self.setDragMode(QGraphicsView.NoDrag)
         self.setViewportUpdateMode(QGraphicsView.FullViewportUpdate)
         self.setMinimumHeight(210)
-        self.setStyleSheet(
-            "QGraphicsView { border: 1px solid rgba(128,128,128,0.28); "
-            "border-radius: 6px; background: #131824; }"
-        )
+        self._last_dark: Optional[bool] = None
 
         self._nodes: Dict[str, _TableNode] = {}
         self._edges: Dict[str, _NoodleEdge] = {}
         self._selected_rel_id: str = ""
         self._saved_positions: Dict[str, Tuple[float, float]] = {}
+
+        self.apply_theme()
+
+    def apply_theme(self) -> None:
+        """Apply Light or Dark theme styling to the canvas and repaint all items."""
+        is_dark = _is_dark_theme()
+        pal = _canvas_palette(is_dark)
+        self._last_dark = is_dark
+        self.setStyleSheet(
+            f"QGraphicsView {{ border: 1px solid {pal['canvas_border']}; "
+            f"border-radius: 6px; background: {pal['canvas_bg']}; }}"
+        )
+        self._scene.setBackgroundBrush(QBrush(QColor(pal["canvas_bg"])))
+        self._scene.update()
+        if self.viewport() is not None:
+            self.viewport().update()
+
+    def changeEvent(self, event) -> None:
+        """Refresh canvas colours automatically when the application theme switches."""
+        super().changeEvent(event)
+        if event is not None and event.type() in (
+            QEvent.PaletteChange,
+            QEvent.StyleChange,
+            QEvent.ApplicationPaletteChange,
+        ):
+            if self._last_dark != _is_dark_theme():
+                self.apply_theme()
 
     def set_graph(
         self,
@@ -301,6 +414,9 @@ class RelationshipCanvas(QGraphicsView):
         diagnostics: Optional[Dict[str, dict]] = None,
     ) -> None:
         """Render *tables* and *relationships* onto the canvas."""
+        if self._last_dark != _is_dark_theme():
+            self.apply_theme()
+
         # Preserve any user-dragged node positions
         for name, node in self._nodes.items():
             pos = node.scenePos()
@@ -377,16 +493,19 @@ class RelationshipCanvas(QGraphicsView):
         self._scene.setSceneRect(bounds)
 
     def _on_node_moved(self) -> None:
+        """Handle the node moved event."""
         for edge in self._edges.values():
             edge.update_geometry()
 
     def _select_edge(self, rel_id: str) -> None:
+        """Select edge."""
         self._selected_rel_id = rel_id
         for rid, edge in self._edges.items():
             edge.set_selected_state(rid == rel_id)
         self.relationship_selected.emit(rel_id)
 
     def node_positions(self) -> Dict[str, Tuple[float, float]]:
+        """Perform node positions."""
         out: Dict[str, Tuple[float, float]] = {}
         for name, node in self._nodes.items():
             pos = node.scenePos()

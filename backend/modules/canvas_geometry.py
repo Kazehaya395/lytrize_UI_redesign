@@ -45,11 +45,6 @@ from typing import Iterable, Optional
 MIN_W = 0.12
 MIN_H = 120.0
 
-# Floor for the TITLE band only. The heading card is sized by its own text
-# (see ``title_band_height``), so it must be allowed below the chart floor --
-# clamping it to MIN_H is what turned a one-line heading into a tall mostly-
-# empty box (the "huge fixed gap above the text" report). Keep in sync with
-# the TITLE_MIN_H mirror in ``report_editor``'s clampGeom.
 TITLE_MIN_H = 24.0
 
 # Floor for SLICER cards. Compact controls (dropdown, search, slider, top_n)
@@ -62,7 +57,6 @@ STORY_MIN_H = 64.0
 # Floor for KPI cards. A KPI is a label and a number -- 3-4 lines of text, ~55px
 # of real content -- so clamping it to the CHART floor (MIN_H, 120px) left more
 # than half the card as empty space above and below the value. That is the
-# "why still padding in KPI card" screenshot: a 120px box holding 55px of text,
 # centred, with dead bands top and bottom. Exactly the mistake TITLE_MIN_H
 # exists to prevent, one card type later.
 #
@@ -73,7 +67,6 @@ STORY_MIN_H = 64.0
 # Keep in sync with KPI_MIN_H in ``report_editor``'s clampGeom.
 #
 # 66px = a 13px label line box (16) + a 32px value line box (38) + 2 x 5px
-# padding + the 2px card border. It was 76px while the card carried 8px of
 # padding a side; that padding is now 5px, and a floor left at 76 would simply
 # hold the difference open as dead space -- which is precisely what the batch
 # 21 padding report was about.
@@ -90,10 +83,6 @@ KPI_MIN_W = 0.04
 DEFAULT_W = 0.5
 DEFAULT_H = 400.0
 
-# A slicer is a control, not a chart, so it starts NARROWER than DEFAULT_W: a
-# dropdown or checkbox list at half the canvas read as a huge empty card
-# spilling over its neighbours (the "too much width" screenshot). Still wide
-# enough for a readable value list. The user can drag/resize it like any card.
 SLICER_DEFAULT_W = 0.24
 
 # The report heading is a CARD on the free canvas, exactly like a chart or a
@@ -119,11 +108,6 @@ def title_band_height(title_size, show_meta: bool = True) -> float:
     so the title card never reserves room for it.
     """
     size = max(8.0, _num(title_size, 28.0))
-    # A heading is roughly 1.35x its point size in line box. No card padding
-    # is reserved here either -- the title may touch the card edges, so the
-    # band is the text height only. The floor is the title's own (24px), NOT
-    # the canvas-wide MIN_H (120px): that floor is for charts and KPIs, and
-    # applying it to the heading is exactly the "huge fixed gap" report.
     h = size * 1.35
     return round(max(TITLE_MIN_H, min(h, 400.0)), 2)
 
