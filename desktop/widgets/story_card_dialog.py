@@ -53,6 +53,7 @@ class StoryCardDialog(QDialog):
         self._custom_bg: str = str(self._existing.get("bg_color") or "")
         self._custom_text: str = str(self._existing.get("text_color") or "")
         self._custom_title: str = str(self._existing.get("title_color") or "")
+        self._custom_accent: str = str(self._existing.get("accent_color") or "")
 
         self.setWindowTitle("Edit Story / Visual Card" if existing else "Add Story / Visual Card")
         self.setMinimumSize(520, 470)
@@ -120,6 +121,17 @@ class StoryCardDialog(QDialog):
         align_row.addWidget(self.cmb_valign)
         align_row.addStretch()
         tf.addRow("Alignment:", align_row)
+
+        tc_row = QHBoxLayout()
+        self.btn_text_color = QPushButton("Custom Text Colour…")
+        self.btn_text_color.clicked.connect(self._on_pick_text_color)
+        self.btn_text_auto = QPushButton("Auto")
+        self.btn_text_auto.clicked.connect(self._on_reset_text_color)
+        tc_row.addWidget(self.btn_text_color)
+        tc_row.addWidget(self.btn_text_auto)
+        tc_row.addStretch()
+        tf.addRow("Text colour:", tc_row)
+
         self.tabs.addTab(tab_text, "📝 Text && Typography")
 
         # Tab 2: Background Image & Appearance
@@ -170,15 +182,15 @@ class StoryCardDialog(QDialog):
         bg_row.addStretch()
         vf.addRow("Card surface:", bg_row)
 
-        tc_row = QHBoxLayout()
-        self.btn_text_color = QPushButton("Custom Text Colour…")
-        self.btn_text_color.clicked.connect(self._on_pick_text_color)
-        self.btn_text_auto = QPushButton("Auto")
-        self.btn_text_auto.clicked.connect(self._on_reset_text_color)
-        tc_row.addWidget(self.btn_text_color)
-        tc_row.addWidget(self.btn_text_auto)
-        tc_row.addStretch()
-        vf.addRow("Text colour:", tc_row)
+        ac_row = QHBoxLayout()
+        self.btn_accent_color = QPushButton("Custom Accent Colour…")
+        self.btn_accent_color.clicked.connect(self._on_pick_accent_color)
+        self.btn_accent_auto = QPushButton("Auto")
+        self.btn_accent_auto.clicked.connect(self._on_reset_accent_color)
+        ac_row.addWidget(self.btn_accent_color)
+        ac_row.addWidget(self.btn_accent_auto)
+        ac_row.addStretch()
+        vf.addRow("Accent colour:", ac_row)
 
         box_row = QHBoxLayout()
         self.spn_radius = QSpinBox()
@@ -245,6 +257,7 @@ class StoryCardDialog(QDialog):
             self.btn_bg_color.setEnabled(False)
         self._refresh_image_status()
         self._refresh_text_color_btn()
+        self._refresh_accent_color_btn()
 
     def _refresh_image_status(self) -> None:
         if self._image_uri:
@@ -298,6 +311,26 @@ class StoryCardDialog(QDialog):
         self._custom_title = "auto"
         self._refresh_text_color_btn()
 
+    def _refresh_accent_color_btn(self) -> None:
+        if self._custom_accent and self._custom_accent.lower() != "auto":
+            self.btn_accent_color.setText(f"Accent: {self._custom_accent}")
+            self.btn_accent_color.setStyleSheet(
+                f"border-left: 6px solid {self._custom_accent};"
+            )
+        else:
+            self.btn_accent_color.setText("Custom Accent Colour…")
+            self.btn_accent_color.setStyleSheet("")
+
+    def _on_pick_accent_color(self) -> None:
+        picked = QColorDialog.getColor(parent=self, title="Choose Card Accent Colour")
+        if picked.isValid():
+            self._custom_accent = picked.name()
+            self._refresh_accent_color_btn()
+
+    def _on_reset_accent_color(self) -> None:
+        self._custom_accent = "auto"
+        self._refresh_accent_color_btn()
+
     def _on_accept(self) -> None:
         title = self.txt_title.text().strip()
         body = self.txt_body.toPlainText().strip()
@@ -327,6 +360,7 @@ class StoryCardDialog(QDialog):
             "image_opacity": int(self.sld_opacity.value()),
             "overlay_scrim": self.cmb_scrim.currentText(),
             "bg_color": bg,
+            "accent_color": self._custom_accent or "auto",
             "text_color": self._custom_text or "auto",
             "title_color": self._custom_title or self._custom_text or "auto",
             "title_size": int(self.spn_title_size.value()),

@@ -437,7 +437,7 @@ class ProfilePage(QWidget):
         src_row.setSpacing(8)
 
         self.btn_pick_file = QPushButton("Choose File (CSV / Parquet / Excel)")
-        _ico_file = get_icon("nav.upload")
+        _ico_file = get_icon("unify.local_files")
         if not _ico_file.isNull():
             self.btn_pick_file.setIcon(_ico_file)
             self.btn_pick_file.setIconSize(QSize(20, 20))
@@ -445,7 +445,7 @@ class ProfilePage(QWidget):
         src_row.addWidget(self.btn_pick_file)
 
         self.btn_pick_db = QPushButton("Choose Database Table…")
-        _ico_db = get_icon("hub.kpi_datasets")
+        _ico_db = get_icon("data.database")
         if not _ico_db.isNull():
             self.btn_pick_db.setIcon(_ico_db)
             self.btn_pick_db.setIconSize(QSize(20, 20))
@@ -516,31 +516,51 @@ class ProfilePage(QWidget):
         refresh_layout.addLayout(act_row)
         root.addWidget(refresh_group)
 
-        # -- Data location info --
-        data_group = QGroupBox("")
+        # -- Data location highlighted local-first feature card --
+        data_group = QFrame()
+        data_group.setObjectName("localFeatureBanner")
+        data_group.setStyleSheet(
+            "QFrame#localFeatureBanner {"
+            "  background: qlineargradient(x1:0, y1:0, x2:1, y2:0,"
+            "    stop:0 rgba(16, 185, 129, 0.12), stop:1 rgba(99, 102, 241, 0.10));"
+            "  border: 1.5px solid rgba(16, 185, 129, 0.45);"
+            "  border-left: 5px solid #10b981;"
+            "  border-radius: 10px;"
+            "}"
+        )
         data_layout = QVBoxLayout(data_group)
-        data_layout.setContentsMargins(16, 12, 16, 16)
+        data_layout.setContentsMargins(18, 14, 18, 14)
         data_layout.setSpacing(6)
         data_head = QHBoxLayout()
-        data_head.setSpacing(6)
+        data_head.setSpacing(8)
         data_title_wrap, _ = make_icon_title(
-            "nav.upload", "Data Location", icon_size=22, title_class="cardTitle", spacing=8
+            "import.local", "Data Location", icon_size=22, title_class="cardTitle", spacing=8
         )
         data_head.addWidget(data_title_wrap)
+        privacy_badge = QLabel("Local-First Privacy")
+        privacy_badge.setStyleSheet(
+            "background: rgba(16, 185, 129, 0.18);"
+            "color: #059669;"
+            "border: 1px solid rgba(16, 185, 129, 0.45);"
+            "border-radius: 10px;"
+            "padding: 2px 10px;"
+            "font-size: 11px;"
+            "font-weight: 700;"
+        )
+        data_head.addWidget(privacy_badge)
         data_head.addStretch(1)
         data_layout.addLayout(data_head)
 
         data_desc = QLabel(
             "All data is stored locally on this device. No data is sent to any server."
         )
-        data_desc.setProperty("class", "muted")
-        data_desc.setStyleSheet("font-size: 12px;")
+        data_desc.setStyleSheet("font-size: 12px; font-weight: 600; background: transparent;")
         data_desc.setWordWrap(True)
         data_layout.addWidget(data_desc)
 
         self.lbl_db_path = QLabel("")
         self.lbl_db_path.setProperty("class", "faint")
-        self.lbl_db_path.setStyleSheet("font-size: 11px;")
+        self.lbl_db_path.setStyleSheet("font-size: 11px; background: transparent;")
         self.lbl_db_path.setWordWrap(True)
         data_layout.addWidget(self.lbl_db_path)
 

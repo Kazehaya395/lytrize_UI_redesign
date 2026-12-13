@@ -10,6 +10,22 @@ from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import QHeaderView, QLabel, QTableView, QVBoxLayout, QWidget
 
 
+def _compact_number_text(value: int | float) -> str:
+    num = float(value)
+    av = abs(num)
+    if av >= 1e12:
+        return f"{num / 1e12:,.2f}T"
+    if av >= 1e9:
+        return f"{num / 1e9:,.2f}B"
+    if av >= 1e6:
+        return f"{num / 1e6:,.2f}M"
+    if av >= 1e3:
+        return f"{num / 1e3:,.2f}K"
+    if isinstance(value, int) and not isinstance(value, bool):
+        return format(value, ",")
+    return format(num, ",.4f")
+
+
 def _number_text(value: Any, fmt: str) -> str:
     if value is None:
         return "—"
@@ -18,6 +34,8 @@ def _number_text(value: Any, fmt: str) -> str:
     if isinstance(value, (int, float)):
         if isinstance(value, float) and not math.isfinite(value):
             return "—"
+        if fmt == "compact":
+            return _compact_number_text(value)
         if isinstance(value, int) and not isinstance(value, bool):
             return format(value, ",")
         patterns = {",.4f": ",.4f", ",.3f": ",.3f", ",.2f": ",.2f",
@@ -105,9 +123,16 @@ class _TableModel(QAbstractTableModel):
                 return ("  " * depth) + marker + _number_text(
                     value, str(self.display.get("table_number_format", ",.2f")))
             return _number_text(value, str(self.display.get("table_number_format", ",.2f")))
-        if role == Qt.ItemDataRole.ToolTipRole and column == 0 and row < len(self.hierarchy):
-            return ("Click or press Enter to collapse this group" if row in self._expanded
-                    else "Click or press Enter to expand this group") if self.hierarchy[row].get("has_children") else None
+        if role == Qt.ItemDataRole.ToolTipRole:
+            if column == 0 and row < len(self.hierarchy):
+                return ("Click or press Enter to collapse this group" if row in self._expanded
+                        else "Click or press Enter to expand this group") if self.hierarchy[row].get("has_children") else None
+            if (str(self.display.get("table_number_format", "")) == "compact"
+                    and isinstance(value, (int, float))
+                    and not isinstance(value, bool)
+                    and math.isfinite(float(value))):
+                return format(value, ",") if isinstance(value, int) else format(float(value), ",.4f")
+            return None
         if role == Qt.ItemDataRole.BackgroundRole:
             bounds = self.ranges.get(column)
             heat_enabled = bool(self.display.get("table_heat_enabled", True))

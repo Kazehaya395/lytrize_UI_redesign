@@ -422,7 +422,7 @@ def _table_model_fragment(model: dict, *, key: Optional[str] = None) -> str:
             return default
 
     number_format = str(display.get("table_number_format", ",.2f"))
-    if number_format not in {",.2f", ",.1f", ",.0f", ".2f", ".1f", ".0f"}:
+    if number_format not in {"compact", ",.4f", ",.3f", ",.2f", ",.1f", ",.0f", ".2f", ".1f", ".0f"}:
         number_format = ",.2f"
     header_color = safe_color("table_header_color", "#6163df")
     font_color = safe_color("table_font_color", "#f1f5f9")
@@ -451,6 +451,19 @@ def _table_model_fragment(model: dict, *, key: Optional[str] = None) -> str:
             return "—"
         if isinstance(value, bool):
             return str(value)
+        if number_format == "compact" and isinstance(value, (int, float)):
+            av = abs(float(value))
+            if av >= 1e12:
+                return f"{float(value) / 1e12:,.2f}T"
+            if av >= 1e9:
+                return f"{float(value) / 1e9:,.2f}B"
+            if av >= 1e6:
+                return f"{float(value) / 1e6:,.2f}M"
+            if av >= 1e3:
+                return f"{float(value) / 1e3:,.2f}K"
+            if isinstance(value, int):
+                return format(value, ",")
+            return format(float(value), ",.4f")
         if isinstance(value, int):
             return format(value, ",")
         if isinstance(value, (int, float)):
@@ -727,6 +740,7 @@ def _story_card_render(obj_id: str, props: dict, style_attr: str,
     title = str(props.get("title") or "").strip()
     body = str(props.get("text") or "")
     bg_color = str(props.get("bg_color") or "").strip()
+    accent_color = str(props.get("accent_color") or "").strip()
     txt_color = str(props.get("text_color") or "").strip()
     title_color = str(props.get("title_color") or "").strip()
     show_border = props.get("show_border", False)
@@ -769,6 +783,9 @@ def _story_card_render(obj_id: str, props: dict, style_attr: str,
     if not show_border:
         style_attr += "border:none;"
         extra_attrs += ' data-ly-nostyle-bd="1"'
+    if accent_color and accent_color.lower() != "auto":
+        safe_acc = color_fn(accent_color, accent_color)
+        style_attr += f"border-top:4px solid {escape(safe_acc)};"
     style_attr += f"border-radius:{radius}px;"
     extra_attrs += ' data-ly-nostyle-radius="1"'
     if show_shadow:

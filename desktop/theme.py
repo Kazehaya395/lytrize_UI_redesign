@@ -279,7 +279,7 @@ QFrame#sidebar {{ background: palette(window); border-right: 1px solid palette(m
 QLabel#brand {{ font-size: 20px; font-weight: 700; color: palette(window-text); }}
 QLabel#brand_sub {{ font-size: 12px; font-weight: 600; color: palette(window-text); padding: 0 0 12px; }}
 QLabel#version {{ font-size: 11px; color: palette(dark); padding: 0px 8px; }}
-QListWidget#nav_list {{ background: transparent; border: none; font-size: 14px; font-weight: 600; color: palette(window-text); outline: none; }}
+QListWidget#nav_list {{ background: transparent; border: none; font-size: 14px; font-weight: 700; color: palette(window-text); outline: none; }}
 QListWidget#nav_list::item {{ background: transparent; padding: 10px 12px; border-radius: 8px; margin: 2px 0; }}
 QListWidget#nav_list::item:hover {{ background: {ACCENT_RGBA_HOVER}; }}
 QListWidget#nav_list::item:selected {{ background: {ACCENT_RGBA_SELECTED}; color: palette(text); }}
@@ -294,13 +294,13 @@ QLabel[class="cardSub"] {{ font-size: 12px; font-weight: 600; color: palette(win
 QLabel[class="sectionTitle"] {{ font-size: 15px; font-weight: 700; color: palette(window-text); margin-top: 8px; }}
 QLabel[class="muted"] {{ color: palette(window-text); }}
 QLabel[class="faint"] {{ color: palette(dark); }}
-QLabel[class="kpiLabel"] {{ font-size: 11px; font-weight: 600; color: palette(window-text); }}
+QLabel[class="kpiLabel"] {{ font-size: 11px; font-weight: 700; color: palette(window-text); }}
 QLabel[class="kpiValue"] {{ font-size: 14px; font-weight: 700; color: palette(window-text); }}
 QLabel[class="kpiDelta"] {{ font-size: 11px; color: #34d399; }}
 QLabel[class="heroHeadline"] {{ font-size: 25px; font-weight: 700; color: palette(window-text); }}
-QLabel[class="heroSubtitle"] {{ font-size: 15px; color: palette(dark); }}
+QLabel[class="heroSubtitle"] {{ font-size: 15px; font-weight: 700; color: palette(dark); }}
 QLabel[class="statValue"] {{ font-size: 26px; font-weight: 700; color: palette(window-text); }}
-QLabel[class="statLabel"] {{ font-size: 12px; font-weight: 600; color: palette(dark); }}
+QLabel[class="statLabel"] {{ font-size: 12px; font-weight: 700; color: palette(dark); }}
 QLabel[class="warning"] {{ font-size: 12px; font-weight: 600; color: #b45309; background: {WARNING_RGBA}; border: 1px solid {WARNING_RGBA_BORDER}; border-radius: 6px; padding: 8px; }}
 QLabel[class="iconEmoji"] {{ font-size: 18px; }}
 """
@@ -329,7 +329,7 @@ def _statusbar_qss():
 
 def _buttons_qss():
     return f"""
-QPushButton {{ background: transparent; color: palette(window-text); border: 1.5px solid palette(mid); border-radius: 8px; padding: 7px 14px; font-weight: 600; font-size: {BASE_FONT_PT}dpt; }}
+QPushButton {{ background: transparent; color: palette(window-text); border: 1.5px solid palette(mid); border-radius: 8px; padding: 7px 14px; font-weight: 700; font-size: {BASE_FONT_PT}dpt; }}
 QPushButton:hover {{ background: {ACCENT_RGBA_HOVER}; border-color: {ACCENT_LIGHT}; color: palette(window-text); }}
 QPushButton:pressed {{ background: {ACCENT_RGBA_SELECTED}; border-color: {ACCENT}; }}
 QPushButton:disabled {{ background: transparent; color: palette(mid); border: 1.5px solid palette(midlight); }}
@@ -347,7 +347,7 @@ QPushButton[kind="danger"]:pressed {{ background: rgba(239,68,68,0.20); border: 
 QPushButton[kind="danger"]:disabled {{ background: transparent; color: palette(mid); border: 1.5px solid palette(midlight); }}
 QPushButton[kind="ghost"] {{ background: transparent; color: palette(window-text); border: 1px solid transparent; padding: 6px 10px; border-radius: 8px; }}
 QPushButton[kind="ghost"]:hover {{ background: {ACCENT_RGBA_HOVER}; border-color: rgba(99,102,241,0.45); color: palette(window-text); }}
-QPushButton[kind="secondary"] {{ background: transparent; color: palette(window-text); border: 1.5px solid rgba(99,102,241,0.48); border-radius: 8px; padding: 7px 14px; font-weight: 600; }}
+QPushButton[kind="secondary"] {{ background: transparent; color: palette(window-text); border: 1.5px solid rgba(99,102,241,0.48); border-radius: 8px; padding: 7px 14px; font-weight: 700; }}
 QPushButton[kind="secondary"]:hover {{ background: rgba(99,102,241,0.10); border: 2px solid {ACCENT_LIGHT}; color: palette(window-text); }}
 QPushButton[kind="secondary"]:pressed {{ background: {ACCENT_RGBA_SELECTED}; border-color: {ACCENT}; }}
 QPushButton[kind="secondary"]:checked {{ background: rgba(99,102,241,0.24); color: palette(window-text); border: 2px solid {ACCENT_LIGHT}; }}
@@ -393,7 +393,7 @@ QListWidget::item:selected, QListView::item:selected {{ background: {ACCENT_RGBA
 def _tabs_qss():
     return f"""
 QTabWidget::pane {{ border: 1px solid palette(midlight); border-radius: 6px; background: palette(window); top: -1px; }}
-QTabBar::tab {{ background: transparent; color: palette(window-text); padding: 8px 14px; border: none; border-bottom: 2px solid transparent; font-weight: 600; font-size: {BASE_FONT_PT}dpt; }}
+QTabBar::tab {{ background: transparent; color: palette(window-text); padding: 8px 14px; border: none; border-bottom: 2px solid transparent; font-weight: 700; font-size: {BASE_FONT_PT}dpt; }}
 QTabBar::tab:hover {{ color: palette(window-text); }}
 QTabBar::tab:selected {{ color: {ACCENT}; border-bottom: 2px solid {ACCENT}; }}
 """
@@ -401,7 +401,7 @@ QTabBar::tab:selected {{ color: {ACCENT}; border-bottom: 2px solid {ACCENT}; }}
 
 def _groupbox_qss():
     return """
-QGroupBox { background: palette(alternate-base); border: 1px solid palette(mid); border-radius: 8px; margin-top: 10px; padding-top: 8px; font-weight: 600; color: palette(window-text); }
+QGroupBox { background: palette(alternate-base); border: 1px solid palette(mid); border-radius: 8px; margin-top: 10px; padding-top: 8px; font-weight: 700; color: palette(window-text); }
 QGroupBox::title { subcontrol-origin: margin; left: 12px; padding: 0 6px; color: palette(window-text); }
 """
 

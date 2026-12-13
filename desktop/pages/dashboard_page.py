@@ -900,21 +900,15 @@ class DashboardPage(QWidget):
         layout.setContentsMargins(6, 6, 10, 6)
         layout.setSpacing(8)
 
-        # 1. Dashboard Info -------------------------------------------------
+        # 1. Session Info ---------------------------------------------------
         info = CollapsibleSection(
-            "Dashboard Info", expanded=True, icon="canvas.dashboard_info"
+            "Session Info", expanded=True, icon="canvas.session_info"
         )
         self.session_name = QLineEdit()
         self.session_name.setPlaceholderText("Session name")
         info.add(FieldRow("Session", self.session_name,
                           "Saved with the session; used as the report title "
                           "when no title is set."))
-        self.dash_title = QLineEdit()
-        self.dash_title.setPlaceholderText("e.g. Q1 2025 Sales Dashboard")
-        info.add(FieldRow("Title", self.dash_title,
-                          "The report's heading. Leave blank to reuse the "
-                          "session name. It is a card on the board like any "
-                          "other: drag it, resize it, tidy it."))
         self.layout_mode = QComboBox()
         self.layout_mode.addItems(["Portrait", "Landscape"])
         info.add(FieldRow("Orientation", self.layout_mode,
@@ -970,28 +964,11 @@ class DashboardPage(QWidget):
         slicer_group.add(slicer_hint)
         layout.addWidget(slicer_group)
 
-        # 5. Notes Styling --------------------------------------------------
-        notes_group = CollapsibleSection(
-            "Notes Styling", expanded=False, icon="canvas.notes_styling"
-        )
-        for key, label in (("ex_not_bg", "Background"),
-                           ("ex_not_bd", "Border")):
-            notes_group.add(FieldRow(label, self._make_color_field(key)))
-        layout.addWidget(notes_group)
-
-        # 6. Notes Typography -----------------------------------------------
+        # 5. Notes Typography (includes Background & Border) ----------------
         layout.addWidget(self._build_typography_group(
             "Notes Typography", prefix="ex_notes", expanded=False,
             icon="canvas.notes_typography",
         ))
-
-        # 7. Text & Accent --------------------------------------------------
-        text_group = CollapsibleSection(
-            "Text & Accent", expanded=False, icon="canvas.text_accent"
-        )
-        for key, label in (("ex_text", "Text"), ("ex_accent", "Accent")):
-            text_group.add(FieldRow(label, self._make_color_field(key)))
-        layout.addWidget(text_group)
 
         # 8. Story & Visual Cards -------------------------------------------
         story_group = CollapsibleSection(
@@ -1738,6 +1715,14 @@ class DashboardPage(QWidget):
         the same layout model as the KPI Text section. Notes stays as-is."""
         group = CollapsibleSection(title, expanded=expanded, icon=icon)
 
+        if prefix == "ex_title":
+            self.dash_title = QLineEdit()
+            self.dash_title.setPlaceholderText("e.g. Q1 2025 Sales Dashboard")
+            group.add(FieldRow(
+                "Title", self.dash_title,
+                "The report's heading. Leave blank to reuse the session name. "
+                "It is a card on the board like any other: drag it, resize it, tidy it."))
+
         font_key = f"{prefix}_font"
         font_combo = QFontComboBox()
         font_combo.setCurrentFont(QFont(self.bridge.get(font_key, _STYLE_DEFAULTS[font_key])))
@@ -1799,6 +1784,11 @@ class DashboardPage(QWidget):
                 "Card padding", self.ex_title_pad,
                 "Inner padding of the title card in pixels. Zero removes "
                 "the space between the heading and the card's edge."))
+
+        if prefix == "ex_notes":
+            for key, label in (("ex_not_bg", "Background"),
+                               ("ex_not_bd", "Border")):
+                group.add(FieldRow(label, self._make_color_field(key)))
 
         return group
 

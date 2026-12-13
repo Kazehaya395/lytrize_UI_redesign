@@ -225,7 +225,7 @@ class AnalysisPage(QWidget):
 
         self.analysis_list = QListWidget()
         self.analysis_list.setIconSize(QSize(26, 26))
-        self.analysis_list.setStyleSheet("font-size: 12px;")
+        self.analysis_list.setStyleSheet("font-size: 12px; font-weight: 700;")
         for opt in ANALYSIS_OPTIONS:
             item = QListWidgetItem(opt["name"])
             ico = get_analysis_icon(opt["id"], opt["name"])
@@ -573,6 +573,21 @@ class AnalysisPage(QWidget):
                 "categorical": list(cat or []),
                 "datetime": list(dt or [])}
 
+    def _refresh_roles(self, df) -> dict:
+        """Resolve and cache column roles from the user's Column Classification."""
+        roles = resolve_roles(
+            df,
+            explicit=self._user_classification(),
+            value_sig_map=self.bridge.get("cls_value_sig") or None,
+        )
+        self._roles = roles
+        self._num = num_cols(df, roles=roles)
+        self._cat = cat_cols(df, roles=roles)
+        self._dt = dt_cols(df, roles=roles)
+        self._dims = dim_cols(df, roles=roles)
+        self._all_cols = df.columns
+        return roles
+
     def _build_config_panel(self, aid: str, prefill: Optional[dict] = None,
                             target_uid: Optional[str] = None,
                             bind: bool = True) -> None:
@@ -611,17 +626,7 @@ class AnalysisPage(QWidget):
         # ``column_roles`` owns the precedence rules (user wins, auto-detect
         # is the fallback, no column is ever dropped) so every chart type
         # behaves identically without each one re-deriving anything.
-        roles = resolve_roles(
-            df,
-            explicit=self._user_classification(),
-            value_sig_map=self.bridge.get("cls_value_sig") or None,
-        )
-        self._roles = roles
-        self._num = num_cols(df, roles=roles)
-        self._cat = cat_cols(df, roles=roles)
-        self._dt = dt_cols(df, roles=roles)
-        self._dims = dim_cols(df, roles=roles)
-        self._all_cols = df.columns
+        roles = self._refresh_roles(df)
 
         opt = next((o for o in ANALYSIS_OPTIONS if o["id"] == aid), None)
         name = opt["name"] if opt else aid
@@ -795,8 +800,8 @@ class AnalysisPage(QWidget):
     def _show_descriptive(self) -> None:
         self._active_analysis = "descriptive"
         self.config_panel.setVisible(False)
-        self._refresh_descriptive_table()
         self._show_chart_area(True)
+        self._refresh_descriptive_table()
 
     def _refresh_descriptive_table(self) -> None:
         """Build the descriptive overview off the UI thread.
@@ -811,6 +816,8 @@ class AnalysisPage(QWidget):
         """
         df = self._active_analysis_df()
         if df is None:
+            self._clear_descriptive_table()
+            self._sync_stack(self._STACK_EMPTY)
             return
         while self.descriptive_container_layout.count():
             item = self.descriptive_container_layout.takeAt(0)
@@ -820,9 +827,19 @@ class AnalysisPage(QWidget):
         placeholder = QLabel("Computing overview…")
         placeholder.setProperty("class", "faint")
         self.descriptive_container_layout.addWidget(placeholder)
+        self._refresh_roles(df)
+        roles = getattr(self, "_roles", None)
+        polars_ds = (
+            None
+            if self._selected_grain_table()
+            else self.bridge.polars_dataset(create_if_missing=False)
+        )
         token = getattr(self, "_descriptive_token", 0) + 1
         self._descriptive_token = token
-        worker = ChartGenerationWorker("descriptive", df, {}, self)
+        worker = ChartGenerationWorker(
+            "descriptive", df, {}, self,
+            roles=roles, polars_dataset=polars_ds,
+        )
         worker.finished_ok.connect(
             lambda results: self._on_descriptive_finished(token, results))
         worker.failed.connect(
@@ -836,6 +853,11 @@ class AnalysisPage(QWidget):
             w = item.widget()
             if w is not None:
                 w.deleteLater()
+
+    def _clear_descriptive_table(self) -> None:
+        """Invalidate any in-flight descriptive worker and clear the table pane."""
+        self._descriptive_token = getattr(self, "_descriptive_token", 0) + 1
+        self._take_descriptive_placeholder()
 
     def _on_descriptive_finished(self, token: int, results) -> None:
         if token != getattr(self, "_descriptive_token", 0):
@@ -853,11 +875,23 @@ class AnalysisPage(QWidget):
                         card.btn_up, card.btn_down, card.btn_fullwidth):
                 btn.setVisible(False)
             self.descriptive_container_layout.addWidget(card, stretch=1)
+        else:
+            empty_lbl = QLabel(
+                "No numeric metric columns available for Descriptive Statistics. "
+                "Classify at least one numeric column as Metric in Data Studio."
+            )
+            empty_lbl.setProperty("class", "muted")
+            empty_lbl.setWordWrap(True)
+            self.descriptive_container_layout.addWidget(empty_lbl)
 
     def _on_descriptive_failed(self, token: int, error: str) -> None:
         if token != getattr(self, "_descriptive_token", 0):
             return
         self._take_descriptive_placeholder()
+        err_lbl = QLabel(f"Could not compute Descriptive Statistics: {error}")
+        err_lbl.setProperty("class", "warning")
+        err_lbl.setWordWrap(True)
+        self.descriptive_container_layout.addWidget(err_lbl)
         log.error("Descriptive run failed: %s", error)
 
     def _show_chart_area(self, descriptive: bool) -> None:
@@ -1488,6 +1522,10 @@ class AnalysisPage(QWidget):
         if getattr(self, "_needs_df_refresh", False):
             self._needs_df_refresh = False
             self._on_df_changed(self.bridge.df)
+        else:
+            df = self._active_analysis_df()
+            if df is not None and self._current_df_context_sig(df) != self._df_context_sig:
+                self._on_df_changed(df)
         if getattr(self, "_needs_refresh", False):
             self._needs_refresh = False
             self._refresh_charts()
@@ -1721,7 +1759,10 @@ class AnalysisPage(QWidget):
         )
         if reply == QMessageBox.Yes:
             self.bridge.clear_charts()
+            self._clear_descriptive_table()
             self._refresh_charts()
+            if self._active_analysis == "descriptive":
+                self._sync_stack(self._STACK_EMPTY)
             self.bridge.save_draft()
 
     def _current_df_context_sig(self, df: Optional[pl.DataFrame]) -> Optional[tuple]:
@@ -1761,11 +1802,12 @@ class AnalysisPage(QWidget):
             self._all_cols = []
             self._geo_profile_cache = None
             self._settings_target_uid = None
-            if hasattr(self, "_desc_token"):
-                self._desc_token += 1
+            self._needs_df_refresh = False
+            self._clear_descriptive_table()
             if hasattr(self.config_panel, "clear_active"):
                 self.config_panel.clear_active()
             self.config_panel.setVisible(False)
+            self._sync_stack(self._STACK_EMPTY)
             return
 
         if not self.isVisible():
@@ -1786,6 +1828,7 @@ class AnalysisPage(QWidget):
         if self._active_analysis == "descriptive":
             self._df_context_sig = cur_sig
             try:
+                self._refresh_roles(df)
                 self._refresh_descriptive_table()
             except Exception:
                 log.debug("analysis df_changed: could not refresh descriptive table", exc_info=True)

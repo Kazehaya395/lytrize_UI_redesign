@@ -738,6 +738,7 @@
       var wfLblFmt = function (params) {
         var meta = params && params.data && params.data.wfStep;
         if (!meta) return "";
+        if (Number(meta.value) === 0) return "";
         var prefix = (!meta.is_total && meta.value > 0) ? "+" : "";
         return prefix + formatLyValue(meta.value, labelNumberFormat);
       };
@@ -880,6 +881,7 @@
            formatter: function (params) {
              var st = params && params.data && params.data.funnelStage;
              if (!st) return String(params.name || "");
+             if (Number(st.value) === 0) return "";
              var vTxt = formatLyValue(st.value, labelNumberFormat);
              if (fnLblMode === "value") return st.name + ": " + vTxt;
              if (fnLblMode === "pct_first") return st.name + ": " + (st.overall_conversion != null ? Number(st.overall_conversion).toFixed(1) + "%" : vTxt);
@@ -1460,6 +1462,7 @@
             var nm = String(params && params.name != null ? params.name : "");
             var pct = params && params.percent != null ? (params.percent + "%") : "";
             var rawVal = params && params.value != null ? Number(params.value) : null;
+            if (rawVal !== null && isFinite(rawVal) && rawVal === 0) return "";
             var valTxt = (rawVal !== null && isFinite(rawVal)) ? formatLyValue(rawVal, labelNumberFormat) : String(params && params.value != null ? params.value : "");
             if (labels.formatter === "label+percent") return nm + "\n" + pct;
             if (labels.formatter === "label+value") return nm + "\n" + valTxt;
@@ -1681,9 +1684,12 @@
           show: labels.show !== false && width > 420 && height > 300,
           formatter: function (params) {
             var value = params.value && params.value[2];
+            if (value == null) return "";
+            var isCorr = String(((model.recipe || {}).chart_type) || "").toLowerCase() === "correlation";
+            if (!isCorr && Number(value) === 0) return "";
             var precision = Number.isFinite(Number(labels.precision)) ?
               Math.max(0, Math.min(10, Number(labels.precision))) : 2;
-            return value == null ? "" : Number(value).toFixed(precision);
+            return Number(value).toFixed(precision);
           }}),
         itemStyle: (display.show_border || display.colorbar_border) ? {
           borderColor: autoValueColor === "#111827" ? "rgba(15,23,42,0.34)" : "rgba(248,250,252,0.38)",
@@ -1896,6 +1902,7 @@
           itemStyle: isLine ? (lineColor ? {color: lineColor} : undefined) :
             (display.histogram_opacity !== undefined ? {opacity: Number(display.histogram_opacity)} : undefined),
           barMaxWidth: isCategorical ? 48 : undefined,
+          labelLayout: {hideOverlap: true},
           label: {
             show: axisLabelsVisible,
             position: (labels.position || layout.label_position) === "inside" ? "inside" :
@@ -1910,6 +1917,7 @@
               var value = params.value && typeof params.value === "object" ? params.value.value : params.value;
               if (value == null) return "";
               var n = Number(value);
+              if (isFinite(n) && n === 0) return "";
               if (isLine && isStacked100 && !isSecondaryAxis && isFinite(n)) {
                 return n.toFixed(1).replace(/\.0$/, "") + "%";
               }

@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from PySide6.QtCore import Qt, QThread, Signal
+from desktop.widgets.icon_registry import get_pixmap
 from PySide6.QtWidgets import (
     QDialog,
     QFrame,
@@ -301,9 +302,20 @@ class ImportSourceDialog(QDialog):
         root.setContentsMargins(20, 18, 20, 18)
         root.setSpacing(12)
 
-        heading = QLabel("☁️ Add Dataset from Cloud" if self._cloud_only else "📁 Import Dataset")
+        hdr_row = QHBoxLayout()
+        hdr_row.setContentsMargins(0, 0, 0, 0)
+        hdr_row.setSpacing(8)
+        hdr_pm = get_pixmap("unify.cloud" if self._cloud_only else "nav.upload", 24)
+        if not hdr_pm.isNull():
+            hdr_ico = QLabel()
+            hdr_ico.setPixmap(hdr_pm)
+            hdr_ico.setFixedSize(24, 24)
+            hdr_row.addWidget(hdr_ico)
+        heading = QLabel("Add Dataset from Cloud" if self._cloud_only else "Import Dataset")
         heading.setProperty("class", "pageTitle")
-        root.addWidget(heading)
+        hdr_row.addWidget(heading)
+        hdr_row.addStretch()
+        root.addLayout(hdr_row)
 
         sub = QLabel(
             "Choose a dataset from Google Drive, OneDrive, or SharePoint to include in your model."
@@ -315,8 +327,9 @@ class ImportSourceDialog(QDialog):
 
         # -- 1. Local File Card --
         local_card = self._make_card(
-            title="💻 Local Computer",
+            title="Local Computer",
             desc="Open CSV, Excel (.xlsx / .xls), or Parquet files stored on this machine.",
+            icon_key="import.local",
         )
         self.btn_local = QPushButton("Browse Local Files…")
         self.btn_local.setProperty("kind", "primary")
@@ -327,8 +340,9 @@ class ImportSourceDialog(QDialog):
 
         # -- 2. Google Drive & Sheets Card --
         gdrive_card = self._make_card(
-            title="☁️ Google Drive & Google Sheets",
+            title="Google Drive & Google Sheets",
             desc="Sign in with Google and pick .csv, .xlsx, or native Google Sheets.",
+            icon_key="import.gdrive",
         )
         gd_row = QHBoxLayout()
         gd_row.setSpacing(8)
@@ -351,8 +365,9 @@ class ImportSourceDialog(QDialog):
 
         # -- 3. Microsoft OneDrive & SharePoint Card --
         ms_card = self._make_card(
-            title="☁️ Microsoft OneDrive & SharePoint",
+            title="Microsoft OneDrive & SharePoint",
             desc="Browse Personal/Business OneDrive folders or SharePoint Document Libraries.",
+            icon_key="import.ms",
         )
         ms_row = QHBoxLayout()
         ms_row.setSpacing(8)
@@ -401,18 +416,30 @@ class ImportSourceDialog(QDialog):
         root.addLayout(footer)
 
     @staticmethod
-    def _make_card(title: str, desc: str) -> QFrame:
+    def _make_card(title: str, desc: str, icon_key: str = "") -> QFrame:
         card = QFrame()
         card.setProperty("class", "card")
         lay = QVBoxLayout(card)
         lay.setContentsMargins(14, 12, 14, 12)
         lay.setSpacing(6)
+        title_row = QHBoxLayout()
+        title_row.setContentsMargins(0, 0, 0, 0)
+        title_row.setSpacing(8)
+        if icon_key:
+            pm = get_pixmap(icon_key, 20)
+            if not pm.isNull():
+                lbl_ico = QLabel()
+                lbl_ico.setPixmap(pm)
+                lbl_ico.setFixedSize(20, 20)
+                title_row.addWidget(lbl_ico)
         lbl_t = QLabel(title)
         lbl_t.setStyleSheet("font-weight: 700; font-size: 13px;")
+        title_row.addWidget(lbl_t)
+        title_row.addStretch()
         lbl_d = QLabel(desc)
         lbl_d.setProperty("class", "muted")
         lbl_d.setWordWrap(True)
-        lay.addWidget(lbl_t)
+        lay.addLayout(title_row)
         lay.addWidget(lbl_d)
         return card
 

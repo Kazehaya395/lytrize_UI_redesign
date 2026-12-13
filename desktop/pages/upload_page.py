@@ -126,13 +126,21 @@ class UploadPage(QWidget):
             "(Google Drive, OneDrive, SharePoint)."
         )
         header.addWidget(self.btn_import)
-        self.btn_combine = QPushButton("🔗 Combine / Merge CSVs…")
+        self.btn_combine = QPushButton("Unify")
+        _ico_unify = get_icon("data.unify")
+        if not _ico_unify.isNull():
+            self.btn_combine.setIcon(_ico_unify)
+            self.btn_combine.setIconSize(QSize(20, 20))
         self.btn_combine.setProperty("kind", "secondary")
         self.btn_combine.setToolTip(
-            "Append or join multiple CSV, Parquet, or Excel datasets offline."
+            "Unify, append, or join multiple CSV, Parquet, or Excel datasets offline."
         )
         header.addWidget(self.btn_combine)
-        self.btn_db = QPushButton("🗄 From database…")
+        self.btn_db = QPushButton("Database")
+        _ico_db = get_icon("data.database")
+        if not _ico_db.isNull():
+            self.btn_db.setIcon(_ico_db)
+            self.btn_db.setIconSize(QSize(20, 20))
         self.btn_db.setProperty("kind", "secondary")
         self.btn_db.setToolTip(
             "Load a table or SQL query from a database (PostgreSQL built in).\n"

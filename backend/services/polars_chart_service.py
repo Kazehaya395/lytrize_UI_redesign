@@ -1198,12 +1198,17 @@ def build_descriptive_table_chart(dataset: PolarsDataset, *,
     if not isinstance(dataset, PolarsDataset):
         raise TypeError("build_descriptive_table_chart requires a PolarsDataset")
     schema = dataset.schema
-    role_numeric = list((roles or {}).get("numeric") or [])
-    numeric = ([name for name in role_numeric if name in schema
-                and name != dataset.row_id]
-               if role_numeric else
-               [name for name, dtype in schema.items()
-                if name != dataset.row_id and dtype.is_numeric()])
+    if roles is not None and "numeric" in roles:
+        role_numeric = list(roles.get("numeric") or [])
+        numeric = [
+            name for name in role_numeric
+            if name in schema and name != dataset.row_id and schema[name].is_numeric()
+        ]
+    else:
+        numeric = [
+            name for name, dtype in schema.items()
+            if name != dataset.row_id and dtype.is_numeric()
+        ]
     if not numeric:
         return None
 
@@ -1250,7 +1255,7 @@ def build_descriptive_table_chart(dataset: PolarsDataset, *,
             "table_row_height": int(layout.get("table_row_height", 26)),
             "table_header_height": int(layout.get("table_header_height", 28)),
             "table_index_align": "left", "table_data_align": "right",
-            "table_number_format": str(layout.get("table_number_format", ",.4f")),
+            "table_number_format": str(layout.get("table_number_format", "compact")),
             "table_font_color": str(layout.get("table_font_color", "auto")),
             "table_header_color": str(layout.get("table_header_color", "#6163df")),
             "table_stripe_even_color": str(layout.get("table_stripe_even_color", "auto")),

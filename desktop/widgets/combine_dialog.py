@@ -6,6 +6,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Optional
 
+from PySide6.QtCore import QSize
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -33,6 +34,7 @@ from PySide6.QtWidgets import (
 )
 
 from desktop.widgets.relationship_canvas import RelationshipCanvas
+from desktop.widgets.icon_registry import get_icon
 from desktop.widgets.resizable_table import ResizableTableView
 from services.data_engine import excel_sheet_names
 from services.dataset_composer import (
@@ -129,16 +131,30 @@ class CombineDatasetsDialog(QDialog):
 
         # File picker bar + list
         file_bar = QHBoxLayout()
-        self.btn_add_files = QPushButton("➕ Add Files (CSV / Parquet / Excel)…")
+        self.btn_add_files = QPushButton("Local Files")
+        _ico_lf = get_icon("unify.local_files")
+        if not _ico_lf.isNull():
+            self.btn_add_files.setIcon(_ico_lf)
+            self.btn_add_files.setIconSize(QSize(18, 18))
         self.btn_add_files.setProperty("kind", "primary")
+        self.btn_add_files.setToolTip("Add local CSV, Parquet, or Excel files.")
         self.btn_add_files.clicked.connect(self._on_add_files)
-        self.btn_add_cloud = QPushButton("☁️ Add from Cloud…")
+        self.btn_add_cloud = QPushButton("Cloud")
+        _ico_cl = get_icon("unify.cloud")
+        if not _ico_cl.isNull():
+            self.btn_add_cloud.setIcon(_ico_cl)
+            self.btn_add_cloud.setIconSize(QSize(18, 18))
         self.btn_add_cloud.setProperty("kind", "secondary")
         self.btn_add_cloud.setToolTip(
             "Import a dataset from Google Drive, OneDrive, or SharePoint into this Union, Join, or Relationship Model."
         )
         self.btn_add_cloud.clicked.connect(self._on_add_cloud_file)
         self.btn_remove_file = QPushButton("Remove Selected")
+        _ico_rm = get_icon("unify.remove_selected")
+        if not _ico_rm.isNull():
+            self.btn_remove_file.setIcon(_ico_rm)
+            self.btn_remove_file.setIconSize(QSize(18, 18))
+        self.btn_remove_file.setProperty("kind", "secondary")
         self.btn_remove_file.clicked.connect(self._on_remove_selected)
         file_bar.addWidget(self.btn_add_files)
         file_bar.addWidget(self.btn_add_cloud)
@@ -152,6 +168,7 @@ class CombineDatasetsDialog(QDialog):
 
         # Mode tabs: Union vs Join vs Relationship Model
         self.tabs = _ModeTabWidget()
+        self.tabs.setIconSize(QSize(18, 18))
 
         # Tab 0: Union / Append
         union_tab = QWidget()
@@ -234,7 +251,7 @@ class CombineDatasetsDialog(QDialog):
         )
         u_lay.addWidget(self.chk_duckdb_union)
 
-        self.tabs.addTab(union_tab, "📚 Append Rows (Union)")
+        self.tabs.addTab(union_tab, get_icon("unify.union"), "Append Rows (Union)")
 
         # Tab 1: Join / Flat Denormalized Merge
         join_tab = QWidget()
@@ -254,11 +271,11 @@ class CombineDatasetsDialog(QDialog):
         self._join_layout.addStretch()
         self._join_scroll.setWidget(self._join_container)
         j_lay.addWidget(self._join_scroll, stretch=1)
-        self.tabs.addTab(join_tab, "🔗 Merge Columns (Join)")
+        self.tabs.addTab(join_tab, get_icon("unify.join"), "Merge Columns (Join)")
 
         # Tab 2: Tableau-style Relationship Model (Star Schema)
         model_tab = self._build_relationship_tab()
-        self.tabs.addTab(model_tab, "🧩 Relationship Model (Star Schema)")
+        self.tabs.addTab(model_tab, get_icon("unify.model"), "Relationship Model (Star Schema)")
 
         self.tabs.currentChanged.connect(self._on_tab_changed)
         self._root_layout = root
@@ -268,7 +285,12 @@ class CombineDatasetsDialog(QDialog):
 
         # Schema preview strip
         prev_row = QHBoxLayout()
-        self.btn_preview = QPushButton("🔍 Test && Preview Schema (50 rows)")
+        self.btn_preview = QPushButton("Test && Preview Schema (50 rows)")
+        _ico_pv = get_icon("unify.preview")
+        if not _ico_pv.isNull():
+            self.btn_preview.setIcon(_ico_pv)
+            self.btn_preview.setIconSize(QSize(18, 18))
+        self.btn_preview.setProperty("kind", "secondary")
         self.btn_preview.clicked.connect(self._on_preview)
         self.lbl_preview = QLabel("Add 2+ files to combine, merge, or build a Relationship Model.")
         self.lbl_preview.setWordWrap(True)
@@ -293,6 +315,10 @@ class CombineDatasetsDialog(QDialog):
         ok_btn = self.buttons.button(QDialogButtonBox.Ok)
         if ok_btn is not None:
             ok_btn.setText("Combine && Load Dataset →")
+            ok_btn.setProperty("kind", "primary")
+        cancel_btn = self.buttons.button(QDialogButtonBox.Cancel)
+        if cancel_btn is not None:
+            cancel_btn.setProperty("kind", "secondary")
         self.buttons.accepted.connect(self._on_accept)
         self.buttons.rejected.connect(self.reject)
         root.addWidget(self.buttons)
@@ -453,10 +479,10 @@ class CombineDatasetsDialog(QDialog):
         if ok_btn is not None:
             if index == 2:
                 ok_btn.setText("Load Relationship Model →")
-                self.btn_preview.setText("🔍 Validate Relationship Model")
+                self.btn_preview.setText("Validate Relationship Model")
             else:
                 ok_btn.setText("Combine && Load Dataset →")
-                self.btn_preview.setText("🔍 Test && Preview Schema (50 rows)")
+                self.btn_preview.setText("Test && Preview Schema (50 rows)")
         if index == 2:
             if (
                 len(self._sources) >= 2
