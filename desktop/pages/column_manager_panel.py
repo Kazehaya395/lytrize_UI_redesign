@@ -125,7 +125,7 @@ def _extract_referenced_columns(spec_dict: dict[str, Any], valid_cols: set[str])
             if isinstance(obj.get("formula"), str):
                 for m in re.finditer(r"`([^`]+)`", obj["formula"]):
                     _add(m.group(1))
-                for m in re.finditer(r"([A-Za-z_][A-Za-z0-9_.]*)", obj["formula"]):
+                for m in re.finditer(r"\b([A-Za-z_][A-Za-z0-9_.]*)\b", obj["formula"]):
                     _add(m.group(1))
             for v in obj.values():
                 if isinstance(v, (dict, list)):
@@ -485,18 +485,26 @@ class ColumnManagerPanel(QWidget):
 
         btn_row = QHBoxLayout()
         btn_row.setSpacing(8)
+        self.btn_preview_rename = QPushButton(_icon("view-preview"), "Preview")
+        self.btn_preview_rename.setEnabled(False)
+        self.btn_preview_rename.setToolTip(
+            "Preview the renamed column and check affected semantic metrics or relationships before applying.")
         self.btn_apply_rename = QPushButton(_icon("document-edit"), "Rename Column")
         self.btn_apply_rename.setEnabled(False)
         self.btn_apply_rename.setProperty("kind", "success")
         btn_row.addStretch(1)
+        btn_row.addWidget(self.btn_preview_rename)
         btn_row.addWidget(self.btn_apply_rename)
         layout.addLayout(btn_row)
 
         layout.addStretch(1)
 
-        self.txt_rename.textChanged.connect(
-            lambda text: self.btn_apply_rename.setEnabled(bool(text.strip()))
-        )
+        def _on_rename_text_changed(text: str) -> None:
+            has_txt = bool(text.strip())
+            self.btn_preview_rename.setEnabled(has_txt)
+            self.btn_apply_rename.setEnabled(has_txt)
+
+        self.txt_rename.textChanged.connect(_on_rename_text_changed)
 
     # -- Signal connections -------------------------------------------------
 
@@ -505,6 +513,7 @@ class ColumnManagerPanel(QWidget):
         self.btn_preview.clicked.connect(self._on_preview_add)
         self.btn_apply_add.clicked.connect(self._on_apply_add)
         self.btn_apply_remove.clicked.connect(self._on_apply_remove)
+        self.btn_preview_rename.clicked.connect(self._on_preview_rename)
         self.btn_apply_rename.clicked.connect(self._on_apply_rename)
         self.list_remove.itemSelectionChanged.connect(self._update_remove_btn_state)
         self.chk_confirm_remove.stateChanged.connect(self._update_remove_btn_state)
@@ -521,6 +530,45 @@ class ColumnManagerPanel(QWidget):
             return (None, "", [])
         linked = model.lookup_tables_for(active_tbl)
         return (model, active_tbl, linked)
+
+    def _available_columns_metadata(self) -> tuple[list[str], list[str]]:
+        """Return ``(all_cols, num_cols)`` from lightweight schema metadata without joining frames.
+
+        Avoids blocking the Qt main thread with ``build_analysis_frame()`` when
+        toggling *Include related tables' columns* or switching calculation types.
+        """
+        if self._df is None:
+            return ([], [])
+        all_cols = list(self._df.columns)
+        num_cols = [name for name, dtype in self._df.schema.items() if dtype.is_numeric()]
+        if not (hasattr(self, "chk_include_related") and self.chk_include_related.isChecked()):
+            return (all_cols, num_cols)
+        model, _active_tbl, linked = self._active_model_context()
+        if model is None or not linked:
+            return (all_cols, num_cols)
+        seen = set(all_cols)
+        for tbl_name in linked:
+            tbl_df = model.get_frame(tbl_name)
+            if tbl_df is not None and hasattr(tbl_df, "schema"):
+                for col, dtype in tbl_df.schema.items():
+                    if str(col) == "__ly_row_id":
+                        continue
+                    qname = f"{tbl_name}.{col}"
+                    if qname not in seen:
+                        seen.add(qname)
+                        all_cols.append(qname)
+                        if hasattr(dtype, "is_numeric") and dtype.is_numeric():
+                            num_cols.append(qname)
+            else:
+                meta = model.tables.get(tbl_name)
+                for col in (meta.columns if meta else []):
+                    if str(col) == "__ly_row_id":
+                        continue
+                    qname = f"{tbl_name}.{col}"
+                    if qname not in seen:
+                        seen.add(qname)
+                        all_cols.append(qname)
+        return (all_cols, num_cols)
 
     def _calc_df(self) -> Optional[pl.DataFrame]:
         """Return active table DataFrame enriched with linked model columns when enabled."""
@@ -637,12 +685,10 @@ class ColumnManagerPanel(QWidget):
         self._clear_layout(self.options_layout)
         self._invalidate_add_preview()
 
-        calc_df = self._calc_df()
-        if calc_df is None or calc_df.height == 0:
+        if self._df is None or self._df.height == 0:
             return
 
-        num_cols = [name for name, dtype in calc_df.schema.items() if dtype.is_numeric()]
-        all_cols = calc_df.columns
+        all_cols, num_cols = self._available_columns_metadata()
 
         if text == "Combine Columns (Concatenate)":
             self._build_concat_builder(all_cols)
@@ -1443,9 +1489,9 @@ class ColumnManagerPanel(QWidget):
             self.rb_another_col.setProperty("kind", "ghost")
         else:
             self.rb_another_col.setChecked(True)
-            self.rb_another_col.setProperty("kind", "ghost")
+            self.rb_another_col.setProperty("kind", "primary")
             self.rb_today.setChecked(False)
-            self.rb_today.setProperty("kind", "primary")
+            self.rb_today.setProperty("kind", "ghost")
         if hasattr(self, "cmb_date_b"):
             self.cmb_date_b.setEnabled(mode != "today")
 
@@ -2006,7 +2052,16 @@ class ColumnManagerPanel(QWidget):
             return
 
         base_snap = self._df
-        calc_snap = self._calc_df()
+        include_related = bool(
+            hasattr(self, "chk_include_related") and self.chk_include_related.isChecked()
+        )
+        _m_ctx, _t_ctx, _l_ctx = self._active_model_context() if include_related else (None, "", [])
+        # Reuse cached enriched frame if already materialized; otherwise enrich inside background worker
+        calc_snap = (
+            self._related_df_cache[1]
+            if (include_related and self._related_df_cache is not None and self._related_df_cache[1].height == base_snap.height)
+            else (None if (include_related and _m_ctx is not None and _l_ctx) else base_snap)
+        )
         calc_type = self.cmb_calc_type.currentText()
         self._last_added_col_name = spec.output.name
         self._last_added_spec_dict = spec.to_dict()
@@ -2019,6 +2074,8 @@ class ColumnManagerPanel(QWidget):
             spec.to_dict(),
             calc_snap,
             base_snap,
+            _m_ctx if calc_snap is None else None,
+            _t_ctx if calc_snap is None else "",
         )
         self._worker.finished_ok.connect(self._on_add_finished)
         self._worker.failed.connect(self._on_worker_failed)
@@ -2028,10 +2085,24 @@ class ColumnManagerPanel(QWidget):
     def _compute_add_column(self, calc_type: str, new_col_name: str,
                             spec: Optional[dict] = None,
                             df: Optional[pl.DataFrame] = None,
-                            base_df: Optional[pl.DataFrame] = None):
-        """Compute the calculated column from pure captured spec (supports test callers)."""
+                            base_df: Optional[pl.DataFrame] = None,
+                            data_model: Any = None,
+                            active_table: str = ""):
+        """Compute the calculated column from pure captured spec (runs in background worker)."""
         if df is None:
-            df = self._calc_df()
+            if data_model is not None and active_table and hasattr(data_model, "build_analysis_frame"):
+                enriched = data_model.build_analysis_frame(
+                    active_table, include_lookup_dims=True, qualify_linked_columns=True
+                )
+                if enriched is not None and (base_df is None or enriched.height == base_df.height):
+                    df = enriched
+                else:
+                    raise ValueError(
+                        "Related lookup columns could not be joined 1-to-1 onto the active table "
+                        "(check for duplicate keys or 1:N cardinality)."
+                    )
+            else:
+                df = base_df if base_df is not None else self._calc_df()
         if isinstance(spec, dict) and "operation" in spec and "output" in spec:
             res = apply_transformation(df, TransformationSpec.from_dict(spec))
             if not res.ok:
@@ -2133,9 +2204,31 @@ class ColumnManagerPanel(QWidget):
         if not selected:
             return
 
+        rel_warnings: list[str] = []
+        _rm_model, _rm_tbl, _ = self._active_model_context()
+        if _rm_model is not None and _rm_tbl and hasattr(_rm_model, "relationships_using_column"):
+            for col in selected:
+                for rel in _rm_model.relationships_using_column(_rm_tbl, col):
+                    rel_warnings.append(
+                        f"• {rel.from_table}.{rel.from_col} ↔ {rel.to_table}.{rel.to_col}"
+                    )
+        metric_warnings = self._semantic_metrics_using_columns(selected)
+        warn_suffix = ""
+        if rel_warnings:
+            warn_suffix += (
+                "\n\n⚠ Warning: The following active Relationship Model link(s) use "
+                "these column(s) as join keys and will break if removed:\n"
+                + "\n".join(dict.fromkeys(rel_warnings))
+            )
+        if metric_warnings:
+            warn_suffix += (
+                "\n\n⚠ Warning: The following saved Semantic Metric(s) reference "
+                "these column(s) and may need updating:\n"
+                + "\n".join(f"• {m}" for m in metric_warnings)
+            )
         reply = QMessageBox.question(
             self, "Confirm Removal",
-            f"Remove {len(selected)} column(s)?\n{', '.join(selected)}",
+            f"Remove {len(selected)} column(s)?\n{', '.join(selected)}{warn_suffix}",
             QMessageBox.Yes | QMessageBox.No,
         )
         if reply != QMessageBox.Yes:
@@ -2159,12 +2252,68 @@ class ColumnManagerPanel(QWidget):
     def _on_remove_finished(self, new_df: pl.DataFrame) -> None:
         """Handle successful remove column operation."""
         cols = getattr(self, "_last_removed_cols", [])
+        _rm_model, _rm_tbl, _ = self._active_model_context()
+        if _rm_model is not None and _rm_tbl and hasattr(_rm_model, "remove_column_metadata"):
+            cleaned = _rm_model.remove_column_metadata(_rm_tbl, cols)
+            if cleaned > 0 and hasattr(self.bridge, "data_model_changed"):
+                self.bridge.data_model_changed.emit(_rm_model)
         self._commit_df(new_df, "remove_columns", f"Remove column(s): {', '.join(cols)}", {"cols": cols})
         self.operation_applied.emit("Removed columns")
         self.chk_confirm_remove.setChecked(False)
         self._set_processing(False)
 
     # -- Slots: Rename Column ------------------------------------------------
+
+    def _on_preview_rename(self) -> None:
+        """Preview renaming the selected column and show impact in Preview & Impact."""
+        if self._df is None or self._df.height == 0:
+            QMessageBox.warning(self, "No Data", "Please upload a dataset first.")
+            return
+        old_name = self.cmb_rename_col.currentText()
+        new_name = self.txt_rename.text().strip()
+        if not old_name or not new_name:
+            return
+        if new_name == old_name:
+            self._populate_preview_table(pl.DataFrame())
+            self.lbl_preview_status.setText("⚠ New name is identical to the current column name.")
+            return
+        if new_name in self._df.columns:
+            self._populate_preview_table(pl.DataFrame())
+            self.lbl_preview_status.setText(f"❌ A column named '{new_name}' already exists.")
+            QMessageBox.warning(self, "Duplicate Column",
+                                f"A column named '{new_name}' already exists.")
+            return
+
+        sample = self._df.head(50)
+        try:
+            renamed_df = rename_column(sample, old_name, new_name)
+        except Exception as exc:
+            self._populate_preview_table(pl.DataFrame())
+            self.lbl_preview_status.setText(f"❌ {exc}")
+            return
+
+        # Put the renamed column first in the preview table so the user sees it immediately
+        cols = [new_name] + [c for c in renamed_df.columns if c != new_name]
+        self._populate_preview_table(renamed_df.select(cols[:8]))
+
+        impact_notes = []
+        affected_metrics = self._semantic_metrics_using_columns([old_name])
+        if affected_metrics:
+            impact_notes.append(f"{len(affected_metrics)} metric(s): {', '.join(affected_metrics[:3])}")
+        _model, _tbl, _ = self._active_model_context()
+        if _model is not None and _tbl:
+            rel_hits = [
+                f"{r.from_table}.{r.from_col}->{r.to_table}.{r.to_col}"
+                for r in (getattr(_model, "relationships", None) or [])
+                if (getattr(r, "from_table", None) == _tbl and getattr(r, "from_col", None) == old_name)
+                or (getattr(r, "to_table", None) == _tbl and getattr(r, "to_col", None) == old_name)
+            ]
+            if rel_hits:
+                impact_notes.append(f"{len(rel_hits)} relationship(s) will auto-update")
+        impact_suffix = f" | Impact: {'; '.join(impact_notes)}" if impact_notes else ""
+        self.lbl_preview_status.setText(
+            f"✓ Preview: '{old_name}' → '{new_name}' ({sample.height} sample rows){impact_suffix}"
+        )
 
     def _on_apply_rename(self) -> None:
         """Rename selected column in a background thread."""
@@ -2182,6 +2331,20 @@ class ColumnManagerPanel(QWidget):
                                 f"A column named '{new_name}' already exists.")
             return
 
+        affected_metrics = self._semantic_metrics_using_columns([old_name])
+        if affected_metrics:
+            reply = QMessageBox.question(
+                self,
+                "Confirm Rename",
+                f"Rename '{old_name}' to '{new_name}'?\n\n"
+                "⚠ The following saved Semantic Metric(s) reference this column "
+                "and may need their formulas updated:\n"
+                + "\n".join(f"• {m}" for m in affected_metrics),
+                QMessageBox.Yes | QMessageBox.No,
+            )
+            if reply != QMessageBox.Yes:
+                return
+
         self._last_rename_pair = (old_name, new_name)
         self._set_processing(True)
         self._worker = TransformWorker(rename_column, self._df, old_name, new_name)
@@ -2193,12 +2356,33 @@ class ColumnManagerPanel(QWidget):
     def _on_rename_finished(self, new_df: pl.DataFrame) -> None:
         """Handle successful rename column operation."""
         old_name, new_name = getattr(self, "_last_rename_pair", ("", ""))
+        _rn_model, _rn_tbl, _ = self._active_model_context()
+        if _rn_model is not None and _rn_tbl and hasattr(_rn_model, "rename_column_in_relationships"):
+            updated_rels = _rn_model.rename_column_in_relationships(_rn_tbl, old_name, new_name)
+            if updated_rels > 0 and hasattr(self.bridge, "data_model_changed"):
+                self.bridge.data_model_changed.emit(_rn_model)
         self._commit_df(new_df, "rename_column", f"Rename: {old_name} → {new_name}", {"old_name": old_name, "new_name": new_name})
         self.operation_applied.emit("Renamed column")
         self.txt_rename.clear()
         self.cmb_rename_col.clear()
         self.cmb_rename_col.addItems(new_df.columns)
         self._set_processing(False)
+
+    def _semantic_metrics_using_columns(self, cols: list[str]) -> list[str]:
+        """Return display names of saved Semantic Metrics referencing any column in *cols*."""
+        catalog = getattr(self.bridge, "semantic_catalog", None)
+        if catalog is None or not hasattr(catalog, "list_metrics") or not cols:
+            return []
+        hits: list[str] = []
+        for m in catalog.list_metrics():
+            formula = str(getattr(m, "formula", "") or "")
+            if not formula:
+                continue
+            for col in cols:
+                if col and (col in formula):
+                    hits.append(str(getattr(m, "name", "") or formula[:40]))
+                    break
+        return hits
 
     # -- Worker helpers ------------------------------------------------------
 

@@ -46,9 +46,15 @@ def new_page_id() -> str:
 
 
 def _clean_name(value) -> str:
-    """Clean name."""
-    name = str(value or "").strip()
-    return (name or DEFAULT_PAGE_NAME)[:MAX_PAGE_NAME]
+    """Clean name; preserve intentional whitespace-only labels (e.g. ' ')."""
+    if value is None:
+        return DEFAULT_PAGE_NAME
+    raw = str(value)
+    if raw == "":
+        return DEFAULT_PAGE_NAME
+    if raw.strip() == "":
+        return raw[:MAX_PAGE_NAME]
+    return raw.strip()[:MAX_PAGE_NAME]
 
 
 def normalize_pages(raw) -> list[dict]:
@@ -66,7 +72,10 @@ def normalize_pages(raw) -> list[dict]:
             if pid in seen:
                 pid = new_page_id()
             seen.add(pid)
-            pages.append({"id": pid, "name": _clean_name(entry.get("name"))})
+            page_entry = {"id": pid, "name": _clean_name(entry.get("name"))}
+            if entry.get("show_title") is False:
+                page_entry["show_title"] = False
+            pages.append(page_entry)
     if not pages:
         pages = [{"id": DEFAULT_PAGE_ID, "name": DEFAULT_PAGE_NAME}]
     return pages
@@ -252,6 +261,8 @@ def _informationless(st: dict) -> bool:
     """
     pages = st["pages"]
     if len(pages) != 1 or st["active"] != pages[0]["id"]:
+        return False
+    if pages[0].get("show_title") is False:
         return False
     pid = pages[0]["id"]
     if st["chart_pages"]:

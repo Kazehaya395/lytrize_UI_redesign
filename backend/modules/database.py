@@ -107,11 +107,12 @@ def _connect():
         )
 
 
-    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+    conn = sqlite3.connect(DB_PATH, timeout=30.0, check_same_thread=False)
     try:
         os.chmod(DB_PATH, 0o600)
     except OSError:
         pass
+    conn.execute("PRAGMA busy_timeout=30000")
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute("PRAGMA cache_size=-8000")
@@ -790,13 +791,25 @@ def merge_user_data(source_user_id: int, target_user_id: int) -> None:
             cur.execute("SAVEPOINT draft_merge")
             try:
                 cur.execute(
-                    "DELETE FROM draft_sessions WHERE user_id=?",
-                    (target_user_id,),
+                    "SELECT 1 FROM draft_sessions WHERE user_id=? LIMIT 1",
+                    (source_user_id,),
                 )
-                cur.execute(
-                    "UPDATE draft_sessions SET user_id=? WHERE user_id=?",
-                    (target_user_id, source_user_id),
-                )
+                if cur.fetchone() is not None:
+                    cur.execute(
+                        "DELETE FROM draft_sessions WHERE user_id=?",
+                        (target_user_id,),
+                    )
+                    cur.execute(
+                        "UPDATE draft_sessions SET user_id=? WHERE user_id=?",
+                        (target_user_id, source_user_id),
+                    )
+                try:
+                    cur.execute(
+                        "UPDATE report_builds SET user_id=? WHERE user_id=?",
+                        (target_user_id, source_user_id),
+                    )
+                except Exception:
+                    pass
                 cur.execute("RELEASE SAVEPOINT draft_merge")
             except Exception:
                 cur.execute("ROLLBACK TO SAVEPOINT draft_merge")
@@ -1564,7 +1577,7 @@ def delete_user_db(user_id: int) -> bool:
     """Permanently delete a user account and all associated data."""
     try:
         with _db() as conn:
-            for tbl in ("user_activity", "analysed_datasets", "draft_sessions", "sessions"):
+            for tbl in ("user_activity", "analysed_datasets", "draft_sessions", "report_builds", "sessions"):
                 try:
                     _execute(conn, _ph(f"DELETE FROM {tbl} WHERE user_id=?"), (user_id,))
                 except Exception:
@@ -1640,7 +1653,7 @@ def import_sessions_from_dict(
             return None
         if isinstance(value, (int, float)):
             try:
-                return datetime.datetime.fromtimestamp(value)
+                return datetime.datetime.fromtimestamp(value, tz=datetime.timezone.utc).replace(tzinfo=None)
             except Exception:
                 return None
         try:
@@ -1648,7 +1661,10 @@ def import_sessions_from_dict(
             if not s:
                 return None
             s = s.replace("Z", "+00:00")
-            return datetime.datetime.fromisoformat(s)
+            dt = datetime.datetime.fromisoformat(s)
+            if dt.tzinfo is not None:
+                dt = dt.astimezone(datetime.timezone.utc).replace(tzinfo=None)
+            return dt
         except Exception:
             try:
                 return datetime.datetime.strptime(str(value)[:19], "%Y-%m-%d %H:%M:%S")
@@ -1796,9 +1812,9 @@ def import_sessions_from_dict(
                                 conn,
                                 _ph("UPDATE sessions SET "
                                     + ", ".join(c + "=?" for c in _upd)
-                                    + ", updated_at=CURRENT_TIMESTAMP "
+                                    + ", updated_at=? "
                                       "WHERE id=? AND user_id=?"),
-                                tuple(_upd_vals[c] for c in _upd) + (local_id, user_id),
+                                tuple(_upd_vals[c] for c in _upd) + (backup_updated.strftime("%Y-%m-%d %H:%M:%S"), local_id, user_id),
                             )
                             updated += 1
                         except Exception as exc:

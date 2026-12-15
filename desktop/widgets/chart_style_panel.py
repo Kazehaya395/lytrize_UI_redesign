@@ -51,6 +51,11 @@ class ChartStylePanel(QWidget):
 
         self.palette_combo = QComboBox()
         self.palette_combo.addItems(list(PALETTES.keys()))
+        try:
+            from desktop.widgets.analysis_settings.base import apply_palette_swatches
+            apply_palette_swatches(self.palette_combo, PALETTES)
+        except Exception:
+            pass
         self.palette_combo.setCurrentText(self._style["palette"])
         self.palette_combo.currentTextChanged.connect(lambda v: self._on_field("palette", v))
         color_form.addRow(self._label("Palette"), self.palette_combo)

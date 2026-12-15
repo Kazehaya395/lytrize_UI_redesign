@@ -155,6 +155,21 @@ EXPORT_DEFAULTS = {
     "ex_title_align": "left", "ex_title_gap": 0, "ex_title_pad": 8,
     "ex_notes_font": "Inter", "ex_notes_style": "Italic",
     "ex_notes_size": 14, "ex_notes_color": "#f5f7ff",
+    # Page tab button appearance & export placement (multi-page HTML export).
+    "ex_tab_position": "top-left",
+    "ex_tab_style": "pills",
+    "ex_tab_font": "Inter",
+    "ex_tab_font_style": "Bold",
+    "ex_tab_size": 13,
+    "ex_tab_text": "",
+    "ex_tab_active_text": "#ffffff",
+    "ex_tab_active_bg": "",
+    "ex_tab_align": "center",
+    "ex_tab_valign": "middle",
+    "ex_tab_width": 0,
+    "ex_tab_height": 0,
+    "ex_tab_image": "",
+    "ex_tab_image_opacity": 45,
 }
 
 
@@ -402,7 +417,7 @@ def build_export_theme(state: dict) -> dict:
 def _native_board(*, charts, kpis, slicers, slicer_values,
                   tile_geometry, kpi_geometry, slicer_geometry,
                   state, orientation, grid_cols_n, dash_title, geometry_mode,
-                  story_cards=None):
+                  story_cards=None, show_title: bool = True):
     """Build one page's semantic board.
 
     Exactly the assembly the old single-board path ran inline, extracted so a
@@ -471,7 +486,11 @@ def _native_board(*, charts, kpis, slicers, slicer_values,
     merged.update(slicer_geom)
     # The title band: an existing saved one is kept exactly where the user
     # put it; a board without one shifts its cards down by one band, once.
-    merged, title_geom = ensure_title_band(merged, height=band, gap_px=gap)
+    if show_title:
+        merged, title_geom = ensure_title_band(merged, height=band, gap_px=gap)
+    else:
+        merged.pop(TITLE_UID, None)
+        title_geom = None
     # Auto-place anything with no saved geometry yet: below whatever is
     # already placed, two across, never on top of the title band.
     slicer_uids = [f"slicer-{i}" for i in range(len(slicers or []))]
@@ -508,12 +527,13 @@ def _native_board(*, charts, kpis, slicers, slicer_values,
                 "w": g["w"] * board_w, "h": g["h"]}
 
     objects = []
-    objects.append({"id": TITLE_UID, "kind": "text",
-                    "geometry": final(TITLE_UID),
-                    "properties": {"text": dash_title, "role": "title",
-                                   "font_size": title_size,
-                                   "color": (state or {}).get("ex_title_color", "#6163df"),
-                                   "visible": True}})
+    if show_title:
+        objects.append({"id": TITLE_UID, "kind": "text",
+                        "geometry": final(TITLE_UID),
+                        "properties": {"text": dash_title, "role": "title",
+                                       "font_size": title_size,
+                                       "color": (state or {}).get("ex_title_color", "#6163df"),
+                                       "visible": True}})
     for index, chart in enumerate(charts):
         uid, title, model = chart[:3]
         props = {"chart_model": model, "visible": True, "z_index": index + 1}
@@ -614,7 +634,7 @@ def _native_board(*, charts, kpis, slicers, slicer_values,
 
 def _paged_report(*, pages, state, orientation, dash_title, grid_cols_n,
                   extra_css, report_payload, report_specs, geometry_mode,
-                  timestamp=None):
+                  timestamp=None, file_title: Optional[str] = None):
     """Assemble the multi-page (tabbed) report as one document.
 
     ``pages`` is the snapshot payload built by the dashboard::
@@ -638,7 +658,7 @@ def _paged_report(*, pages, state, orientation, dash_title, grid_cols_n,
     match the ``data-ly-kpi`` attributes the tiles emit, plus ``page`` so the
     in-browser engine scopes the recompute to the page's own filters.
     """
-    safe_file = safe_filename(dash_title)
+    safe_file = safe_filename(file_title or (dash_title if str(dash_title or "").strip() else "Lytrize Report"))
 
     report_kpis = []
     slicers_meta = []
@@ -677,7 +697,10 @@ def _paged_report(*, pages, state, orientation, dash_title, grid_cols_n,
                 seen_slicer_uids.add(uid)
                 slicers_meta.append(s)
 
-        page_doms.append({"id": pid, "name": str(spec.get("name") or pid),
+        raw_pname = spec.get("name")
+        pname = str(raw_pname) if (raw_pname is not None and str(raw_pname) != "") else pid
+        page_doms.append({"id": pid, "name": pname,
+                          "_show_title": bool(spec.get("show_title", True)),
                           "_charts": page_charts, "_kpis": page_kpis,
                           "_slicers": eff_slicers,
                           "_cards": [dict(c) for c in (spec.get("cards") or []) if isinstance(c, dict)],
@@ -698,7 +721,8 @@ def _paged_report(*, pages, state, orientation, dash_title, grid_cols_n,
             slicer_geometry=dom["_slicer_geom"],
             state=state, orientation=orientation, grid_cols_n=grid_cols_n,
             dash_title=dash_title, geometry_mode=geometry_mode,
-            story_cards=dom["_cards"])
+            story_cards=dom["_cards"],
+            show_title=dom["_show_title"])
         per_page.append({"id": dom["id"], "name": dom["name"],
                          "document": board,
                          # The timestamp is report-wide, so every page carries
@@ -742,6 +766,7 @@ def build_export_report(
     timestamp: Optional[dict] = None,
     defer_payload: bool = False,
     story_cards: Optional[list] = None,
+    show_title: bool = True,
 ) -> tuple[str, str]:
     """Generate an export-ready HTML report and a safe file name.
 
@@ -805,8 +830,20 @@ def build_export_report(
     -------
     (html, safe_file_name)
     """
-    dash_title = dashboard_title or session_name
-    safe_file = safe_filename(dash_title)
+    raw_title = str(dashboard_title) if dashboard_title is not None else ""
+    if raw_title == "":
+        dash_title = session_name
+        file_title = session_name
+    elif raw_title.strip() == "":
+        # Intentional blank-space title (e.g. " "): render empty text on the
+        # title card so it works as a pure image/banner card, while keeping a
+        # clean filename from session_name.
+        dash_title = raw_title
+        file_title = session_name
+    else:
+        dash_title = raw_title
+        file_title = raw_title
+    safe_file = safe_filename(file_title)
 
     # New dashboards are exported from the same semantic models shown by the
     # desktop ECharts canvas. This avoids rebuilding Plotly figures just to
@@ -828,7 +865,7 @@ def build_export_report(
             for key in ("family", "header_family"):
                 if typo.get(key):
                     families.add(str(typo[key]))
-        for key in ("ex_title_font", "ex_notes_font", "ex_kpi_font"):
+        for key in ("ex_title_font", "ex_notes_font", "ex_kpi_font", "ex_tab_font"):
             if (state or {}).get(key):
                 families.add(str(state[key]))
         # A per-card family lives on the card's own style, so the document has
@@ -839,11 +876,17 @@ def build_export_report(
             if ov.get("font_family"):
                 families.add(str(ov["font_family"]))
         caller_css = extra_css or ""
-        try:
-            from font_bundle import font_face_css
-            extra_css = caller_css + font_face_css(embed=True, families=families)
-        except Exception:
-            log.debug("selected chart fonts could not be embedded", exc_info=True)
+        if not editor:
+            for _fk in ("ex_tab_font", "ex_kpi_font", "ex_title_font", "ex_notes_font"):
+                if (state or {}).get(_fk):
+                    families.add(str(state[_fk]))
+            try:
+                from font_bundle import font_face_css
+                extra_css = caller_css + font_face_css(embed=True, families=families)
+            except Exception:
+                log.debug("selected chart fonts could not be embedded", exc_info=True)
+                extra_css = caller_css
+        else:
             extra_css = caller_css
 
         if pages:
@@ -852,7 +895,7 @@ def build_export_report(
                 dash_title=dash_title, grid_cols_n=grid_cols_n,
                 extra_css=extra_css, report_payload=report_payload,
                 report_specs=report_specs, geometry_mode=geometry_mode,
-                timestamp=timestamp)
+                timestamp=timestamp, file_title=file_title)
 
         board = _native_board(
             charts=charts, kpis=kpis, slicers=slicers,
@@ -860,7 +903,7 @@ def build_export_report(
             kpi_geometry=kpi_geometry, slicer_geometry=slicer_geometry,
             state=state, orientation=orientation, grid_cols_n=grid_cols_n,
             dash_title=dash_title, geometry_mode=geometry_mode,
-            story_cards=story_cards)
+            story_cards=story_cards, show_title=show_title)
         specs = dict(report_specs or {})
         if not specs:
             try:
@@ -893,26 +936,9 @@ def build_export_report(
         # file is that it looks the same anywhere. The live editor canvas is
         # deliberately excluded: it is setHtml()'d into the preview, which
         # fails outright above ~2 MB, and it can reach the app's fonts anyway.
-        _export_css = extra_css
-        if not editor:
-            try:
-                from font_bundle import font_face_css
-                _families = {"Inter"}
-                for kpi in (kpis or []):
-                    ov = (kpi or {}).get("style")
-                    if isinstance(ov, dict) and ov.get("font_family"):
-                        _families.add(str(ov["font_family"]))
-                for key in ("ex_kpi_font", "ex_title_font", "ex_notes_font"):
-                    if (state or {}).get(key):
-                        _families.add(str(state[key]))
-                _export_css = (extra_css or "") + font_face_css(embed=True,
-                                                                families=_families)
-            except Exception:
-                log.debug("selected KPI fonts could not be embedded", exc_info=True)
-
         return board_to_html(board, editor=editor,
                              grid_cols_n=grid_cols_n,
-                             extra_css=_export_css,
+                             extra_css=extra_css,
                              report_payload=report_payload,
                              report_slicers=slicer_defs,
                              report_kpis=kpi_defs,

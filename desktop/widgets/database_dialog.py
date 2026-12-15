@@ -51,6 +51,7 @@ log = logging.getLogger(__name__)
 
 from services.connector_plugins import (
     ConnectorSpec, PluginLoadResult, compose_uri, driver_status,
+    filter_visible_specs,
     load_connector_plugins,
 )
 
@@ -129,7 +130,7 @@ class DatabaseDialog(QDialog):
         self.setMinimumWidth(560)
 
         self._load = load_connector_plugins()
-        self._specs = sorted(self._load.specs,
+        self._specs = sorted(filter_visible_specs(self._load.specs),
                              key=lambda s: s.display_name.lower())
         self._specs.append(_core_sql_spec())
 

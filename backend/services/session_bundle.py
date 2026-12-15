@@ -140,7 +140,8 @@ def save_dataset(df: Optional[pd.DataFrame]) -> tuple[str, str]:
                               cached["uri"])
                     return cached["digest"], cached["uri"]
             root = _bundle_dir()
-            tmp = root / f".eager-{os.getpid()}-{hashlib.sha1(repr(df.shape).encode()).hexdigest()[:8]}.parquet.tmp"
+            import uuid as _uuid
+            tmp = root / f".eager-{os.getpid()}-{_uuid.uuid4().hex[:10]}.parquet.tmp"
             df.write_parquet(tmp)
             digest = hashlib.sha256()
             with tmp.open("rb") as saved:

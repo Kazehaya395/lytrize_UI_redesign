@@ -23,12 +23,14 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QListWidgetItem,
+    QMenu,
     QMessageBox,
     QPushButton,
     QScrollArea,
     QSizePolicy,
     QTabWidget,
     QTableView,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -112,6 +114,8 @@ class CombineDatasetsDialog(QDialog):
         self._join_rows: list[dict[str, Any]] = []
         # Relationship Model state
         self._model_roles: dict[str, str] = {}
+        self._auto_calendar_enabled: bool = False
+        self._model_sort_by: dict[str, dict[str, str]] = {}
         self._model_rels: list[dict[str, Any]] = []
         self._selected_rel_id: str = ""
         self._model_diagnostics: dict[str, dict] = {}
@@ -366,6 +370,30 @@ class CombineDatasetsDialog(QDialog):
         self.btn_del_rel.setEnabled(False)
         self.btn_del_rel.clicked.connect(self._on_remove_relationship)
         bar.addWidget(self.btn_del_rel)
+
+        self.btn_model_tools = QToolButton()
+        self.btn_model_tools.setText("⚙ Model Tools ▾")
+        self.btn_model_tools.setPopupMode(QToolButton.InstantPopup)
+        self.btn_model_tools.setToolTip(
+            "Optional Star Schema helpers: auto-generate a Calendar Date Table for YTD/YoY "
+            "or configure Sort-by-Column (e.g. sort Month by MonthNum)."
+        )
+        tools_menu = QMenu(self.btn_model_tools)
+        self._act_auto_cal = tools_menu.addAction("📅 Auto-Generate Calendar Date Table")
+        self._act_auto_cal.setCheckable(True)
+        self._act_auto_cal.setChecked(False)
+        self._act_auto_cal.setToolTip(
+            "Create a Calendar table (Date, Year, Quarter, Month, MonthNum, DayOfWeek) "
+            "with automatic Sort-by-Column and link it to your primary date column."
+        )
+        self._act_auto_cal.toggled.connect(self._on_toggle_auto_calendar)
+        act_sort_by = tools_menu.addAction("↕ Sort Column by Another Column…")
+        act_sort_by.setToolTip(
+            "Define custom label order (e.g. sort MonthName by MonthNum) across all charts and slicers."
+        )
+        act_sort_by.triggered.connect(self._on_configure_sort_by)
+        self.btn_model_tools.setMenu(tools_menu)
+        bar.addWidget(self.btn_model_tools)
         bar.addStretch(1)
         lay.addLayout(bar)
 
@@ -423,6 +451,11 @@ class CombineDatasetsDialog(QDialog):
 
         self.chk_rel_active = QCheckBox("Active")
         self.chk_rel_active.setChecked(True)
+        self.chk_rel_active.setToolTip(
+            "Keep checked for the primary active path between two tables.\n"
+            "Uncheck for secondary/role-playing links (e.g. ShipDate) and activate them on demand\n"
+            "inside a metric using CALCULATE(..., USERELATIONSHIP(From.Col, To.Col))."
+        )
         row2.addWidget(self.chk_rel_active)
 
         self.lbl_rel_diag = QLabel(
@@ -678,6 +711,91 @@ class CombineDatasetsDialog(QDialog):
             frames=new_frames,
         )
 
+    def _on_toggle_auto_calendar(self, checked: bool) -> None:
+        """Toggle automatic Calendar Date Table generation on model load."""
+        self._auto_calendar_enabled = bool(checked)
+        if checked:
+            self.lbl_rel_diag.setText(
+                "📅 Calendar Date Table will be generated and auto-linked on Load (enables YTD / YoY)."
+            )
+        else:
+            self.lbl_rel_diag.setText("Click a noodle line to edit keys, or click Auto-Detect Keys.")
+
+    def _on_configure_sort_by(self) -> None:
+        """Open a compact dropdown dialog to configure model-level Sort-by-Column."""
+        if not self._sources:
+            QMessageBox.information(self, "Sort by Column", "Add at least one table first.")
+            return
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Sort Column by Another Column")
+        dlg.setMinimumWidth(380)
+        v = QVBoxLayout(dlg)
+        hint = QLabel(
+            "Choose a display column (e.g. Month) and the numeric/order column (e.g. MonthNum) "
+            "that should control its sort order in charts and slicers."
+        )
+        hint.setWordWrap(True)
+        hint.setProperty("class", "faint")
+        v.addWidget(hint)
+
+        form = QFormLayout()
+        cmb_tbl = QComboBox()
+        cmb_col = QComboBox()
+        cmb_sort = QComboBox()
+        for s in self._sources:
+            cmb_tbl.addItem(s["name"])
+
+        def _populate_cols(tname: str) -> None:
+            cols = []
+            for s in self._sources:
+                if s["name"] == tname:
+                    cols = list(s.get("columns") or [])
+                    break
+            cmb_col.clear()
+            cmb_sort.clear()
+            cmb_sort.addItem("(Default alphabetical / natural)", "")
+            for c in cols:
+                cmb_col.addItem(c)
+                cmb_sort.addItem(c, c)
+            cur_map = self._model_sort_by.get(tname) or {}
+            if cols and cols[0] in cur_map:
+                idx_s = cmb_sort.findData(cur_map[cols[0]])
+                if idx_s >= 0:
+                    cmb_sort.setCurrentIndex(idx_s)
+
+        def _sync_existing(col_name: str) -> None:
+            tname = cmb_tbl.currentText()
+            existing = (self._model_sort_by.get(tname) or {}).get(col_name, "")
+            idx_s = cmb_sort.findData(existing)
+            cmb_sort.setCurrentIndex(idx_s if idx_s >= 0 else 0)
+
+        cmb_tbl.currentTextChanged.connect(_populate_cols)
+        cmb_col.currentTextChanged.connect(_sync_existing)
+        _populate_cols(cmb_tbl.currentText())
+
+        form.addRow("Table:", cmb_tbl)
+        form.addRow("Display Column:", cmb_col)
+        form.addRow("Sort By Column:", cmb_sort)
+        v.addLayout(form)
+
+        btns = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        btns.accepted.connect(dlg.accept)
+        btns.rejected.connect(dlg.reject)
+        v.addWidget(btns)
+
+        if dlg.exec() == QDialog.Accepted:
+            tname = cmb_tbl.currentText()
+            col = cmb_col.currentText()
+            scol = str(cmb_sort.currentData() or "")
+            if tname and col:
+                tmap = self._model_sort_by.setdefault(tname, {})
+                if scol and scol != col:
+                    tmap[col] = scol
+                    self.lbl_rel_diag.setText(f"↕ Configured Sort-by-Column: {tname}.{col} sorted by {scol}.")
+                else:
+                    tmap.pop(col, None)
+                    self.lbl_rel_diag.setText(f"Cleared custom Sort-by-Column for {tname}.{col}.")
+
     def compose_spec(self) -> dict[str, Any]:
         """Build specification dictionary consumable by ``DatasetComposeWorker``."""
         sources = [
@@ -706,6 +824,10 @@ class CombineDatasetsDialog(QDialog):
                 "positions": self.rel_canvas.node_positions(),
                 "label": f"{default_tbl}_model" if default_tbl else "relationship_model",
             }
+            if self._auto_calendar_enabled:
+                spec["auto_calendar"] = True
+            if self._model_sort_by:
+                spec["sort_by"] = {t: dict(m) for t, m in self._model_sort_by.items() if m}
             if cloud_sources:
                 spec["cloud_sources"] = cloud_sources
             return spec

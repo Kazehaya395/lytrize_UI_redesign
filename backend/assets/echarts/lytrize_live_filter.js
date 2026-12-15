@@ -11,8 +11,18 @@ function strVal(v) {
 function numVal(v) {
   if (v === null || v === undefined || v === "") return null;
   if (typeof v === "number") return isFinite(v) ? v : null;
-  var n = Number(String(v).replace(/,/g, ""));
-  return isFinite(n) ? n : null;
+  var s = String(v).trim();
+  if (!s) return null;
+  var neg = false;
+  if (s.charAt(0) === "(" && s.charAt(s.length - 1) === ")") {
+    neg = true;
+    s = s.slice(1, -1).trim();
+  }
+  s = s.replace(/[\s,$€£¥₹₩₽]+/g, "");
+  if (!s) return null;
+  var n = Number(s);
+  if (!isFinite(n)) return null;
+  return neg ? -Math.abs(n) : n;
 }
 function normStr(v) { return strVal(v).trim().toLowerCase(); }
 /* 2e: Date.parse is one of the most expensive things this engine does, and a
@@ -167,13 +177,18 @@ function sameBound(value, bound, spec) {
   if (a === b) return true;
   var isDate = (spec && (String(spec.bounds_kind || spec.kind_of_bounds || "")
                 .toLowerCase() === "datetime"));
-  var na = Number(a), nb = Number(b);
-  if (isFinite(na) && isFinite(nb) && a.trim() !== "" && b.trim() !== "") {
-    return Math.abs(na - nb) <= 86400000;
-  }
   if (isDate) {
+    var da = Number(a), db = Number(b);
+    if (isFinite(da) && isFinite(db) && a.trim() !== "" && b.trim() !== "") {
+      return Math.abs(da - db) <= 86400000;
+    }
     var pa = _parseDateUtcMs(a), pb = _parseDateUtcMs(b);
     if (isFinite(pa) && isFinite(pb)) return Math.abs(pa - pb) <= 86400000;
+    return false;
+  }
+  var na = numVal(a), nb = numVal(b);
+  if (na !== null && nb !== null && isFinite(na) && isFinite(nb)) {
+    return Math.abs(na - nb) <= 1e-9;
   }
   return false;
 }
@@ -333,6 +348,28 @@ function filterIdx(payload, slicers, sel, uid, cache, page) {
     var spec = getSpec(s);
     var kind = String(spec.kind || s.kind || "in").toLowerCase();
     var c = ci[s.column];
+    if (c === undefined && s.column) {
+      var scol = String(s.column);
+      var dot = scol.indexOf(".");
+      if (dot > 0) {
+        var bare = scol.slice(dot + 1);
+        if (ci[bare] !== undefined) c = ci[bare];
+      } else {
+        if (s.table && ci[s.table + "." + scol] !== undefined) {
+          c = ci[s.table + "." + scol];
+        } else {
+          var suffix = "." + scol;
+          var matchIdx = undefined;
+          for (var ck in ci) {
+            if (Object.prototype.hasOwnProperty.call(ci, ck) && ck.length > suffix.length && ck.slice(-suffix.length) === suffix) {
+              if (matchIdx !== undefined) { matchIdx = undefined; break; }
+              matchIdx = ci[ck];
+            }
+          }
+          c = matchIdx;
+        }
+      }
+    }
     if (c === undefined) return;
     var col = payload.rows[c] || [];
     var v = sel && sel[s.uid] !== undefined ? sel[s.uid] : null;
@@ -704,7 +741,22 @@ function advCalc(vals, ents, op) {
   }
   return calcList(vals, op);
 }
-function rebuild(model, payload, idx) {
+function _semExtractMetricRefs(cfg) {
+  var refs = [], seen = Object.create(null);
+  function add(v) {
+    if (typeof v === "string" && v.indexOf("metric:") === 0 && v.length > 7 && !seen[v]) {
+      seen[v] = true; refs.push(v);
+    }
+  }
+  ["y", "value", "metric", "size", "y_cols", "metrics", "values",
+   "dual_y", "dual_y_col", "dual_y_ts", "secondary_y", "secondary_y_col", "secondary_metric"].forEach(function (k) {
+    var val = cfg[k];
+    if (Array.isArray(val)) val.forEach(add);
+    else add(val);
+  });
+  return refs;
+}
+function rebuild(model, payload, idx, rootPayloadArg, idxByTableArg) {
   try {
     var recipe = model.recipe || {}, cfg = recipe.config || {};
     var ct = recipe.chart_type || model.chart_type || "";
@@ -720,6 +772,75 @@ function rebuild(model, payload, idx) {
     }
     var out = JSON.parse(JSON.stringify(model));
     var dim, met, pairs;
+    // Dynamic Semantic Metric chart evaluation (single-table & multi-grain star schema)
+    var rootPay = rootPayloadArg || (typeof window !== "undefined" && window.__LYTRIZE_DATA__) || payload;
+    var semMap = (rootPay && rootPay.semantic_metrics) || (payload && payload.semantic_metrics) || {};
+    var semRefs = _semExtractMetricRefs(cfg);
+    if (semRefs.length && semMap) {
+      var validRefs = semRefs.filter(function (r) { return !!semMap[r.slice(7)]; });
+      if (validRefs.length) {
+        dim = firstCol(cfg, DIMK) || ((model.data && model.data.dimensions) ? model.data.dimensions[0] : null);
+        var grpCol = firstCol(cfg, ["color_col", "hue", "group", "series_col", "stack_col"]);
+        var evalDims = dim ? (grpCol && grpCol !== dim ? [dim, grpCol] : [dim]) : [];
+        if (evalDims.length === 1 && (ct === "pie_chart" || ct === "nightingale_rose" || ct === "funnel" || ct === "treemap")) {
+          var mSpec0 = semMap[validRefs[0].slice(7)];
+          var mRes0 = evalSemanticMetric(mSpec0, rootPay, idxByTableArg || idx, null, evalDims);
+          var mPairs0 = [];
+          if (mRes0 && Array.isArray(mRes0.groups)) {
+            for (var mp = 0; mp < mRes0.groups.length; mp++) {
+              var mv = mRes0.values[mp];
+              if (mv !== null && mv !== undefined && isFinite(Number(mv))) {
+                mPairs0.push([String(mRes0.groups[mp][0]), Number(mv)]);
+              }
+            }
+          }
+          mPairs0 = sortP(mPairs0, sort, topN);
+          var s0m = (model.data.series || [])[0] || {};
+          out.data.series = [{id: s0m.id || "main", name: s0m.name || mSpec0.name || "value", type: s0m.type || (ct === "funnel" ? "funnel" : "pie"), values: mPairs0}];
+          return out;
+        }
+        if (evalDims.length === 1) {
+          var catSet = Object.create(null), catOrder = [], perRefMap = [];
+          validRefs.forEach(function (refStr) {
+            var sp = semMap[refStr.slice(7)];
+            var ev = evalSemanticMetric(sp, rootPay, idxByTableArg || idx, null, evalDims);
+            var lookup = Object.create(null);
+            if (ev && Array.isArray(ev.groups)) {
+              for (var ei = 0; ei < ev.groups.length; ei++) {
+                var k = String(ev.groups[ei][0]);
+                var v = ev.values[ei];
+                if (v !== null && v !== undefined && isFinite(Number(v))) {
+                  lookup[k] = Number(v);
+                  if (!catSet[k]) { catSet[k] = true; catOrder.push(k); }
+                }
+              }
+            }
+            perRefMap.push({ spec: sp, map: lookup });
+          });
+          var leadPairs = catOrder.map(function (c) {
+            var lv = perRefMap[0].map[c];
+            return [c, lv === undefined ? 0 : lv];
+          });
+          leadPairs = sortP(leadPairs, sort, topN);
+          var finalCats = leadPairs.map(function (p) { return p[0]; });
+          out.data.series = perRefMap.map(function (entry, si) {
+            var origS = (model.data.series || [])[si] || (model.data.series || [])[0] || {};
+            var sObj = {
+              id: origS.id || ("sem_" + si),
+              name: origS.name || entry.spec.name || ("Metric " + (si + 1)),
+              type: origS.type || (ct.indexOf("line") >= 0 || ct.indexOf("area") >= 0 ? "line" : "bar"),
+              values: finalCats.map(function (c) {
+                var v = entry.map[c];
+                return [c, v === undefined ? null : v];
+              })
+            };
+            if (origS.axis !== undefined) sObj.axis = origS.axis;
+            return sObj;
+          });
+          return out;
+        }
+      }
+    }
     if (ct === "pie_chart" || ct === "nightingale_rose") {
       dim = firstCol(cfg, DIMK) || ((model.data.dimensions || [])[0]);
       met = firstCol(cfg, METK);
@@ -935,7 +1056,7 @@ function rebuild(model, payload, idx) {
       out.data.series = tsSer;
       return out;
     }
-    if (ct === "categorical" || ct === "waterfall" || ct === "funnel") {
+    if (ct === "categorical") {
       var catOp = (ct === "waterfall" || ct === "funnel")
         ? (OPMAP[String(cfg.agg || cfg.agg_func || "sum").toLowerCase()] || "sum")
         : op;
@@ -1923,6 +2044,13 @@ function _semEvalRowExpr(node, tbl, rowIdx, tableName) {
     var ci = _semColIdx(tbl, node.column, node.table || tableName);
     return ci < 0 ? null : _semCellVal(tbl, ci, rowIdx);
   }
+  if (op === "neg") {
+    var nv = numVal(_semEvalRowExpr(node.expr, tbl, rowIdx, tableName));
+    return nv === null ? null : -nv;
+  }
+  if (op === "not") {
+    return !Boolean(_semEvalRowExpr(node.expr, tbl, rowIdx, tableName));
+  }
   if (op === "unary") {
     var uv = _semEvalRowExpr(node.arg, tbl, rowIdx, tableName);
     if (node.unary === "not" || node.unary === "NOT") return !uv;
@@ -1989,6 +2117,14 @@ function _semEvalRowExpr(node, tbl, rowIdx, tableName) {
       var p1 = numVal(args[1]);
       return p1 === null ? null : Math.pow(n0, p1);
     }
+    if (fn === "MIN" || fn === "MAX") {
+      var nums = args.map(numVal).filter(function (x) { return x !== null; });
+      if (!nums.length) return null;
+      return fn === "MIN" ? Math.min.apply(null, nums) : Math.max.apply(null, nums);
+    }
+    if (fn === "AND") return args.every(Boolean);
+    if (fn === "OR") return args.some(Boolean);
+    if (fn === "NOT") return !Boolean(args[0]);
   }
   return null;
 }
@@ -2003,14 +2139,15 @@ function _semComputeLeaf(leaf, tbl, rowIndices, tableName) {
     }
     return cIf;
   }
-  var ci = leaf.column ? _semColIdx(tbl, leaf.column, leaf.table || tableName) : -1;
-  if (ci < 0) return (fn === "sum" || fn === "count" || fn === "n_unique") ? 0 : null;
+  var valExpr = leaf.value_expr || null;
+  var ci = (!valExpr && leaf.column) ? _semColIdx(tbl, leaf.column, leaf.table || tableName) : -1;
+  if (!valExpr && ci < 0) return (fn === "sum" || fn === "count" || fn === "n_unique") ? 0 : null;
   if (fn === "count" || fn === "n_unique" || fn === "count_distinct") {
     var seen = Object.create(null), cnt = 0;
     for (var j = 0; j < rowIndices.length; j++) {
       var r = rowIndices[j];
       if (cond && !_semEvalRowExpr(cond, tbl, r, tableName)) continue;
-      var v = _semCellVal(tbl, ci, r);
+      var v = valExpr ? _semEvalRowExpr(valExpr, tbl, r, tableName) : _semCellVal(tbl, ci, r);
       if (v === null || v === undefined || String(v) === "") continue;
       if (fn === "count") cnt++;
       else seen[String(v)] = true;
@@ -2021,7 +2158,8 @@ function _semComputeLeaf(leaf, tbl, rowIndices, tableName) {
   for (var k = 0; k < rowIndices.length; k++) {
     var rr = rowIndices[k];
     if (cond && !_semEvalRowExpr(cond, tbl, rr, tableName)) continue;
-    var nv = numVal(_semCellVal(tbl, ci, rr));
+    var rawV = valExpr ? _semEvalRowExpr(valExpr, tbl, rr, tableName) : _semCellVal(tbl, ci, rr);
+    var nv = numVal(rawV);
     if (nv !== null) vals.push(nv);
   }
   if (!vals.length) return fn === "sum" ? 0 : null;
@@ -2057,6 +2195,13 @@ function _semEvalPostNode(node, leafMap) {
   var op = node.op;
   if (op === "lit") return node.value;
   if (op === "leaf") return Object.prototype.hasOwnProperty.call(leafMap, node.alias) ? leafMap[node.alias] : null;
+  if (op === "neg") {
+    var pnv = numVal(_semEvalPostNode(node.expr, leafMap));
+    return pnv === null ? null : -pnv;
+  }
+  if (op === "not") {
+    return !Boolean(_semEvalPostNode(node.expr, leafMap));
+  }
   if (op === "unary") {
     var v = _semEvalPostNode(node.arg, leafMap);
     if (node.unary === "not" || node.unary === "NOT") return !v;
@@ -2123,8 +2268,87 @@ function _semEvalPostNode(node, leafMap) {
       var p1 = numVal(args[1]);
       return p1 === null ? null : Math.pow(n0, p1);
     }
+    if (fn === "MIN" || fn === "MAX") {
+      var pNums = args.map(numVal).filter(function (x) { return x !== null; });
+      if (!pNums.length) return null;
+      return fn === "MIN" ? Math.min.apply(null, pNums) : Math.max.apply(null, pNums);
+    }
+    if (fn === "AND") return args.every(Boolean);
+    if (fn === "OR") return args.some(Boolean);
+    if (fn === "NOT") return !Boolean(args[0]);
   }
   return null;
+}
+function _semParseDateMs(val) {
+  if (val === null || val === undefined || val === "") return NaN;
+  var s = String(val).trim();
+  if (s.length >= 10 && /^\d{4}-\d{2}-\d{2}/.test(s)) {
+    var t = Date.parse(s.slice(0, 10) + "T00:00:00Z");
+    if (isFinite(t)) return t;
+  }
+  var d = Date.parse(s);
+  return isFinite(d) ? d : NaN;
+}
+function _semShiftMonthsUTC(ms, deltaMonths) {
+  var d = new Date(ms);
+  var y = d.getUTCFullYear();
+  var m = d.getUTCMonth() + deltaMonths;
+  var day = d.getUTCDate();
+  var target = new Date(Date.UTC(y, m, 1));
+  var lastDay = new Date(Date.UTC(target.getUTCFullYear(), target.getUTCMonth() + 1, 0)).getUTCDate();
+  return Date.UTC(target.getUTCFullYear(), target.getUTCMonth(), Math.min(day, lastDay));
+}
+function _semFilterTimeIntelRows(tbl, rowIds, ti, tableName, allRowIds) {
+  if (!ti || !ti.date_col || !rowIds || !rowIds.length) return rowIds;
+  var ci = _semColIdx(tbl, ti.date_col, tableName);
+  if (ci < 0 && ti.date_table) ci = _semColIdx(tbl, ti.date_table + "." + ti.date_col, tableName);
+  if (ci < 0) return rowIds;
+  var minMs = Infinity, maxMs = -Infinity;
+  for (var i = 0; i < rowIds.length; i++) {
+    var ms = _semParseDateMs(_semCellVal(tbl, ci, rowIds[i]));
+    if (isFinite(ms)) {
+      if (ms < minMs) minMs = ms;
+      if (ms > maxMs) maxMs = ms;
+    }
+  }
+  if (!isFinite(maxMs)) return [];
+  var maxD = new Date(maxMs);
+  var kind = String(ti.kind || "").toLowerCase();
+  var lo = minMs, hi = maxMs;
+  var needsUnfilteredPool = false;
+  if (kind === "ytd") {
+    lo = Date.UTC(maxD.getUTCFullYear(), 0, 1);
+    needsUnfilteredPool = true;
+  } else if (kind === "qtd") {
+    lo = Date.UTC(maxD.getUTCFullYear(), Math.floor(maxD.getUTCMonth() / 3) * 3, 1);
+    needsUnfilteredPool = true;
+  } else if (kind === "mtd") {
+    lo = Date.UTC(maxD.getUTCFullYear(), maxD.getUTCMonth(), 1);
+    needsUnfilteredPool = true;
+  } else if (kind === "prev_year") {
+    lo = _semShiftMonthsUTC(minMs, -12);
+    hi = _semShiftMonthsUTC(maxMs, -12);
+    needsUnfilteredPool = true;
+  } else if (kind === "prev_quarter") {
+    lo = _semShiftMonthsUTC(minMs, -3);
+    hi = _semShiftMonthsUTC(maxMs, -3);
+    needsUnfilteredPool = true;
+  } else if (kind === "prev_month") {
+    lo = _semShiftMonthsUTC(minMs, -1);
+    hi = _semShiftMonthsUTC(maxMs, -1);
+    needsUnfilteredPool = true;
+  } else if (kind === "rolling_sum" || kind === "rolling_avg") {
+    var p = Math.max(1, Number(ti.periods || 30));
+    lo = maxMs - (p - 1) * 86400000;
+    needsUnfilteredPool = true;
+  }
+  var pool = (needsUnfilteredPool && allRowIds && allRowIds.length) ? allRowIds : rowIds;
+  var out = [];
+  for (var j = 0; j < pool.length; j++) {
+    var mVal = _semParseDateMs(_semCellVal(tbl, ci, pool[j]));
+    if (isFinite(mVal) && mVal >= lo && mVal <= hi) out.push(pool[j]);
+  }
+  return out;
 }
 function evalSemanticMetric(metricSpec, payload, idxByTable, allIdxByTable, dims) {
   /* Evaluate a compiled semantic metric (scalar when dims empty, or grouped map). */
@@ -2136,9 +2360,12 @@ function evalSemanticMetric(metricSpec, payload, idxByTable, allIdxByTable, dims
     for (var i = 0; i < leaves.length; i++) {
       var lf = leaves[i];
       var res = _semResolveTable(payload, lf.table);
-      var rows = lf.ignore_all
-        ? ((allIdxByTable && allIdxByTable[res.name]) || _semAllIdx(res.tbl))
-        : ((idxByTable && idxByTable[res.name]) || (Array.isArray(idxByTable) ? idxByTable : _semAllIdx(res.tbl)));
+      var allIds = (allIdxByTable && allIdxByTable[res.name]) || _semAllIdx(res.tbl);
+      var useUnfiltered = lf.ignore_all || (Array.isArray(lf.override_dims) && lf.override_dims.length > 0);
+      var rows = useUnfiltered
+        ? allIds
+        : ((idxByTable && idxByTable[res.name]) || (Array.isArray(idxByTable) ? idxByTable : allIds));
+      if (lf.time_intel) rows = _semFilterTimeIntelRows(res.tbl, rows, lf.time_intel, res.name, allIds);
       leafVals[lf.alias] = _semComputeLeaf(lf, res.tbl, rows, res.name);
     }
     return _semEvalPostNode(metricSpec.post_ast, leafVals);
@@ -2151,10 +2378,15 @@ function evalSemanticMetric(metricSpec, payload, idxByTable, allIdxByTable, dims
   for (var li = 0; li < leaves.length; li++) {
     var leaf = leaves[li];
     var rtbl = _semResolveTable(payload, leaf.table);
-    var rowIds = leaf.ignore_all
-      ? ((allIdxByTable && allIdxByTable[rtbl.name]) || _semAllIdx(rtbl.tbl))
-      : ((idxByTable && idxByTable[rtbl.name]) || (Array.isArray(idxByTable) ? idxByTable : _semAllIdx(rtbl.tbl)));
-    if (leaf.ignore_all) {
+    var allRIds = (allIdxByTable && allIdxByTable[rtbl.name]) || _semAllIdx(rtbl.tbl);
+    var useAllRows = leaf.ignore_all || (Array.isArray(leaf.override_dims) && leaf.override_dims.length > 0);
+    var rowIds = useAllRows
+      ? allRIds
+      : ((idxByTable && idxByTable[rtbl.name]) || (Array.isArray(idxByTable) ? idxByTable : allRIds));
+    if (leaf.time_intel) {
+      rowIds = _semFilterTimeIntelRows(rtbl.tbl, rowIds, leaf.time_intel, rtbl.name, allRIds);
+    }
+    if (leaf.ignore_all || leaf.ignore_grouping_only) {
       scalarLeaves[leaf.alias] = _semComputeLeaf(leaf, rtbl.tbl, rowIds, rtbl.name);
       continue;
     }
@@ -2198,21 +2430,45 @@ function formatSemanticScalar(val, spec) {
   if (val === null || val === undefined || !isFinite(Number(val))) return "--";
   var num = Number(val);
   spec = spec || {};
-  var fmt = String(spec.number_format || "auto").toLowerCase();
-  var dec = typeof spec.decimals === "number" ? Math.max(0, Math.min(6, spec.decimals)) : 2;
-  var unit = String(spec.unit || "auto").toUpperCase();
+  var fmt = String(spec.format_type || spec.number_format || "auto").toLowerCase();
+  var rawDec = spec.decimals;
+  var isAutoDec = (rawDec === undefined || rawDec === null || rawDec === "" || rawDec === "auto");
+  var dec = isAutoDec ? 2 : Math.max(0, Math.min(6, Number(rawDec)));
+  var unitRaw = String(spec.units || spec.unit || "auto").toLowerCase();
   var prefix = String(spec.prefix || "");
   var suffix = String(spec.suffix || "");
-  if (fmt === "percent" && !suffix) suffix = "%";
-  if (fmt === "integer") dec = 0;
-  var uDiv = 1, uTag = "";
-  if (unit === "T") { uDiv = 1e12; uTag = "T"; }
-  else if (unit === "B") { uDiv = 1e9; uTag = "B"; }
-  else if (unit === "M") { uDiv = 1e6; uTag = "M"; }
-  else if (unit === "K") { uDiv = 1e3; uTag = "K"; }
+  function _fmtFixed(v, p) {
+    return Number(v).toLocaleString("en-US", { minimumFractionDigits: p, maximumFractionDigits: p });
+  }
+  if (fmt === "percent") {
+    return prefix + _fmtFixed(num * 100, dec) + "%" + suffix;
+  }
+  if (fmt === "integer") { dec = 0; isAutoDec = false; }
+  var av = Math.abs(num), uDiv = 1, uTag = "";
+  if (unitRaw === "auto") {
+    if (av >= 1e12) { uDiv = 1e12; uTag = "T"; }
+    else if (av >= 1e9) { uDiv = 1e9; uTag = "B"; }
+    else if (av >= 1e6) { uDiv = 1e6; uTag = "M"; }
+    else if (av >= 1e3) { uDiv = 1e3; uTag = "K"; }
+  } else if ((unitRaw === "t" || unitRaw === "trillions") && av >= 1e10) {
+    uDiv = 1e12; uTag = "T";
+  } else if ((unitRaw === "b" || unitRaw === "billions") && av >= 1e7) {
+    uDiv = av >= 1e12 ? 1e12 : 1e9; uTag = av >= 1e12 ? "T" : "B";
+  } else if ((unitRaw === "m" || unitRaw === "millions") && av >= 1e4) {
+    if (av >= 1e12) { uDiv = 1e12; uTag = "T"; }
+    else if (av >= 1e9) { uDiv = 1e9; uTag = "B"; }
+    else { uDiv = 1e6; uTag = "M"; }
+  } else if ((unitRaw === "k" || unitRaw === "thousands") && av >= 1e1) {
+    if (av >= 1e12) { uDiv = 1e12; uTag = "T"; }
+    else if (av >= 1e9) { uDiv = 1e9; uTag = "B"; }
+    else if (av >= 1e6) { uDiv = 1e6; uTag = "M"; }
+    else { uDiv = 1e3; uTag = "K"; }
+  }
   var scaled = num / uDiv;
-  var body = fN(scaled, dec);
-  return prefix + body + uTag + suffix;
+  var places = isAutoDec ? ((!uTag && Math.floor(scaled) === scaled) ? 0 : 2) : dec;
+  var body = _fmtFixed(scaled, places);
+  var effPrefix = prefix || (fmt === "currency" ? "$" : "");
+  return effPrefix + body + uTag + suffix;
 }
 
 function kpiKeyOf(recipe) {
@@ -2239,17 +2495,17 @@ function kpiKeyOf(recipe) {
   if (raw === "std" || raw.indexOf("deviation") >= 0) return "std";
   return "sum";
 }
-function kpiMain(recipe, payload, idx) {
+function kpiMain(recipe, payload, idx, rootPayloadArg, idxByTableArg) {
   recipe = recipe || {};
   var t = kpiKeyOf(recipe);
   var emp = {value: "--", delta: null};
   var col = recipe.col || null;
   if (t === "metric") {
-    var rootPayload = (typeof window !== "undefined" && window.__LYTRIZE_DATA__) || payload;
+    var rootPayload = rootPayloadArg || (typeof window !== "undefined" && window.__LYTRIZE_DATA__) || payload;
     var semMap = (rootPayload && rootPayload.semantic_metrics) || (payload && payload.semantic_metrics) || {};
     var mSpec = semMap[recipe.metric_id];
     if (!mSpec) return emp;
-    var mVal = evalSemanticMetric(mSpec, rootPayload, idx, null, []);
+    var mVal = evalSemanticMetric(mSpec, rootPayload, idxByTableArg || idx, null, []);
     return {value: formatSemanticScalar(mVal, mSpec), delta: null};
   }
   if (t === "count") return {value: fN(idx.length, 0), delta: null};
@@ -2512,8 +2768,8 @@ function kpiTrend(recipe, payload, idx, mainResult) {
     numeric_up: numericUp
   };
 }
-function recomputeKpi(recipe, payload, idx) {
-  var result = kpiMain(recipe, payload, idx);
+function recomputeKpi(recipe, payload, idx, rootPayloadArg, idxByTableArg) {
+  var result = kpiMain(recipe, payload, idx, rootPayloadArg, idxByTableArg);
   var spark = (recipe && recipe.sparkline && typeof recipe.sparkline === "object") ? recipe.sparkline : {};
   var trend = kpiTrend(recipe, payload, idx, result);
   if (trend) {
@@ -2557,6 +2813,6 @@ if (typeof window !== "undefined") {
   window.__lytrizeFormatSemanticScalar = formatSemanticScalar;
 }
 if (typeof module !== "undefined" && module.exports) {
-  module.exports = { evalSemanticMetric: evalSemanticMetric, formatSemanticScalar: formatSemanticScalar };
+  module.exports = { evalSemanticMetric: evalSemanticMetric, formatSemanticScalar: formatSemanticScalar, numVal: numVal, filterRowIndexes: filterIdx, recomputeKpi: recomputeKpi, rebuildModel: rebuild, hydratePayload: hydratePayload };
 }
 })(typeof self !== "undefined" ? self : window);

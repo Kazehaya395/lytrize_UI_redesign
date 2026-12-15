@@ -517,10 +517,14 @@ def preview_dtype_conversion(series: pl.Series, new_dtype: str) -> dict:
             converted = series.cast(pl.Categorical)
         elif new_dtype == "bool":
             converted = _parse_bool(series)
-        elif new_dtype in ("int64", "float64"):
-            numeric = series.cast(pl.Float64, strict=False)
-            converted = (numeric.cast(pl.Int64, strict=False)
-                         if new_dtype == "int64" else numeric)
+        elif new_dtype == "int64":
+            direct = series.cast(pl.Int64, strict=False)
+            fallback = series.cast(pl.Float64, strict=False).cast(pl.Int64, strict=False)
+            converted = pl.DataFrame({"d": direct, "f": fallback}).select(
+                pl.coalesce([pl.col("d"), pl.col("f")]).alias("out")
+            ).get_column("out")
+        elif new_dtype == "float64":
+            converted = series.cast(pl.Float64, strict=False)
         else:
             converted = series
     except Exception as exc:
@@ -534,7 +538,10 @@ def preview_dtype_conversion(series: pl.Series, new_dtype: str) -> dict:
     # The rows that were fine before and became null after -- these are the
     # rows the user needs to see to understand the conversion.
     failed_mask = (converted.is_null() & series.is_not_null())
-    fail_positions = [i for i, bad in enumerate(failed_mask.to_list()) if bad][:3]
+    try:
+        fail_positions = failed_mask.arg_true().head(3).to_list()
+    except Exception:
+        fail_positions = [i for i, bad in enumerate(failed_mask.to_list()) if bad][:3]
     sample_positions = list(range(min(6, total)))
     sample_positions = list(dict.fromkeys(sample_positions + fail_positions))[:8]
 
@@ -926,11 +933,17 @@ def numeric_clean_with_report(
         high = kwargs.get("max")
         if low is not None and high is not None and float(low) > float(high):
             raise ValueError(f"Clamp minimum ({low}) cannot exceed maximum ({high}).")
-        out = s
+        clipped = s
         if low is not None:
-            out = out.clip(lower_bound=float(low))
+            clipped = clipped.clip(lower_bound=float(low))
         if high is not None:
-            out = out.clip(upper_bound=float(high))
+            clipped = clipped.clip(upper_bound=float(high))
+        out = pl.DataFrame({"orig": s, "clip": clipped}).select(
+            pl.when(pl.col("orig").is_finite())
+            .then(pl.col("clip"))
+            .otherwise(pl.col("orig"))
+            .alias("__v")
+        ).get_column("__v")
         return _finish(out)
 
     if op in ("iqr_median", "iqr_mean"):

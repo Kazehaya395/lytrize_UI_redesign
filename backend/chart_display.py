@@ -10,6 +10,8 @@ existing callers (analysis settings widgets, theme, tests) continue to work.
 """
 from __future__ import annotations
 
+import re
+
 import logging
 from typing import Iterable, Optional
 
@@ -261,6 +263,8 @@ def default_typo_opts() -> dict:
         "value_label_color": "auto",
         "tooltip_size": 12,
         "tooltip_color": "auto",
+        "tooltip_label": "",
+        "tooltip_labels": {},
         # Legacy aliases
         "header_font_family": "Inter",
         "header_font_size": 20,
@@ -735,13 +739,173 @@ theme_figure_alias = theme_figure
 apply_display_options_alias = apply_display_options
 
 # Export commonly-used names for test compatibility
+
+
+_TABLE_QUALIFIER_RE = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*\.\s*(?=[A-Za-z_])")
+
+
+def clean_tooltip_col_label(raw: object) -> str:
+    """Strip TableName. qualifiers while preserving aggregation prefixes."""
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    return _TABLE_QUALIFIER_RE.sub("", s)
+
+
+def extract_tooltip_fields(chart_model: dict | None = None, config: dict | None = None) -> list[dict[str, str]]:
+    """Return an ordered list of dynamic tooltip label slots for a chart.
+
+    Each item has keys ``{"key", "role", "default"}`` where ``key`` is the
+    stable lookup key stored in ``typography["tooltip_labels"]``, ``role`` is
+    a short human caption shown beside the text box, and ``default`` is the
+    auto-cleaned display label used as the input placeholder.
+    """
+    fields: list[dict[str, str]] = []
+    seen_keys: set[str] = set()
+
+    def _add(key: str, role: str, default: str) -> None:
+        k = str(key or "").strip()
+        if not k or k in seen_keys:
+            return
+        seen_keys.add(k)
+        fields.append({
+            "key": k,
+            "role": str(role or "Field"),
+            "default": clean_tooltip_col_label(default or k) or k,
+        })
+
+    cfg = config if isinstance(config, dict) else {}
+    model = chart_model if isinstance(chart_model, dict) else {}
+    ctype = str(model.get("chart_type") or "").strip().lower()
+    data = model.get("data") if isinstance(model.get("data"), dict) else {}
+    display = model.get("display") if isinstance(model.get("display"), dict) else {}
+
+    def _cfg_str(*keys: str) -> str:
+        for k in keys:
+            v = cfg.get(k)
+            if isinstance(v, str) and v.strip() and v.strip().lower() != "none":
+                return v.strip()
+        return ""
+
+    def _cfg_list(*keys: str) -> list[str]:
+        out: list[str] = []
+        for k in keys:
+            v = cfg.get(k)
+            if isinstance(v, (list, tuple)):
+                for item in v:
+                    s = str(item or "").strip()
+                    if s and s.lower() != "none" and s not in out:
+                        out.append(s)
+        return out
+
+    is_map = ctype in ("map_plot", "choropleth", "scatter_geo", "map", "globe_extruded_map", "geo")
+    is_heatmap = ctype in ("heatmap", "matrix_heatmap")
+    is_scatter = ctype in ("scatter_plot", "scatter", "bubble")
+    is_special_single = ctype in ("calendar", "sunburst", "sankey", "funnel", "waterfall")
+
+    if model and data:
+        if is_map:
+            loc_def = display.get("location_title") or _cfg_str("location_col", "geo_col", "country_col", "region_col") or "Location"
+            _add("__header__", "Location", loc_def)
+            vtitle = str(display.get("map_value_title") or _cfg_str("value_col", "metric", "y") or "Value")
+            _add(vtitle, "Metric", vtitle)
+            detail_keys: list[str] = []
+            map_blob = data.get("map") if isinstance(data.get("map"), dict) else {}
+            for src_dict in (data, map_blob):
+                for container_key in ("series", "points", "regions", "items"):
+                    arr = src_dict.get(container_key)
+                    if not isinstance(arr, list):
+                        continue
+                    for entry in arr:
+                        if not isinstance(entry, dict):
+                            continue
+                        sub_items = entry.get("data") if isinstance(entry.get("data"), list) else [entry]
+                        for pt in sub_items:
+                            if isinstance(pt, dict) and isinstance(pt.get("details"), dict):
+                                for dk in pt["details"].keys():
+                                    dks = str(dk or "").strip()
+                                    if dks and dks not in detail_keys:
+                                        detail_keys.append(dks)
+                                if detail_keys:
+                                    break
+                        if detail_keys:
+                            break
+                if detail_keys:
+                    break
+            for idx, dk in enumerate(detail_keys, start=1):
+                _add(dk, f"Detail {idx}", dk)
+            for dk in _cfg_list("tooltip_cols", "hover_cols", "extra_cols", "detail_cols"):
+                _add(dk, "Detail", dk)
+        elif is_heatmap:
+            _add("__x__", "X Dim", display.get("x_title") or _cfg_str("x", "col_col", "x_col") or "X")
+            _add("__y__", "Y Dim", display.get("y_title") or _cfg_str("y", "row_col", "y_col") or "Y")
+            _add("__value__", "Value", display.get("value_title") or _cfg_str("value_col", "metric", "z") or "Value")
+        elif is_scatter:
+            _add("__x__", "X Metric", display.get("x_title") or _cfg_str("x", "x_col") or "X")
+            _add("__y__", "Y Metric", display.get("y_title") or _cfg_str("y", "y_col") or "Y")
+            series_list = data.get("series") if isinstance(data.get("series"), list) else []
+            for idx, s in enumerate(series_list, start=1):
+                sname = str((s or {}).get("name") or "").strip() if isinstance(s, dict) else ""
+                if sname and sname.lower() not in ("series", "data", "points"):
+                    _add(sname, f"Series {idx}" if len(series_list) > 1 else "Series", sname)
+            sz = _cfg_str("size_col", "size")
+            if sz:
+                _add(sz, "Size", sz)
+        elif is_special_single:
+            hdr_role = "Date" if ctype == "calendar" else ("Stage" if ctype == "funnel" else "Category")
+            _add("__header__", hdr_role, display.get("x_title") or _cfg_str("x", "date_col", "stage_col", "source_col", "dim_col") or hdr_role)
+            val_def = display.get("value_title") or _cfg_str("value_col", "metric", "y") or ("Flow" if ctype == "sankey" else "Value")
+            _add("__value__", "Metric", val_def)
+        else:
+            dim_def = display.get("x_title") or _cfg_str("x", "dim_col", "date_col", "category_col", "group_by", "col") or "Category"
+            _add("__header__", "Dimension", dim_def)
+            series_list = data.get("series") if isinstance(data.get("series"), list) else []
+            real_series = [
+                s for s in series_list
+                if isinstance(s, dict) and str(s.get("name") or "").strip() not in ("", "__connectors", "Base")
+            ]
+            for idx, s in enumerate(real_series, start=1):
+                sname = str(s.get("name") or "").strip()
+                role = f"Metric {idx}" if len(real_series) > 1 else "Metric"
+                _add(sname, role, sname)
+            if not real_series:
+                _add("__value__", "Metric", display.get("y_title") or _cfg_str("y", "metric", "value_col") or "Value")
+    elif cfg:
+        # Pre-generation fallback directly from builder config selections
+        dim_x = _cfg_str("x", "dim_col", "date_col", "category_col", "location_col", "geo_col", "col_col", "source_col", "stage_col")
+        if dim_x:
+            _add("__header__", "Dimension", dim_x)
+        dim_y = _cfg_str("row_col", "target_col", "color_col", "group_by", "hue", "split_by")
+        if dim_y and dim_y != dim_x:
+            _add(dim_y, "Group / Dim", dim_y)
+        primary_metrics = _cfg_list("y_cols", "metrics", "value_cols")
+        if not primary_metrics:
+            m1 = _cfg_str("y", "metric", "value_col", "col")
+            if m1 and m1 != dim_x:
+                primary_metrics.append(m1)
+        m2 = _cfg_str("y2_col", "secondary_metric", "y2", "metric2")
+        if m2 and m2 not in primary_metrics:
+            primary_metrics.append(m2)
+        for idx, m in enumerate(primary_metrics, start=1):
+            _add(m, f"Metric {idx}" if len(primary_metrics) > 1 else "Metric", m)
+        for idx, dk in enumerate(_cfg_list("tooltip_cols", "hover_cols", "extra_cols", "detail_cols"), start=1):
+            _add(dk, f"Detail {idx}", dk)
+
+    if not fields:
+        _add("__header__", "Dimension", "Category")
+        _add("__value__", "Metric", "Value")
+
+    return fields
+
+
 __all__ = [
     "FONT_STACKS", "FONT_FAMILIES", "FONT_STYLES", "LABEL_POSITIONS",
     "BAR_MODES", "LEGEND_POSITIONS", "LEGEND_ORIENTATIONS", "LEGEND_ORDERS",
     "COLORBAR_POSITIONS", "CHART_THEME", "installed_font_families",
     "font_is_available", "available_fonts", "default_layout_opts",
     "_title_band_px", "_clamp_halign",
-    "default_typo_opts", "apply_display_options", "theme_figure",
+    "default_typo_opts", "clean_tooltip_col_label", "extract_tooltip_fields",
+    "apply_display_options", "theme_figure",
     "chart_canvas_color", "_font_stack", "_style_dict", "header_font_css",
     "_font_kwargs", "_weight_style", "_type_scale", "_scale_size",
     "LEGEND_STRIP", "LEGEND_STRIP_MIN", "LEGEND_STRIP_MAX",

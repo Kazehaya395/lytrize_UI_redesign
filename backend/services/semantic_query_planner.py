@@ -41,6 +41,9 @@ class AnalyticalQuery:
     descending: bool = True
     limit: Optional[int] = None
     default_table: str = ""
+    # Dormant hook for future cloud data warehouse DirectQuery pushdown.
+    # Remains False in v2.0.0 so all queries execute locally on Polars.
+    allow_source_pushdown: bool = False
 
 
 @dataclass
@@ -133,7 +136,50 @@ def _condition_ast_to_polars(node: dict, col_resolver) -> Any:
         for nxt in args[1:]:
             acc = (acc & nxt) if node["func"] == "and" else (acc | nxt)
         return acc
-    raise ValueError(f"Unsupported condition node '{op}'.")
+    if op == "call":
+        fn = str(node.get("func") or "").upper()
+        args = [_condition_ast_to_polars(a, col_resolver) for a in (node.get("args") or [])]
+        if fn == "DIVIDE":
+            num = args[0].cast(pl.Float64, strict=False)
+            den = args[1].cast(pl.Float64, strict=False)
+            fb = args[2].cast(pl.Float64, strict=False) if len(args) >= 3 else pl.lit(None)
+            return pl.when(den.is_not_null() & (den != 0)).then(num / den).otherwise(fb)
+        if fn == "IF":
+            cond = args[0].cast(pl.Boolean, strict=False).fill_null(False)
+            return pl.when(cond).then(args[1]).otherwise(args[2] if len(args) >= 3 else pl.lit(None))
+        if fn == "COALESCE":
+            return pl.coalesce(args)
+        if fn == "ABS":
+            return args[0].cast(pl.Float64, strict=False).abs()
+        if fn == "ROUND":
+            dec = int(node["args"][1].get("value", 0)) if len(node["args"]) >= 2 and node["args"][1].get("op") == "lit" else 0
+            return args[0].cast(pl.Float64, strict=False).round(dec)
+        if fn == "CEIL":
+            return args[0].cast(pl.Float64, strict=False).ceil()
+        if fn == "FLOOR":
+            return args[0].cast(pl.Float64, strict=False).floor()
+        if fn == "POWER":
+            return args[0].cast(pl.Float64, strict=False).pow(args[1].cast(pl.Float64, strict=False))
+        if fn == "SQRT":
+            v = args[0].cast(pl.Float64, strict=False)
+            return pl.when(v >= 0).then(v.sqrt()).otherwise(None)
+        if fn == "MIN":
+            return pl.min_horizontal([a.cast(pl.Float64, strict=False) for a in args])
+        if fn == "MAX":
+            return pl.max_horizontal([a.cast(pl.Float64, strict=False) for a in args])
+        if fn == "AND":
+            acc = args[0].cast(pl.Boolean, strict=False)
+            for nxt in args[1:]:
+                acc = acc & nxt.cast(pl.Boolean, strict=False)
+            return acc
+        if fn == "OR":
+            acc = args[0].cast(pl.Boolean, strict=False)
+            for nxt in args[1:]:
+                acc = acc | nxt.cast(pl.Boolean, strict=False)
+            return acc
+        if fn == "NOT":
+            return ~args[0].cast(pl.Boolean, strict=False)
+    raise ValueError(f"Unsupported condition/row expression node '{op}'.")
 
 
 def _leaf_to_polars_agg(leaf: LeafAggregate, col_resolver) -> Any:
@@ -147,8 +193,11 @@ def _leaf_to_polars_agg(leaf: LeafAggregate, col_resolver) -> Any:
             return cond_expr.fill_null(False).sum().cast(pl.Float64).alias(leaf.alias)
         return pl.len().cast(pl.Float64).alias(leaf.alias)
 
-    actual_col = col_resolver(leaf.table, leaf.column or "")
-    base = pl.col(actual_col)
+    if leaf.value_ast is not None:
+        base = _condition_ast_to_polars(leaf.value_ast, col_resolver)
+    else:
+        actual_col = col_resolver(leaf.table, leaf.column or "")
+        base = pl.col(actual_col)
     if cond_expr is not None:
         base = pl.when(cond_expr.fill_null(False)).then(base).otherwise(None)
 
@@ -279,6 +328,111 @@ def _resolve_dim_spec(source: Any, dim: str, default_table: str) -> Tuple[str, s
     return (t or default_table, c, dim)
 
 
+def _strip_filter_cols(
+    filters: Optional[Dict[str, List[dict]]],
+    cols_to_strip: Tuple[str, ...],
+) -> Optional[Dict[str, List[dict]]]:
+    """Remove filter specs matching any column in ``cols_to_strip``."""
+    if not filters or not cols_to_strip:
+        return filters
+    strip_set = set(cols_to_strip)
+    bare_set = {c.split(".", 1)[-1] for c in cols_to_strip}
+    out: Dict[str, List[dict]] = {}
+    for t, specs in filters.items():
+        kept = [
+            sp for sp in specs
+            if str(sp.get("column") or "") not in strip_set
+            and f"{t}.{sp.get('column', '')}" not in strip_set
+            and str(sp.get("column") or "") not in bare_set
+        ]
+        if kept:
+            out[t] = kept
+    return out or None
+
+
+def _apply_time_intel_frame(grain_df: "pl.DataFrame", date_col: str, ti: Dict[str, Any]) -> "pl.DataFrame":
+    """Filter ``grain_df`` to the target Time Intelligence window for scalar / KPI evaluation."""
+    import calendar
+    import datetime as _dt
+    import polars as pl
+
+    if grain_df.height == 0 or date_col not in grain_df.columns:
+        return grain_df
+
+    dt_series = grain_df[date_col]
+    if dt_series.dtype == pl.Utf8 or dt_series.dtype == pl.String:
+        parsed = dt_series.str.slice(0, 10).str.to_date("%Y-%m-%d", strict=False)
+    elif dt_series.dtype == pl.Datetime:
+        parsed = dt_series.dt.date()
+    else:
+        parsed = dt_series.cast(pl.Date, strict=False)
+
+    non_null = parsed.drop_nulls()
+    if len(non_null) == 0:
+        return grain_df.head(0)
+
+    max_d = non_null.max()
+    min_d = non_null.min()
+    if not isinstance(max_d, _dt.date) or not isinstance(min_d, _dt.date):
+        return grain_df
+
+    kind = str(ti.get("kind") or "").lower()
+
+    def _shift_months(d: _dt.date, delta_months: int) -> _dt.date:
+        y = d.year + (d.month - 1 + delta_months) // 12
+        m = (d.month - 1 + delta_months) % 12 + 1
+        last_day = calendar.monthrange(y, m)[1]
+        return _dt.date(y, m, min(d.day, last_day))
+
+    if kind == "ytd":
+        lo, hi = _dt.date(max_d.year, 1, 1), max_d
+    elif kind == "qtd":
+        q_start_m = ((max_d.month - 1) // 3) * 3 + 1
+        lo, hi = _dt.date(max_d.year, q_start_m, 1), max_d
+    elif kind == "mtd":
+        lo, hi = _dt.date(max_d.year, max_d.month, 1), max_d
+    elif kind == "prev_year":
+        lo, hi = _shift_months(min_d, -12), _shift_months(max_d, -12)
+    elif kind == "prev_quarter":
+        lo, hi = _shift_months(min_d, -3), _shift_months(max_d, -3)
+    elif kind == "prev_month":
+        lo, hi = _shift_months(min_d, -1), _shift_months(max_d, -1)
+    elif kind in ("rolling_sum", "rolling_avg"):
+        periods = max(1, int(ti.get("periods") or 30))
+        lo, hi = max_d - _dt.timedelta(days=periods - 1), max_d
+    else:
+        return grain_df
+
+    mask = (parsed >= lo) & (parsed <= hi)
+    return grain_df.filter(mask)
+
+
+def _apply_grouped_time_intel(grouped: "pl.DataFrame", dim_col: str, alias: str, ti: Dict[str, Any]) -> "pl.DataFrame":
+    """Apply grouped Time Intelligence (YTD/QTD/MTD cumulative, lag, or rolling) over a sorted date axis."""
+    import polars as pl
+
+    if grouped.height == 0 or dim_col not in grouped.columns or alias not in grouped.columns:
+        return grouped
+    kind = str(ti.get("kind") or "").lower()
+    df_sorted = grouped.sort(dim_col, nulls_last=True)
+    if kind == "ytd":
+        yr_expr = pl.col(dim_col).cast(pl.Utf8).str.slice(0, 4)
+        return df_sorted.with_columns(pl.col(alias).fill_null(0.0).cum_sum().over(yr_expr).alias(alias))
+    if kind in ("qtd", "mtd"):
+        key_len = 7 if kind == "mtd" else 4
+        grp_expr = pl.col(dim_col).cast(pl.Utf8).str.slice(0, key_len)
+        return df_sorted.with_columns(pl.col(alias).fill_null(0.0).cum_sum().over(grp_expr).alias(alias))
+    if kind in ("prev_year", "prev_month", "prev_quarter"):
+        return df_sorted.with_columns(pl.col(alias).shift(1).alias(alias))
+    if kind == "rolling_sum":
+        win = max(1, int(ti.get("periods") or 3))
+        return df_sorted.with_columns(pl.col(alias).rolling_sum(window_size=win, min_samples=1).alias(alias))
+    if kind == "rolling_avg":
+        win = max(1, int(ti.get("periods") or 3))
+        return df_sorted.with_columns(pl.col(alias).rolling_mean(window_size=win, min_samples=1).alias(alias))
+    return df_sorted
+
+
 def execute_semantic_query(
     source: Any,
     query: AnalyticalQuery,
@@ -336,6 +490,11 @@ def execute_semantic_query(
                     condition_ast=la.condition_ast,
                     ignore_all=la.ignore_all,
                     ignore_dims=la.ignore_dims,
+                    value_ast=la.value_ast,
+                    ignore_grouping_only=la.ignore_grouping_only,
+                    override_dims=la.override_dims,
+                    time_intel=la.time_intel,
+                    use_relationship=la.use_relationship,
                 )
             )
         from services.metric_engine import _remap_leaf_aliases
@@ -344,22 +503,47 @@ def execute_semantic_query(
     dim_infos = [_resolve_dim_spec(source, d, default_tbl) for d in (query.dimensions or [])]
     dim_names = [d[2] for d in dim_infos]
 
-    # 3. Group leaves by (grain_table, ignore_all, ignore_dims)
-    buckets: Dict[Tuple[str, bool, Tuple[str, ...]], List[LeafAggregate]] = {}
+    # 2b. Dormant DirectQuery pushdown hook (only active when explicitly opted in
+    # AND the underlying source implements supports_direct_query()).
+    if query.allow_source_pushdown:
+        pushed = _try_source_pushdown(source, query, dim_infos, compiled_specs, all_leaves)
+        if pushed is not None:
+            return pushed
+
+    # 3. Group leaves by (grain_table, ignore_all, ignore_grouping_only, ignore_dims, override_dims, time_intel, use_relationship)
+    buckets: Dict[Tuple[Any, ...], List[LeafAggregate]] = {}
     for la in all_leaves:
-        key = (la.table, la.ignore_all, la.ignore_dims)
+        ti_key = tuple(sorted(la.time_intel.items())) if la.time_intel else ()
+        key = (
+            la.table,
+            la.ignore_all,
+            la.ignore_grouping_only,
+            la.ignore_dims,
+            la.override_dims,
+            ti_key,
+            la.use_relationship,
+        )
         buckets.setdefault(key, []).append(la)
 
     stitched: Optional[pl.DataFrame] = None
     scalar_broadcasts: Dict[str, Any] = {}
     grains_used: List[str] = []
 
-    for (grain_tbl, ignore_all, ignore_dims), bucket_leaves in buckets.items():
+    for (
+        grain_tbl,
+        ignore_all,
+        ignore_grouping_only,
+        ignore_dims,
+        override_dims,
+        ti_key,
+        use_rel,
+    ), bucket_leaves in buckets.items():
+        ti_spec = dict(ti_key) if ti_key else None
         if grain_tbl and grain_tbl not in grains_used:
             grains_used.append(grain_tbl)
 
         # Determine effective grouping dimensions for this bucket
-        if ignore_all or not dim_infos:
+        if ignore_all or ignore_grouping_only or not dim_infos:
             eff_dims: List[Tuple[str, str, str]] = []
         else:
             ignored_set = set(ignore_dims)
@@ -379,6 +563,16 @@ def execute_semantic_query(
                 for ct in _collect_condition_tables(la.condition_ast):
                     req_cols.setdefault(ct, [])
                 _collect_condition_cols(la.condition_ast, req_cols, base_tbl)
+                if la.value_ast is not None:
+                    for vt in _collect_condition_tables(la.value_ast):
+                        req_cols.setdefault(vt, [])
+                    _collect_condition_cols(la.value_ast, req_cols, base_tbl)
+            if ti_spec and ti_spec.get("date_col"):
+                ti_tbl = str(ti_spec.get("date_table") or base_tbl)
+                ti_col = str(ti_spec["date_col"])
+                req_cols.setdefault(ti_tbl, [])
+                if ti_col not in req_cols[ti_tbl]:
+                    req_cols[ti_tbl].append(ti_col)
             for dtbl, dcol, _dout in eff_dims:
                 target_t = dtbl or base_tbl
                 req_cols.setdefault(target_t, [])
@@ -394,19 +588,15 @@ def execute_semantic_query(
                     clean_req[base_tbl] = [bframe.columns[0]]
 
             eff_filters = None if ignore_all else query.filters
-            if eff_filters and ignore_dims:
-                # Strip filters on ignored dimensions
-                eff_filters = {
-                    t: [
-                        sp for sp in specs
-                        if str(sp.get("column") or "") not in ignore_dims
-                        and f"{t}.{sp.get('column', '')}" not in ignore_dims
-                    ]
-                    for t, specs in eff_filters.items()
-                }
-                eff_filters = {t: specs for t, specs in eff_filters.items() if specs}
+            strip_cols = tuple(sorted(set(ignore_dims) | set(override_dims)))
+            if eff_filters and strip_cols:
+                eff_filters = _strip_filter_cols(eff_filters, strip_cols)
 
-            grain_df = source.resolve_query_frame(
+            active_model = source
+            if use_rel and hasattr(source, "with_active_relationship"):
+                active_model = source.with_active_relationship(use_rel[0], use_rel[1])
+
+            grain_df = active_model.resolve_query_frame(
                 base_tbl,
                 required_columns=clean_req or None,
                 filters=eff_filters or None,
@@ -424,9 +614,12 @@ def execute_semantic_query(
                 raise ValueError(f"Column '{t}.{c}' missing from resolved grain frame '{_base}'.")
         else:
             grain_df = _unwrap_frame(source)
-            if query.filters and not ignore_all:
+            eff_single_filters = None if ignore_all else _strip_filter_cols(
+                query.filters, tuple(sorted(set(ignore_dims) | set(override_dims)))
+            )
+            if eff_single_filters:
                 from services.filter_service import apply_specs
-                for _t, specs in query.filters.items():
+                for _t, specs in eff_single_filters.items():
                     if specs:
                         grain_df = apply_specs(grain_df, specs)
 
@@ -438,7 +631,10 @@ def execute_semantic_query(
         agg_exprs = [_leaf_to_polars_agg(la, _resolve_col) for la in bucket_leaves]
 
         if not eff_dims:
-            # Scalar aggregation (KPI or ALL() grand total)
+            # Scalar aggregation (KPI, ALL(), or ALLSELECTED() total)
+            if ti_spec and ti_spec.get("date_col"):
+                dt_actual = _resolve_col(str(ti_spec.get("date_table") or ""), str(ti_spec["date_col"]))
+                grain_df = _apply_time_intel_frame(grain_df, dt_actual, ti_spec)
             if grain_df.height == 0:
                 row_vals = {
                     la.alias: (0.0 if la.func in ("count", "count_rows", "n_unique") else None)
@@ -464,6 +660,9 @@ def execute_semantic_query(
             group_out_names.append(dout)
 
         grouped = grain_df.group_by(group_exprs, maintain_order=True).agg(agg_exprs)
+        if ti_spec and group_out_names:
+            for la in bucket_leaves:
+                grouped = _apply_grouped_time_intel(grouped, group_out_names[0], la.alias, ti_spec)
         if stitched is None:
             stitched = grouped
         else:
@@ -490,6 +689,22 @@ def execute_semantic_query(
 
     if query.sort_by and query.sort_by in result_df.columns:
         result_df = result_df.sort(query.sort_by, descending=bool(query.descending), nulls_last=True)
+    elif is_model and dim_infos and hasattr(source, "get_sort_by"):
+        dtbl0, dcol0, dout0 = dim_infos[0]
+        sort_col = source.get_sort_by(dtbl0 or default_tbl, dcol0)
+        if sort_col and dout0 in result_df.columns:
+            ref_df = source.get_frame(dtbl0 or default_tbl)
+            if ref_df is not None and dcol0 in ref_df.columns and sort_col in ref_df.columns:
+                order_map = (
+                    ref_df.select([pl.col(dcol0).alias(dout0), pl.col(sort_col).alias("__lyt_sort_key")])
+                    .drop_nulls(subset=[dout0])
+                    .unique(subset=[dout0], keep="first")
+                )
+                result_df = (
+                    result_df.join(order_map, on=dout0, how="left")
+                    .sort("__lyt_sort_key", nulls_last=True)
+                    .drop("__lyt_sort_key")
+                )
     if query.limit is not None and int(query.limit) > 0:
         result_df = result_df.head(int(query.limit))
 
@@ -543,3 +758,55 @@ def evaluate_metric_scalar(
     if res.df.height == 0 or not res.metric_columns:
         return None
     return res.df[res.metric_columns[0]][0]
+
+
+def build_pushdown_plan(
+    query: AnalyticalQuery,
+    dim_infos: Sequence[Tuple[str, str, str]],
+    compiled_specs: Sequence[Tuple[str, CompiledMetric, dict]],
+    all_leaves: Sequence[LeafAggregate],
+) -> dict[str, Any]:
+    """Build a serializable multi-grain plan for future DirectQuery sources."""
+    return {
+        "dimensions": [{"table": t, "column": c, "alias": out} for t, c, out in dim_infos],
+        "metrics": [{"name": name, "format": meta} for name, _cm, meta in compiled_specs],
+        "leaves": [
+            {
+                "alias": la.alias,
+                "func": la.func,
+                "table": la.table,
+                "column": la.column,
+                "ignore_all": la.ignore_all,
+                "ignore_dims": list(la.ignore_dims),
+            }
+            for la in all_leaves
+        ],
+        "filters": query.filters or {},
+        "sort_by": query.sort_by,
+        "descending": bool(query.descending),
+        "limit": query.limit,
+    }
+
+
+def _try_source_pushdown(
+    source: Any,
+    query: AnalyticalQuery,
+    dim_infos: Sequence[Tuple[str, str, str]],
+    compiled_specs: Sequence[Tuple[str, CompiledMetric, dict]],
+    all_leaves: Sequence[LeafAggregate],
+) -> Optional[QueryResult]:
+    """Attempt server-side DirectQuery pushdown when supported; otherwise return None."""
+    supports_fn = getattr(source, "supports_direct_query", None)
+    exec_fn = getattr(source, "execute_pushdown_plan", None)
+    if not callable(supports_fn) or not callable(exec_fn):
+        return None
+    try:
+        if not supports_fn():
+            return None
+        plan = build_pushdown_plan(query, dim_infos, compiled_specs, all_leaves)
+        res = exec_fn(plan)
+        if isinstance(res, QueryResult):
+            return res
+    except Exception:
+        log.debug("DirectQuery pushdown failed; falling back to local Polars", exc_info=True)
+    return None

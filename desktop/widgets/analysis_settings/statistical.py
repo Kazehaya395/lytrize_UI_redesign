@@ -1,6 +1,6 @@
 """Statistical chart settings -- the reference template for every other analysis type."""
 from __future__ import annotations
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QComboBox, QLineEdit, QCheckBox, QPushButton, QLabel, QSizePolicy, QSpinBox
 from .base import (AnalysisSettingsBase, section_label, hint_label, cap_widget, multi_select_combo, slider_with_readout, exp_slider_with_readout, color_swatch, live_preview_label, apply_preview_font, legend_position_row, legend_orientation_row, colorbar_position_row, COMPACT_W, GEN_W, PAGE_MARGINS, PAGE_SPACING, ROW_SPACING, HINT_GAP, SECTION_GAP, page_root, section_box, grid_row, FlowGrid)
 from desktop.theme import group_label_style
@@ -324,10 +324,117 @@ class StatisticalSettings(AnalysisSettingsBase):
                 self._refresh_previews()
             except Exception:
                 pass
+            try:
+                self.refresh_tooltip_fields()
+            except Exception:
+                pass
         except Exception:
             pass
         finally:
             self._suppress = False
+
+    def set_tooltip_model(self, chart_model):
+        """Attach the latest rendered chart model and refresh dynamic tooltip inputs."""
+        self._tooltip_chart_model = chart_model if isinstance(chart_model, dict) else None
+        self.refresh_tooltip_fields()
+
+    def refresh_tooltip_fields(self, chart_model=None):
+        """Sync dynamic Tooltip text QLineEdit rows without breaking typing focus."""
+        if chart_model is not None:
+            self._tooltip_chart_model = chart_model if isinstance(chart_model, dict) else None
+        lay = getattr(self, "_tooltip_fields_lay", None)
+        if lay is None:
+            return
+        try:
+            from chart_display import extract_tooltip_fields
+        except Exception:
+            return
+        try:
+            cfg = self.collect_values() if hasattr(self, "collect_values") else dict(getattr(self, "_pending", {}) or {})
+        except Exception:
+            cfg = dict(getattr(self, "_pending", {}) or {})
+        fields = extract_tooltip_fields(getattr(self, "_tooltip_chart_model", None), cfg)
+        existing_map = self._typo_opts.get("tooltip_labels")
+        if not isinstance(existing_map, dict):
+            existing_map = {}
+
+        field_sig = [(s["key"], s["role"], s["default"]) for s in fields]
+        edits = getattr(self, "_tooltip_field_edits", None) or {}
+        if (
+            field_sig == getattr(self, "_tooltip_fields_sig", None)
+            and len(edits) == len(fields)
+            and all(s["key"] in edits for s in fields)
+        ):
+            # Reuse existing QLineEdit widgets in-place so typing cursor & focus are never lost
+            for spec in fields:
+                fkey = spec["key"]
+                ed = edits.get(fkey)
+                if ed is None or ed.hasFocus():
+                    continue
+                cur_val = str(existing_map.get(fkey, "") or "")
+                if ed.text() != cur_val:
+                    ed.blockSignals(True)
+                    ed.setText(cur_val)
+                    ed.blockSignals(False)
+            return
+
+        # Clear old dynamic rows cleanly only when the chart's field list actually changed
+        while lay.count():
+            item = lay.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+        self._tooltip_field_edits = {}
+        self._tooltip_fields_sig = field_sig
+
+        lw = int(getattr(self, "_tooltip_field_label_w", 96) or 96)
+        for spec in fields:
+            fkey = spec["key"]
+            role = spec["role"]
+            dflt = spec["default"]
+            cur_val = str(existing_map.get(fkey, "") or "")
+            ed = QLineEdit(cur_val)
+            ed.setPlaceholderText(f"Auto ({dflt})")
+            ed.setToolTip(
+                f"Tooltip label for {role}: {fkey}\n"
+                f"Leave blank to display '{dflt}'."
+            )
+            ed.textChanged.connect(lambda txt, k=fkey: self._on_tooltip_field_edited(k, txt))
+            ed.editingFinished.connect(self._flush_tooltip_label_edit)
+            self._tooltip_field_edits[fkey] = ed
+            lay.addWidget(grid_row(role, ed, lw))
+
+    def _on_tooltip_field_edited(self, field_key: str, text: str):
+        """Buffer tooltip label edits and debounce chart reload so typing never freezes."""
+        cur = dict(self._typo_opts.get("tooltip_labels") or {}) if isinstance(self._typo_opts.get("tooltip_labels"), dict) else {}
+        val = str(text or "")
+        if val.strip():
+            cur[field_key] = val
+        else:
+            cur.pop(field_key, None)
+        self._typo_opts["tooltip_labels"] = cur
+        self._dirty = True
+        if getattr(self, "_suppress", False):
+            return
+        timer = getattr(self, "_tooltip_emit_timer", None)
+        if timer is None:
+            timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.timeout.connect(self._flush_tooltip_label_edit)
+            self._tooltip_emit_timer = timer
+        timer.start(450)
+
+    def _flush_tooltip_label_edit(self):
+        """Emit the buffered tooltip_labels change once typing pauses or finishes."""
+        timer = getattr(self, "_tooltip_emit_timer", None)
+        if timer is not None and timer.isActive():
+            timer.stop()
+        if getattr(self, "_suppress", False):
+            return
+        cur = dict(self._typo_opts.get("tooltip_labels") or {}) if isinstance(self._typo_opts.get("tooltip_labels"), dict) else {}
+        self._set_typo(tooltip_labels=cur)
     def _on_groupby(self, text):
         """Handle the groupby event."""
         self._pending['x'] = None if text in ('', NONE_SENTINEL) else text
@@ -379,6 +486,8 @@ class StatisticalSettings(AnalysisSettingsBase):
         self._cb_layout_palette = QComboBox()
         cap_widget(self._cb_layout_palette, 200)
         self._cb_layout_palette.addItems(pals)
+        from desktop.widgets.analysis_settings.base import apply_palette_swatches
+        apply_palette_swatches(self._cb_layout_palette)
         cur = str(self._layout_opts.get('palette') or self._pending.get('palette') or pals[0])
         if cur in pals:
             self._cb_layout_palette.setCurrentText(cur)
@@ -508,6 +617,8 @@ class StatisticalSettings(AnalysisSettingsBase):
         cap_widget(self._combo_palette, GEN_W)
         pals = list(self._palette_names or ['Default'])
         self._combo_palette.addItems(pals)
+        from desktop.widgets.analysis_settings.base import apply_palette_swatches
+        apply_palette_swatches(self._combo_palette)
         if self._pending.get('palette') in pals:
             self._combo_palette.setCurrentText(str(self._pending['palette']))
         else:
@@ -776,6 +887,21 @@ class StatisticalSettings(AnalysisSettingsBase):
         tooltip_color_row, self._ck_tipauto, self._sw_tipcol = self._auto_color_control(
             'tooltip_color', 'Tooltip color', label_w)
         al.addWidget(tooltip_color_row)
+        tip_hdr = QLabel('Tooltip text')
+        tip_hdr.setStyleSheet('font-weight:600; color:#4f46e5; margin-top:4px;')
+        tip_hdr.setToolTip(
+            "Custom labels for each field shown in hover tooltips. "
+            "Leave any box blank to use the auto-cleaned column name."
+        )
+        al.addWidget(tip_hdr)
+        self._tooltip_fields_host = QWidget()
+        self._tooltip_fields_lay = QVBoxLayout(self._tooltip_fields_host)
+        self._tooltip_fields_lay.setContentsMargins(0, 0, 0, 0)
+        self._tooltip_fields_lay.setSpacing(6)
+        self._tooltip_field_edits = {}
+        self._tooltip_field_label_w = label_w
+        al.addWidget(self._tooltip_fields_host)
+        self.refresh_tooltip_fields()
         al.addStretch()
         cl.addWidget(body, stretch=1)
         cl.addWidget(head, stretch=1)
@@ -992,5 +1118,18 @@ class StatisticalSettings(AnalysisSettingsBase):
                         opts[key] = "auto" if val.lower() in ("", "auto", "none") else val
                 except Exception:
                     pass
+        edits = getattr(self, "_tooltip_field_edits", None)
+        if isinstance(edits, dict) and edits:
+            tmap = dict(opts.get("tooltip_labels") or {}) if isinstance(opts.get("tooltip_labels"), dict) else {}
+            for fkey, w_ed in edits.items():
+                try:
+                    val = str(w_ed.text() or "")
+                    if val.strip():
+                        tmap[fkey] = val
+                    else:
+                        tmap.pop(fkey, None)
+                except Exception:
+                    pass
+            opts["tooltip_labels"] = tmap
         self._typo_opts.update(opts)
         return dict(self._typo_opts)

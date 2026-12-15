@@ -38,6 +38,7 @@ from services.transformation_models import TransformationSpec
 from services.transformation_runner import apply_transformation
 
 MAX_CHECKPOINTS = 5
+MAX_CHECKPOINT_BYTES = 256 * 1024 * 1024  # 256 MiB total across undo+redo stacks
 
 
 @dataclass
@@ -75,8 +76,19 @@ class PipelineStep:
         )
 
 
-def execute_pipeline_step(df: pl.DataFrame, step: PipelineStep) -> pl.DataFrame:
-    """Execute one ``PipelineStep`` cleanly against a Polars DataFrame."""
+def execute_pipeline_step(
+    df: pl.DataFrame,
+    step: PipelineStep,
+    *,
+    data_model: Any = None,
+    active_table: str = "",
+) -> pl.DataFrame:
+    """Execute one ``PipelineStep`` cleanly against a Polars DataFrame.
+
+    When *data_model* and *active_table* are supplied, cross-table calculated
+    columns (referencing ``RelatedTable.Column``) are automatically evaluated on
+    the enriched lookup frame and attached cleanly back to *df*.
+    """
     st = step.step_type
     p = step.params or {}
 
@@ -84,9 +96,26 @@ def execute_pipeline_step(df: pl.DataFrame, step: PipelineStep) -> pl.DataFrame:
         spec = TransformationSpec.from_dict(p)
         if spec.output.name in df.columns and spec.output.mode == "replace_column":
             spec.output.replace_confirmed = True
-        res = apply_transformation(df, spec)
+        eval_df = df
+        used_enriched = False
+        res = apply_transformation(eval_df, spec)
+        if (not res.ok) and data_model is not None and active_table and hasattr(data_model, "build_analysis_frame"):
+            try:
+                enriched = data_model.build_analysis_frame(
+                    active_table, include_lookup_dims=True, qualify_linked_columns=True
+                )
+                if enriched is not None and enriched.height == df.height:
+                    extra_cols = [c for c in enriched.columns if c not in df.columns]
+                    if extra_cols:
+                        eval_df = df.with_columns([enriched.get_column(c) for c in extra_cols])
+                        used_enriched = True
+                        res = apply_transformation(eval_df, spec)
+            except Exception:
+                pass
         if not res.ok or res.df is None:
             raise ValueError(res.error or f"Step '{step.label}' failed.")
+        if used_enriched and spec.output.name in res.df.columns:
+            return df.with_columns(res.df.get_column(spec.output.name))
         return res.df
 
     if st == "remove_columns":
@@ -278,6 +307,33 @@ class TransformationPipeline:
         """Perform snapshot steps."""
         return [PipelineStep.from_dict(s.to_dict()) for s in self.steps]
 
+    @staticmethod
+    def _df_bytes(df: Optional[pl.DataFrame]) -> int:
+        if df is None:
+            return 0
+        try:
+            return int(df.estimated_size())
+        except Exception:
+            return 0
+
+    def _trim_checkpoints(self) -> None:
+        """Enforce count and memory budget across undo + redo stacks (8 GB RAM safety)."""
+        while len(self._undo_stack) > self.max_checkpoints:
+            self._undo_stack.pop(0)
+        while len(self._redo_stack) > self.max_checkpoints:
+            self._redo_stack.pop(0)
+        total = sum(self._df_bytes(df) for _, df in self._undo_stack) + sum(
+            self._df_bytes(df) for _, df in self._redo_stack
+        )
+        while total > MAX_CHECKPOINT_BYTES and (len(self._undo_stack) > 1 or self._redo_stack):
+            if self._redo_stack:
+                _, dropped = self._redo_stack.pop(0)
+            elif len(self._undo_stack) > 1:
+                _, dropped = self._undo_stack.pop(0)
+            else:
+                break
+            total -= self._df_bytes(dropped)
+
     def can_undo(self) -> bool:
         """Return whether undo."""
         return bool(self._undo_stack)
@@ -295,9 +351,8 @@ class TransformationPipeline:
     ) -> PipelineStep:
         """Push previous state onto bounded undo stack and append the new step."""
         self._undo_stack.append((self._snapshot_steps(), prev_df))
-        if len(self._undo_stack) > self.max_checkpoints:
-            self._undo_stack.pop(0)
         self._redo_stack.clear()
+        self._trim_checkpoints()
         step = PipelineStep(
             id=uuid.uuid4().hex[:10],
             step_type=step_type,
@@ -313,9 +368,8 @@ class TransformationPipeline:
         if not self._undo_stack:
             return None
         self._redo_stack.append((self._snapshot_steps(), current_df))
-        if len(self._redo_stack) > self.max_checkpoints:
-            self._redo_stack.pop(0)
         prev_steps, prev_df = self._undo_stack.pop()
+        self._trim_checkpoints()
         self.steps = prev_steps
         return prev_df
 
@@ -324,9 +378,8 @@ class TransformationPipeline:
         if not self._redo_stack:
             return None
         self._undo_stack.append((self._snapshot_steps(), current_df))
-        if len(self._undo_stack) > self.max_checkpoints:
-            self._undo_stack.pop(0)
         next_steps, next_df = self._redo_stack.pop()
+        self._trim_checkpoints()
         self.steps = next_steps
         return next_df
 
@@ -363,7 +416,11 @@ class TransformationPipeline:
         return True
 
     def replay(
-        self, start_df: Optional[pl.DataFrame] = None
+        self,
+        start_df: Optional[pl.DataFrame] = None,
+        *,
+        data_model: Any = None,
+        active_table: str = "",
     ) -> Tuple[Optional[pl.DataFrame], List[Dict[str, str]]]:
         """Replay all enabled steps deterministically from ``start_df`` or ``self.base_df``."""
         cur = start_df if start_df is not None else self.base_df
@@ -375,7 +432,9 @@ class TransformationPipeline:
             if not s.enabled:
                 continue
             try:
-                cur = execute_pipeline_step(cur, s)
+                cur = execute_pipeline_step(
+                    cur, s, data_model=data_model, active_table=active_table
+                )
             except Exception as exc:
                 msg = str(exc)
                 s.last_error = msg

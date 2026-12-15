@@ -443,6 +443,15 @@ class ChartCard(QFrame):
         if old_view is None or not isinstance(old_view, expected_view):
             if old_view is not None:
                 self._content_grid.removeWidget(old_view)
+                if hasattr(old_view, "clear"):
+                    try:
+                        old_view.clear()
+                    except Exception:
+                        pass
+                try:
+                    old_view.close()
+                except Exception:
+                    pass
                 old_view.deleteLater()
             self.plot_view = self._make_model_view(normalized)
             self._install_tooltip_guard(self.plot_view)

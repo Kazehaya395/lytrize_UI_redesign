@@ -440,14 +440,32 @@ def _prune_utf8_cache(keep: Optional[Path] = None) -> None:
         pass
 
 
+_CSV_ENC_CACHE: dict[tuple[str, int, int], Optional[str]] = {}
+
+
 def _detect_csv_non_utf8_encoding(file_path: Path) -> Optional[str]:
     """Return None if *file_path* is valid UTF-8, otherwise return its fallback encoding."""
     import codecs
 
+    try:
+        st = file_path.stat()
+        cache_key = (str(file_path.resolve()), int(st.st_size), int(st.st_mtime_ns))
+        if cache_key in _CSV_ENC_CACHE:
+            return _CSV_ENC_CACHE[cache_key]
+    except Exception:
+        cache_key = None
+
+    def _remember(val: Optional[str]) -> Optional[str]:
+        if cache_key is not None:
+            if len(_CSV_ENC_CACHE) >= 64:
+                _CSV_ENC_CACHE.clear()
+            _CSV_ENC_CACHE[cache_key] = val
+        return val
+
     with file_path.open("rb") as fh:
         head = fh.read(4)
         if head.startswith((b"\xff\xfe", b"\xfe\xff")):
-            return "utf-16"
+            return _remember("utf-16")
         fh.seek(0)
         decoder = codecs.getincrementaldecoder("utf-8")("strict")
         bad_chunk: Optional[bytes] = None
@@ -466,7 +484,7 @@ def _detect_csv_non_utf8_encoding(file_path: Path) -> Optional[str]:
                 break
 
     if bad_chunk is None:
-        return None
+        return _remember(None)
 
     for enc in ("cp1252", "latin-1"):
         try:
@@ -474,7 +492,7 @@ def _detect_csv_non_utf8_encoding(file_path: Path) -> Optional[str]:
             return enc
         except UnicodeDecodeError:
             continue
-    return "latin-1"
+    return _remember("latin-1")
 
 
 def ensure_utf8_csv(path: str | Path) -> Path:

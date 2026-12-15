@@ -340,7 +340,7 @@ class ProfilePage(QWidget):
         backup_head = QHBoxLayout()
         backup_head.setSpacing(6)
         backup_title_wrap, _ = make_icon_title(
-            "vault.save", "Session Packages", icon_size=22, title_class="cardTitle", spacing=8
+            "vault.session_packages", "Session Packages", icon_size=22, title_class="cardTitle", spacing=8
         )
         backup_title_wrap.setToolTip(_backup_tip)
         backup_head.addWidget(backup_title_wrap)
@@ -538,7 +538,7 @@ class ProfilePage(QWidget):
         data_head = QHBoxLayout()
         data_head.setSpacing(8)
         data_title_wrap, _ = make_icon_title(
-            "import.local", "Data Location", icon_size=22, title_class="cardTitle", spacing=8
+            "vault.data_location", "Data Location", icon_size=22, title_class="cardTitle", spacing=8
         )
         data_head.addWidget(data_title_wrap)
         privacy_badge = QLabel("Local-First Privacy")

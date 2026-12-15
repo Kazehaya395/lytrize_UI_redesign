@@ -104,7 +104,7 @@ def get_user_sessions(user_id: int) -> list:
         )
         c.execute(
             _db._ph(f"SELECT {select_cols} FROM sessions "
-                    f"WHERE user_id=? ORDER BY {order_expr} DESC LIMIT 20"),
+                    f"WHERE user_id=? ORDER BY {order_expr} DESC LIMIT 200"),
             (user_id,),
         )
         rows = c.fetchall()

@@ -68,6 +68,8 @@ Typical plugin usage (drop-in file, no core edits)::
 
 from __future__ import annotations
 
+from urllib.parse import quote as _url_quote
+
 import hashlib
 import logging
 import re
@@ -434,8 +436,9 @@ class SqlSource:
             else:
                 sqlite_path = self._resolve_sqlite_path()
                 if sqlite_path is not None:
-                    conn = sqlite3.connect(f"file:{sqlite_path.resolve()}?mode=ro", uri=True)
+                    conn = sqlite3.connect(f"file:{_url_quote(str(sqlite_path.resolve()))}?mode=ro", uri=True)
                     try:
+                        conn.execute("PRAGMA query_only = ON")
                         frame = pl.read_database(sql, conn)
                     finally:
                         conn.close()
@@ -447,6 +450,56 @@ class SqlSource:
                       "fall back to the extract path", exc)
             return None
         return frame.lazy()
+
+    # -- Schema discovery & future DirectQuery seams (dormant by default) --
+    def supports_schema_browse(self) -> bool:
+        """True when this source can list schemas/tables without running user SQL."""
+        return self._resolve_sqlite_path() is not None
+
+    def list_schemas(self) -> list[str]:
+        """Return available schema names (empty when schema browsing is unsupported)."""
+        if self._resolve_sqlite_path() is not None:
+            return ["main"]
+        return []
+
+    def list_tables(self, schema: Optional[str] = None) -> list[dict[str, Any]]:
+        """Return ``[{"schema": ..., "name": ..., "type": ...}]`` for browseable sources."""
+        sqlite_path = self._resolve_sqlite_path()
+        if sqlite_path is None:
+            return []
+        if schema and str(schema).lower() != "main":
+            return []
+        conn = sqlite3.connect(f"file:{_url_quote(str(sqlite_path.resolve()))}?mode=ro", uri=True)
+        try:
+            conn.execute("PRAGMA query_only = ON")
+            rows = conn.execute(
+                "SELECT name, type FROM sqlite_master "
+                "WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' "
+                "ORDER BY type, name"
+            ).fetchall()
+            return [{"schema": "main", "name": str(r[0]), "type": str(r[1])} for r in rows]
+        except Exception as exc:
+            raise DataSourceError(
+                f"Could not list tables in {_redact(self.uri)}: {_redact(str(exc))}"
+            ) from exc
+        finally:
+            conn.close()
+
+    def supports_direct_query(self) -> bool:
+        """True when this source implements multi-grain ``execute_pushdown_plan``.
+
+        Dormant in v2.0.0 (returns False); reserved for future cloud data
+        warehouse connectors (Snowflake, BigQuery, ClickHouse, Redshift).
+        """
+        return False
+
+    def execute_pushdown_plan(self, plan: dict[str, Any]) -> Any:
+        """Execute a declarative semantic pushdown plan server-side.
+
+        Returns ``None`` by default so ``semantic_query_planner`` falls back
+        transparently to local Polars execution.
+        """
+        return None
 
     # -- DataSource API ---------------------------------------------------
     def lazy_frame(self):

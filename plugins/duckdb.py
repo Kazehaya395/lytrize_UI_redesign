@@ -74,6 +74,60 @@ class DuckDBSource(SqlSource):
             except Exception:
                 pass
 
+    def supports_schema_browse(self) -> bool:
+        """DuckDB exposes schemas and tables via ``information_schema.tables``."""
+        return True
+
+    def list_schemas(self) -> list[str]:
+        """List non-internal schemas in the local ``.duckdb`` file (read-only)."""
+        import duckdb
+
+        db_path = self._resolve_duckdb_path()
+        con = duckdb.connect(str(db_path), read_only=True)
+        try:
+            rows = con.execute(
+                "SELECT DISTINCT table_schema FROM information_schema.tables "
+                "WHERE table_schema NOT IN ('information_schema', 'pg_catalog') "
+                "ORDER BY table_schema"
+            ).fetchall()
+            return [str(r[0]) for r in rows]
+        finally:
+            try:
+                con.close()
+            except Exception:
+                pass
+
+    def list_tables(self, schema: Optional[str] = None) -> list[dict[str, str]]:
+        """List tables and views in the local ``.duckdb`` file (read-only)."""
+        import duckdb
+
+        db_path = self._resolve_duckdb_path()
+        con = duckdb.connect(str(db_path), read_only=True)
+        try:
+            if schema:
+                rows = con.execute(
+                    "SELECT table_schema, table_name, table_type "
+                    "FROM information_schema.tables "
+                    "WHERE table_schema = ? ORDER BY table_name",
+                    [str(schema)],
+                ).fetchall()
+            else:
+                rows = con.execute(
+                    "SELECT table_schema, table_name, table_type "
+                    "FROM information_schema.tables "
+                    "WHERE table_schema NOT IN ('information_schema', 'pg_catalog') "
+                    "ORDER BY table_schema, table_name"
+                ).fetchall()
+            return [
+                {"schema": str(r[0]), "name": str(r[1]), "type": str(r[2]).lower()}
+                for r in rows
+            ]
+        finally:
+            try:
+                con.close()
+            except Exception:
+                pass
+
     def supports_pushdown(self) -> bool:
         """DuckDB natively executes server-side GROUP BY pushdown queries."""
         return True
@@ -115,6 +169,8 @@ CONNECTOR = ConnectorSpec(
     driver_hint="pip install duckdb",
     compose_uri=_compose_duckdb_uri,
     factory=lambda **kwargs: DuckDBSource(**kwargs),
+    auth_mode="none",
+    capabilities=("schema_browse", "sql_pushdown"),
     notes=(
         "Opens a local .duckdb file in read-only mode via the bundled DuckDB "
         "engine (zero-copy Arrow to Polars); enter the file path in the "

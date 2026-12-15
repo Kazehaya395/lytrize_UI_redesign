@@ -56,7 +56,20 @@ SHAREPOINT_SCOPES = ["User.Read", "Files.Read", "Sites.Read.All"]
 
 SUPPORTED_CLOUD_EXTS = {".csv", ".xlsx", ".xls", ".parquet", ".pq", ".tsv"}
 _CHUNK_SIZE = 1024 * 1024  # 1 MB streaming chunks
+_DEFAULT_MAX_DOWNLOAD_MB = 500
 _TOKEN_STORE_KEY = "msgraph"
+
+
+def _max_download_bytes() -> int:
+    """Return configured maximum cloud download size in bytes (default 500 MB)."""
+    raw = (os.environ.get("LYTRIZE_MAX_CLOUD_DOWNLOAD_MB") or "").strip()
+    try:
+        mb = float(raw) if raw else float(_DEFAULT_MAX_DOWNLOAD_MB)
+        if mb <= 0:
+            mb = float(_DEFAULT_MAX_DOWNLOAD_MB)
+    except ValueError:
+        mb = float(_DEFAULT_MAX_DOWNLOAD_MB)
+    return int(mb * 1024 * 1024)
 
 
 @dataclass
@@ -96,7 +109,10 @@ class _StripAuthRedirectHandler(urllib.request.HTTPRedirectHandler):
     """
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        """Perform redirect request."""
+        """Enforce HTTPS-only redirects and strip Authorization on cross-host hops."""
+        scheme = (urllib.parse.urlsplit(newurl).scheme or "").lower()
+        if scheme != "https":
+            raise CloudError(f"Blocked insecure ({scheme or 'unknown'}) redirect during Microsoft Graph download.")
         new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
         if new_req is not None:
             old_host = urllib.parse.urlsplit(req.full_url).hostname or ""
@@ -226,6 +242,7 @@ class MSGraphProvider(CloudProvider):
         self,
         *,
         force_interactive: bool = False,
+        force_refresh: bool = False,
         cancel_event: Optional[threading.Event] = None,
         scopes: Optional[List[str]] = None,
     ) -> str:
@@ -237,7 +254,7 @@ class MSGraphProvider(CloudProvider):
 
         if not force_interactive and accounts:
             try:
-                result = app.acquire_token_silent(req_scopes, account=accounts[0])
+                result = app.acquire_token_silent(req_scopes, account=accounts[0], force_refresh=force_refresh)
             except Exception as exc:
                 if _is_network_error(exc):
                     raise CloudOfflineError("Cannot reach Microsoft sign-in servers (offline).") from exc
@@ -312,7 +329,7 @@ class MSGraphProvider(CloudProvider):
             if status == 304:
                 return 304, {}
             if status == 401 and not _retried:
-                self.authenticate(force_interactive=False, scopes=scopes)
+                self.authenticate(force_interactive=False, force_refresh=True, scopes=scopes)
                 return self._graph_get_json(url, scopes=scopes, extra_headers=extra_headers, _retried=True)
             if status == 429:
                 retry_after = float(exc.headers.get("Retry-After") or 60.0)
@@ -554,11 +571,18 @@ class MSGraphProvider(CloudProvider):
         dest_path = cache_dir / f"{safe_id}{ext}"
         part_path = cache_dir / f"{safe_id}.{secrets.token_hex(4)}.part"
 
+        max_bytes = _max_download_bytes()
         url = f"{self._item_base_url(file_ref)}/content"
         req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
         try:
             with _REDIRECT_OPENER.open(req, timeout=120) as resp:
                 total = int(resp.headers.get("Content-Length") or file_ref.size_bytes or 0)
+                if total > max_bytes:
+                    limit_mb = max(1, max_bytes // (1024 * 1024))
+                    raise CloudError(
+                        f"Microsoft Graph file exceeds the {limit_mb} MB download safety limit "
+                        "(set LYTRIZE_MAX_CLOUD_DOWNLOAD_MB to adjust)."
+                    )
                 downloaded = 0
                 with open(part_path, "wb") as fh:
                     while True:
@@ -567,8 +591,14 @@ class MSGraphProvider(CloudProvider):
                         chunk = resp.read(_CHUNK_SIZE)
                         if not chunk:
                             break
-                        fh.write(chunk)
                         downloaded += len(chunk)
+                        if downloaded > max_bytes:
+                            limit_mb = max(1, max_bytes // (1024 * 1024))
+                            raise CloudError(
+                                f"Microsoft Graph download aborted: exceeded the {limit_mb} MB safety limit "
+                                "(set LYTRIZE_MAX_CLOUD_DOWNLOAD_MB to adjust)."
+                            )
+                        fh.write(chunk)
                         if progress_cb is not None:
                             progress_cb(downloaded, total)
             os.replace(part_path, dest_path)
@@ -578,7 +608,7 @@ class MSGraphProvider(CloudProvider):
             self._safe_unlink(part_path)
             status, text, parsed = _parse_http_error(exc)
             if status == 401 and not _retried:
-                self.authenticate(scopes=scopes, cancel_event=cancel_event)
+                self.authenticate(force_refresh=True, scopes=scopes, cancel_event=cancel_event)
                 return self.download_to_cache(
                     file_ref,
                     progress_cb=progress_cb,

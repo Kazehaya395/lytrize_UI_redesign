@@ -396,9 +396,22 @@ class AnalysisConfigPanel(QFrame):
         inner = w.widget() if isinstance(w, QScrollArea) else None
         return inner if inner is not None else w
 
+    def set_tooltip_model(self, model: dict | None) -> None:
+        """Pass the active rendered ChartModel to the builder for dynamic tooltip fields."""
+        if self._builder is not None and hasattr(self._builder, "set_tooltip_model"):
+            try:
+                self._builder.set_tooltip_model(model)
+            except Exception:
+                log.exception("set_tooltip_model failed")
+
     def _on_tab_switched(self, index: int) -> None:
         """Show only the selected setting-group page."""
         self.row1.setCurrentIndex(index)
+        if index == 2 and self._builder is not None and hasattr(self._builder, "refresh_tooltip_fields"):
+            try:
+                self._builder.refresh_tooltip_fields()
+            except Exception:
+                log.exception("refresh_tooltip_fields failed")
 
     def _clear_page(self, page: QWidget) -> None:
         """Clear page."""

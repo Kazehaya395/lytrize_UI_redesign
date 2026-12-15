@@ -13,6 +13,7 @@ Zero ``eval()`` or arbitrary Python execution is ever performed.
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
@@ -33,15 +34,42 @@ AGGREGATE_FUNCTIONS = {
     "MEDIAN": "median",
     "COUNT": "count",
     "COUNT_ROWS": "count_rows",
+    "COUNTROWS": "count_rows",
     "COUNT_DISTINCT": "n_unique",
+    "DISTINCTCOUNT": "n_unique",
     "NUNIQUE": "n_unique",
     "SUM_IF": "sum_if",
     "AVG_IF": "mean_if",
     "MEAN_IF": "mean_if",
     "COUNT_IF": "count_if",
+    "SUMX": "sumx",
+    "AVERAGEX": "avgx",
+    "AVGX": "avgx",
+    "MINX": "minx",
+    "MAXX": "maxx",
 }
 
-SCOPE_FUNCTIONS = {"FILTER", "ALL"}
+TIME_INTEL_FUNCTIONS = {
+    "YTD": "ytd",
+    "TOTALYTD": "ytd",
+    "QTD": "qtd",
+    "TOTALQTD": "qtd",
+    "MTD": "mtd",
+    "TOTALMTD": "mtd",
+    "PREVIOUS_YEAR": "prev_year",
+    "SAMEPERIODLASTYEAR": "prev_year",
+    "PREVIOUS_MONTH": "prev_month",
+    "PREVIOUSMONTH": "prev_month",
+    "PREVIOUS_QUARTER": "prev_quarter",
+    "PREVIOUSQUARTER": "prev_quarter",
+    "ROLLING_SUM": "rolling_sum",
+    "ROLLING_AVG": "rolling_avg",
+}
+
+SCOPE_FUNCTIONS = {
+    "FILTER", "CALCULATE", "ALL", "ALLSELECTED", "KEEPFILTERS", "USERELATIONSHIP",
+    *TIME_INTEL_FUNCTIONS.keys(),
+}
 
 POST_AGG_FUNCTIONS = {
     "DIVIDE", "IF", "COALESCE", "ABS", "ROUND", "CEIL", "FLOOR",
@@ -67,6 +95,25 @@ METRIC_FUNCTION_DOCS: Dict[str, str] = {
     "ROUND": "ROUND(x, decimals=2) — round numeric result",
     "ABS": "ABS(x) — absolute value",
     "COALESCE": "COALESCE(a, b) — first non-null value",
+    "SUMX": "SUMX(Table, expr) — row-level cross-table expression sum (e.g. SUMX(Sales, Sales.Qty * RELATED(Products.UnitPrice)))",
+    "AVERAGEX": "AVERAGEX(Table, expr) — row-level expression average across Table",
+    "MINX": "MINX(Table, expr) — row-level expression minimum across Table",
+    "MAXX": "MAXX(Table, expr) — row-level expression maximum across Table",
+    "CALCULATE": "CALCULATE(expr, cond1[, cond2...]) — Power BI alias for FILTER(expr, cond1 AND cond2)",
+    "DISTINCTCOUNT": "DISTINCTCOUNT(col) — Power BI alias for COUNT_DISTINCT(col)",
+    "COUNTROWS": "COUNTROWS(Table) — Power BI alias for COUNT_ROWS(Table)",
+    "RELATED": "RELATED(Table.Col) — reference a linked lookup table column inside a row-level expression or filter",
+    "ALLSELECTED": "ALLSELECTED(expr) — ignore chart grouping while keeping active report slicers (% of Filtered Total)",
+    "KEEPFILTERS": "KEEPFILTERS(cond) — inside CALCULATE(), intersect with active slicers instead of overriding them",
+    "USERELATIONSHIP": "USERELATIONSHIP(From.Col, To.Col) — inside CALCULATE(), activate an inactive relationship (e.g. ShipDate)",
+    "YTD": "YTD(expr[, date_col]) — Year-to-Date cumulative calculation (auto-uses marked Date Table if date_col omitted)",
+    "QTD": "QTD(expr[, date_col]) — Quarter-to-Date cumulative calculation",
+    "MTD": "MTD(expr[, date_col]) — Month-to-Date cumulative calculation",
+    "PREVIOUS_YEAR": "PREVIOUS_YEAR(expr[, date_col]) — same period shifted back 1 year (alias: SAMEPERIODLASTYEAR)",
+    "PREVIOUS_MONTH": "PREVIOUS_MONTH(expr[, date_col]) — same period shifted back 1 month",
+    "PREVIOUS_QUARTER": "PREVIOUS_QUARTER(expr[, date_col]) — same period shifted back 1 quarter",
+    "ROLLING_SUM": "ROLLING_SUM(expr, date_col, days) — trailing rolling sum over N days/periods",
+    "ROLLING_AVG": "ROLLING_AVG(expr, date_col, days) — trailing rolling average over N days/periods",
 }
 
 
@@ -81,14 +128,19 @@ class LeafAggregate:
     alias: str
     func: str                                   # sum | mean | min | max | median | count | count_rows | n_unique
     table: str                                  # canonical table name ("" for single-table mode)
-    column: Optional[str]                       # raw column name on `table` (None for count_rows)
+    column: Optional[str]                       # raw column name on `table` (None for count_rows / value_ast)
     condition_ast: Optional[dict] = None        # optional row-level filter AST (from SUM_IF/COUNT_IF/FILTER)
     ignore_all: bool = False                    # True when wrapped in ALL(expr)
     ignore_dims: Tuple[str, ...] = ()           # specific dims ignored in ALL(expr, dim1, ...)
+    value_ast: Optional[dict] = None            # optional row-level expression AST (SUMX / SUM(a * b))
+    ignore_grouping_only: bool = False          # True when wrapped in ALLSELECTED(expr)
+    override_dims: Tuple[str, ...] = ()         # columns whose active slicers are overridden by CALCULATE()
+    time_intel: Optional[Dict[str, Any]] = None # e.g. {"kind": "ytd", "date_table": ..., "date_col": ...}
+    use_relationship: Optional[Tuple[str, str]] = None  # USERELATIONSHIP(from_ref, to_ref)
 
     def to_js_dict(self) -> dict:
         """Serialize for offline HTML Web Worker evaluation."""
-        return {
+        out = {
             "alias": self.alias,
             "func": self.func,
             "table": self.table,
@@ -97,6 +149,17 @@ class LeafAggregate:
             "ignore_all": self.ignore_all,
             "ignore_dims": list(self.ignore_dims),
         }
+        if self.value_ast is not None:
+            out["value_expr"] = self.value_ast
+        if self.ignore_grouping_only:
+            out["ignore_grouping_only"] = True
+        if self.override_dims:
+            out["override_dims"] = list(self.override_dims)
+        if self.time_intel is not None:
+            out["time_intel"] = dict(self.time_intel)
+        if self.use_relationship is not None:
+            out["use_relationship"] = list(self.use_relationship)
+        return out
 
 
 @dataclass
@@ -449,19 +512,24 @@ def _resolve_table_column(
                 return ("", c)
         raise MetricSyntaxError(f"Unknown column '{raw}'.")
 
-    # 1. Exact qualified Table.Column match (supporting aliases)
+    # 1. Exact qualified Table.Column match (supporting aliases and dots in table names)
     if "." in raw:
-        left, right = raw.split(".", 1)
-        canon_tbl = alias_map.get(left.strip().lower())
-        if canon_tbl and canon_tbl in table_cols:
-            cols = table_cols[canon_tbl]
-            if right in cols:
-                return (canon_tbl, right)
-            low_r = right.lower()
-            for c in cols:
-                if c.lower() == low_r:
-                    return (canon_tbl, c)
-            raise MetricSyntaxError(f"Column '{right}' not found in table '{canon_tbl}'.")
+        low_raw = raw.lower()
+        # Try longest matching table alias prefix first so 'sales.v2.Amount' resolves cleanly
+        for alias_k in sorted(alias_map.keys(), key=len, reverse=True):
+            prefix = f"{alias_k}."
+            if low_raw.startswith(prefix):
+                canon_tbl = alias_map[alias_k]
+                right = raw[len(prefix):]
+                if canon_tbl in table_cols:
+                    cols = table_cols[canon_tbl]
+                    if right in cols:
+                        return (canon_tbl, right)
+                    low_r = right.lower()
+                    for c in cols:
+                        if c.lower() == low_r:
+                            return (canon_tbl, c)
+                    raise MetricSyntaxError(f"Column '{right}' not found in table '{canon_tbl}'.")
 
     # 2. Bare column: check default_table first, then unique match across all tables
     if default_table and default_table in table_cols:
@@ -553,7 +621,23 @@ def _rewrite_condition_ast(
         }
     if op == "neg":
         return {"op": "neg", "expr": _rewrite_condition_ast(node["expr"], grain_table, table_cols, alias_map, default_table)}
-    raise MetricSyntaxError(f"Unsupported expression '{op}' inside filter condition.")
+    if op == "call":
+        fn = str(node.get("func") or "").upper()
+        args = node.get("args") or []
+        if fn == "RELATED":
+            if len(args) != 1 or args[0].get("op") not in ("ref", "bracket"):
+                raise MetricSyntaxError("RELATED(Table.Column) requires a single column reference.")
+            raw_r = args[0]["raw"] if args[0]["op"] == "ref" else args[0]["name"]
+            tbl, col = _resolve_table_column(raw_r, table_cols, alias_map, grain_table or default_table)
+            return {"op": "col", "table": tbl, "column": col}
+        if fn in POST_AGG_FUNCTIONS:
+            return {
+                "op": "call",
+                "func": fn,
+                "args": [_rewrite_condition_ast(a, grain_table, table_cols, alias_map, default_table) for a in args],
+            }
+        raise MetricSyntaxError(f"Unsupported function '{fn}()' inside row-level expression.")
+    raise MetricSyntaxError(f"Unsupported expression '{op}' inside row-level expression.")
 
 
 def _and_conditions(c1: Optional[dict], c2: Optional[dict]) -> Optional[dict]:
@@ -562,6 +646,28 @@ def _and_conditions(c1: Optional[dict], c2: Optional[dict]) -> Optional[dict]:
     if c2 is None:
         return c1
     return {"op": "logic", "func": "and", "args": [c1, c2]}
+
+
+def _extract_condition_override_cols(node: Optional[dict]) -> Set[str]:
+    """Extract canonical ``Table.Col`` (or ``Col``) keys constrained by a CALCULATE filter."""
+    cols: Set[str] = set()
+    if not isinstance(node, dict):
+        return cols
+    op = node.get("op")
+    if op == "col":
+        t = str(node.get("table") or "")
+        c = str(node.get("column") or "")
+        if c:
+            cols.add(f"{t}.{c}" if t else c)
+    elif op in ("cmp", "bin"):
+        cols |= _extract_condition_override_cols(node.get("left"))
+        cols |= _extract_condition_override_cols(node.get("right"))
+    elif op in ("logic", "call"):
+        for a in (node.get("args") or []):
+            cols |= _extract_condition_override_cols(a)
+    elif op in ("not", "neg"):
+        cols |= _extract_condition_override_cols(node.get("expr"))
+    return cols
 
 
 def compile_metric(
@@ -598,9 +704,17 @@ def compile_metric(
     raw_ast = _Parser(tokens).parse()
 
     leaves: List[LeafAggregate] = []
+    leaf_dedup: Dict[str, str] = {}
     ref_tables: Set[str] = set()
     ref_metrics: List[str] = []
     call_stack = _stack or ((metric_name.lower(),) if metric_name else ())
+
+    date_table_hint: Optional[Tuple[str, str]] = None
+    if hasattr(model_or_columns, "get_date_table") and callable(model_or_columns.get_date_table):
+        try:
+            date_table_hint = model_or_columns.get_date_table()
+        except Exception:
+            date_table_hint = None
 
     def _add_leaf(
         func: str,
@@ -609,8 +723,33 @@ def compile_metric(
         cond: Optional[dict],
         ignore_all: bool,
         ignore_dims: Tuple[str, ...],
+        value_ast: Optional[dict] = None,
+        ignore_grouping_only: bool = False,
+        override_dims: Tuple[str, ...] = (),
+        time_intel: Optional[Dict[str, Any]] = None,
+        use_relationship: Optional[Tuple[str, str]] = None,
     ) -> dict:
+        dedup_key = json.dumps(
+            [
+                func,
+                table,
+                column,
+                cond,
+                bool(ignore_all),
+                list(ignore_dims),
+                value_ast,
+                bool(ignore_grouping_only),
+                list(override_dims),
+                time_intel,
+                list(use_relationship) if use_relationship else None,
+            ],
+            sort_keys=True,
+            default=str,
+        )
+        if dedup_key in leaf_dedup:
+            return {"op": "leaf", "alias": leaf_dedup[dedup_key]}
         alias = f"__leaf_{len(leaves)}"
+        leaf_dedup[dedup_key] = alias
         leaves.append(
             LeafAggregate(
                 alias=alias,
@@ -620,10 +759,17 @@ def compile_metric(
                 condition_ast=cond,
                 ignore_all=ignore_all,
                 ignore_dims=ignore_dims,
+                value_ast=value_ast,
+                ignore_grouping_only=ignore_grouping_only,
+                override_dims=override_dims,
+                time_intel=dict(time_intel) if time_intel else None,
+                use_relationship=use_relationship,
             )
         )
         if table:
             ref_tables.add(table)
+        if time_intel and time_intel.get("date_table"):
+            ref_tables.add(str(time_intel["date_table"]))
         return {"op": "leaf", "alias": alias}
 
     def _compile_node(
@@ -632,6 +778,10 @@ def compile_metric(
         extra_cond: Optional[dict] = None,
         ignore_all: bool = False,
         ignore_dims: Tuple[str, ...] = (),
+        ignore_grouping_only: bool = False,
+        override_dims: Tuple[str, ...] = (),
+        time_intel: Optional[Dict[str, Any]] = None,
+        use_relationship: Optional[Tuple[str, str]] = None,
     ) -> dict:
         op = node.get("op")
         if op == "lit":
@@ -662,6 +812,7 @@ def compile_metric(
                     for sla in sub_compiled.leaf_aggs:
                         merged_cond = _and_conditions(sla.condition_ast, extra_cond)
                         merged_dims = tuple(sorted(set(sla.ignore_dims) | set(ignore_dims)))
+                        merged_overrides = tuple(sorted(set(sla.override_dims) | set(override_dims)))
                         ref_node = _add_leaf(
                             sla.func,
                             sla.table,
@@ -669,6 +820,11 @@ def compile_metric(
                             merged_cond,
                             sla.ignore_all or ignore_all,
                             merged_dims,
+                            value_ast=sla.value_ast,
+                            ignore_grouping_only=sla.ignore_grouping_only or ignore_grouping_only,
+                            override_dims=merged_overrides,
+                            time_intel=time_intel or sla.time_intel,
+                            use_relationship=use_relationship or sla.use_relationship,
                         )
                         remap[sla.alias] = ref_node["alias"]
                     for rm in sub_compiled.referenced_metrics:
@@ -686,52 +842,101 @@ def compile_metric(
                 f"(for example SUM({node['raw']}), AVG({node['raw']}), or COUNT({node['raw']}))."
             )
 
+        ctx_kw = dict(
+            extra_cond=extra_cond,
+            ignore_all=ignore_all,
+            ignore_dims=ignore_dims,
+            ignore_grouping_only=ignore_grouping_only,
+            override_dims=override_dims,
+            time_intel=time_intel,
+            use_relationship=use_relationship,
+        )
         if op == "neg":
-            return {"op": "neg", "expr": _compile_node(node["expr"], extra_cond=extra_cond, ignore_all=ignore_all, ignore_dims=ignore_dims)}
+            return {"op": "neg", "expr": _compile_node(node["expr"], **ctx_kw)}
         if op == "not":
-            return {"op": "not", "expr": _compile_node(node["expr"], extra_cond=extra_cond, ignore_all=ignore_all, ignore_dims=ignore_dims)}
+            return {"op": "not", "expr": _compile_node(node["expr"], **ctx_kw)}
         if op == "bin":
             return {
                 "op": "bin",
                 "arith": node["arith"],
-                "left": _compile_node(node["left"], extra_cond=extra_cond, ignore_all=ignore_all, ignore_dims=ignore_dims),
-                "right": _compile_node(node["right"], extra_cond=extra_cond, ignore_all=ignore_all, ignore_dims=ignore_dims),
+                "left": _compile_node(node["left"], **ctx_kw),
+                "right": _compile_node(node["right"], **ctx_kw),
             }
         if op == "cmp":
             return {
                 "op": "cmp",
                 "cmp": node["cmp"],
-                "left": _compile_node(node["left"], extra_cond=extra_cond, ignore_all=ignore_all, ignore_dims=ignore_dims),
-                "right": _compile_node(node["right"], extra_cond=extra_cond, ignore_all=ignore_all, ignore_dims=ignore_dims),
+                "left": _compile_node(node["left"], **ctx_kw),
+                "right": _compile_node(node["right"], **ctx_kw),
             }
         if op == "logic":
             return {
                 "op": "logic",
                 "func": node["func"],
-                "args": [_compile_node(a, extra_cond=extra_cond, ignore_all=ignore_all, ignore_dims=ignore_dims) for a in node["args"]],
+                "args": [_compile_node(a, **ctx_kw) for a in node["args"]],
             }
 
         if op == "call":
             fn = node["func"]
             args = node["args"]
 
-            # 1. Scope modifiers: FILTER(expr, cond) and ALL(expr[, dim1, ...])
-            if fn == "FILTER":
-                if len(args) != 2:
-                    raise MetricSyntaxError("FILTER(expr, condition) requires exactly 2 arguments.")
-                cond_ast = _rewrite_condition_ast(args[1], resolved_default, table_cols, alias_map, resolved_default)
+            # 1. Scope modifiers: FILTER, CALCULATE (override + KEEPFILTERS + USERELATIONSHIP), ALL, ALLSELECTED, Time Intelligence
+            if fn in ("FILTER", "CALCULATE"):
+                if len(args) < 2:
+                    raise MetricSyntaxError(f"{fn}(expr, condition[, ...]) requires at least 2 arguments.")
+                merged_c = extra_cond
+                new_overrides = set(override_dims)
+                new_use_rel = use_relationship
+                for raw_cond in args[1:]:
+                    # Support USERELATIONSHIP(From.Col, To.Col) inside CALCULATE
+                    if raw_cond.get("op") == "call" and str(raw_cond.get("func") or "").upper() == "USERELATIONSHIP":
+                        u_args = raw_cond.get("args") or []
+                        if len(u_args) != 2 or any(a.get("op") not in ("ref", "bracket") for a in u_args):
+                            raise MetricSyntaxError("USERELATIONSHIP(Table1.Col1, Table2.Col2) requires 2 column references.")
+                        r1 = u_args[0]["raw"] if u_args[0]["op"] == "ref" else u_args[0]["name"]
+                        r2 = u_args[1]["raw"] if u_args[1]["op"] == "ref" else u_args[1]["name"]
+                        t1, c1 = _resolve_table_column(r1, table_cols, alias_map, resolved_default)
+                        t2, c2 = _resolve_table_column(r2, table_cols, alias_map, resolved_default)
+                        new_use_rel = (f"{t1}.{c1}" if t1 else c1, f"{t2}.{c2}" if t2 else c2)
+                        continue
+                    # Support KEEPFILTERS(cond) inside CALCULATE to opt back into intersection
+                    keep_mode = False
+                    inner_cond = raw_cond
+                    if raw_cond.get("op") == "call" and str(raw_cond.get("func") or "").upper() == "KEEPFILTERS":
+                        k_args = raw_cond.get("args") or []
+                        if len(k_args) != 1:
+                            raise MetricSyntaxError("KEEPFILTERS(condition) requires exactly 1 condition argument.")
+                        inner_cond = k_args[0]
+                        keep_mode = True
+                    cond_ast = _rewrite_condition_ast(inner_cond, resolved_default, table_cols, alias_map, resolved_default)
+                    merged_c = _and_conditions(merged_c, cond_ast)
+                    if fn == "CALCULATE" and not keep_mode:
+                        new_overrides |= _extract_condition_override_cols(cond_ast)
                 return _compile_node(
                     args[0],
-                    extra_cond=_and_conditions(extra_cond, cond_ast),
+                    extra_cond=merged_c,
                     ignore_all=ignore_all,
                     ignore_dims=ignore_dims,
+                    ignore_grouping_only=ignore_grouping_only,
+                    override_dims=tuple(sorted(new_overrides)),
+                    time_intel=time_intel,
+                    use_relationship=new_use_rel,
                 )
 
             if fn == "ALL":
                 if len(args) < 1:
                     raise MetricSyntaxError("ALL(expr[, dim_col...]) requires at least 1 argument.")
                 if len(args) == 1:
-                    return _compile_node(args[0], extra_cond=extra_cond, ignore_all=True, ignore_dims=ignore_dims)
+                    return _compile_node(
+                        args[0],
+                        extra_cond=extra_cond,
+                        ignore_all=True,
+                        ignore_dims=ignore_dims,
+                        ignore_grouping_only=False,
+                        override_dims=override_dims,
+                        time_intel=time_intel,
+                        use_relationship=use_relationship,
+                    )
                 dims_to_ignore: List[str] = list(ignore_dims)
                 for da in args[1:]:
                     if da.get("op") not in ("ref", "bracket"):
@@ -744,6 +949,79 @@ def compile_metric(
                     extra_cond=extra_cond,
                     ignore_all=ignore_all,
                     ignore_dims=tuple(sorted(set(dims_to_ignore))),
+                    ignore_grouping_only=ignore_grouping_only,
+                    override_dims=override_dims,
+                    time_intel=time_intel,
+                    use_relationship=use_relationship,
+                )
+
+            if fn == "ALLSELECTED":
+                if len(args) != 1:
+                    raise MetricSyntaxError("ALLSELECTED(expr) requires exactly 1 argument.")
+                return _compile_node(
+                    args[0],
+                    extra_cond=extra_cond,
+                    ignore_all=ignore_all,
+                    ignore_dims=ignore_dims,
+                    ignore_grouping_only=True,
+                    override_dims=override_dims,
+                    time_intel=time_intel,
+                    use_relationship=use_relationship,
+                )
+
+            if fn in TIME_INTEL_FUNCTIONS:
+                ti_kind = TIME_INTEL_FUNCTIONS[fn]
+                if ti_kind in ("rolling_sum", "rolling_avg"):
+                    if len(args) not in (2, 3):
+                        raise MetricSyntaxError(
+                            f"{fn}(expr, date_col[, periods]) requires 2 or 3 arguments."
+                        )
+                    date_arg = args[1]
+                    if date_arg.get("op") not in ("ref", "bracket"):
+                        raise MetricSyntaxError(f"Second argument to {fn}() must be a date column.")
+                    raw_dt = date_arg["raw"] if date_arg["op"] == "ref" else date_arg["name"]
+                    dt_tbl, dt_col = _resolve_table_column(raw_dt, table_cols, alias_map, resolved_default)
+                    periods = 30
+                    if len(args) == 3:
+                        if args[2].get("op") != "lit" or not isinstance(args[2].get("value"), (int, float)):
+                            raise MetricSyntaxError(f"Third argument to {fn}() must be a positive integer period count.")
+                        periods = max(1, int(args[2]["value"]))
+                    ti_spec: Dict[str, Any] = {
+                        "kind": ti_kind,
+                        "date_table": dt_tbl,
+                        "date_col": dt_col,
+                        "periods": periods,
+                    }
+                else:
+                    if len(args) not in (1, 2):
+                        raise MetricSyntaxError(f"{fn}(expr[, date_col]) requires 1 or 2 arguments.")
+                    if len(args) == 2:
+                        date_arg = args[1]
+                        if date_arg.get("op") not in ("ref", "bracket"):
+                            raise MetricSyntaxError(f"Second argument to {fn}() must be a date column.")
+                        raw_dt = date_arg["raw"] if date_arg["op"] == "ref" else date_arg["name"]
+                        dt_tbl, dt_col = _resolve_table_column(raw_dt, table_cols, alias_map, resolved_default)
+                    elif date_table_hint is not None:
+                        dt_tbl, dt_col = date_table_hint
+                    else:
+                        raise MetricSyntaxError(
+                            f"{fn}() needs a date column (e.g. {fn}(SUM(Revenue), OrderDate)) "
+                            "or a Date Table marked in the Relationship Model."
+                        )
+                    ti_spec = {
+                        "kind": ti_kind,
+                        "date_table": dt_tbl,
+                        "date_col": dt_col,
+                    }
+                return _compile_node(
+                    args[0],
+                    extra_cond=extra_cond,
+                    ignore_all=ignore_all,
+                    ignore_dims=ignore_dims,
+                    ignore_grouping_only=ignore_grouping_only,
+                    override_dims=override_dims,
+                    time_intel=ti_spec,
+                    use_relationship=use_relationship,
                 )
 
             # 2. Leaf aggregate functions
@@ -756,28 +1034,50 @@ def compile_metric(
                         raw_t = args[0]["raw"] if args[0]["op"] == "ref" else args[0]["name"]
                         tbl = _resolve_table_only(raw_t, table_cols, alias_map, resolved_default)
                     else:
-                        raise MetricSyntaxError("COUNT_ROWS() takes 0 arguments or a single Table name.")
-                    return _add_leaf("count_rows", tbl, None, extra_cond, ignore_all, ignore_dims)
+                        raise MetricSyntaxError(f"{fn}() takes 0 arguments or a single Table name.")
+                    return _add_leaf("count_rows", tbl, None, extra_cond, ignore_all, ignore_dims, ignore_grouping_only=ignore_grouping_only, override_dims=override_dims, time_intel=time_intel, use_relationship=use_relationship)
 
                 if agg_key == "count_if":
-                    if len(args) != 1:
-                        raise MetricSyntaxError("COUNT_IF(condition) requires exactly 1 argument.")
-                    cond_ast = _rewrite_condition_ast(args[0], resolved_default, table_cols, alias_map, resolved_default)
-                    # Infer grain table from condition columns
-                    cond_tables = _collect_condition_tables(cond_ast)
-                    tbl = next(iter(cond_tables)) if len(cond_tables) == 1 else resolved_default
-                    return _add_leaf("count_rows", tbl, None, _and_conditions(extra_cond, cond_ast), ignore_all, ignore_dims)
+                    if len(args) == 1:
+                        cond_ast = _rewrite_condition_ast(args[0], resolved_default, table_cols, alias_map, resolved_default)
+                        cond_tables = _collect_condition_tables(cond_ast)
+                        tbl = next(iter(cond_tables)) if len(cond_tables) == 1 else resolved_default
+                    elif len(args) == 2 and args[0].get("op") in ("ref", "bracket"):
+                        raw_t = args[0]["raw"] if args[0]["op"] == "ref" else args[0]["name"]
+                        tbl = _resolve_table_only(raw_t, table_cols, alias_map, resolved_default)
+                        cond_ast = _rewrite_condition_ast(args[1], tbl, table_cols, alias_map, resolved_default)
+                    else:
+                        raise MetricSyntaxError("COUNT_IF(condition) or COUNT_IF(Table, condition) requires 1 or 2 arguments.")
+                    return _add_leaf("count_rows", tbl, None, _and_conditions(extra_cond, cond_ast), ignore_all, ignore_dims, ignore_grouping_only=ignore_grouping_only, override_dims=override_dims, time_intel=time_intel, use_relationship=use_relationship)
+
+                # Explicit Power BI-style iterators: SUMX/AVERAGEX/AVGX/MINX/MAXX(Table, row_expr)
+                if agg_key in ("sumx", "avgx", "minx", "maxx"):
+                    if len(args) != 2:
+                        raise MetricSyntaxError(f"{fn}(Table, expression) requires exactly 2 arguments.")
+                    if args[0].get("op") not in ("ref", "bracket"):
+                        raise MetricSyntaxError(f"First argument to {fn}() must be a Table name.")
+                    raw_t = args[0]["raw"] if args[0]["op"] == "ref" else args[0]["name"]
+                    tbl = _resolve_table_only(raw_t, table_cols, alias_map, resolved_default)
+                    val_ast = _rewrite_condition_ast(args[1], tbl, table_cols, alias_map, resolved_default)
+                    base_fn = {"sumx": "sum", "avgx": "mean", "minx": "min", "maxx": "max"}[agg_key]
+                    if val_ast.get("op") == "col" and val_ast.get("table") == tbl:
+                        return _add_leaf(base_fn, tbl, val_ast["column"], extra_cond, ignore_all, ignore_dims, ignore_grouping_only=ignore_grouping_only, override_dims=override_dims, time_intel=time_intel, use_relationship=use_relationship)
+                    return _add_leaf(base_fn, tbl, None, extra_cond, ignore_all, ignore_dims, value_ast=val_ast, ignore_grouping_only=ignore_grouping_only, override_dims=override_dims, time_intel=time_intel, use_relationship=use_relationship)
 
                 if agg_key in ("sum_if", "mean_if"):
                     if len(args) != 2:
-                        raise MetricSyntaxError(f"{fn}(column, condition) requires exactly 2 arguments.")
-                    if args[0].get("op") not in ("ref", "bracket"):
-                        raise MetricSyntaxError(f"First argument to {fn}() must be a column name.")
-                    raw_c = args[0]["raw"] if args[0]["op"] == "ref" else args[0]["name"]
-                    tbl, col = _resolve_table_column(raw_c, table_cols, alias_map, resolved_default)
-                    cond_ast = _rewrite_condition_ast(args[1], tbl, table_cols, alias_map, resolved_default)
+                        raise MetricSyntaxError(f"{fn}(column_or_expr, condition) requires exactly 2 arguments.")
                     base_fn = "sum" if agg_key == "sum_if" else "mean"
-                    return _add_leaf(base_fn, tbl, col, _and_conditions(extra_cond, cond_ast), ignore_all, ignore_dims)
+                    if args[0].get("op") in ("ref", "bracket"):
+                        raw_c = args[0]["raw"] if args[0]["op"] == "ref" else args[0]["name"]
+                        tbl, col = _resolve_table_column(raw_c, table_cols, alias_map, resolved_default)
+                        cond_ast = _rewrite_condition_ast(args[1], tbl, table_cols, alias_map, resolved_default)
+                        return _add_leaf(base_fn, tbl, col, _and_conditions(extra_cond, cond_ast), ignore_all, ignore_dims, ignore_grouping_only=ignore_grouping_only, override_dims=override_dims, time_intel=time_intel, use_relationship=use_relationship)
+                    val_ast = _rewrite_condition_ast(args[0], resolved_default, table_cols, alias_map, resolved_default)
+                    val_tables = _collect_condition_tables(val_ast)
+                    tbl = resolved_default if (resolved_default and resolved_default in val_tables) else (next(iter(val_tables)) if len(val_tables) == 1 else resolved_default)
+                    cond_ast = _rewrite_condition_ast(args[1], tbl, table_cols, alias_map, resolved_default)
+                    return _add_leaf(base_fn, tbl, None, _and_conditions(extra_cond, cond_ast), ignore_all, ignore_dims, value_ast=val_ast, ignore_grouping_only=ignore_grouping_only, override_dims=override_dims, time_intel=time_intel, use_relationship=use_relationship)
 
                 # Standard 1-arg aggregate: SUM/AVG/MIN/MAX/MEDIAN/COUNT/COUNT_DISTINCT
                 # Note: MIN/MAX with 2+ args are treated as post-aggregation row-wise MIN/MAX!
@@ -785,18 +1085,25 @@ def compile_metric(
                     return {
                         "op": "call",
                         "func": fn,
-                        "args": [_compile_node(a, extra_cond=extra_cond, ignore_all=ignore_all, ignore_dims=ignore_dims) for a in args],
+                        "args": [_compile_node(a, **ctx_kw) for a in args],
                     }
-                if len(args) != 1 or args[0].get("op") not in ("ref", "bracket"):
-                    raise MetricSyntaxError(f"{fn}(column) requires a single column name.")
-                raw_c = args[0]["raw"] if args[0]["op"] == "ref" else args[0]["name"]
-                tbl, col = _resolve_table_column(raw_c, table_cols, alias_map, resolved_default)
-                return _add_leaf(agg_key, tbl, col, extra_cond, ignore_all, ignore_dims)
+                if len(args) != 1:
+                    raise MetricSyntaxError(f"{fn}() requires 1 argument.")
+                if args[0].get("op") in ("ref", "bracket"):
+                    raw_c = args[0]["raw"] if args[0]["op"] == "ref" else args[0]["name"]
+                    tbl, col = _resolve_table_column(raw_c, table_cols, alias_map, resolved_default)
+                    return _add_leaf(agg_key, tbl, col, extra_cond, ignore_all, ignore_dims, ignore_grouping_only=ignore_grouping_only, override_dims=override_dims, time_intel=time_intel, use_relationship=use_relationship)
+                if agg_key in ("sum", "mean", "min", "max", "median"):
+                    val_ast = _rewrite_condition_ast(args[0], resolved_default, table_cols, alias_map, resolved_default)
+                    val_tables = _collect_condition_tables(val_ast)
+                    tbl = resolved_default if (resolved_default and resolved_default in val_tables) else (next(iter(val_tables)) if len(val_tables) == 1 else resolved_default)
+                    return _add_leaf(agg_key, tbl, None, extra_cond, ignore_all, ignore_dims, value_ast=val_ast, ignore_grouping_only=ignore_grouping_only, override_dims=override_dims, time_intel=time_intel, use_relationship=use_relationship)
+                raise MetricSyntaxError(f"{fn}(column) requires a single column name.")
 
             # 3. Post-aggregation functions
             if fn in POST_AGG_FUNCTIONS:
                 compiled_args = [
-                    _compile_node(a, extra_cond=extra_cond, ignore_all=ignore_all, ignore_dims=ignore_dims)
+                    _compile_node(a, **ctx_kw)
                     for a in args
                 ]
                 return {"op": "call", "func": fn, "args": compiled_args}

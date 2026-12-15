@@ -593,10 +593,9 @@ def _table_model_fragment(model: dict, *, key: Optional[str] = None) -> str:
         '</style></div>'
         '<script>(function(){var root=document.currentScript.previousElementSibling;'
         'var table=root&&root.querySelector("table");if(!table)return;'
-        'var heads=table.querySelectorAll("th[data-sort-column]");'
         'function sort(head){if(table.querySelector(".tree-toggle"))return;var col=Number(head.getAttribute("data-sort-column"));'
         'var dir=head.getAttribute("aria-sort")==="ascending"?"descending":"ascending";'
-        'heads.forEach(function(h){h.setAttribute("aria-sort","none");'
+        'table.querySelectorAll("th[data-sort-column]").forEach(function(h){h.setAttribute("aria-sort","none");'
         'var mark=h.querySelector(".sort-indicator");if(mark)mark.textContent="";});'
         'head.setAttribute("aria-sort",dir);var mark=head.querySelector(".sort-indicator");'
         'if(mark)mark.textContent=dir==="ascending"?"▲":"▼";'
@@ -606,8 +605,8 @@ def _table_model_fragment(model: dict, *, key: Optional[str] = None) -> str:
         'var nx=Number(x.replace(/,/g,"")),ny=Number(y.replace(/,/g,""));'
         'var cmp=Number.isFinite(nx)&&Number.isFinite(ny)?nx-ny:x.localeCompare(y,undefined,{numeric:true,sensitivity:"base"});'
         'return dir==="ascending"?cmp:-cmp;});rows.forEach(function(row){body.appendChild(row);});}'
-        'heads.forEach(function(head){head.addEventListener("click",function(){sort(head);});'
-        'head.addEventListener("keydown",function(event){if(event.key==="Enter"||event.key===" "){event.preventDefault();sort(head);}});});'
+        'table.addEventListener("click",function(ev){var h=ev.target&&ev.target.closest?ev.target.closest("th[data-sort-column]"):null;if(h&&table.contains(h))sort(h);});'
+        'table.addEventListener("keydown",function(ev){if(ev.key==="Enter"||ev.key===" "){var h=ev.target&&ev.target.closest?ev.target.closest("th[data-sort-column]"):null;if(h&&table.contains(h)){ev.preventDefault();sort(h);}}});'
         'var expanded=new Set();function refreshTree(){var rows=Array.prototype.slice.call(table.tBodies[0].rows),stack=[];'
         'rows.forEach(function(row,i){var depth=Number(row.getAttribute("data-depth")||0);stack=stack.slice(0,depth);'
         'row.hidden=!stack.every(function(parent){return expanded.has(parent);});var button=row.querySelector(".tree-toggle");'
@@ -1212,7 +1211,17 @@ self.onmessage=function(event){
     var chartPay=(LF.resolveTablePayload?LF.resolveTablePayload(lyPayload,chartTblName):lyPayload);
     try{indexes=LF.filterRowIndexes(chartPay,chartSlicers,effSelection,uid,cache,page);}
     catch(error){indexes=[];}
-    try{charts[key]=LF.rebuildModel(original,chartPay,indexes)||original;}
+    var chartIdxByTbl=null;
+    if(lyPayload.tables&&lyPayload.semantic_metrics&&Object.keys(lyPayload.semantic_metrics).length){
+      var cfgStr=JSON.stringify((original.recipe&&original.recipe.config)||{});
+      if(cfgStr.indexOf('metric:')>=0){
+        chartIdxByTbl=Object.create(null);
+        Object.keys(lyPayload.tables).forEach(function(tn){
+          chartIdxByTbl[tn]=LF.filterRowIndexes(lyPayload.tables[tn],chartSlicers,effSelection,uid,cache,page);
+        });
+      }
+    }
+    try{charts[key]=LF.rebuildModel(original,chartPay,indexes,lyPayload,chartIdxByTbl)||original;}
     catch(error){charts[key]=original;}
   });
   (lyMeta.kpis||[]).forEach(function(kpi,index){
@@ -1223,7 +1232,17 @@ self.onmessage=function(event){
     if(LF.activeSlicersForChart(effSlicers,effSelection,'__kpi__',kpiPage).length){
       var kpiTblName=recipeObj.base_table||(lyPayload.kpi_tables&&lyPayload.kpi_tables[String(index)])||lyPayload.default_table;
       var kpiPay=(LF.resolveTablePayload?LF.resolveTablePayload(lyPayload,kpiTblName):lyPayload);
-      try{var indexes=LF.filterRowIndexes(kpiPay,effSlicers,effSelection,'__kpi__',cache,kpiPage);result=LF.recomputeKpi(recipeObj,kpiPay,indexes);}
+      try{
+        var indexes=LF.filterRowIndexes(kpiPay,effSlicers,effSelection,'__kpi__',cache,kpiPage);
+        var idxByTbl=null;
+        if((recipeObj.kpi_type==='metric'||recipeObj.metric_id)&&lyPayload.tables){
+          idxByTbl=Object.create(null);
+          Object.keys(lyPayload.tables).forEach(function(tn){
+            idxByTbl[tn]=LF.filterRowIndexes(lyPayload.tables[tn],effSlicers,effSelection,'__kpi__',cache,kpiPage);
+          });
+        }
+        result=LF.recomputeKpi(recipeObj,kpiPay,indexes,lyPayload,idxByTbl);
+      }
       catch(error){}
     }else result={value:kpi.value==null?'--':kpi.value,delta:kpi.delta==null?null:kpi.delta,
       trend:kpi.trend==null?null:kpi.trend,trend_direction:kpi.trend_direction||null,
@@ -1281,14 +1300,14 @@ if(!isPushdown){
 var uidByIndex={},ready=false,request=0,timer=0,pendingSelection=null,pendingKpis=null,pendingSlicers=null,pendingModels=null,pendingCols=[],slicerSyncRevision=0,hadActiveSelection=false;
 function rebuildUidMap(){uidByIndex={};(metaData.slicers||[]).forEach(function(s,idx){var i=s.index!==undefined&&s.index!==null?s.index:idx;if(s.uid)uidByIndex[String(i)]=s.uid;});}
 rebuildUidMap();
-function selection(){var out={},groups={};document.querySelectorAll('[data-ly-slicer]').forEach(function(el){var idx=el.getAttribute('data-ly-slicer'),uid=el.getAttribute('data-ly-uid')||el.dataset.lyUid||uidByIndex[String(idx)]||('slicer-'+idx),g=groups[uid]||(groups[uid]={values:[],low:null,high:null,mode:'largest',n:5,value:''}),role=el.getAttribute('data-ly-role')||'values';if(el.type==='checkbox'){if(el.checked)g.values.push(el.value);}else if(role==='values'){if(el.multiple){for(var i=0;i<el.options.length;i++)if(el.options[i].selected&&el.options[i].value!=='')g.values.push(el.options[i].value);}else if(el.value!=='')g.values=[el.value];}else if(role==='low'||role==='high'){var rv=el.value===''?null:el.value;
+function selection(){var out={},groups={};document.querySelectorAll('[data-ly-slicer]').forEach(function(el){var idx=el.getAttribute('data-ly-slicer'),uid=el.getAttribute('data-ly-uid')||el.dataset.lyUid||uidByIndex[String(idx)]||('slicer-'+idx),g=groups[uid]||(groups[uid]={values:[],low:null,high:null,mode:'largest',n:5,value:''}),role=el.getAttribute('data-ly-role')||'values';if(el.type==='checkbox'){if(el.checked&&g.values.indexOf(el.value)<0)g.values.push(el.value);}else if(role==='values'){if(el.multiple){for(var i=0;i<el.options.length;i++)if(el.options[i].selected&&el.options[i].value!==''&&g.values.indexOf(el.options[i].value)<0)g.values.push(el.options[i].value);}else if(el.value!=='')g.values=[el.value];}else if(role==='low'||role==='high'){var rv=el.value===''?null:el.value;
       /* A temporal slider travels over EPOCH MILLISECONDS (range cannot hold a
          date) but the filter engine compares real timestamps: Date.parse() of
          "1567209600000" is NaN, so the window was silently ignored and every
          row stayed selected. Hand the engine an ISO timestamp. */
       if(rv!==null&&el.getAttribute('data-ly-epoch')==='1'){var dd=new Date(Number(rv));
         if(!isNaN(dd.getTime()))rv=dd.toISOString().slice(0,19).replace('T',' ');}
-      g[role]=rv;}else if(role==='mode')g.mode=el.value;else if(role==='n')g.n=Math.max(1,parseInt(el.value,10)||5);else if(role==='value')g.value=el.value;});Object.keys(groups).forEach(function(uid){var s=(metaData.slicers||[]).filter(function(x){return String(x.uid)===String(uid);})[0]||{},w=String(s.widget||'dropdown').toLowerCase();if(w==='slider')out[uid]={low:groups[uid].low,high:groups[uid].high};else if(w==='search')out[uid]=groups[uid].value;else if(w==='top_n')out[uid]={mode:groups[uid].mode,n:groups[uid].n};else out[uid]=groups[uid].values;});return out;}
+      g[role]=rv;}else if(role==='mode')g.mode=el.value;else if(role==='n')g.n=Math.max(1,parseInt(el.value,10)||5);else if(role==='value')g.value=el.value;});Object.keys(groups).forEach(function(uid){var s=(metaData.slicers||[]).filter(function(x){return String(x.uid)===String(uid);})[0]||{},w=String(s.widget||'dropdown').toLowerCase();if(w==='slider'||w==='date_range')out[uid]={low:groups[uid].low,high:groups[uid].high};else if(w==='search')out[uid]=groups[uid].value;else if(w==='top_n')out[uid]={mode:groups[uid].mode,n:groups[uid].n};else out[uid]=groups[uid].values;});return out;}
 function update(delayMs){if(isPushdown)return;pendingSelection=selection();clearTimeout(timer);timer=setTimeout(function(){if(!ready||!worker)return;var active=(window.LytrizeLiveFilter&&window.LytrizeLiveFilter.hasActiveSlicers(metaData.slicers||[],pendingSelection))||(activeCrossFilters.length>0);if(!active&&!hadActiveSelection){var banner=document.getElementById('ly-live-banner');if(banner)banner.textContent='Interactive: '+(metaData.total_rows||0)+' / '+(metaData.total_rows||0)+' rows';return;}hadActiveSelection=!!active;request++;worker.postMessage({type:'filter',request:request,selection:pendingSelection,crossFilters:activeCrossFilters});},delayMs==null?70:delayMs);}
 var activeCrossFilters=[];
 function _renderCrossFilterPill(sourceKey,col,val){
@@ -1431,8 +1450,9 @@ function lyFillRange(box,low,high){
    (low > high) that every downstream comparison then silently rejected. */
 function lyClampRange(el){
   var uid=el.getAttribute('data-ly-uid');if(!uid)return;
-  var low=document.querySelector('[data-ly-uid="'+uid+'"][data-ly-role="low"]');
-  var high=document.querySelector('[data-ly-uid="'+uid+'"][data-ly-role="high"]');
+  var scope=(el.closest&&el.closest('.slicer-card,.slicer'))||document;
+  var low=scope.querySelector('[data-ly-uid="'+uid+'"][data-ly-role="low"]');
+  var high=scope.querySelector('[data-ly-uid="'+uid+'"][data-ly-role="high"]');
   if(!low||!high)return;
   if(Number(low.value)>Number(high.value)){
     if(el===low){low.value=high.value;}else{high.value=low.value;}
@@ -1441,10 +1461,10 @@ function lyClampRange(el){
      and the span between the thumbs by .ly-range-fill. Both inputs are
      transparent overlays, so without this the control would show a bare track
      with no indication of which part of the range is selected. */
-  lyFillRange(document.querySelector('[data-ly-range="'+uid+'"]'), low, high);
+  lyFillRange(scope.querySelector('[data-ly-range="'+uid+'"]'), low, high);
   /* Echo the window as readable dates for an epoch slider, so the user can
      see WHICH days they selected instead of raw milliseconds. */
-  var dates=document.querySelector('[data-ly-range-dates="'+uid+'"]');
+  var dates=scope.querySelector('[data-ly-range-dates="'+uid+'"]');
   var epoch=low.getAttribute('data-ly-epoch')==='1';
   var fmt=function(ms){try{return new Date(Number(ms)).toISOString().slice(0,10);}catch(e){return String(ms);}};
   if(dates&&epoch){
@@ -1454,9 +1474,9 @@ function lyClampRange(el){
      date the handle under it represents, and is editable: typing a date moves
      that handle. Kept in step with the thumbs in both directions. */
   if(epoch){
-    var ends=document.querySelector('[data-ly-range-ends="'+uid+'"]');
-    var loBox=document.querySelector('[data-ly-range-date="'+uid+'"][data-ly-role="low-date"]');
-    var hiBox=document.querySelector('[data-ly-range-date="'+uid+'"][data-ly-role="high-date"]');
+    var ends=scope.querySelector('[data-ly-range-ends="'+uid+'"]');
+    var loBox=scope.querySelector('[data-ly-range-date="'+uid+'"][data-ly-role="low-date"]');
+    var hiBox=scope.querySelector('[data-ly-range-date="'+uid+'"][data-ly-role="high-date"]');
     if(loBox&&document.activeElement!==loBox) loBox.value=fmt(low.value);
     if(hiBox&&document.activeElement!==hiBox) hiBox.value=fmt(high.value);
     if(ends) ends.style.display=(low.closest('.ly-range')?'flex':'none');
@@ -1468,8 +1488,9 @@ document.addEventListener('change',function(event){
   if(!box||!box.matches||!box.matches('[data-ly-range-date]'))return;
   var uid=box.getAttribute('data-ly-range-date');
   var isLow=box.getAttribute('data-ly-role')==='low-date';
-  var low=document.querySelector('[data-ly-slicer][data-ly-uid="'+uid+'"][data-ly-role="low"]');
-  var high=document.querySelector('[data-ly-slicer][data-ly-uid="'+uid+'"][data-ly-role="high"]');
+  var scope=(box.closest&&box.closest('.slicer-card,.slicer'))||document;
+  var low=scope.querySelector('[data-ly-slicer][data-ly-uid="'+uid+'"][data-ly-role="low"]');
+  var high=scope.querySelector('[data-ly-slicer][data-ly-uid="'+uid+'"][data-ly-role="high"]');
   if(!low||!high)return;
   var ms=Date.parse(String(box.value)+'T00:00:00Z');
   if(isNaN(ms)){lyClampRange(low);return;}
@@ -1484,11 +1505,12 @@ document.addEventListener('input',function(event){var el=event.target;if(!el||!e
 function lyPaintAllRangeFills(){
   document.querySelectorAll('.ly-range[data-ly-range]').forEach(function(box){
     var uid=box.getAttribute('data-ly-range');
-    var low=document.querySelector('[data-ly-uid="'+uid+'"][data-ly-role="low"]');
-    var high=document.querySelector('[data-ly-uid="'+uid+'"][data-ly-role="high"]');
+    var scope=(box.closest&&box.closest('.slicer-card,.slicer'))||document;
+    var low=scope.querySelector('[data-ly-uid="'+uid+'"][data-ly-role="low"]');
+    var high=scope.querySelector('[data-ly-uid="'+uid+'"][data-ly-role="high"]');
     if(!low||!high)return;
     lyFillRange(box,low,high);
-    var endsEl=document.querySelector('[data-ly-range-ends="'+uid+'"]');
+    var endsEl=scope.querySelector('[data-ly-range-ends="'+uid+'"]');
     if(endsEl){
       endsEl.querySelectorAll('.ly-range-date').forEach(function(el){
         var w=el.getBoundingClientRect().width;
@@ -1631,7 +1653,7 @@ function drawOne(key,nextModel){
           targetCol=(mMeta.mode==='choropleth'||mMeta.mode==='geojson')?(cfg.geo_col||cfg.location_col):(cfg.location_col||cfg.color_col);
           val=params&&(params.data&&(params.data.displayName||params.data.name)||params.name);
           if(val==='Location'||val==='Density')val=null;
-        }else if(ct==='nightingale_rose'||ct==='waterfall'||ct==='funnel'||ct==='line_area'){
+        }else if(ct==='categorical'||ct==='pie_chart'||ct==='time_series'||ct==='nightingale_rose'||ct==='waterfall'||ct==='funnel'||ct==='line_area'){
           targetCol=Array.isArray(cfg.x)?cfg.x[0]:(cfg.x||(curM.data&&curM.data.dimensions&&curM.data.dimensions[0]));
           val=params&&(params.data&&params.data.name||params.name);
           if(val&&/^Other \(\d+\)$/.test(String(val)))val=null;
@@ -1827,7 +1849,7 @@ window.__lytrizeApplyDashboardStyle=function(s,changed){
     if(changedSet.ex_bg_image_opacity)put(bgLayer,'opacity',Number(s.ex_bg_image_opacity||0)/100);
     if(changedSet.ex_bg_blend||changedSet.ex_bg_image_blend)put(bgLayer,'mixBlendMode',s.ex_bg_blend||'normal');
   });
-  var banner=document.getElementById('ly-live-banner');if(banner)banner.hidden=!s.ex_meta;
+  var banner=document.getElementById('ly-live-banner');if(banner){banner.hidden=!s.ex_meta;banner.style.display=s.ex_meta?'':'none';}
 };
 })();"""
 
@@ -1839,7 +1861,7 @@ window.__lytrizeApplyDashboardStyle=function(s,changed){
 _PRINT_CSS = (
     "@media print{"
     "@page{margin:12mm}"
-    "html,body{overflow:visible !important}"
+    "html,body{overflow:visible !important;-webkit-print-color-adjust:exact;print-color-adjust:exact}"
     "#board{height:auto !important;overflow:visible !important}"
     "#ly-tabs{display:none !important}"
     ".ly-page{display:block !important;height:auto !important;overflow:visible !important;"
@@ -1939,22 +1961,56 @@ def _timestamp_board(timestamp: dict) -> dict:
                            "objects": [dict(timestamp)]})
 
 
+def _iter_payload_columns(report_payload):
+    """Yield (col_name, values_list) across single-table or multi-table payloads."""
+    rp = report_payload or {}
+    cols = list(rp.get("columns") or [])
+    data = rp.get("rows") or []
+    dicts = rp.get("dicts") or {}
+    if cols and data:
+        for i, name in enumerate(cols):
+            if i >= len(data):
+                break
+            vals = data[i]
+            if not isinstance(vals, list):
+                continue
+            dmap = dicts.get(str(i)) or dicts.get(i)
+            if isinstance(dmap, list):
+                vals = [dmap[v] if isinstance(v, int) and 0 <= v < len(dmap) else v for v in vals]
+            yield str(name), vals
+    tables = rp.get("tables") or {}
+    if isinstance(tables, dict):
+        for tname, tpay in tables.items():
+            if not isinstance(tpay, dict):
+                continue
+            tcols = list(tpay.get("columns") or [])
+            tdata = tpay.get("rows") or []
+            tdicts = tpay.get("dicts") or {}
+            for i, name in enumerate(tcols):
+                if i >= len(tdata):
+                    break
+                vals = tdata[i]
+                if not isinstance(vals, list):
+                    continue
+                dmap = tdicts.get(str(i)) or tdicts.get(i)
+                if isinstance(dmap, list):
+                    vals = [dmap[v] if isinstance(v, int) and 0 <= v < len(dmap) else v for v in vals]
+                yield str(name), vals
+                if tname and "." not in str(name):
+                    yield f"{tname}.{name}", vals
+
+
 def _payload_temporal_bounds(report_payload, columns=None) -> dict:
     """min/max ISO day per column, read from the payload about to be embedded."""
     out = {}
     try:
-        cols = list((report_payload or {}).get("columns") or [])
-        data = (report_payload or {}).get("rows") or []
         wanted = None if columns is None else {str(c) for c in columns if c}
         if wanted is not None and not wanted:
             return out
-        for i, name in enumerate(cols):
-            if wanted is not None and str(name) not in wanted:
+        for name, vals in _iter_payload_columns(report_payload):
+            if wanted is not None and name not in wanted:
                 continue
-            if i >= len(data):
-                break
-            vals = data[i]
-            if not isinstance(vals, list) or not vals:
+            if name in out or not vals:
                 continue
             lo = hi = None
             for v in vals:
@@ -1985,18 +2041,13 @@ def _payload_distinct_values(report_payload, columns=None) -> dict:
     """Distinct values per column, read from the payload about to be embedded."""
     out = {}
     try:
-        cols = list((report_payload or {}).get("columns") or [])
-        data = (report_payload or {}).get("rows") or []
         wanted = None if columns is None else {str(c) for c in columns if c}
         if wanted is not None and not wanted:
             return out
-        for i, name in enumerate(cols):
-            if wanted is not None and str(name) not in wanted:
+        for name, vals in _iter_payload_columns(report_payload):
+            if wanted is not None and name not in wanted:
                 continue
-            if i >= len(data):
-                break
-            vals = data[i]
-            if not isinstance(vals, list):
+            if name in out:
                 continue
             seen, picked = set(), []
             for v in vals:
@@ -2497,12 +2548,12 @@ def _page_tiles(board, *, width, text_color, index_offset=0, page_id=None,
                            + '<input class="slicer-select" ' + slicer_ctrl_attrs + ' data-ly-slicer="' + idx + '" data-ly-uid="' + slicer_uid + '" data-ly-role="low" type="date" min="' + escape(_dr_min[:10]) + '" max="' + escape(_dr_max[:10]) + '" value="' + escape(str(low if low not in (None, "") else _dr_min)[:10]) + '">'
                            + '<span class="ly-daterange-sep">\u2192</span>'
                            + '<input class="slicer-select" ' + slicer_ctrl_attrs + ' data-ly-slicer="' + idx + '" data-ly-uid="' + slicer_uid + '" data-ly-role="high" type="date" min="' + escape(_dr_min[:10]) + '" max="' + escape(_dr_max[:10]) + '" value="' + escape(str(high if high not in (None, "") else _dr_max)[:10]) + '">'
-                           + '</div></div>')
+                           + '</div></div></div>')
                 class_name = "slicer-card"
             elif widget == "search":
                 value = spec.get("value") if spec.get("value") not in (None, "") else (
                     selected[0] if isinstance(selected, list) and len(selected) > 0 else "")
-                dl_id = "ly-dl-" + slicer_uid
+                dl_id = "ly-dl-" + slicer_uid + (("-" + str(page_id)) if page_id else "")
                 dl_opts = "".join(f'<option value="{escape(str(v))}">' for v in choices)
                 content = ('<div class="slicer">' + slicer_header_html
                            + slicer_body_open + '<input class="slicer-search"' + slicer_ctrl_attrs + ' list="' + dl_id + '" placeholder="Search text, /regex/, or >100…" autocomplete="off" data-ly-slicer="' + idx + '" data-ly-uid="' + slicer_uid + '" data-ly-role="value" type="text" value="' + escape(str(value)) + '">'
@@ -2544,7 +2595,11 @@ def _page_tiles(board, *, width, text_color, index_offset=0, page_id=None,
             except (TypeError, ValueError):
                 size = 16
             foreground = color(props.get("color"), text_color)
-            body = escape(str(props.get("text", ""))).replace("\n", "<br>")
+            raw_text = str(props.get("text", ""))
+            if raw_text != "" and raw_text.strip() == "":
+                body = "&nbsp;"
+            else:
+                body = escape(raw_text).replace("\n", "<br>")
             content = f'<div class="text-object" style="font-size:{size}px;color:{foreground}">{body}</div>'
             class_name = "title-card" if props.get("role") == "title" else "text-card"
         elif kind == "timestamp":
@@ -2573,7 +2628,11 @@ def _page_tiles(board, *, width, text_color, index_offset=0, page_id=None,
 
 # --- Tab bar (multi-page export) --------------------------------------------
 _TAB_STYLES = ("pills", "underline", "segmented")
-_TAB_POSITIONS = ("top", "bottom")
+_TAB_POSITIONS = (
+    "top", "bottom",
+    "top-left", "top-center", "top-right",
+    "bottom-left", "bottom-center", "bottom-right",
+)
 
 _PAGE_TABS_JS = """<script>(function(){
 var bar=document.getElementById('ly-tabs');if(!bar)return;
@@ -2590,14 +2649,14 @@ function activate(pid){
   });
   var target=document.querySelector('.ly-canvas[data-ly-page="'+pid+'"]');
   if(target){reflow(target);setTimeout(function(){reflow(target);},90);}
-  try{localStorage.setItem('lytrize-tab',pid);}catch(e){}
+  try{localStorage.setItem('lytrize-tab:'+location.pathname,pid);}catch(e){}
 }
 bar.addEventListener('click',function(ev){
   var b=ev.target.closest?ev.target.closest('.ly-tab'):null;if(!b)return;
   var pid=b.getAttribute('data-ly-page');if(pid)activate(pid);
 });
 window.__lytrizeSetPage=activate;
-try{var saved=localStorage.getItem('lytrize-tab');
+try{var saved=localStorage.getItem('lytrize-tab:'+location.pathname);
   if(saved&&bar.querySelector('.ly-tab[data-ly-page="'+saved+'"]')){activate(saved);return;}
 }catch(e){}
 var first=bar.querySelector('.ly-tab');if(first)activate(first.getAttribute('data-ly-page'));
@@ -2614,9 +2673,32 @@ def _tab_ui(raw_style, board_style, board_background):
     style = str(raw.get("ex_tab_style") or "pills").lower()
     if style not in _TAB_STYLES:
         style = "pills"
-    position = str(raw.get("ex_tab_position") or "top").lower()
+    position = str(raw.get("ex_tab_position") or "top-left").strip().lower()
+    if position == "top":
+        position = "top-left"
+    elif position == "bottom":
+        position = "bottom-left"
     if position not in _TAB_POSITIONS:
-        position = "top"
+        position = "top-left"
+    vpos, hpos = position.split("-", 1)
+    justify = {"left": "flex-start", "center": "center", "right": "flex-end"}.get(hpos, "flex-start")
+
+    font_raw = re.sub(r"[\"'`;{}<>\\]", "", str(raw.get("ex_tab_font") or "").strip())
+    font_css = f"'{font_raw}',Inter,'Noto Sans',sans-serif" if font_raw else "Inter,'Noto Sans',sans-serif"
+
+    fstyle = str(raw.get("ex_tab_font_style") or "Bold").strip().lower()
+    font_weight = "700" if "bold" in fstyle else "500"
+    font_style = "italic" if "italic" in fstyle else "normal"
+
+    align = str(raw.get("ex_tab_align") or "center").strip().lower()
+    if align not in ("left", "center", "right"):
+        align = "center"
+    text_justify = {"left": "flex-start", "center": "center", "right": "flex-end"}.get(align, "center")
+
+    valign = str(raw.get("ex_tab_valign") or "middle").strip().lower()
+    if valign not in ("top", "middle", "bottom"):
+        valign = "middle"
+    v_align_css = {"top": "flex-start", "middle": "center", "bottom": "flex-end"}.get(valign, "center")
 
     def _int(key, default, lo, hi):
         try:
@@ -2625,9 +2707,29 @@ def _tab_ui(raw_style, board_style, board_background):
             value = default
         return max(lo, min(hi, value))
 
+    tab_w = _int("ex_tab_width", 0, 0, 320)
+    tab_h = _int("ex_tab_height", 0, 0, 200)
+    width_css = f"{tab_w}px" if tab_w >= 40 else "auto"
+    height_css = f"{tab_h}px" if tab_h >= 24 else "auto"
+
+    tab_image = _optional_image_uri(raw.get("ex_tab_image"), "tab background image")
+    tab_image_opacity = round(_int("ex_tab_image_opacity", 45, 0, 100) / 100.0, 3)
+
     ui = {
         "style": style,
         "position": position,
+        "vpos": vpos,
+        "hpos": hpos,
+        "justify": justify,
+        "font_css": font_css,
+        "font_weight": font_weight,
+        "font_style": font_style,
+        "align": align,
+        "text_justify": text_justify,
+        "valign": valign,
+        "v_align_css": v_align_css,
+        "width_css": width_css,
+        "height_css": height_css,
         "size": _int("ex_tab_size", 13, 8, 28),
         "radius": _int("ex_tab_radius", 999, 0, 999),
         "active_bg": _safe_color(raw.get("ex_tab_active_bg"), accent),
@@ -2635,6 +2737,8 @@ def _tab_ui(raw_style, board_style, board_background):
         "text": _safe_color(raw.get("ex_tab_text"), text),
         "bar_bg": _safe_color(raw.get("ex_tab_bar_bg"), "transparent"),
         "border": _safe_color(raw.get("ex_tab_border"), border),
+        "image": tab_image,
+        "image_opacity": tab_image_opacity,
         "card": card,
         "accent": accent,
     }
@@ -2648,12 +2752,27 @@ def _tabs_css(ui):
     never have to be doubled -- a stray single brace cannot become a KeyError.
     """
     base = (
-        "#ly-tabs{display:flex;gap:6px;align-items:center;padding:10px 12px;"
-        "background:%(bar_bg)s;overflow-x:auto;-webkit-overflow-scrolling:touch;}"
-        ".ly-tab{appearance:none;cursor:pointer;white-space:nowrap;user-select:none;"
-        "font-family:Inter,'Noto Sans',sans-serif;font-weight:600;"
-        "font-size:%(size)spx;transition:background-color .18s ease,color .18s ease,border-color .18s ease,box-shadow .18s ease,transform .18s ease;}"
+        "#ly-tabs{display:flex;flex-wrap:wrap;gap:6px;align-items:center;"
+        "justify-content:%(justify)s;padding:10px 12px;"
+        "background:%(bar_bg)s;box-sizing:border-box;width:100%%;}"
+        ".ly-tab{position:relative;overflow:hidden;appearance:none;cursor:pointer;"
+        "white-space:nowrap;user-select:none;display:inline-flex;"
+        "align-items:%(v_align_css)s;justify-content:%(text_justify)s;"
+        "width:%(width_css)s;height:%(height_css)s;min-width:48px;"
+        + ("min-height:32px;" if ui.get("height_css") == "auto" else "") +
+        "box-sizing:border-box;"
+        "font-family:%(font_css)s;font-weight:%(font_weight)s;font-style:%(font_style)s;"
+        "text-align:%(align)s;font-size:%(size)spx;"
+        "transition:background-color .18s ease,color .18s ease,border-color .18s ease,box-shadow .18s ease,transform .18s ease;}"
+        ".ly-tab-label{position:relative;z-index:1;display:block;width:100%%;text-align:%(align)s;}"
     ) % ui
+    img_css = ""
+    if ui.get("image"):
+        img_css = (
+            '.ly-tab::before{content:"";position:absolute;inset:0;z-index:0;pointer-events:none;'
+            'background-image:url("%(image)s");background-size:cover;background-position:center;'
+            'background-repeat:no-repeat;opacity:%(image_opacity)s;}'
+        ) % ui
     if ui["style"] == "underline":
         body = (
             ".ly-tab{background:transparent;color:%(text)s;border:1px solid transparent;"
@@ -2663,26 +2782,30 @@ def _tabs_css(ui):
             ".ly-tab.on{color:%(active_bg)s;border-bottom-color:%(active_bg)s;}"
         ) % ui
         bar = ("#ly-tabs{border-bottom:1px solid %(border)s;}" % ui
-               if ui["position"] == "top" else
+               if ui["vpos"] == "top" else
                "#ly-tabs{border-top:1px solid %(border)s;}" % ui)
     elif ui["style"] == "segmented":
+        on_bg = "transparent" if ui.get("image") else ui["active_bg"]
+        on_bd = f"2px solid {ui['active_bg']}" if ui.get("image") else "none"
         body = (
             ".ly-tab{background:transparent;color:%(text)s;border:none;"
-            "border-radius:%(radius)spx;padding:9px 18px;opacity:.82;}"
+            "border-radius:%(radius)spx;padding:9px 18px;opacity:.85;}"
             ".ly-tab:hover{opacity:1;}"
-            ".ly-tab.on{background:%(active_bg)s;color:%(active_text)s;opacity:1;"
-            "box-shadow:0 2px 8px rgba(0,0,0,.22);}"
+            f".ly-tab.on{{background:{on_bg};border:{on_bd};color:%(active_text)s;opacity:1;"
+            "box-shadow:0 2px 10px rgba(0,0,0,.28);}"
             "#ly-tabs{background:rgba(127,127,127,.12);padding:6px 8px;border-radius:14px;"
-            "margin:10px 12px 0;position:relative;}"
+            "margin:10px 12px 0;width:calc(100%% - 24px);position:relative;}"
         ) % ui
         bar = ""
     else:  # pills
+        on_bg = "transparent" if ui.get("image") else ui["active_bg"]
+        on_bd_w = "2px" if ui.get("image") else "1px"
         body = (
             ".ly-tab{background:transparent;color:%(text)s;border:1px solid %(border)s;"
             "border-radius:%(radius)spx;padding:8px 18px;}"
             ".ly-tab:hover{border-color:%(active_bg)s;color:%(active_bg)s;transform:translateY(-1px);}"
-            ".ly-tab.on{background:%(active_bg)s;border-color:%(active_bg)s;color:%(active_text)s;"
-            "box-shadow:0 4px 14px rgba(0,0,0,.25);}"
+            f".ly-tab.on{{background:{on_bg};border:{on_bd_w} solid %(active_bg)s;color:%(active_text)s;"
+            "box-shadow:0 4px 14px rgba(0,0,0,.28);}"
         ) % ui
         bar = ""
     pages_css = (
@@ -2692,7 +2815,7 @@ def _tabs_css(ui):
         "background-image:var(--ly-bg-image);background-size:cover;background-position:center;"
         "opacity:var(--ly-bg-opacity,1);mix-blend-mode:var(--ly-bg-blend,normal);}"
     )
-    return "<style>" + base + body + bar + pages_css + "</style>"
+    return "<style>" + base + img_css + body + bar + pages_css + "</style>"
 
 
 def _paged_boards_html(per_page, background_layer_css, *, raw_style, board_style, board_background):
@@ -2714,10 +2837,19 @@ def _paged_boards_html(per_page, background_layer_css, *, raw_style, board_style
     tabs = []
     for i, _pg in enumerate(per_page):
         pid = escape(str(_pg.get("id") or "page" + str(i + 1)))
-        name = escape(str(_pg.get("name") or ("Page " + str(i + 1))))
+        raw_name = _pg.get("name")
+        if raw_name is None or str(raw_name) == "":
+            label_html = escape("Page " + str(i + 1))
+            aria_name = escape("Page " + str(i + 1))
+        elif str(raw_name).strip() == "":
+            label_html = "&nbsp;"
+            aria_name = escape("Page " + str(i + 1))
+        else:
+            label_html = escape(str(raw_name))
+            aria_name = label_html
         on = " on" if i == 0 else ""
-        tabs.append(f'<button type="button" class="ly-tab{on}" role="tab" data-ly-page="{pid}" aria-selected="{"true" if i == 0 else "false"}">{name}</button>')
-    bar_html = f'<div id="ly-tabs" role="tablist" aria-label="Report pages">{"".join(tabs)}</div>'
+        tabs.append(f'<button type="button" class="ly-tab{on}" role="tab" data-ly-page="{pid}" aria-label="{aria_name}" aria-selected="{"true" if i == 0 else "false"}"><span class="ly-tab-label">{label_html}</span></button>')
+    bar_html = f'<div id="ly-tabs" data-ly-tab-pos="{escape(ui["position"])}" role="tablist" aria-label="Report pages">{"".join(tabs)}</div>'
     mains = []
     for i, _pg in enumerate(per_page):
         pid = str(_pg.get("id") or "page" + str(i + 1))
@@ -2730,7 +2862,7 @@ def _paged_boards_html(per_page, background_layer_css, *, raw_style, board_style
             f'<main id="{main_id}" class="ly-canvas ly-page{on}" data-ly-page="{escape(pid)}" '
             f'data-min-height="{height}" style="height:max(100vh,{height}px)" aria-label="Lytrize dashboard page {page_name}">'
             f'{bg}{"".join(_pg.get("tiles") or [])}</main>')
-    ordered = (mains + [bar_html]) if ui["position"] == "bottom" else ([bar_html] + mains)
+    ordered = (mains + [bar_html]) if ui["vpos"] == "bottom" else ([bar_html] + mains)
     return css + "".join(ordered) + _PAGE_TABS_JS
 
 

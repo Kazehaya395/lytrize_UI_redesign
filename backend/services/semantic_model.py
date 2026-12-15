@@ -20,8 +20,19 @@ from typing import Any, Dict, List, Optional
 
 
 METRIC_REF_PREFIX = "metric:"
-VALID_FORMAT_TYPES = ("auto", "number", "percent", "currency")
+VALID_FORMAT_TYPES = ("auto", "number", "integer", "percent", "currency")
 VALID_UNITS = ("auto", "none", "thousands", "millions", "billions", "trillions")
+_UNIT_ALIASES = {
+    "k": "thousands",
+    "thousand": "thousands",
+    "m": "millions",
+    "million": "millions",
+    "b": "billions",
+    "billion": "billions",
+    "t": "trillions",
+    "trillion": "trillions",
+    "raw": "none",
+}
 
 
 def new_metric_id() -> str:
@@ -84,8 +95,9 @@ class MetricSpec:
         return ft if ft in VALID_FORMAT_TYPES else "auto"
 
     def normalized_units(self) -> str:
-        """Return a validated units string."""
+        """Return a validated units string (accepts K/M/B/T aliases)."""
         u = str(self.units or "auto").strip().lower()
+        u = _UNIT_ALIASES.get(u, u)
         return u if u in VALID_UNITS else "auto"
 
     def normalized_decimals(self) -> Any:
@@ -121,6 +133,8 @@ class MetricSpec:
             pct = num * 100.0
             places = 2 if dec == "auto" else dec
             return f"{self.prefix}{pct:,.{places}f}%{self.suffix}"
+        if ft == "integer":
+            dec = 0
 
         units = self.normalized_units()
         av = abs(num)
@@ -173,6 +187,7 @@ class MetricSpec:
             "prefix": str(self.prefix or ""),
             "suffix": str(self.suffix or ""),
             "description": str(self.description or ""),
+            "folder": str(self.folder or ""),
             "table_hint": str(self.table_hint or ""),
             "created_at": str(self.created_at or ""),
         }
@@ -190,6 +205,7 @@ class MetricSpec:
             prefix=str(raw.get("prefix") or ""),
             suffix=str(raw.get("suffix") or ""),
             description=str(raw.get("description") or ""),
+            folder=str(raw.get("folder") or ""),
             table_hint=str(raw.get("table_hint") or ""),
             created_at=str(raw.get("created_at") or ""),
         )
@@ -292,50 +308,96 @@ class SemanticCatalog:
         ]
         return cls(items)
 
+    # ── Portable Semantic Metric Packs (.lysemantic.json) ────────────────
+
+    PACK_FORMAT = "lytrize-semantic-pack"
+    PACK_VERSION = 1
+
+    def export_pack_dict(self, *, name: str = "", description: str = "") -> dict:
+        """Export metrics as a portable, data-free JSON pack for cross-workbook reuse."""
+        return {
+            "format": self.PACK_FORMAT,
+            "version": self.PACK_VERSION,
+            "exported_at": _dt.datetime.now(_dt.timezone.utc).isoformat(),
+            "name": str(name or "Lytrize Metrics Pack").strip(),
+            "description": str(description or "").strip(),
+            "metrics": [m.to_dict() for m in self._metrics.values()],
+        }
+
+    @classmethod
+    def from_pack_dict(cls, raw: Any) -> tuple["SemanticCatalog", List[str]]:
+        """Validate and load a ``.lysemantic.json`` pack dict. Returns ``(catalog, warnings)``."""
+        warnings: List[str] = []
+        if not isinstance(raw, dict):
+            raise ValueError("Invalid semantic pack: expected a JSON object.")
+        fmt = raw.get("format")
+        if fmt and fmt != cls.PACK_FORMAT:
+            warnings.append(f"Unexpected pack format '{fmt}'; attempting best-effort import.")
+        raw_metrics = raw.get("metrics")
+        if not isinstance(raw_metrics, list):
+            raise ValueError("Invalid semantic pack: missing 'metrics' list.")
+        specs: List[MetricSpec] = []
+        for idx, item in enumerate(raw_metrics):
+            if not isinstance(item, dict):
+                warnings.append(f"Skipped entry #{idx + 1}: not an object.")
+                continue
+            if not str(item.get("name") or "").strip() or not str(item.get("formula") or "").strip():
+                warnings.append(f"Skipped entry #{idx + 1}: missing 'name' or 'formula'.")
+                continue
+            specs.append(MetricSpec.from_dict(item))
+        return cls(specs), warnings
+
+    def export_pack_file(self, path: Any, *, name: str = "", description: str = "") -> str:
+        """Write a portable ``.lysemantic.json`` metrics pack to disk."""
+        import json
+        from pathlib import Path
+
+        dest = Path(path)
+        dest.write_text(
+            json.dumps(self.export_pack_dict(name=name, description=description), indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        return str(dest)
+
+    def import_pack_file(self, path: Any, *, merge: bool = True) -> tuple[int, List[str]]:
+        """Import metrics from a ``.lysemantic.json`` file. Returns ``(imported_count, warnings)``."""
+        import json
+        from pathlib import Path
+
+        raw = json.loads(Path(path).read_text(encoding="utf-8"))
+        incoming, warnings = self.from_pack_dict(raw)
+        if not merge:
+            self._metrics.clear()
+        count = 0
+        for spec in incoming.list_metrics():
+            existing = self.get_by_name(spec.name)
+            if existing is not None:
+                spec.id = existing.id
+            self.upsert(spec)
+            count += 1
+        return count, warnings
+
 
 def format_scalar(
     value: Any,
     *,
     fmt: str = "auto",
-    decimals: int = 2,
+    decimals: Any = 2,
     unit: str = "auto",
     prefix: str = "",
     suffix: str = "",
 ) -> str:
-    """Format a scalar metric value using semantic display defaults."""
-    import math
+    """Format a scalar metric value using the canonical ``MetricSpec`` formatter.
 
-    if value is None:
-        return "--"
-    try:
-        num = float(value)
-    except (TypeError, ValueError):
-        return str(value)
-    if not math.isfinite(num):
-        return "--"
-
-    kind = str(fmt or "auto").strip().lower()
-    dec = max(0, min(6, int(decimals if decimals is not None else 2)))
-    u = str(unit or "auto").strip().upper()
-    pre = str(prefix or "")
-    suf = str(suffix or "")
-
-    if kind == "percent" and not suf:
-        suf = "%"
-    if kind == "integer":
-        dec = 0
-
-    div = 1.0
-    utag = ""
-    if u == "T":
-        div, utag = 1e12, "T"
-    elif u == "B":
-        div, utag = 1e9, "B"
-    elif u == "M":
-        div, utag = 1e6, "M"
-    elif u == "K":
-        div, utag = 1e3, "K"
-
-    scaled = num / div
-    body = f"{scaled:,.{dec}f}"
-    return f"{pre}{body}{utag}{suf}"
+    Delegating directly to ``MetricSpec.format_scalar`` guarantees 1-to-1 parity
+    between Metrics Studio previews, KPI cards, and exported HTML reports.
+    """
+    return MetricSpec(
+        name="",
+        formula="",
+        format_type=str(fmt or "auto"),
+        units=str(unit or "auto"),
+        decimals=decimals,
+        prefix=str(prefix or ""),
+        suffix=str(suffix or ""),
+    ).format_scalar(value)

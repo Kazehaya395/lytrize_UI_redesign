@@ -18,8 +18,8 @@ import uuid
 from pathlib import Path
 from typing import Any, Optional
 
-from PySide6.QtCore import QSize, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QColor, QCursor, QFont
+from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QRectF, QSize, Qt, QThread, QTimer, Signal
+from PySide6.QtGui import QColor, QCursor, QFont, QMovie, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QScrollArea, QGridLayout, QLineEdit, QComboBox, QFileDialog,
@@ -416,13 +416,247 @@ def _is_user_override(bridge, key: str, stored) -> bool:
     return stored != _STYLE_DEFAULTS.get(key)
 
 
+class _ResizableTabButton(QToolButton):
+    """Page tab button with custom painting (9-way text align, image/GIF fill,
+    clean active border when image is present) and bottom-right corner drag-resize."""
+
+    resized = Signal(int, int)
+
+    _GRIP = 11
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setProperty("class", "lyTab")
+        self.setCheckable(True)
+        self.setMouseTracking(True)
+        self.setCursor(Qt.PointingHandCursor)
+        self._tab_style: dict = {}
+        self._accent: str = "#6163df"
+        self._pixmap_provider = None
+        self._preview_mode: bool = False
+        self._hovered: bool = False
+        self._dragging: bool = False
+        self._drag_origin = None
+        self._drag_start_size = None
+
+    def set_visual_config(self, accent: str, tab_style: dict, pixmap_provider, preview: bool = False) -> None:
+        self._accent = str(accent or "#6163df").strip() or "#6163df"
+        self._tab_style = dict(tab_style or {})
+        self._pixmap_provider = pixmap_provider
+        self._preview_mode = bool(preview)
+        self._apply_dimensions()
+        self.update()
+
+    def _apply_dimensions(self) -> None:
+        try:
+            w = int(self._tab_style.get("ex_tab_width") or 0)
+        except (TypeError, ValueError):
+            w = 0
+        try:
+            h = int(self._tab_style.get("ex_tab_height") or 0)
+        except (TypeError, ValueError):
+            h = 0
+        if w >= 40:
+            self.setFixedWidth(min(320, w))
+        else:
+            self.setMinimumWidth(48)
+            self.setMaximumWidth(16777215)
+        if h >= 28:
+            self.setFixedHeight(min(200, h))
+        else:
+            self.setMinimumHeight(32)
+            self.setMaximumHeight(16777215)
+        self.updateGeometry()
+
+    def _in_grip(self, pos) -> bool:
+        if self._preview_mode:
+            return False
+        return (pos.x() >= self.width() - self._GRIP and pos.y() >= self.height() - self._GRIP)
+
+    def enterEvent(self, event) -> None:  # noqa: N802
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self._hovered = False
+        if not self._dragging:
+            self.setCursor(Qt.PointingHandCursor)
+        self.update()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.LeftButton and self._in_grip(event.position().toPoint()):
+            self._dragging = True
+            self._drag_origin = event.globalPosition().toPoint()
+            self._drag_start_size = (self.width(), self.height())
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        if self._dragging and self._drag_origin is not None and self._drag_start_size is not None:
+            delta = event.globalPosition().toPoint() - self._drag_origin
+            nw = max(48, min(320, self._drag_start_size[0] + delta.x()))
+            nh = max(28, min(200, self._drag_start_size[1] + delta.y()))
+            self.setFixedSize(nw, nh)
+            self.update()
+            event.accept()
+            return
+        if self._in_grip(event.position().toPoint()):
+            self.setCursor(Qt.SizeFDiagCursor)
+        else:
+            self.setCursor(Qt.PointingHandCursor)
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if self._dragging and event.button() == Qt.LeftButton:
+            self._dragging = False
+            nw, nh = self.width(), self.height()
+            self._drag_origin = None
+            self._drag_start_size = None
+            self.resized.emit(nw, nh)
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        base = super().sizeHint()
+        ts = self._tab_style
+        try:
+            w = int(ts.get("ex_tab_width") or 0)
+        except (TypeError, ValueError):
+            w = 0
+        try:
+            h = int(ts.get("ex_tab_height") or 0)
+        except (TypeError, ValueError):
+            h = 0
+        return QSize(
+            min(320, w) if w >= 40 else max(56, base.width() + 24),
+            min(200, h) if h >= 28 else max(32, base.height() + 10),
+        )
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setRenderHint(QPainter.SmoothPixmapTransform, True)
+
+        ts = self._tab_style
+        rect = QRectF(1.0, 1.0, max(1.0, self.width() - 2.0), max(1.0, self.height() - 2.0))
+        style_kind = str(ts.get("ex_tab_style") or "pills").lower()
+        radius = 0.0 if style_kind == "underline" else min(10.0, rect.height() / 2.0)
+
+        path = QPainterPath()
+        if radius > 0:
+            path.addRoundedRect(rect, radius, radius)
+        else:
+            path.addRect(rect)
+
+        accent_hex = str(ts.get("ex_tab_active_bg") or self._accent or "#6163df").strip() or "#6163df"
+        accent_col = QColor(accent_hex)
+        if not accent_col.isValid():
+            accent_col = QColor("#6163df")
+
+        pixmap = self._pixmap_provider() if callable(self._pixmap_provider) else None
+        has_img = pixmap is not None and not pixmap.isNull()
+
+        # 1. Background fill (only when no image is set, avoiding Active Fill vs Image conflict)
+        if not has_img:
+            if self.isChecked() and style_kind != "underline":
+                fill_col = QColor(str(ts.get("ex_tab_active_bg") or "").strip())
+                if fill_col.isValid():
+                    p.fillPath(path, fill_col)
+                else:
+                    glow = QColor(accent_col)
+                    glow.setAlpha(42)
+                    p.fillPath(path, glow)
+            elif self._hovered:
+                hov = QColor(accent_col)
+                hov.setAlpha(28)
+                p.fillPath(path, hov)
+
+        # 2. Background image / GIF clipped to button shape at Image Opacity
+        if has_img:
+            try:
+                opacity = max(0.0, min(1.0, int(ts.get("ex_tab_image_opacity") if ts.get("ex_tab_image_opacity") is not None else 45) / 100.0))
+            except (TypeError, ValueError):
+                opacity = 0.45
+            p.save()
+            p.setClipPath(path)
+            p.setOpacity(opacity)
+            scaled = pixmap.scaled(
+                int(max(1, rect.width())),
+                int(max(1, rect.height())),
+                Qt.KeepAspectRatioByExpanding,
+                Qt.SmoothTransformation,
+            )
+            sx = max(0, (scaled.width() - int(rect.width())) // 2)
+            sy = max(0, (scaled.height() - int(rect.height())) // 2)
+            p.drawPixmap(rect.topLeft(), scaled, QRectF(sx, sy, rect.width(), rect.height()))
+            p.restore()
+
+        # 3. Border / underline highlight
+        if style_kind == "underline":
+            if self.isChecked():
+                p.setPen(QPen(accent_col, 2.5))
+                p.drawLine(int(rect.left()), int(rect.bottom()), int(rect.right()), int(rect.bottom()))
+        else:
+            if self.isChecked():
+                p.setPen(QPen(accent_col, 2.2))
+            elif self._hovered:
+                p.setPen(QPen(accent_col, 1.5))
+            else:
+                bd = QColor(128, 128, 128, 100)
+                p.setPen(QPen(bd, 1.2))
+            p.drawPath(path)
+
+        # 4. Text label with full 9-way alignment (Left/Center/Right x Top/Middle/Bottom)
+        text = self.text()
+        if text and text.strip():
+            font = QFont(self.font())
+            fam = str(ts.get("ex_tab_font") or "").strip()
+            if fam:
+                font.setFamily(fam)
+            fstyle = str(ts.get("ex_tab_font_style") or "Bold").strip().lower()
+            font.setBold("bold" in fstyle or self.isChecked())
+            font.setItalic("italic" in fstyle)
+            try:
+                fsize = max(8, min(28, int(ts.get("ex_tab_size") or 13)))
+            except (TypeError, ValueError):
+                fsize = 13
+            font.setPixelSize(fsize)
+            p.setFont(font)
+
+            if self.isChecked():
+                tc = QColor(str(ts.get("ex_tab_active_text") or "").strip())
+            else:
+                tc = QColor(str(ts.get("ex_tab_text") or "").strip())
+            if not tc.isValid():
+                tc = self.palette().windowText().color()
+            p.setPen(tc)
+
+            halign = str(ts.get("ex_tab_align") or "center").strip().lower()
+            valign = str(ts.get("ex_tab_valign") or "middle").strip().lower()
+            hflag = {"left": Qt.AlignLeft, "center": Qt.AlignHCenter, "right": Qt.AlignRight}.get(halign, Qt.AlignHCenter)
+            vflag = {"top": Qt.AlignTop, "middle": Qt.AlignVCenter, "bottom": Qt.AlignBottom}.get(valign, Qt.AlignVCenter)
+            text_rect = rect.adjusted(8.0, 4.0, -8.0, -4.0)
+            p.drawText(text_rect, int(hflag | vflag), text)
+
+        # 5. Subtle corner resize grip on hover (Edit mode only)
+        if self._hovered and not self._preview_mode:
+            grip_col = QColor(accent_col)
+            grip_col.setAlpha(185)
+            p.setPen(QPen(grip_col, 1.3))
+            r, b = int(rect.right()) - 2, int(rect.bottom()) - 2
+            p.drawLine(r - 7, b, r, b - 7)
+            p.drawLine(r - 4, b, r, b - 4)
+
+
 class _PageTabBar(QFrame):
     """Browser-style tab strip for the dashboard's pages.
 
-    One tab per page plus a trailing "+" button. Single left-click switches,
-    double-click renames, right-click offers rename/delete. The strip always
-    shows at least the default Overview page, so the feature is
-    discoverable without being modal.
+    Supports drag-resizable page buttons, 9-way text alignment, live PNG/GIF
+    backgrounds, and 6-zone placement synced with Preview and HTML export.
     """
 
     page_selected = Signal(str)
@@ -430,13 +664,12 @@ class _PageTabBar(QFrame):
     page_renamed = Signal(str)     # pid
     page_deleted = Signal(str)     # pid
     page_duplicated = Signal(str)  # pid
+    tab_resized = Signal(int, int) # width, height
 
     _DEFAULT_ACCENT = "#6163df"
 
     @staticmethod
     def _accent_rgba(accent: str, alpha: float) -> str:
-        """rgba() string for a #rgb/#rrggbb accent; falls back to a neutral
-        grey-indigo blend when the stored value is not a usable hex."""
         raw = str(accent or "").strip()
         hexpart = raw[1:] if raw.startswith("#") else raw
         try:
@@ -451,44 +684,37 @@ class _PageTabBar(QFrame):
 
     @classmethod
     def _qss(cls, accent: str) -> str:
-        """Perform qss."""
         accent = str(accent or cls._DEFAULT_ACCENT).strip() or cls._DEFAULT_ACCENT
-        glow = cls._accent_rgba(accent, 0.12)
         softer = cls._accent_rgba(accent, 0.10)
         return f"""
     QFrame#pageTabBar {{ background: transparent; border: none; }}
-    QToolButton[class="lyTab"] {{
-        padding: 6px 16px 7px; margin: 0;
-        border: 1.5px solid rgba(128,128,128,.38);
-        border-radius: 8px;
-        background: transparent; color: palette(window-text); font-size: 12px;
-    }}
-    QToolButton[class="lyTab"]:hover {{ background: {softer}; border-color: {accent}; }}
-    QToolButton[class="lyTab"]:checked {{
-        background: transparent; border: 2px solid {accent};
-        color: palette(window-text); font-weight: 700;
-    }}
-    QToolButton[class="lyTab"]:checked:hover {{ background: {glow}; }}
     QToolButton#pageTabAdd {{
         padding: 4px 12px; border: 1.5px dashed rgba(128,128,128,.5);
         border-radius: 8px; background: transparent; color: palette(window-text);
-        font-size: 13px; font-weight: 700;
+        font-size: 13px; font-weight: 700; min-height: 30px;
     }}
     QToolButton#pageTabAdd:hover {{ background: {softer}; border-color: {accent}; }}
     """
 
     def __init__(self, parent=None) -> None:
-        """Initialize the instance and its state."""
         super().__init__(parent)
         self.setObjectName("pageTabBar")
         self._accent = self._DEFAULT_ACCENT
+        self._tab_style: dict = {}
+        self._hpos: str = "left"
+        self._preview_mode: bool = False
+        self._bg_uri: str = ""
+        self._bg_pixmap: Optional[QPixmap] = None
+        self._bg_movie: Optional[QMovie] = None
+        self._bg_buffer: Optional[QBuffer] = None
+        self._bg_bytes: Optional[QByteArray] = None
         self.setStyleSheet(self._qss(self._accent))
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.setContextMenuPolicy(Qt.CustomContextMenu)
         self.customContextMenuRequested.connect(self._on_context_menu)
         self._row = QHBoxLayout(self)
-        self._row.setContentsMargins(2, 2, 2, 0)
-        self._row.setSpacing(2)
+        self._row.setContentsMargins(2, 2, 2, 2)
+        self._row.setSpacing(6)
         self._group = QButtonGroup(self)
         self._group.setExclusive(True)
         self._add = QToolButton()
@@ -499,60 +725,130 @@ class _PageTabBar(QFrame):
         self._add.clicked.connect(self.page_added.emit)
         self._tab_buttons = {}
         self._pages = []
+        self._active_pid = ""
 
-    def set_accent(self, accent: str) -> None:
-        """Re-skin the strip to the dashboard's accent (no rebuild needed).
+    def _current_bg_pixmap(self) -> Optional[QPixmap]:
+        if self._bg_movie is not None:
+            pm = self._bg_movie.currentPixmap()
+            if not pm.isNull():
+                return pm
+        return self._bg_pixmap
 
-        The tab bar is chrome for THIS board, so it should follow the same
-        accent the report itself uses instead of a hardcoded indigo. Called
-        when the user edits Accent, applies a quick theme, or resets style.
-        """
+    def _load_bg_media(self, uri: str) -> None:
+        uri = str(uri or "").strip()
+        if uri == self._bg_uri:
+            return
+        self._bg_uri = uri
+        if self._bg_movie is not None:
+            try:
+                self._bg_movie.stop()
+                self._bg_movie.deleteLater()
+            except Exception:
+                pass
+            self._bg_movie = None
+        if self._bg_buffer is not None:
+            try:
+                self._bg_buffer.close()
+            except Exception:
+                pass
+            self._bg_buffer = None
+        self._bg_bytes = None
+        self._bg_pixmap = None
+        if not uri or "," not in uri:
+            return
+        try:
+            import base64
+            header, b64 = uri.split(",", 1)
+            raw = base64.b64decode(b64)
+            if "image/gif" in header.lower():
+                self._bg_bytes = QByteArray(raw)
+                self._bg_buffer = QBuffer(self._bg_bytes, self)
+                self._bg_buffer.open(QIODevice.ReadOnly)
+                movie = QMovie(self._bg_buffer, b"gif", self)
+                if movie.isValid():
+                    movie.frameChanged.connect(self._on_gif_frame)
+                    movie.start()
+                    self._bg_movie = movie
+                    return
+            pm = QPixmap()
+            if pm.loadFromData(raw):
+                self._bg_pixmap = pm
+        except Exception:
+            log.debug("tab background media decode failed", exc_info=True)
+
+    def _on_gif_frame(self, _frame: int) -> None:
+        for btn in self._tab_buttons.values():
+            btn.update()
+
+    def set_accent(self, accent: str, tab_style: dict | None = None) -> None:
+        """Re-skin the strip to the dashboard's accent and tab style."""
         accent = str(accent or self._DEFAULT_ACCENT).strip() or self._DEFAULT_ACCENT
         self._accent = accent
+        if tab_style is not None:
+            self._tab_style = dict(tab_style)
+            self._load_bg_media(self._tab_style.get("ex_tab_image", ""))
         self.setStyleSheet(self._qss(accent))
+        for btn in self._tab_buttons.values():
+            btn.set_visual_config(self._accent, self._tab_style, self._current_bg_pixmap, self._preview_mode)
+
+    def set_position(self, position: str, preview: bool = False) -> None:
+        """Update horizontal alignment (left/center/right) and preview visibility."""
+        pos = str(position or "top-left").strip().lower()
+        if pos == "top":
+            pos = "top-left"
+        elif pos == "bottom":
+            pos = "bottom-left"
+        hpos = pos.split("-", 1)[1] if "-" in pos else "left"
+        if hpos not in ("left", "center", "right"):
+            hpos = "left"
+        changed = (hpos != self._hpos) or (bool(preview) != self._preview_mode)
+        self._hpos = hpos
+        self._preview_mode = bool(preview)
+        if changed:
+            self.set_pages(self._pages, self._active_pid)
 
     def _clear(self) -> None:
         """Clear the widget."""
         while self._row.count():
             item = self._row.takeAt(0)
-            widget = item.widget()
-            if widget is None:
-                continue
-            if widget is self._add:
-                widget.setParent(None)
-                continue
-            # Detach BEFORE deleteLater: until the deferred delete runs the
-            # corpse stays a child, and childAt() at a tab's position can
-            # return it -- which hid the rename/delete menu entirely.
-            widget.setParent(None)
-            self._group.removeButton(widget)
-            widget.deleteLater()
+            w = item.widget()
+            if w is not None and w is not self._add:
+                self._group.removeButton(w)
+                w.setParent(None)
+                w.deleteLater()
         self._tab_buttons = {}
 
     def set_pages(self, pages: list, active: str) -> None:
         """Rebuild the strip from the [{id, name}] list."""
         self._pages = list(pages or [])
+        self._active_pid = str(active or "")
         self._clear()
+        if self._hpos in ("center", "right"):
+            self._row.addStretch(1)
         for page in self._pages:
             pid = str(page.get("id"))
-            btn = QToolButton()
-            btn.setProperty("class", "lyTab")
-            btn.setText(str(page.get("name") or pid))
-            btn.setCheckable(True)
-            btn.setChecked(pid == str(active))
-            btn.setCursor(Qt.PointingHandCursor)
-            btn.setToolTip("Double-click to rename | right-click for page actions")
+            btn = _ResizableTabButton(self)
+            raw_name = page.get("name")
+            btn_text = str(raw_name) if (raw_name is not None and str(raw_name) != "") else pid
+            btn.setText(btn_text)
+            btn.setChecked(pid == self._active_pid)
+            btn.setToolTip(
+                "Double-click to rename | right-click for page actions | "
+                "drag bottom-right corner to resize")
+            btn.set_visual_config(self._accent, self._tab_style, self._current_bg_pixmap, self._preview_mode)
             btn.clicked.connect(lambda _checked=False, p=pid: self.page_selected.emit(p))
+            btn.resized.connect(self.tab_resized.emit)
             btn.installEventFilter(self)
             self._group.addButton(btn)
             self._tab_buttons[pid] = btn
             self._row.addWidget(btn)
-        self._row.addWidget(self._add)
-        self._row.addStretch(1)
+        self._add.setVisible(not self._preview_mode)
+        if not self._preview_mode:
+            self._row.addWidget(self._add)
+        if self._hpos in ("left", "center"):
+            self._row.addStretch(1)
 
-    # -- rename on double-click ------------------------------------------------
     def eventFilter(self, obj, event):  # noqa: N802
-        """Intercept and filter Qt events."""
         from PySide6.QtCore import QEvent
         if event.type() == QEvent.Type.MouseButtonDblClick:
             pid = next((p for p, b in self._tab_buttons.items() if b is obj), None)
@@ -561,18 +857,13 @@ class _PageTabBar(QFrame):
                 return True
         return super().eventFilter(obj, event)
 
-    # -- right-click menu -------------------------------------------------------
     def _on_context_menu(self, pos) -> None:
-        """Handle the context menu event."""
         widget = self.childAt(pos)
         pid = next((p for p, b in self._tab_buttons.items() if b is widget), None)
         if pid is None:
             return
         menu = QMenu(self)
         act_rename = menu.addAction("Rename…")
-        # Duplicate CARRIES THE LAYOUT. Copying only the name would produce an
-        # empty page, which is what "add page" already does; the point of a
-        # duplicate is to keep the arrangement and swap the chart underneath.
         act_dup = menu.addAction("Copy this page as a new page")
         act_delete = menu.addAction("Delete page")
         act_delete.setEnabled(len(self._pages) > 1)
@@ -583,57 +874,6 @@ class _PageTabBar(QFrame):
             self.page_duplicated.emit(pid)
         elif chosen is act_delete:
             self.page_deleted.emit(pid)
-
-
-class _SessionAutoLoadWorker(QThread):
-    """Background worker that auto-loads a saved session dataset from disk."""
-
-    finished_result = Signal(int, dict)
-
-    def __init__(
-        self,
-        token: int,
-        source_spec: dict,
-        *,
-        pipeline_json: str = "[]",
-        session_meta: Optional[dict] = None,
-        session_charts: Optional[list] = None,
-        override_path: Optional[str] = None,
-        parent=None,
-    ) -> None:
-        """Initialize the instance and its state."""
-        super().__init__(parent)
-        self._token = token
-        self._source_spec = dict(source_spec or {})
-        self._pipeline_json = pipeline_json or "[]"
-        self._session_meta = dict(session_meta or {}) if session_meta else None
-        self._session_charts = list(session_charts or []) if session_charts is not None else None
-        self._override_path = override_path
-
-    def run(self) -> None:
-        """Run the widget."""
-        try:
-            from services.session_refresh_service import auto_load_session_dataset
-            result = auto_load_session_dataset(
-                self._source_spec,
-                pipeline_json=self._pipeline_json,
-                session_meta=self._session_meta,
-                session_charts=self._session_charts,
-                override_path=self._override_path,
-                save_bundle=True,
-            )
-        except Exception as exc:
-            log.warning("_SessionAutoLoadWorker failed: %s", exc)
-            result = {
-                "ok": False,
-                "reason": "load_error",
-                "error": str(exc),
-                "is_database": False,
-                "expected_path": str(self._override_path or self._source_spec.get("source_path") or ""),
-                "warnings": [],
-            }
-        self.finished_result.emit(self._token, result)
-
 
 class DashboardPage(QWidget):
     """Dashboard page: chart grid, KPIs, and export."""
@@ -713,7 +953,11 @@ class DashboardPage(QWidget):
         header.addWidget(title_wrap)
         header.addStretch()
 
-        self.btn_tidy = QPushButton("\U0001F9F9 Tidy Layout")
+        self.btn_tidy = QPushButton("Tidy Layout")
+        _ico_tidy = get_icon("canvas.tidy_layout")
+        if not _ico_tidy.isNull():
+            self.btn_tidy.setIcon(_ico_tidy)
+            self.btn_tidy.setIconSize(QSize(20, 20))
         self.btn_tidy.setProperty("kind", "secondary")
         self.btn_tidy.setToolTip(
             "Re-flow every card into a clean board, keeping the order you\n"
@@ -728,7 +972,11 @@ class DashboardPage(QWidget):
         # finished report, and deliberately NOT a second rendering: it toggles
         # one CSS class on the report document, so the two modes are the same
         # DOM and cannot drift. See ReportCanvas.
-        self.btn_mode = QPushButton("\U0001F441\ufe0f Preview")
+        self.btn_mode = QPushButton("Preview")
+        _ico_prev = get_icon("canvas.preview")
+        if not _ico_prev.isNull():
+            self.btn_mode.setIcon(_ico_prev)
+            self.btn_mode.setIconSize(QSize(20, 20))
         self.btn_mode.setCheckable(True)
         self.btn_mode.setProperty("kind", "secondary")
         self.btn_mode.setToolTip(
@@ -737,13 +985,30 @@ class DashboardPage(QWidget):
         self.btn_mode.toggled.connect(self._on_mode_toggled)
         header.addWidget(self.btn_mode)
 
-        self.btn_export = QPushButton("⬇️ Export HTML")
+        self.btn_export = QPushButton("Export HTML")
+        _ico_html = get_icon("canvas.export_html")
+        if not _ico_html.isNull():
+            self.btn_export.setIcon(_ico_html)
+            self.btn_export.setIconSize(QSize(20, 20))
         self.btn_export.setProperty("kind", "primary")
         header.addWidget(self.btn_export)
 
-        self.btn_export_png = QPushButton("📷 Export PNG")
+        self.btn_export_png = QPushButton("Export PNG")
+        _ico_png = get_icon("canvas.export_png")
+        if not _ico_png.isNull():
+            self.btn_export_png.setIcon(_ico_png)
+            self.btn_export_png.setIconSize(QSize(20, 20))
         self.btn_export_png.setProperty("kind", "secondary")
         header.addWidget(self.btn_export_png)
+
+        self.btn_export_pdf = QPushButton("Export PDF")
+        _ico_pdf = get_icon("canvas.export_pdf")
+        if not _ico_pdf.isNull():
+            self.btn_export_pdf.setIcon(_ico_pdf)
+            self.btn_export_pdf.setIconSize(QSize(20, 20))
+        self.btn_export_pdf.setProperty("kind", "secondary")
+        self.btn_export_pdf.setToolTip("Export all dashboard pages as a print-ready PDF document.")
+        header.addWidget(self.btn_export_pdf)
 
         self.btn_update_data = QPushButton("Update Data")
         _ico_upd = get_icon("vault.sync")
@@ -806,6 +1071,7 @@ class DashboardPage(QWidget):
         right_layout = QVBoxLayout(right_panel)
         right_layout.setContentsMargins(0, 0, 0, 0)
         right_layout.setSpacing(12)
+        self._right_layout = right_layout
 
         # -- The live canvas -------------------------------------------------
         # The right panel IS the exported report, generated on every change and
@@ -823,12 +1089,14 @@ class DashboardPage(QWidget):
         self.page_tabs.page_renamed.connect(self._page_action_rename)
         self.page_tabs.page_deleted.connect(self._page_action_delete)
         self.page_tabs.page_duplicated.connect(self._page_action_duplicate)
+        self.page_tabs.tab_resized.connect(self._on_tab_resized)
         right_layout.addWidget(self.page_tabs)
         self._sync_tab_accent()
         self._refresh_page_tabs()
 
         self.report_canvas = ReportCanvas()
         right_layout.addWidget(self.report_canvas, stretch=1)
+        self._sync_tab_bar_placement(preview=False)
 
         self.report_canvas.geometry_changed.connect(self._on_canvas_geometry)
         self.report_canvas.notes_changed.connect(self._on_canvas_notes)
@@ -990,6 +1258,9 @@ class DashboardPage(QWidget):
             "Notes Typography", prefix="ex_notes", expanded=False,
             icon="canvas.notes_typography",
         ))
+
+        # 5b. Page Tabs (Typography, Export Position & Background Image/GIF)
+        layout.addWidget(self._build_page_tabs_section())
 
         # 8. Story & Visual Cards -------------------------------------------
         story_group = CollapsibleSection(
@@ -1748,12 +2019,20 @@ class DashboardPage(QWidget):
         group = CollapsibleSection(title, expanded=expanded, icon=icon)
 
         if prefix == "ex_title":
+            self.ex_page_show_title = QCheckBox("Show title card on this page")
+            self.ex_page_show_title.setChecked(self._active_page_show_title())
+            self.ex_page_show_title.setToolTip(
+                "Show or hide the title card on the currently selected page only.\n"
+                "Other pages keep their own title card setting.")
+            self.ex_page_show_title.toggled.connect(self._on_toggle_page_show_title)
+            group.add(self.ex_page_show_title)
+
             self.dash_title = QLineEdit()
             self.dash_title.setPlaceholderText("e.g. Q1 2025 Sales Dashboard")
             group.add(FieldRow(
                 "Title", self.dash_title,
-                "The report's heading. Leave blank to reuse the session name. "
-                "It is a card on the board like any other: drag it, resize it, tidy it."))
+                "The report's heading. Leave completely empty to reuse the session name, "
+                "or type a single space (' ') for a blank card with background image support."))
 
         font_key = f"{prefix}_font"
         font_combo = QFontComboBox()
@@ -1817,12 +2096,416 @@ class DashboardPage(QWidget):
                 "Inner padding of the title card in pixels. Zero removes "
                 "the space between the heading and the card's edge."))
 
+            t_img_row = QWidget()
+            t_img_l = QHBoxLayout(t_img_row)
+            t_img_l.setContentsMargins(0, 0, 0, 0)
+            t_img_l.setSpacing(6)
+            self.btn_title_image = QPushButton("Choose image...")
+            self.btn_title_image.setProperty("kind", "ghost")
+            self.btn_title_image.setToolTip(
+                "Choose a background image or GIF for the title card. "
+                "Embedded directly in HTML exports.")
+            self.btn_title_image.clicked.connect(self._on_choose_title_image)
+            t_img_l.addWidget(self.btn_title_image)
+            self.btn_title_image_clear = QPushButton("Clear")
+            self.btn_title_image_clear.setProperty("kind", "ghost")
+            self.btn_title_image_clear.clicked.connect(self._on_clear_title_image)
+            t_img_l.addWidget(self.btn_title_image_clear)
+            self.lbl_title_image = QLabel("No image")
+            self.lbl_title_image.setProperty("class", "faint")
+            self.lbl_title_image.setWordWrap(True)
+            self.lbl_title_image.setStyleSheet("font-size: 11px;")
+            t_img_l.addWidget(self.lbl_title_image, stretch=1)
+            group.add(FieldRow(
+                "Background", t_img_row,
+                "Optional image or GIF behind the title card. Combine with a space (' ') "
+                "in Title to build a clean image banner card."))
+
+            self.ex_title_img_opacity = QSpinBox()
+            self.ex_title_img_opacity.setRange(0, 100)
+            self.ex_title_img_opacity.setSuffix(" %")
+            self.ex_title_img_opacity.setValue(int(self.bridge.get(
+                "ex_title_image_opacity",
+                _STYLE_DEFAULTS["ex_title_image_opacity"]) or 0))
+            self.ex_title_img_opacity.valueChanged.connect(
+                self._on_title_image_opacity_changed)
+            group.add(FieldRow(
+                "Image opacity", self.ex_title_img_opacity,
+                "Opacity of the title card background image (0% = hidden, 100% = full)."))
+
         if prefix == "ex_notes":
             for key, label in (("ex_not_bg", "Background"),
                                ("ex_not_bd", "Border")):
                 group.add(FieldRow(label, self._make_color_field(key)))
 
         return group
+
+    _TAB_POS_ITEMS = (
+        ("Top-Left", "top-left"),
+        ("Top-Center", "top-center"),
+        ("Top-Right", "top-right"),
+        ("Bottom-Left", "bottom-left"),
+        ("Bottom-Center", "bottom-center"),
+        ("Bottom-Right", "bottom-right"),
+    )
+    _TAB_STYLE_ITEMS = (
+        ("Pills", "pills"),
+        ("Underline", "underline"),
+        ("Segmented", "segmented"),
+    )
+
+    def _build_page_tabs_section(self) -> CollapsibleSection:
+        """Collapsible controls for Page Tab buttons (typography, position, image/GIF)."""
+        section = CollapsibleSection(
+            "Page Tabs", expanded=False, icon="canvas.title_typography"
+        )
+
+        self.ex_tab_position = QComboBox()
+        for label, key in self._TAB_POS_ITEMS:
+            self.ex_tab_position.addItem(label, key)
+        cur_pos = str(self.bridge.get("ex_tab_position", _STYLE_DEFAULTS["ex_tab_position"]) or "top-left").lower()
+        if cur_pos == "top":
+            cur_pos = "top-left"
+        elif cur_pos == "bottom":
+            cur_pos = "bottom-left"
+        pos_idx = self.ex_tab_position.findData(cur_pos)
+        self.ex_tab_position.setCurrentIndex(pos_idx if pos_idx >= 0 else 0)
+        self.ex_tab_position.currentIndexChanged.connect(
+            lambda _i: self._on_field_changed("ex_tab_position", self.ex_tab_position.currentData()))
+        section.add(FieldRow(
+            "Export position", self.ex_tab_position,
+            "Where page navigation buttons appear in the exported multi-page HTML dashboard."))
+
+        self.ex_tab_style = QComboBox()
+        for label, key in self._TAB_STYLE_ITEMS:
+            self.ex_tab_style.addItem(label, key)
+        cur_style = str(self.bridge.get("ex_tab_style", _STYLE_DEFAULTS["ex_tab_style"]) or "pills").lower()
+        st_idx = self.ex_tab_style.findData(cur_style)
+        self.ex_tab_style.setCurrentIndex(st_idx if st_idx >= 0 else 0)
+        self.ex_tab_style.currentIndexChanged.connect(
+            lambda _i: self._on_field_changed("ex_tab_style", self.ex_tab_style.currentData()))
+        section.add(FieldRow(
+            "Tab style", self.ex_tab_style,
+            "Visual button style in the exported HTML tab bar."))
+
+        self.ex_tab_font = QFontComboBox()
+        self.ex_tab_font.setCurrentFont(QFont(self.bridge.get("ex_tab_font", _STYLE_DEFAULTS["ex_tab_font"])))
+        self.ex_tab_font.currentFontChanged.connect(
+            lambda f: self._on_field_changed("ex_tab_font", f.family()))
+        section.add(FieldRow("Font", self.ex_tab_font, "Font family for page tab buttons."))
+
+        self.ex_tab_font_style = QComboBox()
+        self.ex_tab_font_style.addItems(["Normal", "Bold", "Italic", "Bold Italic"])
+        self.ex_tab_font_style.setCurrentText(str(self.bridge.get(
+            "ex_tab_font_style", _STYLE_DEFAULTS["ex_tab_font_style"]) or "Bold"))
+        self.ex_tab_font_style.currentTextChanged.connect(
+            lambda v: self._on_field_changed("ex_tab_font_style", v))
+        section.add(FieldRow("Style", self.ex_tab_font_style, "Font weight and slant for page tabs."))
+
+        self.ex_tab_size = QSpinBox()
+        self.ex_tab_size.setRange(8, 28)
+        self.ex_tab_size.setValue(int(self.bridge.get("ex_tab_size", _STYLE_DEFAULTS["ex_tab_size"]) or 13))
+        self.ex_tab_size.valueChanged.connect(
+            lambda v: self._on_field_changed("ex_tab_size", v))
+        section.add(FieldRow("Size", self.ex_tab_size, "Font size for page tab buttons (px)."))
+
+        self.ex_tab_width = QSpinBox()
+        self.ex_tab_width.setRange(0, 320)
+        self.ex_tab_width.setSingleStep(8)
+        self.ex_tab_width.setSpecialValueText("Auto")
+        self.ex_tab_width.setSuffix(" px")
+        self.ex_tab_width.setValue(int(self.bridge.get("ex_tab_width", _STYLE_DEFAULTS["ex_tab_width"]) or 0))
+        self.ex_tab_width.valueChanged.connect(
+            lambda v: self._on_field_changed("ex_tab_width", v, continuous=True))
+        section.add(FieldRow(
+            "Button width", self.ex_tab_width,
+            "Fixed button width in pixels (or drag the bottom-right corner of any tab). Set to Auto to fit text."))
+
+        self.ex_tab_height = QSpinBox()
+        self.ex_tab_height.setRange(0, 200)
+        self.ex_tab_height.setSingleStep(4)
+        self.ex_tab_height.setSpecialValueText("Auto")
+        self.ex_tab_height.setSuffix(" px")
+        self.ex_tab_height.setValue(int(self.bridge.get("ex_tab_height", _STYLE_DEFAULTS["ex_tab_height"]) or 0))
+        self.ex_tab_height.valueChanged.connect(
+            lambda v: self._on_field_changed("ex_tab_height", v, continuous=True))
+        section.add(FieldRow(
+            "Button height", self.ex_tab_height,
+            "Fixed button height in pixels (or drag the bottom-right corner to form a square or rectangle)."))
+
+        self.ex_tab_align = self._make_align_combo("ex_tab_align")
+        section.add(FieldRow(
+            "Text align", self.ex_tab_align,
+            "Horizontal text alignment inside each page tab button (Left, Center, Right)."))
+
+        self.ex_tab_valign = QComboBox()
+        for label, key in (("Top", "top"), ("Middle", "middle"), ("Bottom", "bottom")):
+            self.ex_tab_valign.addItem(label, key)
+        cur_va = str(self.bridge.get("ex_tab_valign", _STYLE_DEFAULTS["ex_tab_valign"]) or "middle").lower()
+        va_idx = self.ex_tab_valign.findData(cur_va)
+        self.ex_tab_valign.setCurrentIndex(va_idx if va_idx >= 0 else 1)
+        self.ex_tab_valign.currentIndexChanged.connect(
+            lambda _i: self._on_field_changed("ex_tab_valign", self.ex_tab_valign.currentData()))
+        section.add(FieldRow(
+            "Vertical align", self.ex_tab_valign,
+            "Vertical text placement inside each page tab button (Top, Middle, Bottom)."))
+
+        section.add(FieldRow(
+            "Inactive text", self._make_color_field("ex_tab_text"),
+            "Text color of unselected (inactive) page tabs."))
+        section.add(FieldRow(
+            "Active text", self._make_color_field("ex_tab_active_text"),
+            "Text color of the currently selected (active) page tab."))
+        section.add(FieldRow(
+            "Active fill", self._make_color_field("ex_tab_active_bg"),
+            "Solid fill of the active tab when no background image/GIF is set. "
+            "When a background image/GIF is active, this color highlights the active border & glow instead."))
+
+        tab_img_row = QWidget()
+        tab_img_l = QHBoxLayout(tab_img_row)
+        tab_img_l.setContentsMargins(0, 0, 0, 0)
+        tab_img_l.setSpacing(6)
+        self.btn_tab_image = QPushButton("Choose image...")
+        self.btn_tab_image.setProperty("kind", "ghost")
+        self.btn_tab_image.setToolTip(
+            "Choose a background image or animated GIF for page tab buttons.\n"
+            "Double-click any tab and enter a single space (' ') for a textless image button.")
+        self.btn_tab_image.clicked.connect(self._on_choose_tab_image)
+        tab_img_l.addWidget(self.btn_tab_image)
+        self.btn_tab_image_clear = QPushButton("Clear")
+        self.btn_tab_image_clear.setProperty("kind", "ghost")
+        self.btn_tab_image_clear.clicked.connect(self._on_clear_tab_image)
+        tab_img_l.addWidget(self.btn_tab_image_clear)
+        self.lbl_tab_image = QLabel("No image")
+        self.lbl_tab_image.setProperty("class", "faint")
+        self.lbl_tab_image.setWordWrap(False)
+        self.lbl_tab_image.setMinimumWidth(0)
+        self.lbl_tab_image.setStyleSheet("font-size: 11px;")
+        tab_img_l.addWidget(self.lbl_tab_image, stretch=1)
+        section.add(FieldRow(
+            "Background", tab_img_row,
+            "Background image or GIF embedded inside each exported page tab button."))
+
+        self.ex_tab_image_opacity = QSpinBox()
+        self.ex_tab_image_opacity.setRange(0, 100)
+        self.ex_tab_image_opacity.setSuffix(" %")
+        self.ex_tab_image_opacity.setValue(int(self.bridge.get(
+            "ex_tab_image_opacity", _STYLE_DEFAULTS["ex_tab_image_opacity"]) or 45))
+        self.ex_tab_image_opacity.valueChanged.connect(
+            lambda v: self._on_field_changed("ex_tab_image_opacity", v, continuous=True))
+        section.add(FieldRow(
+            "Image opacity", self.ex_tab_image_opacity,
+            "Opacity of the page tab background image or GIF (0% = hidden, 100% = full)."))
+
+        self._refresh_tab_image_label()
+        return section
+
+    def _active_page_show_title(self) -> bool:
+        """Whether the currently active page displays its title card."""
+        state = self._page_state()
+        active = str(state.get("active") or "")
+        for pg in (state.get("pages") or []):
+            if str(pg.get("id")) == active:
+                return bool(pg.get("show_title", True))
+        return True
+
+    def _sync_page_title_toggle(self) -> None:
+        """Reflect the active page's show_title flag in the Title Typography checkbox."""
+        chk = getattr(self, "ex_page_show_title", None)
+        if chk is None:
+            return
+        prev = getattr(self, "_syncing_widgets", False)
+        self._syncing_widgets = True
+        try:
+            chk.setChecked(self._active_page_show_title())
+        finally:
+            self._syncing_widgets = prev
+
+    def _on_toggle_page_show_title(self, checked: bool) -> None:
+        """Show or hide the title card on the active page only."""
+        if getattr(self, "_syncing_widgets", False):
+            return
+        state = self._page_state()
+        active = str(state.get("active") or "")
+        pages = []
+        for pg in (state.get("pages") or []):
+            entry = dict(pg)
+            if str(entry.get("id")) == active:
+                if checked:
+                    entry.pop("show_title", None)
+                else:
+                    entry["show_title"] = False
+            pages.append(entry)
+        self.bridge.set("pages", pages)
+        self._schedule_regen()
+
+    def _refresh_title_image_label(self) -> None:
+        """Sync the inline Title Typography background image label and opacity."""
+        lbl = getattr(self, "lbl_title_image", None)
+        if lbl is None:
+            return
+        has_img = bool(self.bridge.get("ex_title_image", ""))
+        name = str(self.bridge.get("ex_title_image_name", "") or "").strip()
+        if not has_img:
+            lbl.setText("No image")
+            lbl.setToolTip("")
+        elif name:
+            try:
+                short = Path(name).name or "image"
+            except (TypeError, ValueError):
+                short = "image"
+            lbl.setToolTip(short)
+            lbl.setText(short if len(short) <= 16 else short[:13] + "…")
+        else:
+            lbl.setText("image")
+            lbl.setToolTip("")
+        spin = getattr(self, "ex_title_img_opacity", None)
+        if spin is not None:
+            spin.setEnabled(has_img)
+            btn_clr = getattr(self, "btn_title_image_clear", None)
+            if btn_clr is not None:
+                btn_clr.setEnabled(has_img)
+
+    def _on_choose_title_image(self) -> None:
+        """Choose a background image or GIF for the title card."""
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Choose a title card background image", str(Path.home()),
+            self._BG_FILTER)
+        if not path:
+            return
+        uri = self._image_to_data_uri(path)
+        if not uri:
+            QMessageBox.warning(
+                self, "Title Card Background Image",
+                "That file could not be used.\n\n"
+                f"Images up to {self._MAX_BG_IMAGE_BYTES // (1024 * 1024)} MB "
+                "are embedded into the report so the exported file keeps the picture.")
+            return
+        self.bridge.set("ex_title_image", uri)
+        self.bridge.set("ex_title_image_name", str(path))
+        self.bridge.set("ex_card_image", "")
+        self.bridge.set("ex_card_image_groups", "")
+        self._refresh_title_image_label()
+        self._sync_card_image_controls()
+        if not self._apply_live_style(("ex_title_image", "ex_title_image_opacity")):
+            self._schedule_regen()
+
+    def _on_clear_title_image(self) -> None:
+        """Remove the title card background image."""
+        if not self.bridge.get("ex_title_image", ""):
+            return
+        self.bridge.set("ex_title_image", "")
+        self.bridge.set("ex_title_image_name", "")
+        self._refresh_title_image_label()
+        self._sync_card_image_controls()
+        if not self._apply_live_style(("ex_title_image",)):
+            self._schedule_regen()
+
+    def _on_title_image_opacity_changed(self, value: int) -> None:
+        """Update title card background image opacity live."""
+        if getattr(self, "_syncing_widgets", False):
+            return
+        self.bridge.set("ex_title_image_opacity", int(value))
+        if self.card_image_group.currentData() == "title":
+            prev = getattr(self, "_syncing_widgets", False)
+            self._syncing_widgets = True
+            try:
+                self.ex_card_image_opacity.setValue(int(value))
+            finally:
+                self._syncing_widgets = prev
+        if not self._apply_live_style(("ex_title_image_opacity",)):
+            self._schedule_regen(continuous=True)
+
+    def _refresh_tab_image_label(self) -> None:
+        """Sync the Page Tabs background image label and enable state."""
+        lbl = getattr(self, "lbl_tab_image", None)
+        if lbl is None:
+            return
+        has_img = bool(self.bridge.get("ex_tab_image", ""))
+        name = str(self.bridge.get("ex_tab_image_name", "") or "").strip()
+        if not has_img:
+            lbl.setText("No image")
+        elif name:
+            try:
+                lbl.setText(Path(name).name or "image")
+            except (TypeError, ValueError):
+                lbl.setText("image")
+        else:
+            lbl.setText("image")
+        spin = getattr(self, "ex_tab_image_opacity", None)
+        if spin is not None:
+            spin.setEnabled(has_img)
+        btn_clr = getattr(self, "btn_tab_image_clear", None)
+        if btn_clr is not None:
+            btn_clr.setEnabled(has_img)
+
+    def _on_choose_tab_image(self) -> None:
+        """Choose a background image or GIF for page tab buttons."""
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Choose a page tab background image or GIF", str(Path.home()),
+            self._BG_FILTER)
+        if not path:
+            return
+        uri = self._image_to_data_uri(path)
+        if not uri:
+            QMessageBox.warning(
+                self, "Page Tab Background Image",
+                "That file could not be used.\n\n"
+                f"Images up to {self._MAX_BG_IMAGE_BYTES // (1024 * 1024)} MB "
+                "are embedded into the exported HTML dashboard.")
+            return
+        self.bridge.set("ex_tab_image", uri)
+        self.bridge.set("ex_tab_image_name", str(path))
+        self._refresh_tab_image_label()
+        self._sync_tab_accent()
+
+    def _on_clear_tab_image(self) -> None:
+        """Clear the page tab background image."""
+        if not self.bridge.get("ex_tab_image", ""):
+            return
+        self.bridge.set("ex_tab_image", "")
+        self.bridge.set("ex_tab_image_name", "")
+        self._refresh_tab_image_label()
+        self._sync_tab_accent()
+
+    def _on_tab_resized(self, width: int, height: int) -> None:
+        """Persist manual drag-resize dimensions from the desktop page tab strip."""
+        w = max(48, min(320, int(width)))
+        h = max(28, min(200, int(height)))
+        self.bridge.set("ex_tab_width", w)
+        self.bridge.set("ex_tab_height", h)
+        prev = getattr(self, "_syncing_widgets", False)
+        self._syncing_widgets = True
+        try:
+            if getattr(self, "ex_tab_width", None) is not None:
+                self.ex_tab_width.setValue(w)
+            if getattr(self, "ex_tab_height", None) is not None:
+                self.ex_tab_height.setValue(h)
+        finally:
+            self._syncing_widgets = prev
+        self._sync_tab_accent()
+
+    def _sync_tab_bar_placement(self, preview: Optional[bool] = None) -> None:
+        """Move and align the desktop page tab strip to match ex_tab_position
+        (Top/Bottom x Left/Center/Right) so Preview and Edit show the real export layout."""
+        layout = getattr(self, "_right_layout", None)
+        strip = getattr(self, "page_tabs", None)
+        canvas = getattr(self, "report_canvas", None)
+        if layout is None or strip is None or canvas is None:
+            return
+        is_preview = bool(self.btn_mode.isChecked()) if preview is None else bool(preview)
+        pos = str(self.bridge.get("ex_tab_position", _STYLE_DEFAULTS["ex_tab_position"]) or "top-left").strip().lower()
+        if pos == "top":
+            pos = "top-left"
+        elif pos == "bottom":
+            pos = "bottom-left"
+        vpos = pos.split("-", 1)[0] if "-" in pos else "top"
+        strip.set_position(pos, preview=is_preview)
+        cur_idx = layout.indexOf(strip)
+        target_idx = 1 if vpos == "bottom" else 0
+        if cur_idx != target_idx:
+            layout.removeWidget(strip)
+            layout.insertWidget(target_idx, strip)
 
     def _sync_style_widgets_from_bridge(self) -> None:
         """Update every style-panel widget's displayed value to match
@@ -1943,6 +2626,57 @@ class DashboardPage(QWidget):
             if w is not None:
                 w.setValue(int(style.get(key, _STYLE_DEFAULTS.get(key, 13)) or 13))
 
+        # Title Typography inline image opacity & label + per-page visibility
+        w_ti = getattr(self, "ex_title_img_opacity", None)
+        if w_ti is not None:
+            w_ti.setValue(int(style.get("ex_title_image_opacity", _STYLE_DEFAULTS["ex_title_image_opacity"]) or 0))
+        self._refresh_title_image_label()
+        self._sync_page_title_toggle()
+
+        # Page Tabs widgets
+        w_tp = getattr(self, "ex_tab_position", None)
+        if w_tp is not None:
+            cur_p = str(style.get("ex_tab_position", _STYLE_DEFAULTS["ex_tab_position"]) or "top-left").lower()
+            if cur_p == "top":
+                cur_p = "top-left"
+            elif cur_p == "bottom":
+                cur_p = "bottom-left"
+            p_i = w_tp.findData(cur_p)
+            w_tp.setCurrentIndex(p_i if p_i >= 0 else 0)
+        w_ts = getattr(self, "ex_tab_style", None)
+        if w_ts is not None:
+            s_i = w_ts.findData(str(style.get("ex_tab_style", _STYLE_DEFAULTS["ex_tab_style"]) or "pills").lower())
+            w_ts.setCurrentIndex(s_i if s_i >= 0 else 0)
+        w_tf = getattr(self, "ex_tab_font", None)
+        if w_tf is not None:
+            w_tf.setCurrentFont(QFont(style.get("ex_tab_font", _STYLE_DEFAULTS["ex_tab_font"])))
+        w_tfs = getattr(self, "ex_tab_font_style", None)
+        if w_tfs is not None:
+            w_tfs.setCurrentText(str(style.get("ex_tab_font_style", _STYLE_DEFAULTS["ex_tab_font_style"]) or "Bold"))
+        w_tsz = getattr(self, "ex_tab_size", None)
+        if w_tsz is not None:
+            w_tsz.setValue(int(style.get("ex_tab_size", _STYLE_DEFAULTS["ex_tab_size"]) or 13))
+        w_tal = getattr(self, "ex_tab_align", None)
+        if w_tal is not None:
+            _ta = str(style.get("ex_tab_align", _STYLE_DEFAULTS["ex_tab_align"]) or "center").strip().lower().capitalize()
+            w_tal.setCurrentText(_ta if _ta in ("Left", "Center", "Right") else "Center")
+        w_tw = getattr(self, "ex_tab_width", None)
+        if w_tw is not None:
+            w_tw.setValue(int(style.get("ex_tab_width", _STYLE_DEFAULTS["ex_tab_width"]) or 0))
+        w_th = getattr(self, "ex_tab_height", None)
+        if w_th is not None:
+            w_th.setValue(int(style.get("ex_tab_height", _STYLE_DEFAULTS["ex_tab_height"]) or 0))
+        w_tva = getattr(self, "ex_tab_valign", None)
+        if w_tva is not None:
+            va_i = w_tva.findData(str(style.get("ex_tab_valign", _STYLE_DEFAULTS["ex_tab_valign"]) or "middle").lower())
+            w_tva.setCurrentIndex(va_i if va_i >= 0 else 1)
+        w_to = getattr(self, "ex_tab_image_opacity", None)
+        if w_to is not None:
+            w_to.setValue(int(style.get("ex_tab_image_opacity", _STYLE_DEFAULTS["ex_tab_image_opacity"]) or 45))
+        self._refresh_tab_image_label()
+        self._sync_tab_accent()
+        self._sync_tab_bar_placement()
+
     def _make_align_combo(self, key: str) -> QComboBox:
         """Left/Center/Right combo writing a lowercase value to the bridge.
 
@@ -2014,6 +2748,7 @@ class DashboardPage(QWidget):
         self.btn_export.clicked.connect(self._on_export)
         self.btn_tidy.clicked.connect(self._on_tidy_layout)
         self.btn_export_png.clicked.connect(self._on_export_png)
+        self.btn_export_pdf.clicked.connect(self._on_export_pdf)
         self.btn_save.clicked.connect(self._on_save)
         self.bridge.charts_changed.connect(self._on_charts_changed)
         df_sig = getattr(self.bridge, "df_changed", None)
@@ -2046,14 +2781,23 @@ class DashboardPage(QWidget):
             return
         if self.sender() in (self.dash_title, self.session_name) and \
                 self.report_canvas.is_ready():
-            title = (self.dash_title.text().strip()
-                     or self.session_name.text().strip()
-                     or "Lytrize Report")
-            encoded = json.dumps(title, ensure_ascii=False)
+            raw_title = self.dash_title.text()
+            fallback_title = self.session_name.text().strip() or "Lytrize Report"
+            if raw_title == "":
+                doc_title = fallback_title
+                card_title = fallback_title
+            elif raw_title.strip() == "":
+                doc_title = fallback_title
+                card_title = "\u00a0"
+            else:
+                doc_title = raw_title
+                card_title = raw_title
+            encoded_doc = json.dumps(doc_title, ensure_ascii=False)
+            encoded_card = json.dumps(card_title, ensure_ascii=False)
             self.report_canvas.run_js(
-                "(function(t){document.title=t;"
+                "(function(dt,ct){document.title=dt;"
                 "document.querySelectorAll('.title-card .text-object').forEach("
-                "function(el){el.textContent=t;});})(%s);" % encoded)
+                "function(el){el.textContent=ct;});})(%s,%s);" % (encoded_doc, encoded_card))
             return
         self._schedule_regen(continuous=True)
 
@@ -2132,7 +2876,8 @@ class DashboardPage(QWidget):
                                         for k, v in note_styles.items()
                                         if isinstance(v, dict)}
         for img_name_key in ("ex_bg_image_name", "ex_chart_image_name",
-                             "ex_kpi_image_name", "ex_title_image_name"):
+                             "ex_kpi_image_name", "ex_title_image_name",
+                             "ex_tab_image_name"):
             val = self.bridge.get(img_name_key, "")
             if val:
                 out[img_name_key] = str(val)
@@ -2152,8 +2897,12 @@ class DashboardPage(QWidget):
         if getattr(self, "_syncing_widgets", False):
             return
         self.bridge.set(key, value)
-        if key == "ex_accent":
+        if key == "ex_accent" or key.startswith("ex_tab_"):
             self._sync_tab_accent()
+            if key == "ex_tab_position":
+                self._sync_tab_bar_placement()
+            if key.startswith("ex_tab_"):
+                return
         if key in _LIVE_STYLE_KEYS and self._apply_live_style((key,)):
             return
         self._schedule_regen(continuous=continuous)
@@ -2426,6 +3175,7 @@ class DashboardPage(QWidget):
             except Exception:
                 pass
         self._refresh_page_tabs()
+        self._sync_page_title_toggle()
         try:
             charts = self._active_page_charts()
             kpis = self.bridge.get("kpis", []) or []
@@ -2453,19 +3203,24 @@ class DashboardPage(QWidget):
         self._switch_page(pid)
 
     def _page_action_rename(self, pid: str) -> None:
-        """Perform page action rename."""
+        """Perform page action rename (accepts blank space for image-only tabs)."""
         state = self._page_state()
         pid = str(pid)
         current = next((p.get("name", "") for p in state["pages"]
                         if p["id"] == pid), "")
-        new_name, ok = QInputDialog.getText(
-            self, "Rename Page", "Page name:", text=str(current))
-        new_name = str(new_name or "").strip()
-        if not ok or not new_name:
+        raw_name, ok = QInputDialog.getText(
+            self, "Rename Page",
+            "Page name (enter a space for a blank / image-only button):",
+            text=str(current))
+        if not ok or raw_name == "":
             return
-        pages = [{"id": p["id"],
-                  "name": new_name if p["id"] == pid else p.get("name", p["id"])}
-                 for p in state["pages"]]
+        new_name = raw_name if raw_name.strip() == "" else raw_name.strip()
+        pages = []
+        for pg in state["pages"]:
+            entry = dict(pg)
+            if entry["id"] == pid:
+                entry["name"] = new_name
+            pages.append(entry)
         self.bridge.set("pages", pages)
         self._refresh_page_tabs()
 
@@ -2499,7 +3254,10 @@ class DashboardPage(QWidget):
         insert_at = next((i for i, p in enumerate(pages) if p["id"] == pid),
                          len(pages) - 1) + 1
         base_name = str(source.get("name") or "Page")
-        pages.insert(insert_at, {"id": new_pid, "name": f"{base_name} copy"})
+        dup_entry = {"id": new_pid, "name": f"{base_name} copy" if base_name.strip() else base_name}
+        if source.get("show_title") is False:
+            dup_entry["show_title"] = False
+        pages.insert(insert_at, dup_entry)
 
         chart_pages = dict(state["chart_pages"])
         first_pid = pages[0]["id"] if pages else pid
@@ -2830,11 +3588,14 @@ class DashboardPage(QWidget):
                           if isinstance(s, dict)]
             effective = self._enriched_slicer_defs(effective)
             export_charts = build_export_charts(local, meta_map=meta_map, notes=notes)
-            values = self._slicer_values(effective, self.bridge.df)
+            values = self._slicer_values(effective, self.bridge.df, data_model=getattr(self.bridge, 'data_model', None))
             tile_g, kpi_g, slicer_g = self._split_geometry_blob(
                 (state.get("page_geometry") or {}).get(pid) or {})
             stamp = self._timestamp_tile()
-            out.append({"id": pid, "name": page.get("name", pid),
+            raw_pname = page.get("name")
+            pname = str(raw_pname) if (raw_pname is not None and str(raw_pname) != "") else pid
+            out.append({"id": pid, "name": pname,
+                        "show_title": bool(page.get("show_title", True)),
                         "charts": export_charts,
                         "timestamp": stamp,
                         "kpis": kpis,
@@ -2955,7 +3716,8 @@ class DashboardPage(QWidget):
                               if self.layout_mode.currentText() == "Landscape"
                               else "portrait"),
             "state": self._export_style_dict(),
-            "dashboard_title": self.dash_title.text().strip(),
+            "dashboard_title": self.dash_title.text(),
+            "show_title": self._active_page_show_title(),
             "grid_cols_n": cols,
             "tile_geometry": tile_geom,
             "kpi_geometry": kpi_geom,
@@ -3072,6 +3834,7 @@ class DashboardPage(QWidget):
             # changed nothing on screen -- only the exported HTML carried it.
             timestamp=d.get("timestamp"),
             story_cards=d.get("story_cards"),
+            show_title=bool(d.get("show_title", True)),
             # Keep the interactive payload out of the parsed document and hand
             # it back to be written beside it -- but ONLY when the canvas really
             # has a web view to fetch it with. Without one (QtWebEngine missing)
@@ -3103,7 +3866,9 @@ class DashboardPage(QWidget):
             default = _STYLE_DEFAULTS.get("ex_accent", _PageTabBar._DEFAULT_ACCENT)
             accent = str(self.bridge.get("ex_accent", default) or default).strip()
             if self.page_tabs is not None:
-                self.page_tabs.set_accent(accent)
+                tab_style = {k: self.bridge.get(k, _STYLE_DEFAULTS.get(k))
+                             for k in _STYLE_DEFAULTS if k.startswith("ex_tab_")}
+                self.page_tabs.set_accent(accent, tab_style)
         except Exception as exc:
             log.debug("tab accent sync skipped: %s", exc)
 
@@ -3560,21 +4325,32 @@ class DashboardPage(QWidget):
         # for the merge makes the keys unique; ensure_title_band only shifts y
         # and never inspects the spelling, and the split below recovers both
         # under their bare keys.
-        merged, _title_g = tile_geometry.ensure_title_band(
-            {**chart_map,
-             **story_map,
-             **{f"kpi:{k}": v for k, v in kpi_map.items()},
-             **{f"slicer:{k}": v for k, v in slicer_map.items()},
-             **title_map},
-            # The title card is heading-only now (the timestamp moved to the
-            # bottom-edge footer), so the band is sized for text alone -- the
-            # show_meta argument is intentionally not passed through.
-            height=tile_geometry.title_band_height(
-                self.bridge.get("ex_title_size",
-                                _STYLE_DEFAULTS["ex_title_size"]),
-                False),
-            gap_px=gap)
-        title_map = {_TITLE_UID: merged[_TITLE_UID]}
+        show_title = self._active_page_show_title()
+        if show_title:
+            merged, _title_g = tile_geometry.ensure_title_band(
+                {**chart_map,
+                 **story_map,
+                 **{f"kpi:{k}": v for k, v in kpi_map.items()},
+                 **{f"slicer:{k}": v for k, v in slicer_map.items()},
+                 **title_map},
+                # The title card is heading-only now (the timestamp moved to the
+                # bottom-edge footer), so the band is sized for text alone -- the
+                # show_meta argument is intentionally not passed through.
+                height=tile_geometry.title_band_height(
+                    self.bridge.get("ex_title_size",
+                                    _STYLE_DEFAULTS["ex_title_size"]),
+                    False),
+                gap_px=gap)
+            title_map = {_TITLE_UID: merged[_TITLE_UID]}
+            floor = (float(title_map[_TITLE_UID]["y"])
+                     + float(title_map[_TITLE_UID]["h"]) + gap)
+        else:
+            merged = {**chart_map,
+                      **story_map,
+                      **{f"kpi:{k}": v for k, v in kpi_map.items()},
+                      **{f"slicer:{k}": v for k, v in slicer_map.items()}}
+            title_map = {}
+            floor = 0.0
         story_map = {u: g for u, g in merged.items() if u in story_uid_set}
         chart_map = {u: g for u, g in merged.items()
                      if _kpi_key(u) is None and _slicer_key(u) is None
@@ -3583,17 +4359,6 @@ class DashboardPage(QWidget):
                    if _kpi_key(u) is not None}
         slicer_map = {_slicer_key(u): g for u, g in merged.items()
                       if _slicer_key(u) is not None}
-        # The two groups are auto-placed from SEPARATE maps, so both would put
-        # their first card at y=0 on a fresh session -- and because the charts are
-        # emitted after the KPIs they would simply cover the KPI row, which is
-        # and using their height as the floor for the charts keeps the two bands
-        # stacked. Only the auto-placed cards move; anything the user (or a saved
-        # session) already placed is left alone.
-        # The floor is the title band's bottom edge: a fresh board would
-        # otherwise auto-place its first KPI at y=0, directly under the heading
-        # and on top of it.
-        floor = (float(title_map[_TITLE_UID]["y"])
-                 + float(title_map[_TITLE_UID]["h"]) + gap)
         # Slicers go FIRST, between the title and the KPIs. A filter control
         # belongs where the eye looks for it -- above the numbers it filters --
         # and at the KPI height (a compact card, not the 120px chart floor) rather than the
@@ -4307,7 +5072,8 @@ class DashboardPage(QWidget):
         """
         self.report_canvas.set_editing(not preview)
         self.btn_tidy.setEnabled(not preview)
-        self.btn_mode.setText("\U0001F441\ufe0f Exit Preview" if preview else "\U0001F441\ufe0f Preview")
+        self.btn_mode.setText("Exit Preview" if preview else "Preview")
+        self._sync_tab_bar_placement(preview=preview)
 
     def _on_add_kpi(self) -> None:
         """Open the type-driven KPI form and append the card it produces.
@@ -5135,18 +5901,17 @@ class DashboardPage(QWidget):
         return out
 
     @staticmethod
-    def _slicer_values(slicers: list, df) -> dict:
+    def _slicer_values(slicers: list, df, data_model=None) -> dict:
         """Candidate values per list/dropdown slicer: ``{index: [values]}``.
 
-        Only those two kinds need it. A slider carries its own bounds and a
-        search box takes whatever is typed, so asking the dataset for the
-        distinct values of a continuous column would be work with no consumer
-        -- on a large dataset, exactly the kind of work worth skipping.
+        Prefers ``data_model.distinct_values_for_slicer`` when a RelationshipModel
+        is active so model-level Sort-by-Column ordering (e.g. Month by MonthNum)
+        is preserved automatically.
         """
         from services.filter_service import distinct_values
 
         out: dict = {}
-        if _df_is_empty(df):
+        if _df_is_empty(df) and data_model is None:
             return out
         for i, s in enumerate(slicers or []):
             if not isinstance(s, dict):
@@ -5154,7 +5919,13 @@ class DashboardPage(QWidget):
             if str(s.get("widget") or "").lower() not in ("list", "dropdown"):
                 continue
             try:
-                out[str(i)] = distinct_values(df, str(s.get("column") or ""))
+                vals = None
+                if data_model is not None and hasattr(data_model, "distinct_values_for_slicer"):
+                    vals = data_model.distinct_values_for_slicer(s, limit=500)
+                if vals:
+                    out[str(i)] = vals
+                elif not _df_is_empty(df):
+                    out[str(i)] = distinct_values(df, str(s.get("column") or ""))
             except Exception:
                 log.debug("_slicer_values: index %d failed", i, exc_info=True)
         return out
@@ -5224,14 +5995,15 @@ class DashboardPage(QWidget):
                             else "portrait"),
             "state": self._export_style_dict(),
             "kpis": kpis,
-            "dashboard_title": self.dash_title.text().strip(),
+            "dashboard_title": self.dash_title.text(),
+            "show_title": self._active_page_show_title(),
             "grid_cols_n": cols,
             "tile_geometry": tile_geom,
             "kpi_geometry": kpi_geom,
             "slicers": slicers,
             "story_cards": list(self.bridge.get("story_cards", []) or []),
             "slicer_geometry": slicer_geom,
-            "slicer_values": self._slicer_values(slicers, self.bridge.df),
+            "slicer_values": self._slicer_values(slicers, self.bridge.df, data_model=getattr(self.bridge, "data_model", None)),
             # Specs stay None on purpose: generate_html_report derives them
             # from the 6-tuple chart meta itself, so there is one derivation
             # path rather than two that could disagree.
@@ -5259,10 +6031,11 @@ class DashboardPage(QWidget):
 
     def _assemble_export_inputs(self, fmt: str) -> None:
         """Snapshot cheap state, then assemble heavy inputs off-thread."""
-        for btn in (self.btn_export, self.btn_export_png):
+        for btn in (self.btn_export, self.btn_export_png, self.btn_export_pdf):
             btn.setEnabled(False)
         self.btn_export.setText("⏳ Working…")
         self.btn_export_png.setText("⏳ Rendering…")
+        self.btn_export_pdf.setText("⏳ Printing…")
         snap = self._snapshot_inputs()
         # Self-contained HTML exports always include embedded pruned payload data
         # (including per-grain flattened tables for Relationship Models); PNG
@@ -5315,10 +6088,11 @@ class DashboardPage(QWidget):
         is what stops "the PNG looks different from the HTML" from ever being a
         bug, because there is only one document.
         """
-        for btn in (self.btn_export, self.btn_export_png):
+        for btn in (self.btn_export, self.btn_export_png, self.btn_export_pdf):
             btn.setEnabled(False)
         self.btn_export.setText("⏳ Working…")
         self.btn_export_png.setText("⏳ Rendering…")
+        self.btn_export_pdf.setText("⏳ Printing…")
         self._export_format = fmt
         # Task 1: stash the payload summary for the save dialog's
         # data-inclusion note (the finish handler only gets html + name).
@@ -5351,6 +6125,7 @@ class DashboardPage(QWidget):
             # HTML/PNG too -- not only from the canvas.
             timestamp=d.get("timestamp"),
             story_cards=d.get("story_cards"),
+            show_title=bool(d.get("show_title", True)),
             parent=self,
         )
         self._export_worker.finished_ok.connect(self._on_export_finished)
@@ -5374,6 +6149,15 @@ class DashboardPage(QWidget):
 
         self._export_format = "png"
         self._assemble_export_inputs("png")
+
+    def _on_export_pdf(self) -> None:
+        """Export all dashboard pages as a print-ready multi-page PDF."""
+        if not self.bridge.get("charts", []):
+            QMessageBox.warning(self, "No Charts", "No charts to export.")
+            return
+
+        self._export_format = "pdf"
+        self._assemble_export_inputs("pdf")
 
     def _report_image_warnings(self) -> None:
         """Tell the user, NON-BLOCKINGLY, which decorative images were dropped.
@@ -5418,8 +6202,12 @@ class DashboardPage(QWidget):
         through, so "Export PNG" also popped a second dialog offering to save an
         .html file the user never asked for.
         """
-        if getattr(self, "_export_format", "html") == "png":
+        _fmt = getattr(self, "_export_format", "html")
+        if _fmt == "png":
             self._render_html_to_png(html, safe_file)
+            return
+        if _fmt == "pdf":
+            self._render_html_to_pdf(html, safe_file)
             return
 
         self._reset_export_buttons()
@@ -5466,9 +6254,11 @@ class DashboardPage(QWidget):
     def _reset_export_buttons(self) -> None:
         """Put both export buttons back the way they started."""
         self.btn_export.setEnabled(True)
-        self.btn_export.setText("⬇️ Export HTML")
+        self.btn_export.setText("Export HTML")
         self.btn_export_png.setEnabled(True)
-        self.btn_export_png.setText("📷 Export PNG")
+        self.btn_export_png.setText("Export PNG")
+        self.btn_export_pdf.setEnabled(True)
+        self.btn_export_pdf.setText("Export PDF")
 
     def _render_html_to_png(self, html: str, safe_file: str) -> None:
         """Render the exported HTML report to a full-page PNG using a
@@ -5677,12 +6467,85 @@ class DashboardPage(QWidget):
 
         self._cleanup_png_render()
 
+    def _render_html_to_pdf(self, html: str, safe_file: str) -> None:
+        """Render the exported HTML report to a multi-page PDF offscreen."""
+        try:
+            from PySide6.QtWebEngineWidgets import QWebEngineView  # noqa: F401
+        except ImportError:
+            self._reset_export_buttons()
+            QMessageBox.critical(
+                self,
+                "PDF Export Unavailable",
+                "QtWebEngine is not available in this build, "
+                "so PDF rendering can't run. HTML export still works.",
+            )
+            return
+
+        from desktop.widgets.report_exporter import OffscreenPdfExporter
+
+        width_map = {"Auto": 1200, "Narrow": 1000, "Wide": 1500, "Full": 1200}
+        style_dict = self._current_style_dict()
+        render_width = width_map.get(style_dict.get("ex_width", "Auto"), 1200)
+        orientation = self.orientation_combo.currentText() if hasattr(self, "orientation_combo") else "Landscape"
+
+        prev = getattr(self, "_pdf_exporter", None)
+        if prev is not None:
+            prev.cleanup()
+        self._pdf_exporter = OffscreenPdfExporter(
+            on_done=self._finish_pdf_export,
+            orientation=orientation,
+            render_width=render_width,
+        )
+        self._pdf_exporter.start(html, safe_file)
+
+    def _finish_pdf_export(self, pdf_bytes, safe_file: str) -> None:
+        """Prompt for save location and write the rendered PDF bytes."""
+        self._reset_export_buttons()
+        self._report_image_warnings()
+        self._pdf_exporter = None
+
+        if not pdf_bytes:
+            QMessageBox.critical(
+                self,
+                "PDF Export Failed",
+                "Could not render the dashboard to a PDF document.",
+            )
+            return
+
+        file_path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Save Dashboard as PDF",
+            str(Path.home() / f"{safe_file}.pdf"),
+            "PDF Files (*.pdf)",
+        )
+        if not file_path:
+            return
+        try:
+            Path(file_path).write_bytes(pdf_bytes)
+            try:
+                self.bridge.record_report_built(
+                    self.session_name.text().strip() or self.dash_title.text().strip() or safe_file,
+                    "pdf",
+                )
+            except Exception:
+                log.debug("report-built bookkeeping failed", exc_info=True)
+            QMessageBox.information(
+                self,
+                "Export Complete",
+                f"Dashboard PDF saved to:\n{file_path}",
+            )
+        except Exception as exc:
+            log.error("PDF export write failed: %s", exc)
+            QMessageBox.critical(self, "Export Error", str(exc))
+
     def _on_export_failed(self, error: str) -> None:
         """Handle export failure from the worker."""
         self.btn_export.setEnabled(True)
-        self.btn_export.setText("⬇️ Export HTML")
+        self.btn_export.setText("Export HTML")
         self.btn_export_png.setEnabled(True)
-        self.btn_export_png.setText("📷 Export PNG")
+        self.btn_export_png.setText("Export PNG")
+        self.btn_export_pdf.setEnabled(True)
+        self.btn_export_pdf.setText("Export PDF")
         log.error("Export failed: %s", error)
         QMessageBox.critical(self, "Export Error", error)
 
@@ -5699,7 +6562,7 @@ class DashboardPage(QWidget):
             return
 
         session_name = self.session_name.text().strip() or "Lytrize Session"
-        dash_title = self.dash_title.text().strip()
+        dash_title = self.dash_title.text()
         layout_mode = "landscape" if self.layout_mode.currentText() == "Landscape" else "portrait"
 
         # Check if we're editing an existing session
@@ -5805,7 +6668,16 @@ class DashboardPage(QWidget):
                     "file_name": _fn,
                     "label": _fn,
                 }
-            source_spec_json = json.dumps(redact_source_spec(_raw_spec, df=df))
+            _redacted_spec = redact_source_spec(_raw_spec, df=df)
+            _sc = self.bridge.get("semantic_catalog")
+            if _sc is not None and hasattr(_sc, "to_dict"):
+                try:
+                    _sc_dict = _sc.to_dict()
+                    if _sc_dict:
+                        _redacted_spec["_semantic_catalog"] = _sc_dict
+                except Exception:
+                    pass
+            source_spec_json = json.dumps(_redacted_spec)
         except Exception:
             source_spec_json = "{}"
         try:
@@ -6466,7 +7338,14 @@ class DashboardPage(QWidget):
                 if sm.get("file_name"):
                     self.bridge.set("file_name", sm.get("file_name"))
                 try:
-                    self.bridge.set("source_spec", json.loads(sm.get("source_spec_json") or "{}"))
+                    _loaded_spec = json.loads(sm.get("source_spec_json") or "{}")
+                    self.bridge.set("source_spec", _loaded_spec)
+                    if isinstance(_loaded_spec, dict) and isinstance(_loaded_spec.get("_semantic_catalog"), dict):
+                        try:
+                            from services.semantic_model import SemanticCatalog
+                            self.bridge.set("semantic_catalog", SemanticCatalog.from_dict(_loaded_spec["_semantic_catalog"]))
+                        except Exception:
+                            pass
                 except Exception:
                     self.bridge.set("source_spec", {})
                 try:
@@ -6518,7 +7397,8 @@ class DashboardPage(QWidget):
                 for key, default in _STYLE_DEFAULTS.items():
                     self.bridge.set(key, saved_style.get(key, default))
                 for img_name_key in ("ex_bg_image_name", "ex_chart_image_name",
-                                     "ex_kpi_image_name", "ex_title_image_name"):
+                                     "ex_kpi_image_name", "ex_title_image_name",
+                                     "ex_tab_image_name"):
                     self.bridge.set(img_name_key, saved_style.get(img_name_key, ""))
                 saved_preset = str(saved_style.get("ex_preset", "") or "")
                 self.bridge.set("ex_preset", saved_preset)
@@ -6597,6 +7477,7 @@ class DashboardPage(QWidget):
                         restored_source_spec.get("source_path")
                         or restored_source_spec.get("file_path")
                         or isinstance(restored_source_spec.get("compose_spec"), dict)
+                        or (isinstance(restored_source_spec.get("cloud_ref"), dict) and restored_source_spec["cloud_ref"].get("file_id"))
                     )
                     if has_local_target and not is_database_source(restored_source_spec):
                         self._start_session_autoload(

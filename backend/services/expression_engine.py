@@ -35,6 +35,8 @@ ALLOWED_FORMULA_FUNCTIONS: dict[str, str] = {
     "LOG": "LOG(x, base=e) — logarithm (null if x <= 0)",
     "EXP": "EXP(x) — natural exponential e^x",
     "MOD": "MOD(a, b) — remainder (null if b == 0)",
+    "DIVIDE": "DIVIDE(num, den, fallback=0) — safe division avoiding divide-by-zero",
+    "RELATED": "RELATED(Table.Col) — reference a column from a linked lookup table",
     "COALESCE": "COALESCE(a, b, ...) — first non-null value",
     "IF": "IF(cond, then_val, else_val) — conditional value",
     "AND": "AND(c1, c2, ...) — all conditions true",
@@ -1016,6 +1018,12 @@ def compile_node(
             return pl.min_horizontal(exprs), warnings, {}
         if fn == "MAX":
             return pl.max_horizontal(exprs), warnings, {}
+        if fn == "DIVIDE":
+            if len(exprs) < 2:
+                raise ValueError("DIVIDE(num, den[, fallback]) requires at least 2 arguments.")
+            den = _to_numeric_expr(exprs[1], args[1][2].get("dtype"), pl.Float64)
+            fb = _to_numeric_expr(exprs[2], args[2][2].get("dtype"), pl.Float64) if len(exprs) >= 3 else pl.lit(None, dtype=pl.Float64)
+            return pl.when(den.is_not_null() & (den != 0)).then(num0 / den).otherwise(fb), warnings, {"dtype": pl.Float64}
         if fn == "COALESCE":
             return pl.coalesce(exprs), warnings, {}
         raise ValueError(f"Unsupported math function '{fn}'.")
@@ -1145,7 +1153,8 @@ def compile_node(
                     r_e = r_e.sort_by(order_col, descending=desc)
                 return (r_e.over(parts) if parts else r_e), warnings, {"dtype": pl.Int64}
             method = "dense" if fn == "dense_rank" else "min"
-            r_e = pl.col(col).rank(method=method, descending=desc)
+            rank_target = order_col if (order_col and order_col in schema) else col
+            r_e = pl.col(rank_target).rank(method=method, descending=desc)
             return (r_e.over(parts) if parts else r_e), warnings, {"dtype": pl.UInt32}
         if fn in ("lag", "lead", "diff_prev", "pct_change"):
             offset = max(1, int(node.get("offset", 1)))
@@ -1183,7 +1192,17 @@ def formula_to_node(formula: str, columns: list[str]) -> dict[str, Any]:
         aliases[a] = c
         return a
 
+    # Support Power BI Table[Column] references (e.g. RELATED(Products[UnitPrice]))
+    def _repl_bracket_col(match: re.Match) -> str:
+        cand = f"{match.group(1)}.{match.group(2).strip()}"
+        if cand in col_set:
+            a = f"__ly_fcol_{len(aliases)}"
+            aliases[a] = cand
+            return a
+        return match.group(0)
+
     preprocessed = re.sub(r"`([^`]+)`", _repl, raw)
+    preprocessed = re.sub(r"\b([A-Za-z_][A-Za-z0-9_]*)\[([^\]]+)\]", _repl_bracket_col, preprocessed)
     try:
         tree = ast.parse(preprocessed, mode="eval")
     except SyntaxError as exc:
@@ -1218,6 +1237,24 @@ def formula_to_node(formula: str, columns: list[str]) -> dict[str, Any]:
             if up in ("NULL", "NONE"):
                 return {"op": "literal", "value": None}
             raise ValueError(f"Unknown column or identifier: '{node.id}'.")
+        if isinstance(node, ast.Attribute):
+            # Support unquoted Table.Column references (e.g. Products.UnitPrice)
+            parts: list[str] = []
+            cur_n: ast.AST = node
+            while isinstance(cur_n, ast.Attribute):
+                parts.append(cur_n.attr)
+                cur_n = cur_n.value
+            if isinstance(cur_n, ast.Name):
+                parts.append(aliases.get(cur_n.id, cur_n.id))
+                qname = ".".join(reversed(parts))
+                if qname in col_set:
+                    return {"op": "column", "name": qname}
+                low_q = qname.lower()
+                for c in columns:
+                    if c.lower() == low_q:
+                        return {"op": "column", "name": c}
+                raise ValueError(f"Unknown qualified column: '{qname}'.")
+            raise ValueError("Unsupported attribute access in formula.")
         if isinstance(node, ast.UnaryOp):
             if isinstance(node.op, ast.UAdd):
                 return {"op": "unary", "func": "pos", "operand": _convert(node.operand, depth + 1)}
@@ -1276,6 +1313,10 @@ def formula_to_node(formula: str, columns: list[str]) -> dict[str, Any]:
             if fn not in ALLOWED_FORMULA_FUNCTIONS:
                 raise ValueError(f"Function '{node.func.id}' is not in the allowed formula whitelist.")
             cargs = [_convert(a, depth + 1) for a in node.args]
+            if fn == "RELATED":
+                if len(cargs) != 1 or cargs[0].get("op") != "column":
+                    raise ValueError("RELATED(Table.Column) requires a single linked table column reference.")
+                return cargs[0]
             if fn == "IF":
                 if len(cargs) != 3:
                     raise ValueError("IF(condition, then_val, else_val) requires 3 arguments.")

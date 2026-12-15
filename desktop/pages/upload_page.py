@@ -553,7 +553,7 @@ class UploadPage(QWidget):
         display_name = cloud_ref.effective_filename() if cloud_ref is not None else (path.name or "dataset")
         try:
             signature = (
-                f"cloud:{cloud_ref.provider}:{cloud_ref.file_id}:{cloud_ref.modified_time or path.stat().st_size}"
+                f"cloud:{cloud_ref.provider}:{cloud_ref.file_id}"
                 if cloud_ref is not None
                 else f"{path.name}:{path.stat().st_size}"
             )
@@ -584,6 +584,15 @@ class UploadPage(QWidget):
             display=display_name,
             source_spec=source_spec,
         )
+        if cloud_ref is not None and getattr(self, "_auto_sync_ctrl", None) is not None:
+            _ref_key = f"{getattr(cloud_ref, 'provider', '')}:{getattr(cloud_ref, 'file_id', '')}"
+            if getattr(self, "_auto_sync_opted_in_key", None) == _ref_key:
+                _interval = int(self.cmb_auto_sync.currentData() or 0)
+                if _interval > 0:
+                    try:
+                        self._auto_sync_ctrl.configure(cloud_ref, interval_seconds=_interval)
+                    except Exception:
+                        pass
         self._update_cloud_sync_bar(cloud_ref, synced_note="Synced just now")
 
     def _ensure_auto_sync_ctrl(self):
@@ -644,6 +653,7 @@ class UploadPage(QWidget):
     ) -> None:
         """Update cloud sync bar."""
         if cloud_ref is None:
+            self._auto_sync_opted_in_key = None
             if isinstance(compose_spec, dict) and compose_spec.get("cloud_sources"):
                 if getattr(self, "_auto_sync_ctrl", None) is not None:
                     self._auto_sync_ctrl.stop()
@@ -676,18 +686,20 @@ class UploadPage(QWidget):
         self.cmb_auto_sync.setVisible(True)
         self.btn_apply_cloud_update.setVisible(False)
 
-        # Restore persisted Auto-Sync interval if stored on cloud_ref.extra
-        saved_interval = int((getattr(cloud_ref, "extra", None) or {}).get("auto_sync_interval") or 0)
-        idx = self.cmb_auto_sync.findData(saved_interval)
-        if idx >= 0 and self.cmb_auto_sync.currentIndex() != idx:
-            self.cmb_auto_sync.blockSignals(True)
-            self.cmb_auto_sync.setCurrentIndex(idx)
-            self.cmb_auto_sync.blockSignals(False)
-        if saved_interval > 0:
-            row_count = int(getattr(self.bridge.df, "height", 0) or 0) if self.bridge.df is not None else 0
-            self._ensure_auto_sync_ctrl().configure(
-                cloud_ref, interval_sec=saved_interval, row_count=row_count
-            )
+        # Security / offline-first default: restored or newly loaded sessions
+        # always start with Auto-Sync OFF (0) so opening a saved or shared
+        # session never triggers unsolicited outbound polling. Keep polling
+        # active only if the user explicitly opted in for this file in the
+        # current live session.
+        ref_key = f"{getattr(cloud_ref, 'provider', '')}:{getattr(cloud_ref, 'file_id', '')}"
+        if getattr(self, "_auto_sync_opted_in_key", None) != ref_key:
+            off_idx = self.cmb_auto_sync.findData(0)
+            if off_idx >= 0 and self.cmb_auto_sync.currentIndex() != off_idx:
+                self.cmb_auto_sync.blockSignals(True)
+                self.cmb_auto_sync.setCurrentIndex(off_idx)
+                self.cmb_auto_sync.blockSignals(False)
+            if getattr(self, "_auto_sync_ctrl", None) is not None:
+                self._auto_sync_ctrl.stop()
 
     def _on_auto_sync_changed(self, _index: int) -> None:
         """Handle the auto sync changed event."""
@@ -703,11 +715,14 @@ class UploadPage(QWidget):
             src_spec["cloud_ref"] = cloud_ref.to_dict()
             self.bridge.set("source_spec", src_spec)
         row_count = int(getattr(self.bridge.df, "height", 0) or 0) if self.bridge.df is not None else 0
+        ref_key = f"{getattr(cloud_ref, 'provider', '')}:{getattr(cloud_ref, 'file_id', '')}"
         ctrl = self._ensure_auto_sync_ctrl()
         if interval > 0:
+            self._auto_sync_opted_in_key = ref_key
             ctrl.configure(cloud_ref, interval_sec=interval, row_count=row_count)
             self._on_auto_sync_status(f"Auto-Sync every {interval}s")
         else:
+            self._auto_sync_opted_in_key = None
             ctrl.stop()
             self._on_auto_sync_status("Auto-Sync off")
 

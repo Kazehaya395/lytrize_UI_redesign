@@ -52,7 +52,8 @@ def _kpi_columns(kpis: Optional[list]) -> set:
 
 
 def payload_columns(recipes: dict, slicers: Optional[list],
-                    kpis: Optional[list] = None) -> list:
+                    kpis: Optional[list] = None,
+                    extra_columns: Optional[list] = None) -> list:
     """Sorted column names the payload must carry.
 
     ``recipes`` maps chart uid -> recipe dict. ``slicers`` is the slicer
@@ -85,6 +86,9 @@ def payload_columns(recipes: dict, slicers: Optional[list],
             name = config.get(key)
             if name not in (None, ""):
                 cols.add(str(name))
+    for ec in (extra_columns or []):
+        if ec not in (None, ""):
+            cols.add(str(ec).strip())
     return sorted(c for c in cols if c)[:MAX_PAYLOAD_COLS]
 def _json_column(vals: list) -> list:
     """JSON-safe values for ONE column, without a pandas call per cell.
@@ -152,7 +156,8 @@ def _json_cell(value: Any) -> Any:
 
 def build_report_payload(df, recipes: dict, slicers: Optional[list],
                          kpis: Optional[list] = None,
-                         max_rows: Optional[int] = None) -> dict:
+                         max_rows: Optional[int] = None,
+                         extra_columns: Optional[list] = None) -> dict:
     """Build the ``LYTRIZE_DATA`` payload for *df*.
 
     Returns ``{"columns", "rows", "dtypes", "truncated", "total_rows"}``.
@@ -170,7 +175,7 @@ def build_report_payload(df, recipes: dict, slicers: Optional[list],
     if is_empty:
         return empty
     try:
-        cols = payload_columns(recipes, slicers, kpis)
+        cols = payload_columns(recipes, slicers, kpis, extra_columns=extra_columns)
         frame_cols = list(df.columns)
         cols = [c for c in cols if c in frame_cols]
         try:
@@ -688,14 +693,19 @@ def serialize_semantic_metrics(
                 metric_id=m.id,
                 metric_name=m.name,
             )
-            spec = compiled.to_js_spec()
+            norm_fmt = m.normalized_format_type() if hasattr(m, "normalized_format_type") else str(m.number_format or "auto")
+            norm_unit = m.normalized_units() if hasattr(m, "normalized_units") else str(m.unit or "auto")
+            norm_dec = m.normalized_decimals() if hasattr(m, "normalized_decimals") else m.decimals
+            spec = compiled.to_js_spec(metric_id=m.id, format_type=norm_fmt)
             spec.update({
-                "number_format": m.number_format,
-                "decimals": int(m.decimals),
-                "unit": m.unit,
-                "prefix": m.prefix,
-                "suffix": m.suffix,
-                "description": m.description,
+                "format_type": norm_fmt,
+                "number_format": norm_fmt,
+                "decimals": norm_dec,
+                "units": norm_unit,
+                "unit": norm_unit,
+                "prefix": str(m.prefix or ""),
+                "suffix": str(m.suffix or ""),
+                "description": str(m.description or ""),
             })
             out[m.id] = spec
         except Exception as exc:
@@ -729,8 +739,20 @@ def build_model_report_payload(
         default_tbl = str(grain.get("default_table") or "")
         chart_tables = dict(grain.get("chart_tables") or {})
         kpi_tables = dict(grain.get("kpi_tables") or {})
+        metric_cols_by_tbl = dict(grain.get("metric_columns") or {})
         if not frames:
             return empty
+
+        # Cross-filter dimension columns from all recipes so clicking a bar/slice
+        # on one grain can still filter sibling grains that share that dimension.
+        cross_dim_cols: list[str] = []
+        for _rec in (recipes or {}).values():
+            if isinstance(_rec, dict):
+                _cfg = _rec.get("config") if isinstance(_rec.get("config"), dict) else {}
+                for _dk in ("x", "x_col", "category", "group_col", "date_col", "time_col", "color", "color_col"):
+                    _v = _cfg.get(_dk)
+                    if isinstance(_v, str) and _v.strip():
+                        cross_dim_cols.append(_v.strip())
 
         tables_payload: dict[str, dict] = {}
         for tbl_name, frame in frames.items():
@@ -742,22 +764,22 @@ def build_model_report_payload(
                 k for idx, k in enumerate(kpis or [])
                 if kpi_tables.get(str(idx), default_tbl) == tbl_name
             ]
-            # Include all cross-filterable recipe columns that exist on this table too
+            extra_cols = list(metric_cols_by_tbl.get(tbl_name) or []) + cross_dim_cols
             entry = build_report_payload(
-                frame, recipes or tbl_recipes, slicers, kpis or tbl_kpis
+                frame, tbl_recipes, slicers, tbl_kpis, extra_columns=extra_cols
             )
             entry = _dict_encode_table_payload(entry)
             tables_payload[tbl_name] = entry
 
         def_entry = tables_payload.get(default_tbl) or next(iter(tables_payload.values()))
-        _tbl_cols = {t: list(meta.columns or []) for t, meta in (getattr(model, "tables", None) or {}).items()}
+        _tbl_cols = {t: list(meta.columns or []) for t, meta in (getattr(data_model, "tables", None) or {}).items()}
         _tbl_aliases = {
             meta.display_name: t
-            for t, meta in (getattr(model, "tables", None) or {}).items()
+            for t, meta in (getattr(data_model, "tables", None) or {}).items()
             if (getattr(meta, "display_name", "") or "").strip()
         }
         _sem_metrics = serialize_semantic_metrics(
-            getattr(model, "semantic_catalog", None),
+            getattr(data_model, "semantic_catalog", None),
             table_columns=_tbl_cols,
             default_table=default_tbl,
             table_aliases=_tbl_aliases,

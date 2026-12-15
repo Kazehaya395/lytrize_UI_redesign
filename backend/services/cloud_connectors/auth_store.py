@@ -72,6 +72,91 @@ def _chmod_owner_only(path: pathlib.Path, *, is_dir: bool = False) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Windows DPAPI Key Wrapping (zero dependencies, zero UI popups)
+# ---------------------------------------------------------------------------
+
+_DPAPI_PREFIX = b"dpapi:"
+_DPAPI_ENTROPY = b"lytrize-cloud-token-key-v1"
+_CRYPTPROTECT_UI_FORBIDDEN = 0x01
+
+
+def _dpapi_protect(data: bytes) -> Optional[bytes]:
+    """Wrap ``data`` with Windows DPAPI (current-user scope), or return None off Windows."""
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class DATA_BLOB(ctypes.Structure):
+            _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
+
+        crypt32 = ctypes.windll.crypt32
+        kernel32 = ctypes.windll.kernel32
+        in_buf = ctypes.create_string_buffer(data, len(data))
+        in_blob = DATA_BLOB(len(data), in_buf)
+        ent_buf = ctypes.create_string_buffer(_DPAPI_ENTROPY, len(_DPAPI_ENTROPY))
+        ent_blob = DATA_BLOB(len(_DPAPI_ENTROPY), ent_buf)
+        out_blob = DATA_BLOB()
+        ok = crypt32.CryptProtectData(
+            ctypes.byref(in_blob),
+            "LytrizeCloudKey",
+            ctypes.byref(ent_blob),
+            None,
+            None,
+            _CRYPTPROTECT_UI_FORBIDDEN,
+            ctypes.byref(out_blob),
+        )
+        if not ok:
+            return None
+        try:
+            return ctypes.string_at(out_blob.pbData, out_blob.cbData)
+        finally:
+            kernel32.LocalFree(out_blob.pbData)
+    except Exception as exc:
+        log.debug("Windows DPAPI protect unavailable (%s); falling back to raw key file.", exc)
+        return None
+
+
+def _dpapi_unprotect(data: bytes) -> Optional[bytes]:
+    """Unwrap Windows DPAPI-protected bytes, or return None on failure."""
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class DATA_BLOB(ctypes.Structure):
+            _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
+
+        crypt32 = ctypes.windll.crypt32
+        kernel32 = ctypes.windll.kernel32
+        in_buf = ctypes.create_string_buffer(data, len(data))
+        in_blob = DATA_BLOB(len(data), in_buf)
+        ent_buf = ctypes.create_string_buffer(_DPAPI_ENTROPY, len(_DPAPI_ENTROPY))
+        ent_blob = DATA_BLOB(len(_DPAPI_ENTROPY), ent_buf)
+        out_blob = DATA_BLOB()
+        ok = crypt32.CryptUnprotectData(
+            ctypes.byref(in_blob),
+            None,
+            ctypes.byref(ent_blob),
+            None,
+            None,
+            _CRYPTPROTECT_UI_FORBIDDEN,
+            ctypes.byref(out_blob),
+        )
+        if not ok:
+            return None
+        try:
+            return ctypes.string_at(out_blob.pbData, out_blob.cbData)
+        finally:
+            kernel32.LocalFree(out_blob.pbData)
+    except Exception as exc:
+        log.warning("Windows DPAPI unprotect failed (%s).", exc)
+        return None
+
+
+# ---------------------------------------------------------------------------
 # Authenticated Encryption Helpers (AES-256-GCM preferred, stdlib fallback)
 # ---------------------------------------------------------------------------
 
@@ -137,18 +222,44 @@ class LocalTokenStore:
         self._key_path = self._dir / ".key"
         self._store_path = self._dir / "tokens.enc"
 
-    def _load_or_create_key(self) -> bytes:
-        """Load or create key."""
-        if self._key_path.is_file():
-            raw = self._key_path.read_bytes()
-            if len(raw) == 32:
-                return raw
-        key = secrets.token_bytes(32)
+    def _write_key_file(self, key: bytes) -> None:
+        """Persist the 32-byte key atomically (DPAPI-wrapped on Windows, 0600 on POSIX)."""
+        payload = key
+        protected = _dpapi_protect(key)
+        if protected is not None:
+            payload = _DPAPI_PREFIX + protected
         tmp = self._dir / f".key.{secrets.token_hex(6)}.tmp"
-        tmp.write_bytes(key)
+        tmp.write_bytes(payload)
         _chmod_owner_only(tmp)
         os.replace(tmp, self._key_path)
         _chmod_owner_only(self._key_path)
+
+    def _load_or_create_key(self) -> bytes:
+        """Load or create key (supports DPAPI-wrapped Windows keys and 32-byte POSIX keys)."""
+        if self._key_path.is_file():
+            raw = self._key_path.read_bytes()
+            if raw.startswith(_DPAPI_PREFIX):
+                unwrapped = _dpapi_unprotect(raw[len(_DPAPI_PREFIX):])
+                if unwrapped is not None and len(unwrapped) == 32:
+                    return unwrapped
+                log.warning("Could not unwrap DPAPI-protected cloud key; backing up old key to .key.bak and rotating.")
+                try:
+                    bak = self._key_path.with_suffix(self._key_path.suffix + ".bak")
+                    if not bak.exists():
+                        bak.write_bytes(raw)
+                        _chmod_owner_only(bak)
+                except OSError:
+                    pass
+            elif len(raw) == 32:
+                # Transparently upgrade legacy raw Windows .key files to DPAPI protection.
+                if os.name == "nt":
+                    try:
+                        self._write_key_file(raw)
+                    except OSError:
+                        pass
+                return raw
+        key = secrets.token_bytes(32)
+        self._write_key_file(key)
         return key
 
     def _read_all(self) -> Dict[str, Dict[str, Any]]:

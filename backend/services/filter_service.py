@@ -185,6 +185,73 @@ def _is_text_like_dtype(dtype) -> bool:
     return dtype in (pl.Utf8, pl.String, pl.Categorical) or str(dtype).startswith("Enum")
 
 
+def _parse_numeric_text_scalar(val: Any) -> Optional[float]:
+    """Parse a formatted numeric/currency string (e.g. '€130,170.82', '(€120.25)', '42.5%') to float."""
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        import math
+        return float(val) if math.isfinite(float(val)) else None
+    s = str(val).strip()
+    if not s:
+        return None
+    neg = False
+    if s.startswith("(") and s.endswith(")") and len(s) > 2:
+        neg = True
+        s = s[1:-1].strip()
+    # Strip common currency symbols, ISO prefixes, spaces, commas, and trailing %
+    for tok in ("USD", "EUR", "GBP", "INR", "JPY", "CHF", "AUD", "CAD"):
+        if s.upper().startswith(tok):
+            s = s[len(tok):].strip()
+    s = s.lstrip("$€£₹¥₩₽+- ").rstrip("% ").replace(",", "").replace(" ", "")
+    raw_orig = str(val).strip()
+    if not neg and (raw_orig.startswith("-") or raw_orig.lstrip("$€£₹¥₩₽ ").startswith("-")):
+        neg = True
+    if not s:
+        return None
+    try:
+        import math
+        v = float(s)
+        if not math.isfinite(v):
+            return None
+        return -abs(v) if neg else v
+    except ValueError:
+        return None
+
+
+def _numeric_text_expr(column: str) -> "pl.Expr":
+    """Polars expression parsing formatted numeric/currency/accounting-negative text to Float64."""
+    base = pl.col(column).cast(pl.Utf8, strict=False).str.strip_chars()
+    is_acct_neg = base.str.starts_with("(") & base.str.ends_with(")")
+    cleaned = (
+        base
+        .str.replace_all(r"^[(\s]+|[)\s%]+$", "")
+        .str.replace_all(r"(?i)^(USD|EUR|GBP|INR|JPY|CHF|AUD|CAD)\s*", "")
+        .str.replace_all(r"[$€£₹¥₩₽,\s]", "")
+    )
+    num = cleaned.cast(pl.Float64, strict=False)
+    return pl.when(is_acct_neg).then(-num.abs()).otherwise(num)
+
+
+def _series_is_numeric_text(s: "pl.Series") -> bool:
+    """Return True when >=80% of sampled non-null text values parse as finite numbers/currency."""
+    if s is None or len(s) == 0:
+        return False
+    if not _is_text_like_dtype(s.dtype):
+        return False
+    try:
+        sample = s.drop_nulls().head(_BOUNDS_PROBE_ROWS)
+        if sample.is_empty():
+            return False
+        vals = sample.to_list()
+        if not vals:
+            return False
+        parsed_ok = sum(1 for v in vals if _parse_numeric_text_scalar(v) is not None)
+        return (parsed_ok / len(vals)) >= 0.8
+    except Exception:
+        return False
+
+
 def _detect_date_format(s: pl.Series) -> Optional[str]:
     """Return the best matching strftime format for a text/categorical date Series, or None."""
     if s is None or len(s) == 0:
@@ -277,7 +344,16 @@ def _mask_in(df: pl.DataFrame, spec: dict, *, negate: bool = False) -> pl.DataFr
                 if dtype.is_integer():
                     coerced = [int(float(v)) for v in coerced]
             elif dtype == pl.Boolean:
-                coerced = [bool(v) for v in values if v is not None]
+                def _to_bool(v):
+                    if isinstance(v, bool):
+                        return v
+                    s_low = str(v).strip().lower()
+                    if s_low in ("true", "1", "yes", "y", "t"):
+                        return True
+                    if s_low in ("false", "0", "no", "n", "f"):
+                        return False
+                    raise ValueError(f"Non-boolean token: {v!r}")
+                coerced = [_to_bool(v) for v in values if v is not None]
         except (TypeError, ValueError):
             coerced = None
         if coerced:
@@ -286,7 +362,7 @@ def _mask_in(df: pl.DataFrame, spec: dict, *, negate: bool = False) -> pl.DataFr
             str_values = [str(v) for v in values if v is not None]
             expr = pl.col(column).cast(pl.Utf8).is_in(str_values)
     if negate:
-        expr = ~expr
+        return df.filter((~expr.fill_null(False)))
     return df.filter(expr.fill_null(False))
 
 
@@ -349,9 +425,11 @@ def _mask_range(df: pl.DataFrame, spec: dict) -> pl.DataFrame:
             mask = mask & c
         return df.filter(mask)
 
-    # Numeric (or coercible-to-numeric) column.
+    # Numeric (or currency/numeric-text) column.
     expr = pl.col(column)
-    if dtype != pl.Utf8 and not dtype.is_numeric():
+    if _is_text_like_dtype(dtype):
+        expr = _numeric_text_expr(column)
+    elif not dtype.is_numeric():
         try:
             expr = expr.cast(pl.Float64, strict=False)
         except Exception:
@@ -593,14 +671,31 @@ def _mask_cache_get(df: pl.DataFrame, sig: str) -> Optional[pl.DataFrame]:
     return None
 
 
+_MASK_CACHE_MAX_ENTRIES = 4
+_MASK_CACHE_MAX_BYTES = 192 * 1024 * 1024  # 192 MiB ceiling for 8 GB RAM laptops
+
+
+def _df_est_bytes(frame: pl.DataFrame) -> int:
+    try:
+        return int(frame.estimated_size())
+    except Exception:
+        return 0
+
+
 def _mask_cache_put(df: pl.DataFrame, sig: str, out: pl.DataFrame) -> None:
-    """Hide cache put."""
+    """Hide cache put (bounded by entry count and memory budget for 8 GB RAM)."""
     key = _mask_cache_key(df, sig)
     if key is None:
         return
+    est_out = _df_est_bytes(out)
+    if est_out > _MASK_CACHE_MAX_BYTES:
+        return
     with _MASK_CACHE_LOCK:
-        if len(_MASK_CACHE) >= 8:
-            _MASK_CACHE.clear()
+        total = sum(_df_est_bytes(v[1]) for v in _MASK_CACHE.values())
+        while _MASK_CACHE and (len(_MASK_CACHE) >= _MASK_CACHE_MAX_ENTRIES or total + est_out > _MASK_CACHE_MAX_BYTES):
+            oldest_key = next(iter(_MASK_CACHE))
+            _, old_out = _MASK_CACHE.pop(oldest_key)
+            total -= _df_est_bytes(old_out)
         _MASK_CACHE[key] = (df, out)
 
 
@@ -728,22 +823,33 @@ def numeric_bounds(df: pl.DataFrame, column: str) -> dict:
                 return {}
             return {"min": float(clean.min()), "max": float(clean.max()),
                     "kind": "numeric"}
-        # Text or Categorical column that might contain dates.
+        # Text or Categorical column: check dates first, then formatted numbers/currency
         if _is_text_like_dtype(dtype):
             fmt = _detect_date_format(s)
-            if not fmt:
-                return {}
-            try:
-                parsed = _datetime_expr(column, fmt)
-                clean = df.select(parsed.alias("parsed")).drop_nulls()["parsed"]
-                if not clean.is_empty():
-                    return {
-                        "min": str(clean.min()),
-                        "max": str(clean.max()),
-                        "kind": "datetime",
-                    }
-            except Exception:
-                return {}
+            if fmt:
+                try:
+                    parsed = _datetime_expr(column, fmt)
+                    clean = df.select(parsed.alias("parsed")).drop_nulls()["parsed"]
+                    if not clean.is_empty():
+                        return {
+                            "min": str(clean.min()),
+                            "max": str(clean.max()),
+                            "kind": "datetime",
+                        }
+                except Exception:
+                    return {}
+            if _series_is_numeric_text(s):
+                try:
+                    parsed_num = _numeric_text_expr(column)
+                    clean_num = df.select(parsed_num.alias("parsed")).drop_nulls()["parsed"]
+                    if not clean_num.is_empty():
+                        return {
+                            "min": float(clean_num.min()),
+                            "max": float(clean_num.max()),
+                            "kind": "numeric",
+                        }
+                except Exception:
+                    return {}
             return {}
         return {}
     except Exception as exc:
@@ -913,4 +1019,5 @@ def _distinct_cache_put(df, column, limit, values) -> None:
 
 def clear_mask_cache() -> None:
     """Drop every memoised filtered frame (called when the DataFrame changes)."""
-    _MASK_CACHE.clear()
+    with _MASK_CACHE_LOCK:
+        _MASK_CACHE.clear()

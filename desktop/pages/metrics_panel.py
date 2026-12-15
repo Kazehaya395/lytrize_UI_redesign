@@ -9,11 +9,13 @@ DAX or modifying raw table rows.
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QComboBox,
+    QFileDialog,
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
@@ -21,18 +23,21 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QListWidgetItem,
+    QMenu,
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QSpinBox,
     QSplitter,
     QTabWidget,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
 
 from services.metric_engine import (
     AGG_FUNCTIONS,
+    METRIC_FUNCTION_DOCS,
     MetricCompileError,
     SCALAR_FUNCTIONS,
     compile_metric,
@@ -47,12 +52,36 @@ _GUIDED_TEMPLATES: List[tuple[str, str]] = [
     ("avg", "Average of Column — AVG(col)"),
     ("count_distinct", "Unique Count — COUNT_DISTINCT(col)"),
     ("ratio", "Ratio — DIVIDE(SUM(A), SUM(B))"),
-    ("pct_ratio", "Percentage — DIVIDE(SUM(A), SUM(B)) * 100"),
-    ("pct_rows", "Rate per Row (%) — DIVIDE(SUM(A), COUNT_ROWS()) * 100"),
+    ("pct_ratio", "Percentage — DIVIDE(SUM(A), SUM(B))"),
+    ("pct_rows", "Rate per Row (%) — DIVIDE(SUM(A), COUNT_ROWS())"),
     ("sum_if", "Conditional Sum — SUM_IF(col, cond_col == value)"),
     ("count_if", "Conditional Count — COUNT_IF(cond_col == value)"),
-    ("pct_of_total", "% of Grand Total — DIVIDE(SUM(col), ALL(SUM(col))) * 100"),
+    ("pct_of_total", "% of Grand Total — DIVIDE(SUM(col), ALL(SUM(col)))"),
+    ("pct_of_selected", "% of Filtered Total — DIVIDE(SUM(col), ALLSELECTED(SUM(col)))"),
+    ("ytd", "Year-to-Date (YTD) — YTD(SUM(col), date_col)"),
+    ("qtd", "Quarter-to-Date (QTD) — QTD(SUM(col), date_col)"),
+    ("prev_year", "Previous Year (PY) — PREVIOUS_YEAR(SUM(col), date_col)"),
+    ("yoy_pct", "YoY Growth (%) — (Current − PY) / PY"),
+    ("rolling_avg", "Rolling Average — ROLLING_AVG(SUM(col), date_col, N)"),
 ]
+
+_GUIDED_TOOLTIPS: Dict[str, str] = {
+    "sum": "Total of a numeric column across the active filter context.",
+    "avg": "Arithmetic mean of a numeric column.",
+    "count_distinct": "Count of unique non-null values (e.g. unique customers).",
+    "ratio": "Safe ratio of two aggregated sums — prevents the 'average of averages' error.",
+    "pct_ratio": "Safe percentage ratio formatted automatically as %.",
+    "pct_rows": "Share of total rows (e.g. churn rate or conversion rate).",
+    "sum_if": "Sum only rows matching a condition (e.g. Region == 'North').",
+    "count_if": "Count rows matching a condition.",
+    "pct_of_total": "Share of Grand Total — ignores both chart grouping and active report slicers.",
+    "pct_of_selected": "Share of Filtered Total — ignores chart grouping while respecting active report slicers.",
+    "ytd": "Cumulative Year-to-Date total through the latest date in context.",
+    "qtd": "Cumulative Quarter-to-Date total through the latest date in context.",
+    "prev_year": "Same date window shifted back exactly 1 year.",
+    "yoy_pct": "Year-over-Year growth percentage comparing current period to prior year.",
+    "rolling_avg": "Trailing rolling average over the selected number of days/periods.",
+}
 
 _INSERT_FUNCTIONS: List[str] = [
     "SUM()",
@@ -67,8 +96,24 @@ _INSERT_FUNCTIONS: List[str] = [
     "SUM_IF(, )",
     "AVG_IF(, )",
     "COUNT_IF()",
+    "SUMX(, )",
+    "AVERAGEX(, )",
+    "CALCULATE(, )",
     "FILTER(, )",
     "ALL()",
+    "ALLSELECTED()",
+    "KEEPFILTERS()",
+    "USERELATIONSHIP(, )",
+    "YTD(, )",
+    "QTD(, )",
+    "MTD(, )",
+    "PREVIOUS_YEAR(, )",
+    "PREVIOUS_MONTH(, )",
+    "ROLLING_AVG(, , 30)",
+    "ROLLING_SUM(, , 30)",
+    "RELATED()",
+    "DISTINCTCOUNT()",
+    "COUNTROWS()",
     "IF(, , )",
     "COALESCE(, 0)",
     "ROUND(, 2)",
@@ -127,9 +172,26 @@ class MetricsPanel(QWidget):
         self._btn_dup.clicked.connect(self._on_duplicate_metric)
         self._btn_del = QPushButton("Delete")
         self._btn_del.clicked.connect(self._on_delete_metric)
+        self._btn_pack = QToolButton()
+        self._btn_pack.setText("Pack ▾")
+        self._btn_pack.setPopupMode(QToolButton.InstantPopup)
+        self._btn_pack.setToolTip(
+            "Export or import reusable metrics as a lightweight .lysemantic.json pack "
+            "(formulas & formatting only — zero raw data)."
+        )
+        pack_menu = QMenu(self._btn_pack)
+        act_exp = pack_menu.addAction("Export Metrics Pack (.lysemantic.json)…")
+        act_exp.setToolTip("Save current metrics as a shareable JSON pack for other workbooks.")
+        act_exp.triggered.connect(self._on_export_pack)
+        act_imp = pack_menu.addAction("Import Metrics Pack (.lysemantic.json)…")
+        act_imp.setToolTip("Load standardized metrics from a .lysemantic.json pack into this session.")
+        act_imp.triggered.connect(self._on_import_pack)
+        self._btn_pack.setMenu(pack_menu)
+
         btn_row.addWidget(self._btn_new)
         btn_row.addWidget(self._btn_dup)
         btn_row.addWidget(self._btn_del)
+        btn_row.addWidget(self._btn_pack)
         left_lay.addLayout(btn_row)
 
         self._list = QListWidget()
@@ -163,8 +225,11 @@ class MetricsPanel(QWidget):
         g_lay = QFormLayout(guided_tab)
         g_lay.setSpacing(6)
         self._cb_template = QComboBox()
-        for key, lbl in _GUIDED_TEMPLATES:
+        self._cb_template.setToolTip("Pick a calculation pattern — hover any option for a quick explanation.")
+        for idx_t, (key, lbl) in enumerate(_GUIDED_TEMPLATES):
             self._cb_template.addItem(lbl, key)
+            if key in _GUIDED_TOOLTIPS:
+                self._cb_template.setItemData(idx_t, _GUIDED_TOOLTIPS[key], Qt.ToolTipRole)
         self._cb_template.currentIndexChanged.connect(self._sync_guided_fields)
 
         self._cb_col_a = QComboBox()
@@ -172,8 +237,18 @@ class MetricsPanel(QWidget):
         self._cb_cond_col = QComboBox()
         self._le_cond_val = QLineEdit()
         self._le_cond_val.setPlaceholderText('e.g. 1 or "France"')
+        self._cb_date_col = QComboBox()
+        self._cb_date_col.setToolTip(
+            "Date column used for YTD, QTD, Previous Year, YoY, or Rolling calculations "
+            "(or leave on your Calendar Date Table column)."
+        )
+        self._sp_periods = QSpinBox()
+        self._sp_periods.setRange(1, 3650)
+        self._sp_periods.setValue(30)
+        self._sp_periods.setToolTip("Number of trailing days/periods included in the rolling window.")
 
         self._btn_apply_guided = QPushButton("Generate Formula ↓")
+        self._btn_apply_guided.setToolTip("Populate the Formula Editor and run an instant preview.")
         self._btn_apply_guided.clicked.connect(self._apply_guided_template)
 
         g_lay.addRow("Calculation:", self._cb_template)
@@ -185,6 +260,10 @@ class MetricsPanel(QWidget):
         g_lay.addRow(self._lbl_cond_col, self._cb_cond_col)
         self._lbl_cond_val = QLabel("Equals Value:")
         g_lay.addRow(self._lbl_cond_val, self._le_cond_val)
+        self._lbl_date_col = QLabel("Date Column:")
+        g_lay.addRow(self._lbl_date_col, self._cb_date_col)
+        self._lbl_periods = QLabel("Window (days):")
+        g_lay.addRow(self._lbl_periods, self._sp_periods)
         g_lay.addRow("", self._btn_apply_guided)
         self._mode_tabs.addTab(guided_tab, "✨ Guided Builder")
 
@@ -205,8 +284,13 @@ class MetricsPanel(QWidget):
         btn_ins_metric.clicked.connect(self._insert_metric_token)
 
         self._cb_ins_fn = QComboBox()
-        for fn in _INSERT_FUNCTIONS:
+        self._cb_ins_fn.setToolTip("Choose a function to insert — hover any item for syntax & usage guidance.")
+        for idx_f, fn in enumerate(_INSERT_FUNCTIONS):
             self._cb_ins_fn.addItem(fn)
+            fn_key = fn.split("(", 1)[0].strip().upper()
+            doc = METRIC_FUNCTION_DOCS.get(fn_key)
+            if doc:
+                self._cb_ins_fn.setItemData(idx_f, doc, Qt.ToolTipRole)
         btn_ins_fn = QPushButton("+ Fn")
         btn_ins_fn.clicked.connect(self._insert_fn_token)
 
@@ -247,8 +331,15 @@ class MetricsPanel(QWidget):
             self._cb_fmt.addItem(lbl, code)
 
         self._cb_unit = QComboBox()
-        for u in ("auto", "K", "M", "B", "T"):
-            self._cb_unit.addItem(u, u)
+        for code, lbl in (
+            ("auto", "Auto"),
+            ("none", "None"),
+            ("thousands", "K"),
+            ("millions", "M"),
+            ("billions", "B"),
+            ("trillions", "T"),
+        ):
+            self._cb_unit.addItem(lbl, code)
 
         self._sp_decimals = QSpinBox()
         self._sp_decimals.setRange(0, 6)
@@ -304,7 +395,7 @@ class MetricsPanel(QWidget):
     def refresh(self) -> None:
         """Reload available columns (single-table or multi-table model) and saved metrics."""
         self._available_columns = self._collect_columns()
-        for cb in (self._cb_col_a, self._cb_col_b, self._cb_cond_col, self._cb_ins_col):
+        for cb in (self._cb_col_a, self._cb_col_b, self._cb_cond_col, self._cb_date_col, self._cb_ins_col):
             prev = cb.currentData()
             cb.blockSignals(True)
             cb.clear()
@@ -325,15 +416,17 @@ class MetricsPanel(QWidget):
             for tname, meta in model.tables.items():
                 tlabel = model.display_name_for_table(tname) if hasattr(model, "display_name_for_table") else tname
                 for col in (meta.columns or []):
-                    raw_tok = f"{tname}.{col}"
-                    tok = f"`{raw_tok}`" if any(ch in raw_tok for ch in " -+/()[]") else raw_tok
+                    _t_safe = bool(tname) and all(ch.isalnum() or ch == "_" for ch in tname) and not tname[0].isdigit()
+                    _c_safe = bool(col) and all(ch.isalnum() or ch == "_" for ch in col) and not col[0].isdigit()
+                    tok = f"{tname}.{col}" if (_t_safe and _c_safe) else f"`{tname}`.`{col}`"
                     out.append((f"{tlabel} › {col}", tok))
             return out
         df = getattr(self.bridge, "df", None)
         if df is not None and hasattr(df, "columns"):
             for col in df.columns:
                 c = str(col)
-                tok = f"`{c}`" if any(ch in c for ch in " .-+/()[]") else c
+                _c_safe = bool(c) and all(ch.isalnum() or ch == "_" for ch in c) and not c[0].isdigit()
+                tok = c if _c_safe else f"`{c}`"
                 out.append((c, tok))
         return out
 
@@ -364,6 +457,8 @@ class MetricsPanel(QWidget):
         key = str(self._cb_template.currentData() or "sum")
         needs_b = key in {"ratio", "pct_ratio"}
         needs_cond = key in {"sum_if", "count_if"}
+        needs_date = key in {"ytd", "qtd", "prev_year", "yoy_pct", "rolling_avg"}
+        needs_periods = key == "rolling_avg"
         needs_a = key != "count_if"
 
         self._lbl_col_a.setVisible(needs_a)
@@ -374,6 +469,12 @@ class MetricsPanel(QWidget):
         self._cb_cond_col.setVisible(needs_cond)
         self._lbl_cond_val.setVisible(needs_cond)
         self._le_cond_val.setVisible(needs_cond)
+        self._lbl_date_col.setVisible(needs_date)
+        self._cb_date_col.setVisible(needs_date)
+        self._lbl_periods.setVisible(needs_periods)
+        self._sp_periods.setVisible(needs_periods)
+        if key in _GUIDED_TOOLTIPS:
+            self._cb_template.setToolTip(_GUIDED_TOOLTIPS[key])
 
     def _apply_guided_template(self) -> None:
         key = str(self._cb_template.currentData() or "sum")
@@ -399,10 +500,10 @@ class MetricsPanel(QWidget):
         elif key == "ratio" and a and b:
             formula = f"DIVIDE(SUM({a}), SUM({b}))"
         elif key == "pct_ratio" and a and b:
-            formula = f"DIVIDE(SUM({a}), SUM({b})) * 100"
+            formula = f"DIVIDE(SUM({a}), SUM({b}))"
             suggested_fmt = "percent"
         elif key == "pct_rows" and a:
-            formula = f"DIVIDE(SUM({a}), COUNT_ROWS()) * 100"
+            formula = f"DIVIDE(SUM({a}), COUNT_ROWS())"
             suggested_fmt = "percent"
         elif key == "sum_if" and a and cc and cv:
             formula = f"SUM_IF({a}, {cc} == {cv})"
@@ -410,8 +511,30 @@ class MetricsPanel(QWidget):
             formula = f"COUNT_IF({cc} == {cv})"
             suggested_fmt = "integer"
         elif key == "pct_of_total" and a:
-            formula = f"DIVIDE(SUM({a}), ALL(SUM({a}))) * 100"
+            formula = f"DIVIDE(SUM({a}), ALL(SUM({a})))"
             suggested_fmt = "percent"
+        elif key == "pct_of_selected" and a:
+            formula = f"DIVIDE(SUM({a}), ALLSELECTED(SUM({a})))"
+            suggested_fmt = "percent"
+        elif key == "ytd" and a:
+            dt = str(self._cb_date_col.currentData() or "")
+            formula = f"YTD(SUM({a}), {dt})" if dt else f"YTD(SUM({a}))"
+        elif key == "qtd" and a:
+            dt = str(self._cb_date_col.currentData() or "")
+            formula = f"QTD(SUM({a}), {dt})" if dt else f"QTD(SUM({a}))"
+        elif key == "prev_year" and a:
+            dt = str(self._cb_date_col.currentData() or "")
+            formula = f"PREVIOUS_YEAR(SUM({a}), {dt})" if dt else f"PREVIOUS_YEAR(SUM({a}))"
+        elif key == "yoy_pct" and a:
+            dt = str(self._cb_date_col.currentData() or "")
+            py = f"PREVIOUS_YEAR(SUM({a}), {dt})" if dt else f"PREVIOUS_YEAR(SUM({a}))"
+            formula = f"DIVIDE(SUM({a}) - {py}, {py})"
+            suggested_fmt = "percent"
+        elif key == "rolling_avg" and a:
+            dt = str(self._cb_date_col.currentData() or "")
+            days = int(self._sp_periods.value())
+            if dt:
+                formula = f"ROLLING_AVG(SUM({a}), {dt}, {days})"
 
         if not formula:
             self._lbl_preview.setText("Select the required columns/value for this template first.")
@@ -468,11 +591,14 @@ class MetricsPanel(QWidget):
         self._le_name.setText(m.name)
         self._le_desc.setText(m.description)
         self._txt_formula.setPlainText(m.formula)
-        for cb, val in ((self._cb_fmt, m.number_format), (self._cb_unit, m.unit)):
+        norm_fmt = m.normalized_format_type() if hasattr(m, "normalized_format_type") else m.number_format
+        norm_unit = m.normalized_units() if hasattr(m, "normalized_units") else m.unit
+        for cb, val in ((self._cb_fmt, norm_fmt), (self._cb_unit, norm_unit)):
             idx = cb.findData(val)
             if idx >= 0:
                 cb.setCurrentIndex(idx)
-        self._sp_decimals.setValue(int(m.decimals))
+        raw_dec = m.normalized_decimals() if hasattr(m, "normalized_decimals") else m.decimals
+        self._sp_decimals.setValue(2 if raw_dec == "auto" else int(raw_dec))
         self._le_prefix.setText(m.prefix)
         self._le_suffix.setText(m.suffix)
         self._mode_tabs.setCurrentIndex(1)
@@ -526,6 +652,46 @@ class MetricsPanel(QWidget):
         self._on_new_metric()
         self.bridge.notify_semantic_catalog_changed()
         self.metric_changed.emit(f"Deleted metric '{m.name}'")
+
+    def _on_export_pack(self) -> None:
+        catalog = getattr(self.bridge, "semantic_catalog", None)
+        if catalog is None or catalog.is_empty():
+            QMessageBox.information(self, "Export Metrics Pack", "Define at least one metric before exporting.")
+            return
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export Semantic Metrics Pack",
+            "metrics_pack.lysemantic.json",
+            "Lytrize Semantic Pack (*.lysemantic.json);;JSON Files (*.json)",
+        )
+        if not path:
+            return
+        try:
+            catalog.export_pack_file(path)
+            self.metric_changed.emit(f"Exported {len(catalog)} metric(s) to {Path(path).name}")
+        except Exception as exc:
+            QMessageBox.warning(self, "Export Failed", str(exc))
+
+    def _on_import_pack(self) -> None:
+        catalog = getattr(self.bridge, "semantic_catalog", None)
+        if catalog is None:
+            return
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Import Semantic Metrics Pack",
+            "",
+            "Lytrize Semantic Pack (*.lysemantic.json *.json);;All Files (*)",
+        )
+        if not path:
+            return
+        try:
+            count, warnings = catalog.import_pack_file(path, merge=True)
+            self.bridge.notify_semantic_catalog_changed()
+            self._refresh_list()
+            note = f" ({len(warnings)} skipped)" if warnings else ""
+            self.metric_changed.emit(f"Imported {count} metric(s){note}")
+        except Exception as exc:
+            QMessageBox.warning(self, "Import Failed", str(exc))
 
     def _build_draft_spec(self) -> MetricSpec:
         name = self._le_name.text().strip() or "Untitled Metric"

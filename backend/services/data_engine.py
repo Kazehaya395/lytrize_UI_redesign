@@ -138,9 +138,22 @@ def _safe_ident(name: str) -> str:
 
 
 @contextmanager
+def _default_duckdb_memory_limit() -> str:
+    """Compute a safe DuckDB memory ceiling (<=1024MB on 8 GB RAM systems)."""
+    try:
+        if hasattr(os, "sysconf") and "SC_PAGE_SIZE" in os.sysconf_names and "SC_PHYS_PAGES" in os.sysconf_names:
+            total_mb = (os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")) // (1024 * 1024)
+            if total_mb <= 9216:
+                return f"{max(512, min(1024, int(total_mb * 0.14)))}MB"
+            return f"{min(2048, int(total_mb * 0.18))}MB"
+    except Exception:
+        pass
+    return "1024MB"
+
+
 def duckdb_connection(
     *,
-    memory_limit: str = "2GB",
+    memory_limit: Optional[str] = None,
     temp_dir: Optional[Path] = None,
     threads: Optional[int] = None,
 ) -> Iterator[Any]:
@@ -151,18 +164,24 @@ def duckdb_connection(
     spill.mkdir(parents=True, exist_ok=True)
     con = duckdb.connect(":memory:")
     try:
-        safe_mem = str(memory_limit or "2GB").strip()
+        default_mem = _default_duckdb_memory_limit()
+        safe_mem = str(memory_limit or default_mem).strip()
         if not re.fullmatch(r"\d+(?:\.\d+)?\s*(?:B|KB|MB|GB|TB|KiB|MiB|GiB|TiB)", safe_mem, re.I):
-            safe_mem = "2GB"
+            safe_mem = default_mem
         con.execute(f"SET memory_limit = '{safe_mem}'")
         escaped_spill = str(spill).replace("'", "''")
         con.execute(f"SET temp_directory = '{escaped_spill}'")
-        n_threads = threads or max(1, min(8, (os.cpu_count() or 2)))
+        n_threads = threads or max(1, min(4, (os.cpu_count() or 2)))
         con.execute(f"SET threads = {int(n_threads)}")
         yield con
     finally:
         try:
             con.close()
+        except Exception:
+            pass
+        try:
+            for sp_file in spill.glob("duckdb_temp_*"):
+                sp_file.unlink(missing_ok=True)
         except Exception:
             pass
 

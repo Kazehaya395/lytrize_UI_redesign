@@ -190,17 +190,27 @@ def available_widgets(df, column: str, roles: Optional[dict] = None) -> list:
         if hasattr(series.dtype, "is_temporal")
         else series.dtype in (pl.Date, pl.Datetime, pl.Time)
     )
+    is_raw_numeric = (
+        series.dtype.is_numeric()
+        if hasattr(series.dtype, "is_numeric")
+        else False
+    )
     is_datetime = is_temporal or _series_is_datetime_text(series)
-    is_measure = str(column) in measures or is_datetime
+    bounds = numeric_bounds(df, column)
+    has_usable_range = not bounds_are_degenerate(bounds)
+    is_numeric_ranged = has_usable_range and bounds.get("kind") == "numeric"
+    # Offer the range slider (and top_n) for ALL numeric columns — including
+    # numeric dimensions (Year, Age, Tenure, CreditScore) and currency/formatted
+    # numeric text columns (e.g. '€130170.82', '$1,250.50') — whenever a valid
+    # non-degenerate min..max range exists.
+    is_measure = str(column) in measures or is_raw_numeric or is_numeric_ranged or is_datetime
 
     kinds = list(_WIDGETS_FOR_MEASURE if is_measure
                  else _WIDGETS_FOR_DIMENSION)
-    bounds = numeric_bounds(df, column)
-    if "slider" in kinds:
+    if "slider" in kinds and not has_usable_range:
         # A slider needs a RANGE, not just bounds: a constant column reports
         # min == max, and a handle that cannot move is not a control.
-        if bounds_are_degenerate(bounds):
-            kinds.remove("slider")
+        kinds.remove("slider")
     # Temporal columns get BOTH temporal controls (decision Q2c). `slider` is
     # a draggable epoch range; `date_range` is a pair of date pickers for
     # exact days. Only offered when the column really is temporal -- a date
@@ -454,6 +464,8 @@ def slicers_for_chart(slicers: Optional[list], uid: str) -> list:
             out.append(s)
         elif scope in ("chart", "charts") and str(uid) in _slicer_targets(s):
             out.append(s)
+        elif scope == "column" and (not _slicer_targets(s) or str(uid) in _slicer_targets(s)):
+            out.append(s)
     return out
 
 
@@ -469,7 +481,7 @@ def filter_frames_by_chart(df, slicers: Optional[list], uids) -> dict:
     out: dict = {}
     for uid in uids:
         applicable = slicers_for_chart(slicers, uid)
-        key = tuple(sorted(str(s.get("uid") or "") for s in applicable))
+        key = tuple(sorted((str(s.get("uid") or ""), str(s.get("column") or s.get("col") or ""), str(s.get("values") or ""), str(s.get("low") or ""), str(s.get("high") or "")) for s in applicable))
         if key not in cache:
             cache[key] = filter_frame(df, applicable)
         out[uid] = cache[key]

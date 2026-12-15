@@ -61,8 +61,41 @@ _PICKER_MIMETYPES = ",".join([
 ])
 
 _CHUNK_SIZE = 1024 * 1024  # 1 MB streaming chunks
+_DEFAULT_MAX_DOWNLOAD_MB = 500
 GOOGLE_FOLDER_MIME = "application/vnd.google-apps.folder"
 _SUPPORTED_DRIVE_EXTS = {".csv", ".xlsx", ".xls", ".parquet", ".pq", ".tsv"}
+
+
+def _max_download_bytes() -> int:
+    """Return configured maximum cloud download size in bytes (default 500 MB)."""
+    raw = (os.environ.get("LYTRIZE_MAX_CLOUD_DOWNLOAD_MB") or "").strip()
+    try:
+        mb = float(raw) if raw else float(_DEFAULT_MAX_DOWNLOAD_MB)
+        if mb <= 0:
+            mb = float(_DEFAULT_MAX_DOWNLOAD_MB)
+    except ValueError:
+        mb = float(_DEFAULT_MAX_DOWNLOAD_MB)
+    return int(mb * 1024 * 1024)
+
+
+class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Enforce HTTPS-only redirects and strip Authorization on cross-host redirects."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        scheme = (urllib.parse.urlsplit(newurl).scheme or "").lower()
+        if scheme != "https":
+            raise CloudError(f"Blocked insecure ({scheme or 'unknown'}) redirect during Google Drive download.")
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is not None:
+            old_host = (urllib.parse.urlsplit(req.full_url).hostname or "").lower()
+            new_host = (urllib.parse.urlsplit(newurl).hostname or "").lower()
+            if old_host != new_host:
+                new_req.headers.pop("Authorization", None)
+                new_req.unredirected_hdrs.pop("Authorization", None)
+        return new_req
+
+
+_DOWNLOAD_OPENER = urllib.request.build_opener(_HttpsOnlyRedirectHandler())
 
 
 @dataclass
@@ -166,6 +199,7 @@ class GoogleDriveProvider(CloudProvider):
         self,
         *,
         force_interactive: bool = False,
+        force_refresh: bool = False,
         cancel_event: Optional[threading.Event] = None,
     ) -> str:
         """Perform authenticate."""
@@ -176,7 +210,7 @@ class GoogleDriveProvider(CloudProvider):
         if not force_interactive:
             access_token = str(tok.get("access_token") or "")
             expires_at = float(tok.get("expires_at") or 0.0)
-            if access_token and expires_at > now + 60.0:
+            if not force_refresh and access_token and expires_at > now + 60.0:
                 return access_token
             refresh_token = str(tok.get("refresh_token") or "")
             if refresh_token:
@@ -396,7 +430,7 @@ class GoogleDriveProvider(CloudProvider):
         except urllib.error.HTTPError as exc:
             status, text, parsed = _parse_http_error(exc)
             if status == 401 and not _retried:
-                self.authenticate()
+                self.authenticate(force_refresh=True)
                 return self.list_authorized_items(folder_id=folder_id, _retried=True)
             if status == 429:
                 retry_after = float(exc.headers.get("Retry-After") or 60.0)
@@ -461,7 +495,7 @@ class GoogleDriveProvider(CloudProvider):
         except urllib.error.HTTPError as exc:
             status, text, parsed = _parse_http_error(exc)
             if status == 401 and not _retried:
-                new_tok = self.authenticate()
+                new_tok = self.authenticate(force_refresh=True)
                 return self._get_file_metadata_raw(file_id, new_tok, _retried=True)
             if status == 429:
                 retry_after = float(exc.headers.get("Retry-After") or 60.0)
@@ -535,10 +569,17 @@ class GoogleDriveProvider(CloudProvider):
         dest_path = cache_dir / f"{safe_id}{ext}"
         part_path = cache_dir / f"{safe_id}.{secrets.token_hex(4)}.part"
 
+        max_bytes = _max_download_bytes()
         req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
         try:
-            with urllib.request.urlopen(req, timeout=120) as resp:
+            with _DOWNLOAD_OPENER.open(req, timeout=120) as resp:
                 total = int(resp.headers.get("Content-Length") or file_ref.size_bytes or 0)
+                if total > max_bytes:
+                    limit_mb = max(1, max_bytes // (1024 * 1024))
+                    raise CloudError(
+                        f"Google Drive file exceeds the {limit_mb} MB download safety limit "
+                        "(set LYTRIZE_MAX_CLOUD_DOWNLOAD_MB to adjust)."
+                    )
                 downloaded = 0
                 with open(part_path, "wb") as fh:
                     while True:
@@ -547,8 +588,14 @@ class GoogleDriveProvider(CloudProvider):
                         chunk = resp.read(_CHUNK_SIZE)
                         if not chunk:
                             break
-                        fh.write(chunk)
                         downloaded += len(chunk)
+                        if downloaded > max_bytes:
+                            limit_mb = max(1, max_bytes // (1024 * 1024))
+                            raise CloudError(
+                                f"Google Drive download aborted: exceeded the {limit_mb} MB safety limit "
+                                "(set LYTRIZE_MAX_CLOUD_DOWNLOAD_MB to adjust)."
+                            )
+                        fh.write(chunk)
                         if progress_cb is not None:
                             progress_cb(downloaded, total)
             os.replace(part_path, dest_path)
@@ -560,7 +607,7 @@ class GoogleDriveProvider(CloudProvider):
             self._safe_unlink(part_path)
             status, text, parsed = _parse_http_error(exc)
             if status == 401 and not _retried:
-                self.authenticate(cancel_event=cancel_event)
+                self.authenticate(force_refresh=True, cancel_event=cancel_event)
                 return self.download_to_cache(
                     file_ref,
                     progress_cb=progress_cb,

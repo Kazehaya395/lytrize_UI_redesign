@@ -726,32 +726,7 @@ class HomePage(QWidget):
                         if (getattr(cur, "rowcount", 0) or 0) > 0:
                             break
                     else:
-                        # Stale/wrong id in UI: resolve by current name for same user.
-                        cur.execute(
-                            _raw_ph(
-                                "SELECT id FROM sessions WHERE session_name=? AND user_id=? "
-                                "ORDER BY COALESCE(updated_at, created_at) DESC"
-                            ),
-                            (name, user_id),
-                        )
-                        rows = cur.fetchall() or []
-                        if not rows:
-                            cur.execute(
-                                _raw_ph(
-                                    "SELECT id FROM sessions WHERE session_name=? "
-                                    "ORDER BY COALESCE(updated_at, created_at) DESC"
-                                ),
-                                (name,),
-                            )
-                            rows = cur.fetchall() or []
-                        for r in rows:
-                            try:
-                                cur.execute(
-                                    _raw_ph("UPDATE sessions SET session_name=?, updated_at=CURRENT_TIMESTAMP WHERE id=?"),
-                                    (new_name, r[0]),
-                                )
-                            except Exception:
-                                pass
+                        log.warning("Fallback rename skipped: no session row matched id=%s", sid)
             except Exception as exc:
                 log.error("Direct fallback rename failed for sid=%s: %s", sid, exc)
             for _fn in (get_user_sessions.cache_clear, invalidate_sessions_cache):
@@ -822,9 +797,7 @@ class HomePage(QWidget):
         # Verify actual DB state (guards against stale-cache / wrong-module-instance).
         def _still_present() -> bool:
             rows = self._sessions or []
-            by_id = any(str(row[0]) == str(sid) for row in rows)
-            by_name = any(str(row[1] or "") == str(name) for row in rows)
-            return by_id or by_name
+            return any(str(row[0]) == str(sid) for row in rows)
 
         still_there = _still_present()
         if still_there:
@@ -844,39 +817,8 @@ class HomePage(QWidget):
                         )
                         if (getattr(cur, "rowcount", 0) or 0) > 0:
                             break
-                    # If still there (stale/wrong id shown), remove by matching name
-                    # for this user. This is a last resort for the ghost-row case.
-                    cur.execute(
-                        _raw_ph("SELECT id FROM sessions WHERE CAST(id AS TEXT)=CAST(? AS TEXT)"),
-                        (str(sid),),
-                    )
-                    if cur.fetchone() is not None:
-                        pass
-                    else:
-                        # The sid is not in DB (ghost/stale id). Delete by real id(s)
-                        # matching this visible row's name for the same user.
-                        cur.execute(
-                            _raw_ph(
-                                "SELECT id FROM sessions WHERE session_name=? AND user_id=? "
-                                "ORDER BY COALESCE(updated_at, created_at) DESC"
-                            ),
-                            (name, user_id),
-                        )
-                        name_rows = cur.fetchall() or []
-                        if not name_rows:
-                            cur.execute(
-                                _raw_ph(
-                                    "SELECT id FROM sessions WHERE session_name=? "
-                                    "ORDER BY COALESCE(updated_at, created_at) DESC"
-                                ),
-                                (name,),
-                            )
-                            name_rows = cur.fetchall() or []
-                        for r in name_rows:
-                            try:
-                                cur.execute(_raw_ph("DELETE FROM sessions WHERE id=?"), (r[0],))
-                            except Exception:
-                                pass
+                    # Never fall back to deleting by session_name — duplicate-named
+                    # sessions must remain intact when only one sid was deleted.
             except Exception as exc:
                 log.error("Direct fallback delete failed for sid=%s: %s", sid, exc)
             for _fn in (get_user_sessions.cache_clear, invalidate_sessions_cache):
@@ -889,14 +831,11 @@ class HomePage(QWidget):
             still_there = _still_present()
 
         if still_there:
-            # Final fallback: if list still shows the same named session, remove by name.
             try:
                 from modules.database import _db as _raw_db, _ph as _raw_ph
                 with _raw_db() as conn:
                     cur = conn.cursor()
-                    cur.execute(_raw_ph("DELETE FROM sessions WHERE session_name=? AND user_id=?"), (name, user_id))
-                    if (getattr(cur, "rowcount", 0) or 0) == 0:
-                        cur.execute(_raw_ph("DELETE FROM sessions WHERE session_name=?"), (name,))
+                    cur.execute(_raw_ph("DELETE FROM sessions WHERE id=? AND user_id=?"), (sid, user_id))
                 for _fn in (get_user_sessions.cache_clear, invalidate_sessions_cache):
                     try:
                         _fn()

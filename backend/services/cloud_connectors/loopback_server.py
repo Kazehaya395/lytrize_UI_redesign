@@ -45,6 +45,18 @@ _SUCCESS_HTML = """<!doctype html>
 """
 
 
+def _safe_js_json(val: Any) -> str:
+    """Serialize ``val`` as JSON safe to embed inside an inline HTML ``<script>`` tag."""
+    return (
+        json.dumps(val)
+        .replace("<", r"\u003c")
+        .replace(">", r"\u003e")
+        .replace("&", r"\u0026")
+        .replace("\u2028", r"\u2028")
+        .replace("\u2029", r"\u2029")
+    )
+
+
 def _render_status_page(title: str, body: str) -> bytes:
     """Render status page."""
     return (
@@ -72,12 +84,28 @@ def run_oauth_loopback(
     done = threading.Event()
     result: Dict[str, str] = {}
     error_holder: Dict[str, str] = {}
+    allowed_hosts: set[str] = set()
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
 
+        def _is_valid_host(self) -> bool:
+            host = (self.headers.get("Host") or "").strip().lower()
+            return bool(host and host in allowed_hosts)
+
+        def _send_security_headers(self) -> None:
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+
         def do_GET(self) -> None:  # noqa: N802
+            if not self._is_valid_host():
+                self.send_response(403)
+                self.end_headers()
+                return
             parsed = urllib.parse.urlsplit(self.path)
             if parsed.path != "/oauth/callback":
                 self.send_response(404)
@@ -96,20 +124,20 @@ def run_oauth_loopback(
                     f"Lytrize did not receive access ({err}). You can close this tab.",
                 )
                 self.send_response(200)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self._send_security_headers()
                 self.end_headers()
                 self.wfile.write(body)
                 done.set()
                 return
 
-            if not code or state != expected_state:
+            if not code or not secrets.compare_digest(state, expected_state):
                 error_holder["error"] = "OAuth state mismatch or missing authorization code."
                 body = _render_status_page(
                     "Sign-in Error",
                     "Invalid OAuth callback state. Please close this tab and retry from Lytrize.",
                 )
                 self.send_response(400)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self._send_security_headers()
                 self.end_headers()
                 self.wfile.write(body)
                 done.set()
@@ -122,7 +150,7 @@ def run_oauth_loopback(
                 "Selection complete! You can close this tab and return to Lytrize.",
             )
             self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self._send_security_headers()
             self.end_headers()
             self.wfile.write(body)
             done.set()
@@ -299,14 +327,6 @@ def run_google_picker_loopback(
     done = threading.Event()
     payload_holder: Dict[str, Any] = {}
 
-    def _safe_js_json(val: Any) -> str:
-        return (
-            json.dumps(val)
-            .replace("<", "\u003c")
-            .replace(">", "\u003e")
-            .replace("&", "\u0026")
-        )
-
     page_bytes = (
         _PICKER_HTML
         .replace("__ACCESS_TOKEN__", _safe_js_json(access_token))
@@ -383,6 +403,7 @@ def run_google_picker_loopback(
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     server.timeout = 0.5
     port = server.server_address[1]
+    allowed_hosts.update({f"localhost:{port}", f"127.0.0.1:{port}"})
     picker_url = f"http://localhost:{port}/picker"
 
     serve_thread = threading.Thread(target=server.serve_forever, daemon=True)

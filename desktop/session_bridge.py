@@ -172,7 +172,9 @@ class SessionBridge(QObject):
             )
         previous = bool(step.enabled)
         step.enabled = not previous
-        out_df, errors = self.pipeline.replay(self.pipeline.base_df)
+        _dm = getattr(self, "data_model", None)
+        _act_tbl = str(self.get("active_model_table", "") or (getattr(_dm, "default_table", "") if _dm else "") or "")
+        out_df, errors = self.pipeline.replay(self.pipeline.base_df, data_model=_dm, active_table=_act_tbl)
         if errors:
             step.enabled = previous
             self.pipeline_changed.emit()
@@ -192,11 +194,18 @@ class SessionBridge(QObject):
                 "dataset is not available in this restored session. Steps are "
                 "preserved for audit/export only."
             )
+        prev_steps_snapshot = self.pipeline._snapshot_steps()
+        prev_undo_len = len(self.pipeline._undo_stack)
         ok = self.pipeline.delete_step(step_id, prev_df=self._manager.df)
         if not ok:
             return False, "Step not found."
-        out_df, errors = self.pipeline.replay(self.pipeline.base_df)
+        _dm = getattr(self, "data_model", None)
+        _act_tbl = str(self.get("active_model_table", "") or (getattr(_dm, "default_table", "") if _dm else "") or "")
+        out_df, errors = self.pipeline.replay(self.pipeline.base_df, data_model=_dm, active_table=_act_tbl)
         if errors:
+            self.pipeline.steps = prev_steps_snapshot
+            if len(self.pipeline._undo_stack) > prev_undo_len:
+                self.pipeline._undo_stack.pop()
             self.pipeline_changed.emit()
             return False, errors[0]["error"]
         self._manager.set_df(out_df)
@@ -217,7 +226,9 @@ class SessionBridge(QObject):
             )
         if self.pipeline.base_df is None:
             self.pipeline.base_df = start
-        out_df, errors = self.pipeline.replay(start)
+        _dm = getattr(self, "data_model", None)
+        _act_tbl = str(self.get("active_model_table", "") or (getattr(_dm, "default_table", "") if _dm else "") or "")
+        out_df, errors = self.pipeline.replay(start, data_model=_dm, active_table=_act_tbl)
         if errors:
             self.pipeline_changed.emit()
             return False, errors[0]["error"]
@@ -331,14 +342,25 @@ class SessionBridge(QObject):
                 return
 
     def remove_chart(self, uid: str) -> None:
-        """Remove a chart from the session."""
+        """Remove a chart and its associated metadata/note keys from the session."""
         charts = list(self._manager.get("charts", []))
         charts = [c for c in charts if c[0] != uid]
+        for prefix in ("chart_type_", "chart_meta_", "chart_note_"):
+            try:
+                self._manager.delete(f"{prefix}{uid}")
+            except Exception:
+                pass
         self._manager.set("charts", charts)
         self.charts_changed.emit(charts)
 
     def clear_charts(self) -> None:
-        """Remove all charts."""
+        """Remove all charts and their associated metadata/note keys."""
+        for k in list(k for k, _ in self._manager.items()):
+            if k.startswith(("chart_type_", "chart_meta_", "chart_note_")):
+                try:
+                    self._manager.delete(k)
+                except Exception:
+                    pass
         self._manager.set("charts", [])
         self.charts_changed.emit([])
 
@@ -534,7 +556,7 @@ class SessionBridge(QObject):
         for k, v in self._manager.items():
             if k.startswith("ex_") and k not in (
                 "ex_bg_image", "ex_chart_image", "ex_kpi_image",
-                "ex_title_image", "ex_card_image", "ex_chart_image_overrides",
+                "ex_title_image", "ex_card_image", "ex_tab_image", "ex_chart_image_overrides",
             ):
                 export_style[k] = v
         export_colours_json = json.dumps(export_style, default=str)
@@ -655,7 +677,12 @@ class SessionBridge(QObject):
                     has_page_content = not page_state._informationless(st_chk)
                 except Exception:
                     has_page_content = False
-            if not has_page_content:
+            has_data_work = bool(
+                df is not None
+                or (draft.get("pipeline_json") and draft.get("pipeline_json") not in ("[]", "{}"))
+                or (draft.get("model_json") and draft.get("model_json") not in ("{}", "[]"))
+            )
+            if not has_page_content and not has_data_work:
                 return False
 
         # -- Scalar & style state FIRST, before bulk charts_changed signal --

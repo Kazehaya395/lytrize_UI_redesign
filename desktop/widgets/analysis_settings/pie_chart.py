@@ -82,6 +82,9 @@ class PieChartSettings(StatisticalSettings):
         cb = QComboBox()
         cap_widget(cb, GEN_W)
         cb.addItems([str(i) for i in items])
+        if 'palette' in str(title or '').lower():
+            from desktop.widgets.analysis_settings.base import apply_palette_swatches
+            apply_palette_swatches(cb)
         idx = cb.findText(str(current)) if current not in (None, '') else -1
         cb.setCurrentIndex(idx if idx >= 0 else 0)
         cb.currentTextChanged.connect(on_change)

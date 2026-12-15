@@ -3,7 +3,7 @@ from __future__ import annotations
 import math
 import logging
 from PySide6.QtCore import QPoint, QRect, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QPalette, QStandardItem, QStandardItemModel
+from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPalette, QPixmap, QStandardItem, QStandardItemModel
 from PySide6.QtWidgets import (QApplication, QColorDialog, QCheckBox, QComboBox, QDoubleSpinBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QLineEdit, QPushButton, QSizePolicy, QSlider, QSpinBox, QStyle, QStyledItemDelegate, QStyleOptionButton, QStyleOptionViewItem, QVBoxLayout, QWidget)
 from desktop.theme import group_label_style, label_style, resolve_color, input_style, PAGE_MARGINS
 
@@ -1149,3 +1149,52 @@ def restyle_tree(root):
                     pass
     except Exception:
         pass
+
+
+def apply_palette_swatches(combo: QComboBox, palettes: dict | None = None) -> None:
+    """Attach compact 5-color swatch icons to each palette entry in *combo*.
+
+    The first two swatches correspond to Primary (Y1) and Secondary (Y2) series
+    in dual-axis charts, letting users judge contrast directly from the dropdown.
+    """
+    if combo is None:
+        return
+    try:
+        if palettes is None:
+            from modules.charts import PALETTES as _PALETTES
+            palettes = _PALETTES
+    except Exception:
+        return
+    if not isinstance(palettes, dict) or not palettes:
+        return
+    swatches = 5
+    dot = 9
+    gap = 2
+    w = swatches * dot + (swatches - 1) * gap + 4
+    h = 14
+    combo.setIconSize(QSize(w, h))
+    for idx in range(combo.count()):
+        name = combo.itemText(idx)
+        cols = palettes.get(name)
+        if not cols:
+            continue
+        pm = QPixmap(w, h)
+        pm.fill(Qt.transparent)
+        painter = QPainter(pm)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        for j, hex_c in enumerate(list(cols)[:swatches]):
+            c = QColor(str(hex_c))
+            if not c.isValid():
+                continue
+            x = 2 + j * (dot + gap)
+            y = (h - dot) // 2
+            painter.setPen(QColor(255, 255, 255, 110) if j < 2 else QColor(0, 0, 0, 55))
+            painter.setBrush(c)
+            painter.drawRoundedRect(x, y, dot, dot, 2.5, 2.5)
+        painter.end()
+        combo.setItemIcon(idx, QIcon(pm))
+    if not combo.toolTip():
+        combo.setToolTip(
+            "Choose a color palette. The first 2 swatches map to Primary (Y1) "
+            "and Secondary (Y2) series on dual-axis charts."
+        )

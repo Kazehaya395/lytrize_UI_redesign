@@ -417,6 +417,33 @@
       return formatLyValue(value, tooltipNumberFormat);
     };
     var tooltipBackground = autoValueColor === "#111827" ? "rgba(255,255,255,.96)" : "rgba(15,23,42,.96)";
+    var customTooltipMap = (typography.tooltip_labels && typeof typography.tooltip_labels === "object")
+      ? typography.tooltip_labels : {};
+    var customLegacyRaw = String(typography.tooltip_label || "").trim();
+    var customLegacyParts = customLegacyRaw
+      ? customLegacyRaw.split(/[|,]/).map(function (s) { return s.trim(); }).filter(Boolean) : [];
+    function stripTablePrefix(raw) {
+      return String(raw || "").replace(/\b[A-Za-z_][A-Za-z0-9_]*\.\s*(?=[A-Za-z_])/g, "");
+    }
+    function customHeaderPrefix() {
+      var h = customTooltipMap.__header__;
+      return (h && String(h).trim()) ? (String(h).trim() + ": ") : "";
+    }
+    function resolveTooltipLabel(rawKey, fallbackDefault, seriesIdx) {
+      var k = String(rawKey || "");
+      var cleanK = stripTablePrefix(k);
+      var mapped = customTooltipMap[k] || customTooltipMap[cleanK];
+      if (!mapped && typeof seriesIdx === "number") {
+        mapped = customTooltipMap["__series_" + seriesIdx + "__"];
+      }
+      if (mapped && String(mapped).trim()) {
+        return String(mapped).trim();
+      }
+      if (typeof seriesIdx === "number" && customLegacyParts.length) {
+        return customLegacyParts[Math.min(seriesIdx, customLegacyParts.length - 1)];
+      }
+      return stripTablePrefix(fallbackDefault != null ? fallbackDefault : k);
+    }
     // Legend ink mirrors theme_figure (chart_display._LIGHT_TEXT_REMAP): a
     // stored DARK default is rewritten for a light card, a colour the user
     // picked survives untouched, and "auto"/unset falls back to the ink
@@ -499,12 +526,62 @@
       } : {show: false},
       tooltip: {trigger: isPie || isScatter || isHeatmap || isMap ? "item" : "axis", confine: true,
         backgroundColor: tooltipBackground, borderColor: autoValueColor === "#111827" ? "#cbd5e1" : "#475569",
-        /* The tooltip used to print the model's raw float, so a mean of
-           59.29274509803921 showed every digit. valueFormatter is the one hook
-           that reaches BOTH the axis-trigger rows (bar + secondary line) and
-           the item-trigger charts, so the chosen number format applies
-           everywhere without rebuilding ECharts' native markup by hand. */
         valueFormatter: tooltipValueFormatter,
+        formatter: function (params) {
+          var list = Array.isArray(params) ? params : (params ? [params] : []);
+          if (!list.length) return "";
+          var first = list[0] || {};
+          if (isHeatmap) {
+            var hv = Array.isArray(first.value) ? first.value : [];
+            var xCats = (model.data && (model.data.x_categories || model.data.categories)) || [];
+            var yCats = (model.data && model.data.y_categories) || [];
+            var xVal = (hv.length >= 1 && xCats[hv[0]] != null) ? xCats[hv[0]] : (first.name || hv[0]);
+            var yVal = (hv.length >= 2 && yCats[hv[1]] != null) ? yCats[hv[1]] : hv[1];
+            var zVal = hv.length >= 3 ? hv[2] : first.value;
+            var xLbl = resolveTooltipLabel("__x__", display.x_title || "X");
+            var yLbl = resolveTooltipLabel("__y__", display.y_title || "Y");
+            var vLbl = resolveTooltipLabel("__value__", display.value_title || "Value", 0);
+            var hLines = [];
+            if (xVal != null && String(xVal) !== "") hLines.push(escapeHtml(xLbl) + ": <strong>" + escapeHtml(xVal) + "</strong>");
+            if (yVal != null && String(yVal) !== "") hLines.push(escapeHtml(yLbl) + ": <strong>" + escapeHtml(yVal) + "</strong>");
+            hLines.push(escapeHtml(vLbl) + ": <strong>" + escapeHtml(tooltipValueFormatter(zVal)) + "</strong>");
+            return hLines.join("<br/>");
+          }
+          if (isScatter) {
+            var sv = Array.isArray(first.value) ? first.value : [];
+            var sLines = [];
+            var sName = resolveTooltipLabel(first.seriesName || "", first.seriesName || "", typeof first.seriesIndex === "number" ? first.seriesIndex : 0);
+            if (sName) sLines.push((first.marker || "") + "<strong>" + escapeHtml(sName) + "</strong>");
+            if (sv.length >= 2) {
+              var sxLbl = resolveTooltipLabel("__x__", display.x_title || "X");
+              var syLbl = resolveTooltipLabel("__y__", display.y_title || "Y");
+              sLines.push(escapeHtml(sxLbl) + ": <strong>" + escapeHtml(tooltipValueFormatter(sv[0])) + "</strong>");
+              sLines.push(escapeHtml(syLbl) + ": <strong>" + escapeHtml(tooltipValueFormatter(sv[1])) + "</strong>");
+            }
+            return sLines.join("<br/>");
+          }
+          var lines = [];
+          var hdrPrefix = customHeaderPrefix();
+          if (!isPie && !isMap) {
+            var header = first.axisValueLabel != null ? first.axisValueLabel : (first.name || "");
+            if (String(header).trim() !== "") {
+              lines.push("<strong>" + escapeHtml(hdrPrefix + header) + "</strong>");
+            }
+          } else if (first.name != null && String(first.name).trim() !== "") {
+            lines.push("<strong>" + escapeHtml(hdrPrefix + first.name) + "</strong>");
+          }
+          for (var i = 0; i < list.length; i++) {
+            var item = list[i] || {};
+            var sIdx = typeof item.seriesIndex === "number" ? item.seriesIndex : i;
+            var rawKey = isPie ? (item.seriesName || "__value__") : (item.seriesName || item.name || "");
+            var label = resolveTooltipLabel(rawKey, rawKey || "Value", sIdx);
+            var rawVal = Array.isArray(item.value) ? item.value[item.value.length - 1] : item.value;
+            var formatted = tooltipValueFormatter(rawVal);
+            var marker = item.marker || "";
+            lines.push(marker + escapeHtml(label) + (formatted !== "" ? ": <strong>" + escapeHtml(formatted) + "</strong>" : ""));
+          }
+          return lines.join("<br/>");
+        },
         textStyle: fontStyle(typography, "body", typography.tooltip_size || 12, tooltipColor)},
       aria: {enabled: true},
       series: []
@@ -656,7 +733,7 @@
       option.tooltip.formatter = function (params) {
         var pair = params && params.value;
         if (!Array.isArray(pair)) return "";
-        return "<b>" + escHtml(pair[0]) + "</b><br/>" + escHtml(display.value_title || "Value") + ": " + escHtml(tooltipValueFormatter(pair[1]));
+        return "<b>" + escHtml(customHeaderPrefix() + pair[0]) + "</b><br/>" + escHtml(resolveTooltipLabel("__value__", display.value_title || "Value", 0)) + ": " + escHtml(tooltipValueFormatter(pair[1]));
       };
       option.calendar = {top: (topTitle ? titleBand : 12) + 8,
         left: 48, right: 24, bottom: showBar ? 38 : 20, range: calendar.range || [],
@@ -857,7 +934,7 @@
         if (!st) return "";
         var lines = [
           "<b>" + escHtml(st.name) + "</b>",
-          "Value: " + escHtml(tooltipValueFormatter(st.value))
+          escHtml(resolveTooltipLabel("__value__", display.value_title || "Value", 0)) + ": " + escHtml(tooltipValueFormatter(st.value))
         ];
         if (st.overall_conversion != null) lines.push("Overall conversion: " + Number(st.overall_conversion).toFixed(1) + "%");
         if (st.stage_conversion != null) lines.push("Step conversion: " + Number(st.stage_conversion).toFixed(1) + "%");
@@ -933,17 +1010,19 @@
         formatter: function (params) {
         var data = params && params.data || {};
         var details = data.details || {};
-        var parts = ["<strong>" + escapeHtml(data.displayName || params.name) + "</strong>"];
+        var parts = ["<strong>" + escapeHtml(customHeaderPrefix() + (data.displayName || params.name || "")) + "</strong>"];
         var metricValue = (Array.isArray(data.value) ? data.value[2] : data.value);
+        var mTitle = resolveTooltipLabel(mapDisplay.map_value_title || "Value", mapDisplay.map_value_title || "Value", 0);
         if (metricValue != null && !isNaN(Number(metricValue))) {
-          parts.push(escapeHtml(mapDisplay.map_value_title || "Value") + ": " + escapeHtml(formatLyValue(metricValue, tooltipNumberFormat)));
+          parts.push(escapeHtml(mTitle) + ": " + escapeHtml(formatLyValue(metricValue, tooltipNumberFormat)));
         } else if (metricValue != null) {
-          parts.push(escapeHtml(mapDisplay.map_value_title || "Value") + ": " + escapeHtml(metricValue));
+          parts.push(escapeHtml(mTitle) + ": " + escapeHtml(metricValue));
         }
         Object.keys(details).forEach(function (key) {
           if (details[key] == null) return;
           var dv = details[key];
-          parts.push(escapeHtml(key) + ": " +
+          var dLbl = resolveTooltipLabel(key, key);
+          parts.push(escapeHtml(dLbl) + ": " +
             escapeHtml(isFinite(Number(dv)) && String(dv).trim() !== "" ? formatLyValue(dv, tooltipNumberFormat) : dv));
         });
         return parts.join("<br>");

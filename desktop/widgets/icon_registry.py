@@ -65,6 +65,8 @@ ICON_PATHS: dict[str, str] = {
     "import.ms": "Data Studio/Import/Microsoft OneDrive & SharePoint.png",
     "vault.save": "Lytrize main pages left bar/Save.png",
     "vault.sync": "Lytrize main pages left bar/Sync.png",
+    "vault.session_packages": "Vault & Sync/Session Packages.png",
+    "vault.data_location": "Vault & Sync/Data Location.png",
 
     # -- Lytrize Hub KPIs --
     "hub.kpi_sessions": "Lytrize Hub page KPIs/Session Saved.png",
@@ -109,6 +111,13 @@ ICON_PATHS: dict[str, str] = {
     "canvas.canvas_colours": "Board Canvas/Canvas Colours.png",
     "canvas.background_image": "Board Canvas/Background Image.png",
     "canvas.card_backgrounds": "Board Canvas/Card Backgrounds.png",
+
+    # -- Board Canvas Header Actions --
+    "canvas.tidy_layout": "Board Canvas/Tidy Layout.png",
+    "canvas.preview": "Board Canvas/Preview.png",
+    "canvas.export_html": "Board Canvas/Export HTML.png",
+    "canvas.export_png": "Board Canvas/Export PNG.png",
+    "canvas.export_pdf": "Board Canvas/Export PDF.png",
 }
 
 # Alias map from ANALYSIS_OPTIONS ``id`` and normalized ``name`` to icon key.

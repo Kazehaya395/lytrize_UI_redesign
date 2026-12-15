@@ -629,6 +629,7 @@ class ExportWorker(QThread):
                  pages: Optional[list] = None,
                  timestamp: Optional[dict] = None,
                  story_cards: Optional[list] = None,
+                 show_title: bool = True,
                  parent=None) -> None:
         """Initialize the instance and its state."""
         super().__init__(parent)
@@ -672,6 +673,7 @@ class ExportWorker(QThread):
         # vanished from saved HTML/PNG.
         self._timestamp = dict(timestamp) if isinstance(timestamp, dict) else None
         self._story_cards = [dict(c) for c in (story_cards or []) if isinstance(c, dict)]
+        self._show_title = bool(show_title)
 
     def run(self) -> None:
         """Run the widget."""
@@ -695,6 +697,7 @@ class ExportWorker(QThread):
                 pages=self._pages,
                 timestamp=self._timestamp,
                 story_cards=self._story_cards,
+                show_title=self._show_title,
             )
             self.finished_ok.emit(html, safe_file)
         except Exception as exc:
@@ -735,6 +738,7 @@ class ReportPreviewWorker(QThread):
                  report_specs: Optional[dict] = None,
                  timestamp: Optional[dict] = None,
                  story_cards: Optional[list] = None,
+                 show_title: bool = True,
                  canvas_sidecar: bool = True, parent=None) -> None:
         """Initialize the instance and its state."""
         super().__init__(parent)
@@ -775,6 +779,7 @@ class ReportPreviewWorker(QThread):
         # Snapshot it on the calling thread like every other geometry blob.
         self._timestamp = dict(timestamp) if isinstance(timestamp, dict) else None
         self._story_cards = [dict(c) for c in (story_cards or []) if isinstance(c, dict)]
+        self._show_title = bool(show_title)
         # 1a: `pages=` is NOT a parameter of this worker (a paged board is a
         # static artifact; build_export_report raises when editor=True). The
         # canvas is single-page by design -- the page tab swaps the bridge's
@@ -843,6 +848,7 @@ class ReportPreviewWorker(QThread):
                 timestamp=self._timestamp,
                 defer_payload=deferred,
                 story_cards=self._story_cards,
+                show_title=self._show_title,
             )
             # Serialise the payload only when the document was built without
             # it; "" tells the canvas everything is already inline.
@@ -960,6 +966,16 @@ class ReportInputsWorker(QThread):
                     if (not report_payload or not report_payload.get("columns")) and has_df:
                         report_payload = build_report_payload(
                             df, payload_recipes, payload_slicers, payload_kpis)
+                    if report_payload and data_model is not None:
+                        _sem_cat = getattr(data_model, "semantic_catalog", None)
+                        if _sem_cat is not None:
+                            try:
+                                from modules.report_data import serialize_semantic_metrics
+                                _ser_m = serialize_semantic_metrics(_sem_cat, data_model)
+                                if _ser_m:
+                                    report_payload["semantic_metrics"] = _ser_m
+                            except Exception:
+                                log.debug("single-table semantic metrics serialization skipped", exc_info=True)
                 except Exception:
                     log.debug("report payload not built; static export",
                               exc_info=True)
@@ -1224,6 +1240,19 @@ class DatasetComposeWorker(QThread):
                     positions=self._spec.get("positions"),
                     persist=True,
                 )
+                # Apply optional Sort-by-Column rules & Auto Calendar Date Table
+                for _tbl, _smap in (self._spec.get("sort_by") or {}).items():
+                    if isinstance(_smap, dict):
+                        for _col, _scol in _smap.items():
+                            try:
+                                model.set_sort_by(_tbl, _col, _scol)
+                            except Exception:
+                                pass
+                if self._spec.get("auto_calendar"):
+                    cal_mt = model.generate_calendar_table(auto_link=True)
+                    log_lines.append(
+                        f"Generated Calendar Date Table ({cal_mt.rows} days, auto Sort-by-Column & Date Table marked)."
+                    )
                 df = model.default_frame()
                 if df is None:
                     raise ValueError("Relationship model produced no default table.")

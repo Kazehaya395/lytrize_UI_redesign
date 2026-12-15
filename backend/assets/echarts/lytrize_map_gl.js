@@ -717,7 +717,20 @@
         lines.push("<strong>Cluster</strong>");
         lines.push("Points: " + esc(props.point_count_abbreviated || props.point_count));
       } else {
-        var vtitle = (state.model && state.model.display && state.model.display.map_value_title) || "Value";
+        var _typ = readTypo(state.model);
+        var _tmap = (_typ.tooltip_labels && typeof _typ.tooltip_labels === "object") ? _typ.tooltip_labels : {};
+        var _stripTbl = function (s) {
+          return String(s || "").replace(/\b[A-Za-z_][A-Za-z0-9_]*\.\s*(?=[A-Za-z_])/g, "");
+        };
+        var _resLbl = function (rawKey, fallback) {
+          var k = String(rawKey || "");
+          var ck = _stripTbl(k);
+          var m = _tmap[k] || _tmap[ck];
+          return (m && String(m).trim()) ? String(m).trim() : _stripTbl(fallback != null ? fallback : k);
+        };
+        var _hdrPfx = (_tmap.__header__ && String(_tmap.__header__).trim()) ? (String(_tmap.__header__).trim() + ": ") : "";
+        var rawVtitle = (state.model && state.model.display && state.model.display.map_value_title) || "Value";
+        var vtitle = _resLbl(rawVtitle, rawVtitle);
         var colocated = [];
         if (top.layer && top.layer.id === "ly-points" && top.geometry && Array.isArray(top.geometry.coordinates)) {
           var tLon = top.geometry.coordinates[0], tLat = top.geometry.coordinates[1];
@@ -751,7 +764,7 @@
           }
         };
         if (colocated.length > 1) {
-          lines.push("<strong>" + esc(props.__lyLabel || "Location") + "</strong>");
+          lines.push("<strong>" + esc(_hdrPfx + (props.__lyLabel || "Location")) + "</strong>");
           colocated.forEach(function (cp, ci2) {
             var dot = '<span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:' + esc(cp.__lyColor || "#6366f1") + ';margin-right:5px;vertical-align:middle;"></span>';
             var sub = [];
@@ -761,7 +774,7 @@
             try {
               var cdet = JSON.parse(cp.__lyDetails || "{}");
               Object.keys(cdet).forEach(function (k) {
-                if (cdet[k] !== null && cdet[k] !== undefined) sub.push(esc(k) + ": " + esc(fmtVal(cdet[k])));
+                if (cdet[k] !== null && cdet[k] !== undefined) sub.push(esc(_resLbl(k, k)) + ": " + esc(fmtVal(cdet[k])));
               });
             } catch (_) {}
             appendCountLine(cp, sub);
@@ -769,14 +782,14 @@
             lines.push('<div style="' + sep + '">' + dot + sub.join(" · ") + "</div>");
           });
         } else {
-          lines.push("<strong>" + esc(props.__lyLabel || "Location") + "</strong>");
+          lines.push("<strong>" + esc(_hdrPfx + (props.__lyLabel || "Location")) + "</strong>");
           if (props.__lyVal !== undefined && props.__lyVal !== null && props.__lyVal !== "null") {
             lines.push(esc(vtitle) + ": " + esc(fmtVal(props.__lyVal)));
           }
           try {
             var det = JSON.parse(props.__lyDetails || "{}");
             Object.keys(det).forEach(function (k) {
-              if (det[k] !== null && det[k] !== undefined) lines.push(esc(k) + ": " + esc(fmtVal(det[k])));
+              if (det[k] !== null && det[k] !== undefined) lines.push(esc(_resLbl(k, k)) + ": " + esc(fmtVal(det[k])));
             });
           } catch (_) {}
           appendCountLine(props, lines);

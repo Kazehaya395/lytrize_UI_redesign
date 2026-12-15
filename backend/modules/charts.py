@@ -115,6 +115,89 @@ PALETTES = {
         "#1d4ed8", "#0f766e", "#7c3aed", "#d97706",
         "#be123c", "#2563eb", "#059669", "#334155"
     ],
+    # --- Dual-Axis High-Contrast Pairs (Slot 0 vs Slot 1 maximized for Y1/Y2) ---
+    "⚡ Blue & Amber": [
+        "#2563eb", "#f59e0b", "#0d9488", "#e11d48",
+        "#7c3aed", "#22c55e", "#0284c7", "#f97316"
+    ],
+    "🌿 Indigo & Emerald": [
+        "#4f46e5", "#10b981", "#f43f5e", "#f59e0b",
+        "#06b6d4", "#a855f7", "#3b82f6", "#84cc16"
+    ],
+    "🪸 Teal & Coral": [
+        "#0d9488", "#f43f5e", "#3b82f6", "#f59e0b",
+        "#8b5cf6", "#22c55e", "#0ea5e9", "#ec4899"
+    ],
+    "🥇 Navy & Gold": [
+        "#1e3a8a", "#eab308", "#0f766e", "#dc2626",
+        "#6366f1", "#14b8a6", "#f97316", "#64748b"
+    ],
+    "🔥 Crimson & Cyan": [
+        "#dc2626", "#06b6d4", "#f59e0b", "#4f46e5",
+        "#16a34a", "#ec4899", "#0284c7", "#a855f7"
+    ],
+    "🍋 Violet & Lime": [
+        "#7c3aed", "#84cc16", "#06b6d4", "#f43f5e",
+        "#f59e0b", "#2563eb", "#14b8a6", "#ec4899"
+    ],
+    "🧡 Slate & Tangerine": [
+        "#475569", "#f97316", "#0ea5e9", "#10b981",
+        "#8b5cf6", "#e11d48", "#eab308", "#1e293b"
+    ],
+    "💎 Magenta & Sky": [
+        "#db2777", "#38bdf8", "#22c55e", "#f59e0b",
+        "#6366f1", "#14b8a6", "#ef4444", "#a855f7"
+    ],
+    "🌲 Forest & Rose": [
+        "#15803d", "#fb7185", "#2563eb", "#eab308",
+        "#0891b2", "#9333ea", "#f97316", "#334155"
+    ],
+    "🥉 Cobalt & Copper": [
+        "#1d4ed8", "#ea580c", "#14b8a6", "#be123c",
+        "#7c3aed", "#65a30d", "#0284c7", "#ca8a04"
+    ],
+    # --- Accessibility & Scientific Palettes (Colorblind-Safe) ---
+    "♿ Okabe-Ito (Colorblind Safe)": [
+        "#0072b2", "#e69f00", "#009e73", "#d55e00",
+        "#cc79a7", "#56b4e9", "#f0e442", "#333333"
+    ],
+    "♿ Paul Tol Bright": [
+        "#4477aa", "#ee6677", "#228833", "#ccbb44",
+        "#66ccee", "#aa3377", "#bbbbbb", "#1e293b"
+    ],
+    "♿ Paul Tol Muted": [
+        "#332288", "#88ccee", "#44aa99", "#117733",
+        "#999933", "#ddcc77", "#cc6677", "#aa4499"
+    ],
+    "📊 Tableau Classic": [
+        "#4e79a7", "#f28e2b", "#e15759", "#76b7b2",
+        "#59a14f", "#edc948", "#b07aa1", "#ff9da7"
+    ],
+    "❄️ Nordic Ice": [
+        "#0284c7", "#94a3b8", "#38bdf8", "#0f766e",
+        "#6366f1", "#e2e8f0", "#0369a1", "#475569"
+    ],
+    # --- Executive, Semantic & Dark-Canvas Palettes ---
+    "📈 Finance Growth & Risk": [
+        "#16a34a", "#e11d48", "#2563eb", "#64748b",
+        "#f59e0b", "#0d9488", "#7c3aed", "#0f172a"
+    ],
+    "🚦 Traffic Light (RAG)": [
+        "#22c55e", "#f59e0b", "#ef4444", "#3b82f6",
+        "#14b8a6", "#a855f7", "#64748b", "#0f172a"
+    ],
+    "🏛️ Corporate Neutral": [
+        "#334155", "#0284c7", "#d97706", "#059669",
+        "#64748b", "#4f46e5", "#b91c1c", "#0f172a"
+    ],
+    "🏜️ Warm Earth": [
+        "#b45309", "#0f766e", "#9a3412", "#4d7c0f",
+        "#d97706", "#57534e", "#a16207", "#1c1917"
+    ],
+    "🔮 Midnight Jewel": [
+        "#818cf8", "#34d399", "#fb7185", "#fbbf24",
+        "#22d3ee", "#c084fc", "#fb923c", "#a3e635"
+    ],
 }
 
 

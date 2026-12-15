@@ -106,15 +106,81 @@ class _TableNode(QGraphicsObject):
         self.role = role if role in ("fact", "dim") else "fact"
         self.columns = list(columns or [])
         self.is_default = bool(is_default)
-        self._preview_cols = self.columns[:4]
-        extra = 1 if len(self.columns) > 4 else 0
-        self._height = self.HEADER_H + 14.0 + (len(self._preview_cols) + extra) * self.ROW_H
-        self._height = max(self._height, 76.0)
+        self._expanded: bool = False
+        self._hover_toggle: bool = False
+        self._toggle_rect: Optional[QRectF] = None
+        self._preview_cols: List[str] = []
+        self._height: float = 76.0
+        self._recompute_layout()
 
         self.setFlag(QGraphicsItem.ItemIsMovable, True)
         self.setFlag(QGraphicsItem.ItemIsSelectable, True)
         self.setFlag(QGraphicsItem.ItemSendsGeometryChanges, True)
+        self.setAcceptHoverEvents(True)
         self.setZValue(2.0)
+
+    def _recompute_layout(self) -> None:
+        """Compute visible column slice, card height, and clickable expand/collapse rect."""
+        self._preview_cols = list(self.columns) if self._expanded else list(self.columns[:4])
+        has_toggle = len(self.columns) > 4
+        extra = 1 if has_toggle else 0
+        self._height = max(76.0, self.HEADER_H + 14.0 + (len(self._preview_cols) + extra) * self.ROW_H)
+        if has_toggle:
+            toggle_y = self.HEADER_H + 6.0 + len(self._preview_cols) * self.ROW_H
+            self._toggle_rect = QRectF(8.0, toggle_y, self.WIDTH - 16.0, self.ROW_H)
+        else:
+            self._toggle_rect = None
+
+    def set_expanded(self, expanded: bool) -> None:
+        """Expand or collapse the card's column list and re-anchor connected edges."""
+        new_state = bool(expanded) and (len(self.columns) > 4)
+        if new_state == self._expanded:
+            return
+        self.prepareGeometryChange()
+        self._expanded = new_state
+        self._recompute_layout()
+        self.update()
+        self.moved.emit()
+        sc = self.scene()
+        if sc is not None:
+            sc.setSceneRect(sc.itemsBoundingRect().adjusted(-60, -60, 60, 60))
+
+    def hoverMoveEvent(self, event) -> None:
+        """Show pointing-hand cursor and tooltip when hovering the +N more toggle."""
+        over = bool(self._toggle_rect is not None and self._toggle_rect.contains(event.pos()))
+        if over != self._hover_toggle:
+            self._hover_toggle = over
+            self.setCursor(Qt.PointingHandCursor if over else Qt.ArrowCursor)
+            if over:
+                self.setToolTip(
+                    "Click to collapse column list" if self._expanded
+                    else f"Click to show all {len(self.columns)} columns"
+                )
+            else:
+                self.setToolTip("")
+            self.update()
+        super().hoverMoveEvent(event)
+
+    def hoverLeaveEvent(self, event) -> None:
+        """Reset hover state when leaving the table card."""
+        if self._hover_toggle:
+            self._hover_toggle = False
+            self.setCursor(Qt.ArrowCursor)
+            self.setToolTip("")
+            self.update()
+        super().hoverLeaveEvent(event)
+
+    def mousePressEvent(self, event) -> None:
+        """Toggle expanded column list when clicking '+N more cols' or '− Show fewer cols'."""
+        if (
+            event.button() == Qt.LeftButton
+            and self._toggle_rect is not None
+            and self._toggle_rect.contains(event.pos())
+        ):
+            self.set_expanded(not self._expanded)
+            event.accept()
+            return
+        super().mousePressEvent(event)
 
     def boundingRect(self) -> QRectF:
         """Perform bounding rect."""
@@ -210,11 +276,18 @@ class _TableNode(QGraphicsObject):
             y += self.ROW_H
 
         if len(self.columns) > 4:
-            painter.setPen(QColor(pal["more_fg"]))
+            toggle_font = QFont(col_font)
+            toggle_font.setUnderline(self._hover_toggle)
+            painter.setFont(toggle_font)
+            painter.setPen(QColor(pal["edge_active"] if self._hover_toggle else pal["more_fg"]))
+            toggle_txt = (
+                "− Show fewer cols" if self._expanded
+                else f"+ {len(self.columns) - 4} more cols"
+            )
             painter.drawText(
                 QRectF(10.0, y, self.WIDTH - 20.0, self.ROW_H),
                 Qt.AlignVCenter | Qt.AlignLeft,
-                f"+ {len(self.columns) - 4} more cols",
+                toggle_txt,
             )
 
 

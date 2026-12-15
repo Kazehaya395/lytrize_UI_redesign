@@ -222,12 +222,6 @@ class AnalysisPage(QWidget):
         left_layout.setContentsMargins(0, 0, 8, 0)
         left_layout.setSpacing(4)
 
-        left_title_wrap, left_title = make_icon_title(
-            "nav.analysis", "Select Analysis Type", icon_size=20, title_class="muted", spacing=8
-        )
-        left_title.setStyleSheet("font-size: 13px; font-weight: 600;")
-        left_layout.addWidget(left_title_wrap)
-
         self.analysis_list = QListWidget()
         self.analysis_list.setIconSize(QSize(26, 26))
         self.analysis_list.setStyleSheet("font-size: 12px; font-weight: 700;")
@@ -572,8 +566,8 @@ class AnalysisPage(QWidget):
 
             # Linked tables contribute both qualified ("tbl.col") and unique unqualified names
             include_linked = (
-                bool(self.chk_include_dims.isChecked())
-                if hasattr(self, "chk_include_dims")
+                bool(self.chk_include_lookups.isChecked())
+                if hasattr(self, "chk_include_lookups")
                 else False
             )
             if include_linked and base_tbl:
@@ -748,6 +742,7 @@ class AnalysisPage(QWidget):
             )
             self.config_panel.prefill_layout(meta.get("layout") or {})
             self.config_panel.prefill_typography(meta.get("typography") or {})
+            self.config_panel.set_tooltip_model(self._chart_model_for_uid(target_uid))
         elif prefill:
             self._settings_target_uid = None
             self.config_panel.prefill(self._translate_config_metrics(prefill, to_ref=False))
@@ -809,6 +804,7 @@ class AnalysisPage(QWidget):
             self.config_panel.prefill(self._translate_config_metrics(meta.get("config") or {}, to_ref=False))
             self.config_panel.prefill_layout(meta.get("layout") or {})
             self.config_panel.prefill_typography(meta.get("typography") or {})
+            self.config_panel.set_tooltip_model(self._chart_model_for_uid(uid))
         finally:
             self._suppress_preview = False
             self._preview_timer.stop()
@@ -816,6 +812,13 @@ class AnalysisPage(QWidget):
         self.config_panel.reset_dirty()
         self._update_config_chart_no()
         self._update_regen_state()
+
+    def _chart_model_for_uid(self, uid: str | None) -> dict | None:
+        """Return the rendered ChartModel dict for *uid*, if available."""
+        if not uid:
+            return None
+        chart = next((item for item in self.bridge.get("charts", []) if item[0] == uid), None)
+        return chart[2] if chart and isinstance(chart[2], dict) else None
 
     def _chart_settings_meta(self, uid: str) -> dict:
         """Return saved per-chart settings, including older native sessions.
@@ -856,6 +859,7 @@ class AnalysisPage(QWidget):
                     title = c_title
                     break
         self.config_panel.set_chart_number(n, title)
+        self.config_panel.set_tooltip_model(self._chart_model_for_uid(uid))
 
     def _column_scalar_options(self, key: str) -> list:
         """Perform column scalar options."""
@@ -918,6 +922,7 @@ class AnalysisPage(QWidget):
             lambda results: self._on_descriptive_finished(token, results))
         worker.failed.connect(
             lambda err: self._on_descriptive_failed(token, err))
+        worker.finished.connect(worker.deleteLater)
         self._descriptive_worker = worker
         worker.start()
 
@@ -1206,6 +1211,7 @@ class AnalysisPage(QWidget):
         )
         self._gen_worker.finished_ok.connect(self._on_generate_finished)
         self._gen_worker.failed.connect(self._on_generate_failed)
+        self._gen_worker.finished.connect(self._gen_worker.deleteLater)
         self._gen_worker.start()
 
     def _on_generate_finished(self, new_charts) -> None:
@@ -1657,7 +1663,7 @@ class AnalysisPage(QWidget):
 
     def _prune_hidden_webviews(self, *, keep_uid: Optional[str] = None,
                                visible_uids: Optional[set] = None,
-                               max_alive: int = 4) -> None:
+                               max_alive: int = 2) -> None:
         """Keep at most *max_alive* hidden ChartCard WebEngine renderers resident."""
         cards = getattr(self, "_chart_cards", {}) or {}
         if len(cards) <= max_alive:

@@ -37,6 +37,7 @@ launcher_prefs.json
 browser-profiles/
 streamlit.log
 backend/services/cloud_connectors/app_credentials.py
+docs/AI_AGENT_CODEBASE_CONTEXT.md
 
 # ── Build artifacts ────────────────────────────────────────────────────────
 *.deb
@@ -50,3 +51,34 @@ tests/
 extra(Do Not Delete)
 log-journal
 docs
+
+# --- Secrets & OAuth Credentials (CRITICAL) ---
+backend/services/cloud_connectors/app_credentials.py
+*.pem
+*.key
+*.p8
+*service_account*.json
+tokens.enc
+
+# --- Local Engineering Journal & Personal Data ---
+log-journal/
+*.lybackup
+lytrize.db*
+
+# --- Python / Pytest / Build Artifacts ---
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+build/
+dist/
+*.egg-info/
+*.spec.bak
+
+# --- OS / IDE ---
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

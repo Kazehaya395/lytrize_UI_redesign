@@ -277,6 +277,8 @@ def redact_source_spec(spec: Optional[dict], *, df: Any = None) -> dict:
                 for k, v in raw["cloud_ref"].items()
                 if not any(tok in str(k).lower() for tok in ("token", "secret", "password", "api_key", "private_key"))
             }
+    if isinstance(raw.get("_semantic_catalog"), dict) and raw["_semantic_catalog"]:
+        out["_semantic_catalog"] = dict(raw["_semantic_catalog"])
     if raw.get("uri"):
         out["uri"] = _redact(str(raw["uri"]))
     if df is not None:
@@ -599,13 +601,13 @@ def auto_load_session_dataset(
     steps_raw = _safe_json_loads(pipeline_json, [])
     if isinstance(steps_raw, list) and steps_raw:
         try:
-            from services.pipeline_service import PipelineService
+            from services.pipeline_service import TransformationPipeline
             from services.polars_engine import ensure_dataset
 
-            pipe = PipelineService()
+            pipe = TransformationPipeline()
             pipe.reset(base_df)
-            pipe.load_json(pipeline_json, replace=True)
-            replayed, err = pipe.replay()
+            pipe.load_json(pipeline_json)
+            replayed, err = pipe.replay(base_df)
             if err:
                 warnings.append(f"Pipeline replay warning: {err}")
             if replayed is not None:

@@ -1673,7 +1673,10 @@ class DataCleanerPanel(QWidget):
             prev_df, sampled = self._preview_slice()
             series = prev_df[col].cast(pl.Float64, strict=False)
             result, op_warnings, q_before, q_after = numeric_clean_with_report(series, op_key, **kwargs)
-            n_changed = count_changed_values(series.round(8), result.round(8))
+            if op_key == "round" and int(kwargs.get("decimals", 0) or 0) > 8:
+                n_changed = count_changed_values(series, result)
+            else:
+                n_changed = count_changed_values(series.round(8), result.round(8))
             scope_txt = (
                 f" (Sample preview: {prev_df.height:,} of {self._df.height:,} rows)"
                 if sampled
@@ -1783,7 +1786,7 @@ class DataCleanerPanel(QWidget):
         entire = self.cmb_prof_scope.currentIndex() == 1
         sample_max = None if entire else 20_000
         try:
-            ov = profile_dataset_overview(self._df, sample_max=sample_max or 20_000)
+            ov = profile_dataset_overview(self._df, sample_max=sample_max)
             p = profile_column(self._df, col, sample_max=sample_max)
         except Exception as exc:
             self.lbl_prof_overview.setText(f"Profile error: {exc}")

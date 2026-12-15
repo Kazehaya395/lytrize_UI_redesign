@@ -1507,12 +1507,12 @@ EDITOR_JS = r"""
          * own box sitting over the handle it belongs to, and both are real
          * <input type="date"> controls: type a date and the handle moves. */
         var loIn = document.createElement('input');
-        loIn.type = 'date';
+        loIn.type = dateRange ? 'date' : 'number';
         loIn.className = 'ly-range-date';
         loIn.setAttribute('data-ly-role', 'low-date');
         loIn.setAttribute('data-ly-range-date', uidStr);
         var hiIn = document.createElement('input');
-        hiIn.type = 'date';
+        hiIn.type = dateRange ? 'date' : 'number';
         hiIn.className = 'ly-range-date';
         hiIn.setAttribute('data-ly-role', 'high-date');
         hiIn.setAttribute('data-ly-range-date', uidStr);

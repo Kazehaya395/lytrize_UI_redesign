@@ -46,6 +46,8 @@ log = logging.getLogger(__name__)
 
 _KIND_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 _ENV_VAR = "LYTRIZE_PLUGINS_DIR"
+_EXPERIMENTAL_ENV_VAR = "LYTRIZE_ENABLE_EXPERIMENTAL_CONNECTORS"
+VALID_AUTH_MODES = ("basic", "none", "oauth", "token", "keypair")
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _DEFAULT_USER_DIR = Path(os.path.expanduser("~/.lytrize/plugins"))
@@ -107,6 +109,11 @@ class ConnectorSpec:
     factory: Optional[Callable[..., Any]] = field(default=None, repr=False)
     compose_uri: Optional[Callable[..., str]] = field(default=None, repr=False)
     notes: str = ""
+    # Future cloud-warehouse / enterprise connector metadata (dormant defaults
+    # keep all existing local/SQL plugins 100% backward-compatible).
+    auth_mode: str = "basic"
+    capabilities: tuple[str, ...] = ()
+    experimental: bool = False
 
     # -- carried plumbing, not for plugin authors ------------------------
     source_path: str = field(default="<built-in>", compare=False)
@@ -130,6 +137,11 @@ class ConnectorSpec:
                 f"{self.ssl_modes}")
         if any(ssl and not isinstance(ssl, str) for ssl in self.ssl_modes):
             raise ValueError("ssl_modes entries must be strings")
+        if str(self.auth_mode or "basic") not in VALID_AUTH_MODES:
+            raise ValueError(
+                f"auth_mode {self.auth_mode!r} must be one of {VALID_AUTH_MODES}")
+        if any(not isinstance(cap, str) or not cap.strip() for cap in self.capabilities):
+            raise ValueError("capabilities entries must be non-empty strings")
 
 
 @dataclass
@@ -286,3 +298,22 @@ def load_connector_plugins() -> PluginLoadResult:
                 del by_kind[spec.kind]
             by_kind[spec.kind] = spec
     return PluginLoadResult(specs=list(by_kind.values()), failures=failures, scanned=scanned)
+
+
+def filter_visible_specs(
+    specs: list[ConnectorSpec],
+    *,
+    include_experimental: Optional[bool] = None,
+) -> list[ConnectorSpec]:
+    """Return specs visible in the UI, hiding ``experimental=True`` unless enabled.
+
+    Keeps future cloud-warehouse connectors dormant in the local codebase until
+    explicitly opted in via ``LYTRIZE_ENABLE_EXPERIMENTAL_CONNECTORS=1`` or a
+    future version release.
+    """
+    if include_experimental is None:
+        raw = str(os.environ.get(_EXPERIMENTAL_ENV_VAR, "") or "").strip().lower()
+        include_experimental = raw in ("1", "true", "yes", "on")
+    if include_experimental:
+        return list(specs)
+    return [s for s in specs if not getattr(s, "experimental", False)]

@@ -177,6 +177,8 @@ class DistributionSettings(StatisticalSettings):
         cap_widget(self._combo_palette, GEN_W)
         pals = list(self._palette_names or ['Default'])
         self._combo_palette.addItems(pals)
+        from desktop.widgets.analysis_settings.base import apply_palette_swatches
+        apply_palette_swatches(self._combo_palette)
         if self._pending.get('palette') in pals:
             self._combo_palette.setCurrentText(str(self._pending['palette']))
         else:

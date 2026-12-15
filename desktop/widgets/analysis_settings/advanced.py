@@ -140,6 +140,9 @@ class AdvancedChartSettings(CategoricalSettings):
                 widget = QComboBox()
                 str_choices = [str(item) for item in choices] or [""]
                 widget.addItems(str_choices)
+                if key == "palette":
+                    from desktop.widgets.analysis_settings.base import apply_palette_swatches
+                    apply_palette_swatches(widget)
                 matched = next((c for c in str_choices if c.lower() == str(want).strip().lower()), None)
                 if matched is not None:
                     widget.setCurrentText(matched)
@@ -417,6 +420,9 @@ class AdvancedChartSettings(CategoricalSettings):
                 widget = QComboBox()
                 cap_widget(widget, 200)
                 widget.addItems(spec)
+                if key == "palette":
+                    from desktop.widgets.analysis_settings.base import apply_palette_swatches
+                    apply_palette_swatches(widget)
                 fb_val = self._pending.get(key, spec[0]) if key in {"palette", "heatmap_colorscale"} else spec[0]
                 if key == "heatmap_colorscale" and not fb_val:
                     fb_val = "Blues"
