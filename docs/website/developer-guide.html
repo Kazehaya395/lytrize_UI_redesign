@@ -100,6 +100,7 @@ python desktop/main.py</code></pre>
                 <tr><td><code>LYTRIZE_DUCKDB_MEMORY_LIMIT</code></td><td>Overrides auto-detected DuckDB cap (defaults to <code>&lt;=1024MB</code> on &le;8 GB RAM hosts).</td></tr>
                 <tr><td><code>LYTRIZE_DUCKDB_THREADS</code></td><td>Overrides DuckDB worker threads (defaults to <code>min(4, cpu_count)</code>).</td></tr>
                 <tr><td><code>LYTRIZE_MAX_CLOUD_DOWNLOAD_MB</code></td><td>Caps cloud download size in MB (default <code>500</code>).</td></tr>
+                <tr><td><code>LYTRIZE_ALLOW_CUSTOM_PLUGINS</code> / <code>LYTRIZE_PLUGINS_DIR</code></td><td>Set <code>LYTRIZE_ALLOW_CUSTOM_PLUGINS=1</code> to opt into loading external Python connector plugins from <code>LYTRIZE_PLUGINS_DIR</code>.</td></tr>
                 <tr><td><code>LYTRIZE_GOOGLE_CLIENT_ID</code> / <code>LYTRIZE_MS_CLIENT_ID</code></td><td>Optional runtime OAuth client ID overrides.</td></tr>
               </tbody>
             </table>
@@ -128,7 +129,7 @@ node --check backend/assets/echarts/lytrize_adapter.js
 node --check backend/assets/echarts/lytrize_map_gl.js
 node --check backend/assets/echarts/lytrize_map_3d.js
 
-# 3. Full headless unit, SQLite, AST &amp; Node.js contract suite
+# 3. Full headless unit, SQLite, AST, real-dataset &amp; Node.js contract suite (105 tests)
 python3 -m unittest discover -s tests -v</code></pre>
         </section>
 

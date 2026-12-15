@@ -102,9 +102,9 @@ python desktop/main.py
 | :--- | :--- |
 | `backend/modules/database.py` | SQLite WAL persistence (`timeout=30.0`, `PRAGMA busy_timeout=30000`, `PRAGMA foreign_keys=ON`), `CURRENT_SCHEMA_VERSION = 2` via `PRAGMA user_version` with downgrade protection, `0o700` fallback tempdir, and atomic counter reset on failed imports. |
 | `backend/modules/echarts_export.py` | Standalone HTML builder: contrast-aware page tabs (`_hex_luminance`), `_safe_color()` CSS sanitization on story/KPI/slicer styles, dark/light dropdown options, disabled static slicers (`live=False`), delegated table sorting, and multi-table `_iter_payload_columns()`. |
-| `backend/modules/report_editor.py` | Live interactive Board Canvas editor JS (drag/resize tiles, numeric vs date slider end boxes, live style patching). |
+| `backend/modules/report_editor.py` | Live interactive Board Canvas editor JS (drag/resize tiles, hover-faded card toolbars, numeric vs date slider end boxes, live style patching). |
 | `backend/assets/echarts/lytrize_live_filter.js` | Offline Web Worker engine: `filterRowIndexes` (`sameBound` with `1e-9` numeric vs `86400000ms` date tolerance), `evalSemanticMetric` (scalar & grouped Time Intelligence using `allIdxByTable`), `rebuildModel` (including dedicated `waterfall` and `funnel` rebuilders + dual-axis semantic metrics). |
-| `backend/assets/echarts/lytrize_adapter.js` | ECharts 6 option builder: palettes, typography, dynamic per-field tooltip formatters, dual-axis layout. |
+| `backend/assets/echarts/lytrize_adapter.js` | ECharts 6 option builder: Power BI–grade responsive engine (progressive hiding, `30°/45°/60°` X-axis auto-tilt, bar gap compression, Min/Max/First/Last collision labels, vertical/horizontal arrow-pager legends, pixel-proportional donuts), palettes, typography, dynamic tooltips, dual-axis layout. |
 | `backend/assets/echarts/lytrize_map_gl.js` & `lytrize_map_3d.js` | MapLibre GL & 3D globe/extruded map renderers with dynamic tooltip labels and click cross-filtering. |
 
 ---
@@ -135,7 +135,7 @@ node --check backend/assets/echarts/lytrize_adapter.js
 node --check backend/assets/echarts/lytrize_map_gl.js
 node --check backend/assets/echarts/lytrize_map_3d.js
 
-# 3. Full headless unit, SQLite, AST, real-dataset, and live Node.js suite (97 tests)
+# 3. Full headless unit, SQLite, AST, real-dataset, and live Node.js suite (105 tests)
 python3 -m unittest tests/test_packaging_and_contracts.py tests/test_full_audit_hardening_r27.py -v
 ```
 

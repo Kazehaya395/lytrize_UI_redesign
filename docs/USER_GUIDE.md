@@ -133,9 +133,14 @@ Every Data Cleaner operation previews its exact impact before applying, records 
   - Scopes: **Report-wide** (all pages), **Page-only**, **Selected Charts**, or **Column-scoped**.
   - **Cross-Filtering**: Click any bar, slice, time point, waterfall step, funnel stage, rose wedge, calendar day, Sankey node/edge, or map region to cross-filter the dashboard; click the pill badge (`✕ Filter: ...`) to clear.
 
-### 5.3 Exporting Dashboards (HTML, PDF, PNG)
+### 5.3 Responsive Multi-Column Canvas & Card Auto-Fitting
+- **3–4 Charts Per Row Without Clutter**: Charts automatically adapt to narrow or short cards using progressive element hiding (compact arrow-pager legends `◀ 1/N ▶` / `▲ 1/N ▼` → hiding axis titles on tight cards → hiding gridlines on ultra-compact cards), tight `containLabel` outer margins, bar gap compression (`28%` → `8%`), pixel-proportional donut rings with auto-scaled center totals, and collision-aware data labels prioritizing **Min, Max, First, and Last** values.
+- **Dynamic X-Axis Auto-Tilt**: Squeezed category and numeric X-axes progressively tilt to `30°`, `45°`, or `60°` so month names, weekdays, products, and countries remain legible without clipping, falling back to tick skipping only under extreme density.
+- **Container-Responsive KPI, Slicer & Story Cards**: Squeezing a KPI card automatically compresses padding and sparkline height (hiding the sparkline below `70px` so the value and delta stay unclipped); squeezing a Slicer suppresses phantom dropdown scrollbars and transitions short slicers (`<58px`) into a single horizontal filter bar.
+
+### 5.4 Exporting Dashboards (HTML, PDF, PNG)
 - **Interactive HTML Export**: Produces a single self-contained offline HTML file powered by an embedded Web Worker (`lytrize_live_filter.js`). Recipients can switch pages, drag numeric/currency/date sliders, pick date ranges, use search/Top-N slicers, click charts to cross-filter, sort tables, and evaluate Semantic Metrics — with **zero internet connection or installation**.
-- **PDF & PNG Export**: Uses offscreen Chromium rendering (`OffscreenPdfExporter`) with print-color preservation (`-webkit-print-color-adjust: exact`), MapLibre/3D map settle detection, and a pre-print reveal/resize pass so multi-page PDFs render hidden pages `2..N` at full size without hanging.
+- **PDF & PNG Export**: Uses offscreen Chromium rendering (`OffscreenPdfExporter`) with print-color preservation (`-webkit-print-color-adjust: exact`), multi-column landscape layout preservation, MapLibre/3D map settle detection, and a synchronous pre-print rebuild/resize pass (`beforeprint` + `PRE_PRINT_REVEAL_JS`) so every chart across all pages `1..N` renders at full crisp width.
 
 ---
 
