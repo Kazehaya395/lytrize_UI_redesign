@@ -1,6 +1,6 @@
 # Lytrize UI Icon Inventory
 
-Lytrize uses a bundled **53-file PNG icon pack** stored under `backend/assets/Icons/` and loaded through `desktop/widgets/icon_registry.py`.
+Lytrize uses a bundled **61-icon PNG pack** (63 PNG files on disk; 61 registered in `icon_registry.py`) stored under `backend/assets/Icons/` and loaded through `desktop/widgets/icon_registry.py`.
 
 `icon_registry.py` automatically trims excess outer transparent padding around each high-resolution PNG (preserving a centered square aspect ratio with a ~2% visual margin), scales smoothly for HiDPI displays (`devicePixelRatio = 2.0`), and caches `QIcon` / `QPixmap` instances in memory.
 
@@ -17,7 +17,7 @@ Lytrize uses a bundled **53-file PNG icon pack** stored under `backend/assets/Ic
 
 ---
 
-## Complete Icon Inventory (53 PNGs)
+## Complete Icon Inventory (61 Registered PNGs)
 
 ### 1. Sidebar & Main Workspaces (`Lytrize main pages left bar/` — 6 icons)
 | Logical Key | File Path (under `backend/assets/Icons/`) | Used For |
@@ -58,7 +58,7 @@ Lytrize uses a bundled **53-file PNG icon pack** stored under `backend/assets/Ic
 | `unify.model` | `Data Studio/Unify/Relationship Model (Star Schema).png` | Relationship Model (Star Schema) mode |
 | `unify.preview` | `Data Studio/Unify/Test & Preview Schema (50 rows).png` | Test & Preview Schema button |
 
-### 4. Visual Lab — 18 Analysis Types (`Visual Lab/` — 18 icons)
+### 4. Visual Lab — 19 Analysis Types (`Visual Lab/` — 19 icons)
 | Logical Key | File Path (under `backend/assets/Icons/`) | Analysis Type |
 | :--- | :--- | :--- |
 | `analysis.descriptive` | `Visual Lab/Descriptive.png` | Descriptive |
@@ -72,6 +72,7 @@ Lytrize uses a bundled **53-file PNG icon pack** stored under `backend/assets/Ic
 | `analysis.scatter` | `Visual Lab/Scatter Plot.png` | Scatter Plot |
 | `analysis.heatmap` | `Visual Lab/Matrix Heatmap.png` | Matrix Heatmap |
 | `analysis.pivot` | `Visual Lab/Pivot Table.png` | Pivot Table |
+| `analysis.data_table` | `Visual Lab/Data Table.png` | Data Table |
 | `analysis.map` | `Visual Lab/Map plot.png` | Map Plot |
 | `analysis.rose` | `Visual Lab/Nightingle Rose.png` | Nightingale Rose |
 | `analysis.sankey` | `Visual Lab/Sankey Diagram.png` | Sankey Diagram |
@@ -80,7 +81,7 @@ Lytrize uses a bundled **53-file PNG icon pack** stored under `backend/assets/Ic
 | `analysis.waterfall` | `Visual Lab/Waterfall.png` | Waterfall |
 | `analysis.funnel` | `Visual Lab/Funnel.png` | Funnel |
 
-### 5. Board Canvas — Inspector Sections (`Board Canvas/` — 10 icons)
+### 5. Board Canvas — Inspector & Action Toolbar (`Board Canvas/` — 15 icons)
 | Logical Key | File Path (under `backend/assets/Icons/`) | Inspector Section |
 | :--- | :--- | :--- |
 | `canvas.session_info` / `canvas.dashboard_info` | `Board Canvas/Dashboard Info.png` | Session Info |
@@ -93,3 +94,14 @@ Lytrize uses a bundled **53-file PNG icon pack** stored under `backend/assets/Ic
 | `canvas.canvas_colours` | `Board Canvas/Canvas Colours.png` | Canvas Colours |
 | `canvas.background_image` | `Board Canvas/Background Image.png` | Background Image |
 | `canvas.card_backgrounds` | `Board Canvas/Card Backgrounds.png` | Card Backgrounds |
+| `canvas.tidy_layout` | `Board Canvas/Tidy Layout.png` | Tidy / Auto-Align Layout |
+| `canvas.preview` | `Board Canvas/Preview.png` | Live Canvas Preview |
+| `canvas.export_html` | `Board Canvas/Export HTML.png` | Export Interactive HTML |
+| `canvas.export_png` | `Board Canvas/Export PNG.png` | Export PNG Snapshot |
+| `canvas.export_pdf` | `Board Canvas/Export PDF.png` | Export PDF Report |
+
+### 6. Vault & Sync (`Vault & Sync/` — 2 icons)
+| Logical Key | File Path (under `backend/assets/Icons/`) | Used For |
+| :--- | :--- | :--- |
+| `vault.session_packages` | `Vault & Sync/Session Packages.png` | Session Packages (.lybackup) |
+| `vault.data_location` | `Vault & Sync/Data Location.png` | Local Database Location |

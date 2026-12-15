@@ -7,6 +7,7 @@ local database location info.
 
 from __future__ import annotations
 
+from datetime import datetime
 import json
 import hashlib
 import logging
@@ -123,7 +124,7 @@ def _package_backup(path: Path, sessions: list[dict]) -> list[str]:
     manifest = {
         "app": "lytrize", "format": _BACKUP_FORMAT,
         "version": _BACKUP_VERSION,
-        "exported_at": __import__("datetime").datetime.now().isoformat(),
+        "exported_at": datetime.now().isoformat(),
         "sessions": sessions, "assets": assets,
         "missing_datasets": sorted(missing),
     }

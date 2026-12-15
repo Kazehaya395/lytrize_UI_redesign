@@ -1,0 +1,45 @@
+name: Lytrize Desktop CI
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Set up Node.js 18
+        uses: actions/setup-node@v4
+        with:
+          node-version: "18"
+
+      - name: Install lightweight test dependencies
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install pyarrow pandas numpy openpyxl
+
+      - name: Python syntax compilation check
+        run: python3 -m compileall -q backend desktop plugins tests
+
+      - name: JavaScript syntax checks
+        run: |
+          node --check backend/assets/echarts/lytrize_adapter.js
+          node --check backend/assets/echarts/lytrize_live_filter.js
+          node --check backend/assets/echarts/lytrize_map_gl.js
+          node --check backend/assets/echarts/lytrize_map_3d.js
+          node --check docs/website/assets/js/layout.js
+          node --check docs/website/assets/js/main.js
+          node --check docs/website/assets/js/site-config.js
+
+      - name: Run headless contract & hardening test suite
+        run: python3 -m unittest tests/test_packaging_and_contracts.py tests/test_full_audit_hardening_r27.py -v

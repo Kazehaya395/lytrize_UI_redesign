@@ -87,6 +87,8 @@ class ModelTable:
     is_date_table: bool = False
     date_column: str = ""
     sort_by: Dict[str, str] = field(default_factory=dict)
+    is_derived: bool = False
+    derivation_recipe: Dict[str, Any] = field(default_factory=dict)
 
     @property
     def label(self) -> str:
@@ -115,6 +117,10 @@ class ModelTable:
                 out["date_column"] = self.date_column.strip()
         if self.sort_by:
             out["sort_by"] = {str(k): str(v) for k, v in self.sort_by.items() if k and v}
+        if self.is_derived:
+            out["is_derived"] = True
+        if self.derivation_recipe:
+            out["derivation_recipe"] = dict(self.derivation_recipe)
         return out
 
     @classmethod
@@ -139,6 +145,8 @@ class ModelTable:
             is_date_table=bool(raw.get("is_date_table", False)),
             date_column=str(raw.get("date_column") or ""),
             sort_by={str(k): str(v) for k, v in (raw.get("sort_by") or {}).items() if k and v},
+            is_derived=bool(raw.get("is_derived", False)),
+            derivation_recipe=dict(raw.get("derivation_recipe") or {}) if isinstance(raw.get("derivation_recipe"), dict) else {},
         )
 
 

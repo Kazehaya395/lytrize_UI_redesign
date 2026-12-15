@@ -27,7 +27,10 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
-from . import app_credentials as creds
+try:
+    from . import app_credentials as creds
+except ImportError:
+    from . import _credentials_fallback as creds
 from .auth_store import LocalTokenStore, get_cloud_cache_dir
 from .base import (
     CloudAuthError,

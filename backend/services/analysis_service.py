@@ -39,6 +39,7 @@ ANALYSIS_OPTIONS = [
     {"id": "scatter_plot", "icon": "📉",  "name": "Scatter Plot",      "desc": "Variable relationships"},
     {"id": "matrix_heatmap", "icon": "🔲", "name": "Matrix Heatmap",   "desc": "Cross-tab heatmap"},
     {"id": "matrix_table",   "icon": "📋", "name": "Pivot Table",      "desc": "Cross-tab table"},
+    {"id": "data_table",     "icon": "📊", "name": "Data Table",       "desc": "Multi-column table"},
     {"id": "map_plot",     "icon": "🗺️", "name": "Map Plot",          "desc": "Offline maps and choropleths"},
     {"id": "nightingale_rose", "icon": "🌹", "name": "Nightingale Rose", "desc": "Polar area comparisons"},
     {"id": "sankey", "icon": "🔀", "name": "Sankey Diagram", "desc": "Flow between categories"},
@@ -60,6 +61,7 @@ _NATIVE_BUILDERS = {
     "scatter_plot": "build_scatter_chart",
     "matrix_heatmap": "build_matrix_heatmap_chart",
     "matrix_table": "build_matrix_table_chart",
+    "data_table": "build_data_table_chart",
     "data_quality": "build_data_quality_charts",
     "nightingale_rose": "build_nightingale_rose_chart",
     "sankey": "build_advanced_chart",
@@ -71,7 +73,7 @@ _NATIVE_BUILDERS = {
 
 _NEEDS_AXES = {"statistical", "distribution", "correlation", "categorical",
                "pie_chart", "time_series", "line_area", "scatter_plot", "matrix_heatmap",
-               "matrix_table"}
+               "matrix_table", "data_table"}
 
 AGG_FUNCS = {
     "Avg": "mean",
@@ -193,6 +195,13 @@ WIDGET_SPEC = {
         ("agg", "agg", "scalar"),
         ("sort_rows", "sort_rows", "scalar_map"),
         ("top_n_rows", "top_n_rows", "number"),
+    ],
+    "data_table": [
+        ("columns", "columns", "list"),
+        ("sort_col", "sort_col", "scalar"),
+        ("sort_dir", "sort_dir", "scalar"),
+        ("top_n_rows", "top_n_rows", "number"),
+        ("show_totals", "show_totals", "bool"),
     ],
     "map_plot": [
         ("map_mode", "map_mode", "scalar"),
@@ -563,6 +572,21 @@ def build_analysis_config(aid: str, df: pd.DataFrame,
             agg=AGG_FUNCS.get(g("agg", "Avg"), "mean"),
             sort_rows=_mt_sort_map.get(g("sort_rows", "Value ↓"), "value_desc"),
             top_n_rows=_mt_top_n_v if _mt_top_n_v > 0 else None,
+        )
+
+    elif aid == "data_table":
+        _dt_sort_col = g("sort_col", NONE)
+        if _dt_sort_col in (NONE, None, ""):
+            _dt_sort_col = None
+        _dt_sort_dir_raw = str(g("sort_dir", "Ascending") or "Ascending").strip().lower()
+        _dt_sort_dir = "desc" if _dt_sort_dir_raw.startswith("desc") or "↓" in _dt_sort_dir_raw else "asc"
+        _dt_top_n = int(g("top_n_rows", 200) or 200)
+        kwargs.update(
+            columns=list(g("columns", []) or []),
+            sort_col=_dt_sort_col,
+            sort_dir=_dt_sort_dir,
+            top_n_rows=_dt_top_n if _dt_top_n > 0 else 200,
+            show_totals=bool(g("show_totals", False)),
         )
 
     elif aid == "map_plot":

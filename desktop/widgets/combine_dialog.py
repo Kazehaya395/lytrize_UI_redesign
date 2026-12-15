@@ -6,7 +6,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Optional
 
-from PySide6.QtCore import QSize
+from PySide6.QtCore import QSize, QThread, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -56,6 +56,34 @@ from services.relationship_model import (
 )
 
 log = logging.getLogger(__name__)
+
+
+class _ModelTableLoadWorker(QThread):
+    """Background loader for newly added RelationshipModel tables."""
+
+    loaded = Signal(dict)
+    failed = Signal(str)
+
+    def __init__(self, pending_sources: list[dict], parent=None) -> None:
+        super().__init__(parent)
+        self._pending_sources = list(pending_sources)
+
+    def run(self) -> None:
+        """Materialize newly added tables off the Qt main thread."""
+        frames: dict[str, Any] = {}
+        try:
+            for s in self._pending_sources:
+                name = s["name"]
+                src = ComposeSource(
+                    name=name,
+                    path=Path(s["path"]),
+                    sheet_name=s.get("sheet_name"),
+                )
+                frames[name] = load_source_lazy(src).collect()
+            self.loaded.emit(frames)
+        except Exception as exc:
+            log.debug("background model table load failed", exc_info=True)
+            self.failed.emit(str(exc))
 
 
 class _ModeTabWidget(QTabWidget):
@@ -120,6 +148,8 @@ class CombineDatasetsDialog(QDialog):
         self._selected_rel_id: str = ""
         self._model_diagnostics: dict[str, dict] = {}
         self._existing_model: Optional[RelationshipModel] = None
+        self._preloaded_frames: dict[str, Any] = {}
+        self._model_load_worker: Optional[_ModelTableLoadWorker] = None
         self._auto_detected_once: bool = False
         self._syncing_rel_editor = False
         self._build_ui()
@@ -685,8 +715,10 @@ class CombineDatasetsDialog(QDialog):
                 if df is not None:
                     new_frames[name] = df
             else:
-                src = ComposeSource(name=name, path=Path(s["path"]), sheet_name=s.get("sheet_name"))
-                df = load_source_lazy(src).collect()
+                df = self._preloaded_frames.get(name)
+                if df is None:
+                    src = ComposeSource(name=name, path=Path(s["path"]), sheet_name=s.get("sheet_name"))
+                    df = load_source_lazy(src).collect()
                 new_tables[name] = ModelTable(
                     name=name,
                     role=role,
@@ -1429,4 +1461,45 @@ class CombineDatasetsDialog(QDialog):
             )
             if ans != QMessageBox.Yes:
                 return
+        if self._existing_model is not None:
+            pending = [
+                s for s in self._sources
+                if s["name"] not in self._existing_model.tables
+                and s["name"] not in self._preloaded_frames
+            ]
+            if pending:
+                self._start_model_table_load(pending)
+                return
         self.accept()
+
+    def _start_model_table_load(self, pending: list[dict]) -> None:
+        """Load newly added model tables on a background QThread before accepting."""
+        if self._model_load_worker is not None and self._model_load_worker.isRunning():
+            return
+        self.buttons.setEnabled(False)
+        lbl = getattr(self, "lbl_preview_status", None)
+        if lbl is not None:
+            lbl.setText(f"Loading {len(pending)} new table(s)...")
+        worker = _ModelTableLoadWorker(pending, self)
+        self._model_load_worker = worker
+        worker.loaded.connect(self._on_model_tables_loaded)
+        worker.failed.connect(self._on_model_tables_failed)
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
+
+    def _on_model_tables_loaded(self, frames: dict) -> None:
+        """Store background-loaded frames and finalize dialog acceptance."""
+        self._preloaded_frames.update(frames or {})
+        self._model_load_worker = None
+        self.buttons.setEnabled(True)
+        self.accept()
+
+    def _on_model_tables_failed(self, err: str) -> None:
+        """Re-enable controls and report background table load failure."""
+        self._model_load_worker = None
+        self.buttons.setEnabled(True)
+        QMessageBox.warning(
+            self,
+            "Could Not Load Table",
+            f"Failed to load newly added table(s):\n{err}",
+        )

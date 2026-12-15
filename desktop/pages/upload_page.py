@@ -139,6 +139,16 @@ class UploadPage(QWidget):
             "Unify, append, or join multiple CSV, Parquet, or Excel datasets offline."
         )
         header.addWidget(self.btn_combine)
+        self.btn_new_table = QPushButton("New Table")
+        _ico_new_tbl = get_icon("analysis.data_table")
+        if not _ico_new_tbl.isNull():
+            self.btn_new_table.setIcon(_ico_new_tbl)
+            self.btn_new_table.setIconSize(QSize(20, 20))
+        self.btn_new_table.setProperty("kind", "secondary")
+        self.btn_new_table.setToolTip(
+            "Create a new derived/calculated table (Summarize & Score, Distinct, Filter & Formula, Join/Union, Calendar, or SQL) from the current dataset or relational model."
+        )
+        header.addWidget(self.btn_new_table)
         self.btn_db = QPushButton("Database")
         _ico_db = get_icon("data.database")
         if not _ico_db.isNull():
@@ -282,6 +292,16 @@ class UploadPage(QWidget):
         self.lbl_model_meta.setStyleSheet("font-size: 12px;")
         mb_lay.addWidget(self.lbl_model_meta)
         mb_lay.addStretch()
+        self.btn_edit_derived = QPushButton("Edit Definition")
+        _ico_der_edit = get_icon("analysis.data_table")
+        if not _ico_der_edit.isNull():
+            self.btn_edit_derived.setIcon(_ico_der_edit)
+            self.btn_edit_derived.setIconSize(QSize(16, 16))
+        self.btn_edit_derived.setProperty("kind", "ghost")
+        self.btn_edit_derived.setToolTip("Edit the recipe/formulas of this derived table and recompute.")
+        self.btn_edit_derived.clicked.connect(self._on_edit_derived_table)
+        self.btn_edit_derived.setVisible(False)
+        mb_lay.addWidget(self.btn_edit_derived)
         self.btn_edit_relationships = QPushButton("Edit Relationships")
         _ico_rel_edit = get_icon("hub.session_rename")
         if not _ico_rel_edit.isNull():
@@ -418,6 +438,7 @@ class UploadPage(QWidget):
         """Connect signals."""
         self.btn_import.clicked.connect(self._on_import)
         self.btn_combine.clicked.connect(self._on_combine_datasets)
+        self.btn_new_table.clicked.connect(self._on_new_table)
         self.btn_db.clicked.connect(self._on_db_import)
         self.btn_go_analysis.clicked.connect(self._on_go_analysis)
         self.preview_mode.currentIndexChanged.connect(self._on_preview_mode)
@@ -1200,7 +1221,8 @@ class UploadPage(QWidget):
             selected_idx = 0
             for idx, (name, meta) in enumerate(model.tables.items()):
                 role_tag = str(getattr(meta, "role", "fact") or "fact").upper()
-                label = f"{name} ({role_tag} · {int(meta.rows):,} × {int(meta.cols)})"
+                der_tag = " · DERIVED" if getattr(meta, "is_derived", False) else ""
+                label = f"{name} ({role_tag}{der_tag} · {int(meta.rows):,} × {int(meta.cols)})"
                 self.cmb_model_table.addItem(label, name)
                 if name == active:
                     selected_idx = idx
@@ -1217,7 +1239,92 @@ class UploadPage(QWidget):
             f"{n_tbl} table{'s' if n_tbl != 1 else ''} · "
             f"{n_rel} relationship{'s' if n_rel != 1 else ''}"
         )
+        cur_tbl = str(self.bridge.get("active_model_table") or model.default_table or "")
+        cur_meta = model.tables.get(cur_tbl) if cur_tbl else None
+        self.btn_edit_derived.setVisible(bool(cur_meta and getattr(cur_meta, "is_derived", False)))
         self.model_bar.setVisible(True)
+
+    def _on_new_table(self) -> None:
+        """Open NewTableDialog to build a derived table from single dataset or RelationshipModel."""
+        from services.derived_table_service import (
+            apply_derived_table,
+            promote_single_table_to_model,
+        )
+        from desktop.widgets.new_table_dialog import NewTableDialog
+
+        model = getattr(self.bridge, "data_model", None)
+        promoted = False
+        if model is None or not getattr(model, "tables", None):
+            df = getattr(self.bridge, "df", None)
+            if df is None:
+                QMessageBox.information(
+                    self, "New Table", "Please import a dataset first before creating a derived table."
+                )
+                return
+            raw_name = str(self.bridge.get("file_name") or "Dataset")
+            base_name = Path(raw_name).stem or "Dataset"
+            model = promote_single_table_to_model(
+                df,
+                table_name=base_name,
+                source_path=str(self.bridge.get("source_path") or ""),
+            )
+            promoted = True
+
+        active_tbl = str(self.bridge.get("active_model_table") or model.default_table or "")
+        dlg = NewTableDialog(model, default_source_table=active_tbl, parent=self)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        try:
+            _meta, out_df, _rel = apply_derived_table(
+                model,
+                dlg.result_table_name,
+                dlg.result_recipe,
+                role=dlg.result_role,
+                auto_link=dlg.result_auto_link,
+            )
+            self.bridge.set_data_model(model)
+            self.bridge.set("active_model_table", dlg.result_table_name)
+            self.bridge.set_df(out_df, reset_pipeline=False)
+            self._sync_model_bar(model)
+        except Exception as exc:
+            log.warning("New derived table failed: %s", exc)
+            QMessageBox.critical(self, "New Table Failed", f"Could not build derived table:\n{exc}")
+
+    def _on_edit_derived_table(self) -> None:
+        """Re-open NewTableDialog to edit an existing derived table's recipe."""
+        from services.derived_table_service import apply_derived_table
+        from desktop.widgets.new_table_dialog import NewTableDialog
+
+        model = getattr(self.bridge, "data_model", None)
+        if model is None or not getattr(model, "tables", None):
+            return
+        active_tbl = str(self.bridge.get("active_model_table") or "")
+        meta = model.tables.get(active_tbl)
+        if meta is None or not getattr(meta, "is_derived", False):
+            return
+        dlg = NewTableDialog(
+            model,
+            default_source_table=str((meta.derivation_recipe or {}).get("source_table") or ""),
+            existing_name=active_tbl,
+            existing_recipe=meta.derivation_recipe,
+            parent=self,
+        )
+        if dlg.exec() != QDialog.Accepted:
+            return
+        try:
+            _meta, out_df, _rel = apply_derived_table(
+                model,
+                active_tbl,
+                dlg.result_recipe,
+                role=dlg.result_role,
+                auto_link=dlg.result_auto_link,
+            )
+            self.bridge.set_data_model(model)
+            self.bridge.set_df(out_df, reset_pipeline=False)
+            self._sync_model_bar(model)
+        except Exception as exc:
+            log.warning("Edit derived table failed: %s", exc)
+            QMessageBox.critical(self, "Edit Table Failed", f"Could not update derived table:\n{exc}")
 
     def _on_edit_relationships(self) -> None:
         """Re-open the Relationship Model dialog preloaded with the current model."""
@@ -1270,6 +1377,7 @@ class UploadPage(QWidget):
         if prev_table and prev_table != str(table_name):
             self._save_current_classification_for_table(prev_table)
         self.bridge.set("active_model_table", str(table_name))
+        self.btn_edit_derived.setVisible(bool(getattr(model.tables.get(str(table_name)), "is_derived", False)))
         self._switching_model_table = True
         try:
             if hasattr(self.bridge, "switch_table_pipeline"):

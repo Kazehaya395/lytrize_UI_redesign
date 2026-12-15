@@ -10,7 +10,7 @@
 Set the environment variable before launching Lytrize:
 
 ```bash
-# Linux / macOS
+# Linux
 export LYTRIZE_ENABLE_EXPERIMENTAL_CONNECTORS=1
 .venv/bin/python -m desktop.app
 

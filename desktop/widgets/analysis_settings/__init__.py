@@ -13,6 +13,7 @@ from .line_area import LineAreaSettings
 from .scatter_plot import ScatterPlotSettings
 from .matrix_heatmap import MatrixHeatmapSettings
 from .matrix_table import MatrixTableSettings
+from .data_table import DataTableSettings
 from .map_plot import MapPlotSettings
 from .outlier import OutlierSettings
 from .advanced import (SankeySettings, SunburstSettings, CalendarHeatmapSettings,
@@ -33,6 +34,7 @@ _REGISTRY['line_area'] = LineAreaSettings
 _REGISTRY['scatter_plot'] = ScatterPlotSettings
 _REGISTRY['matrix_heatmap'] = MatrixHeatmapSettings
 _REGISTRY['matrix_table'] = MatrixTableSettings
+_REGISTRY['data_table'] = DataTableSettings
 _REGISTRY['map_plot'] = MapPlotSettings
 _REGISTRY['nightingale_rose'] = RoseSettings
 _REGISTRY['sankey'] = SankeySettings

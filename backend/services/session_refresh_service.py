@@ -1432,7 +1432,15 @@ def _refresh_model_table_session(
     model.set_frame(target_table, transformed_df)
     model.tables[target_table].dataset_uri = tbl_uri
     model.tables[target_table].dataset_hash = tbl_hash
-    # Ensure all other tables have persisted URIs too
+    # 1c. Recompute any derived/calculated tables in topological dependency order
+    try:
+        from services.derived_table_service import recompute_derived_tables
+        recomputed = recompute_derived_tables(model)
+        if recomputed:
+            log.info("refresh_model_table: recomputed derived tables: %s", recomputed)
+    except Exception as exc:
+        log.warning("refresh_model_table: derived table recompute failed: %s", exc)
+    # Ensure all other tables (including recomputed derived tables) have persisted URIs
     model.persist_all_tables()
 
     # 2. Regenerate every chart against its own native base_table grain

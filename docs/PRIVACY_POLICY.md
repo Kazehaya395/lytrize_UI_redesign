@@ -35,7 +35,7 @@ By default, **Map Plot** renders completely offline using bundled Natural Earth 
 
 ## 3. How OAuth Tokens & Cached Files Are Stored
 
-- **Local Encrypted Storage Only:** OAuth access and refresh tokens are encrypted at rest using a per-installation 256-bit key (AES-256-GCM when available, with an authenticated SHA-256-CTR + HMAC-SHA256 fallback) and stored locally inside Lytrize's application data folder (for example, `~/.local/share/lytrize/cloud/tokens.enc` on Linux/macOS, or your user application-data folder on Windows) with owner-only file permissions (`0700`/`0600` on POSIX).
+- **Local Encrypted Storage Only:** OAuth access and refresh tokens are encrypted at rest using a per-installation 256-bit key (AES-256-GCM when available, with an authenticated SHA-256-CTR + HMAC-SHA256 fallback) and stored locally inside Lytrize's application data folder (for example, `~/.local/share/lytrize/cloud/tokens.enc` on Linux, or your user application-data folder on Windows) with owner-only file permissions (`0700`/`0600` on POSIX).
 - **No Developer Server Transmission:** Your OAuth tokens and dataset contents are transmitted **only** directly between your computer and the official Google or Microsoft API endpoints. Lytrize's developer never receives, sees, or stores your tokens or files.
 - **Excluded from Backups:** Encrypted OAuth tokens are excluded from `.lybackup` session export packages.
 

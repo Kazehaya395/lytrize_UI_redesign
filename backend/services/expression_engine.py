@@ -1201,8 +1201,25 @@ def formula_to_node(formula: str, columns: list[str]) -> dict[str, Any]:
             return a
         return match.group(0)
 
+    # Support Power BI / DAX standalone [Column Name] references (skipping string literals)
+    def _repl_standalone_bracket(match: re.Match) -> str:
+        inner = match.group(2)
+        if inner is None:
+            return match.group(0)
+        cand = inner.strip()
+        if cand in col_set:
+            a = f"__ly_fcol_{len(aliases)}"
+            aliases[a] = cand
+            return a
+        return match.group(0)
+
     preprocessed = re.sub(r"`([^`]+)`", _repl, raw)
     preprocessed = re.sub(r"\b([A-Za-z_][A-Za-z0-9_]*)\[([^\]]+)\]", _repl_bracket_col, preprocessed)
+    preprocessed = re.sub(
+        r'("(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|\[([^\[\]]+)\])',
+        _repl_standalone_bracket,
+        preprocessed,
+    )
     try:
         tree = ast.parse(preprocessed, mode="eval")
     except SyntaxError as exc:

@@ -18,7 +18,7 @@ One connector = one `.py` file. Drop it into a plugin directory, restart Lytrize
 - Only top-level `*.py` files are scanned; subdirectories and files starting with `_` (such as `__init__.py`) are ignored.
 - Each file defines **exactly one** module-level `CONNECTOR` attribute of type `services.connector_plugins.ConnectorSpec`.
 - Re-registering an existing `kind` (for example, `kind="postgres"` or `kind="duckdb"`) cleanly overrides the bundled connector.
-- **POSIX permission checks:** On Linux/macOS, Lytrize refuses to load plugin files or directories that are world-writable (`0o002`) or owned by another non-root user.
+- **POSIX permission checks:** On Linux, Lytrize refuses to load plugin files or directories that are world-writable (`0o002`) or owned by another non-root user.
 
 ---
 
