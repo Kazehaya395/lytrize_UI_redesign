@@ -1,0 +1,209 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>User Guide — Lytrize Analytics Desktop v2.0.0</title>
+  <meta name="description" content="Complete Lytrize v2.0.0 User Guide: installation, Data Studio, 7-tab Data Cleaner, formulas & semantic metrics, Visual Lab, Board Canvas, video tutorials, FAQ, and troubleshooting.">
+  <link rel="icon" type="image/png" href="assets/img/lytrize.png">
+  <script>
+    try {
+      var t = localStorage.getItem("lytrize-site-theme");
+      if (t === "dark" || (!t && window.matchMedia("(prefers-color-scheme: dark)").matches)) {
+        document.documentElement.setAttribute("data-theme", "dark");
+      }
+    } catch (e) {}
+  </script>
+  <link rel="stylesheet" href="assets/css/styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+  <div id="site-header-mount"></div>
+
+  <main id="main-content">
+    <section class="page-hero">
+      <div class="container">
+        <span class="eyebrow">User Documentation &middot; v2.0.0</span>
+        <h1>Lytrize User Guide</h1>
+        <p>Designed for both first-time analysts and experienced BI developers — from importing your first CSV to building star-schema metrics and offline interactive dashboards.</p>
+      </div>
+    </section>
+
+    <div class="container docs-layout">
+      <aside class="docs-toc" aria-label="User Guide sections">
+        <h2>On This Page</h2>
+        <ul>
+          <li><a href="#getting-started">1. Getting Started</a></li>
+          <li><a href="#workspaces">2. Five Workspaces</a></li>
+          <li><a href="#data-studio">3. Data Studio &amp; Cleaner</a></li>
+          <li><a href="#formulas-metrics">4. Formulas &amp; Metrics</a></li>
+          <li><a href="#visual-lab">5. Visual Lab (18 Charts)</a></li>
+          <li><a href="#board-canvas">6. Board Canvas &amp; Export</a></li>
+          <li><a href="#video-tutorials">7. Video Tutorials</a></li>
+          <li><a href="#faq">8. Beginner-to-Advanced FAQ</a></li>
+          <li><a href="#troubleshooting">9. Troubleshooting</a></li>
+          <li><a href="#upcoming">10. Upcoming Improvements</a></li>
+        </ul>
+      </aside>
+
+      <div class="docs-content">
+        <section id="getting-started">
+          <h2>1. Getting Started &amp; Installation</h2>
+          <p>Install Lytrize using the <a href="downloads.html">Downloads page</a> for Windows (<code>Lytrize-Setup-2.0.0.exe</code>) or Linux (<code>.deb</code> / <code>.rpm</code>), or launch directly from source with Python 3.11+:</p>
+          <pre class="code-block"><code>python -m venv .venv
+# Windows: .venv\Scripts\activate | Linux/macOS: source .venv/bin/activate
+pip install -r requirements.txt
+python desktop/main.py</code></pre>
+          <div class="callout">
+            <strong>Auto-Draft Recovery:</strong> Unsaved layouts, charts, KPIs, slicers, cleaning steps, and data models are automatically checkpointed to your local SQLite database (<code>lytrize.db</code>) and offered for one-click restore on next launch.
+          </div>
+        </section>
+
+        <section id="workspaces">
+          <h2>2. The Five Workspaces</h2>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>Workspace</th><th>Primary Purpose</th></tr>
+              </thead>
+              <tbody>
+                <tr><td><strong>1. Lytrize Hub</strong></td><td>Browse up to 200 recent sessions, view workspace stats, resume drafts, and rename/delete sessions safely by unique ID.</td></tr>
+                <tr><td><strong>2. Data Studio</strong></td><td>Import local files (CSV, TSV, Parquet, Excel), read-only SQLite/SQL databases, or cloud files (Google Drive, OneDrive/SharePoint); model relationships; clean data; and write formulas/metrics.</td></tr>
+                <tr><td><strong>3. Visual Lab</strong></td><td>Build and customize 18 chart &amp; statistical analyses with live previews, 33 curated color palettes, and dynamic per-field tooltip labels.</td></tr>
+                <tr><td><strong>4. Board Canvas</strong></td><td>Assemble multi-page dashboards with 6-zone resizable page tabs, KPI sparklines, story cards, slicers, cross-filtering, and HTML/PDF/PNG export.</td></tr>
+                <tr><td><strong>5. Vault &amp; Sync</strong></td><td>Export/restore portable Session Packages, refresh a saved dashboard with a newer dataset while replaying Applied Steps, and inspect local storage.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <section id="data-studio">
+          <h2>3. Data Studio &amp; 7-Tab Data Cleaner</h2>
+          <p>Use <strong>Unify / Edit Relationships</strong> to link tables into a star or snowflake schema (<code>many_to_one</code>, <code>one_to_one</code>, <code>one_to_many</code>, <code>many_to_many</code>), mark a Calendar/Date Table, and set Sort-by-Column rules (such as sorting <code>MonthName</code> by <code>MonthNum</code>).</p>
+          <h3>The 7 Data Cleaner Tabs</h3>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Tab</th><th>What It Does</th></tr></thead>
+              <tbody>
+                <tr><td><strong>Text Clean</strong></td><td>Trim whitespace, collapse spaces, change case, strip punctuation/digits/HTML, and standardize missing tokens (<code>N/A</code>, <code>-</code>, <code>""</code> &rarr; <code>null</code>).</td></tr>
+                <tr><td><strong>Find &amp; Replace</strong></td><td>Literal or regex find-and-replace with case sensitivity, whole-cell vs. substring matching, and live match counts.</td></tr>
+                <tr><td><strong>Validate</strong></td><td>Validate emails, URLs, phones, numeric ranges, regexes, or allowed values; flag, nullify, or drop invalid rows.</td></tr>
+                <tr><td><strong>String Ops</strong></td><td>Split by delimiter, extract regex groups, concatenate columns, pad/truncate, and add prefixes or suffixes.</td></tr>
+                <tr><td><strong>Numeric Clean</strong></td><td>Round (0–12 decimals), clamp to <code>[min, max]</code> (safely preserving <code>&plusmn;inf</code>), handle IQR/Z-score outliers, replace <code>NaN</code>/<code>&plusmn;inf</code>, and scale values.</td></tr>
+                <tr><td><strong>Profile</strong></td><td>Dataset overview (rows, columns, duplicate count) and per-column distributions using <strong>Fast Sample (20,000 rows)</strong> or <strong>Entire Dataset</strong>.</td></tr>
+                <tr><td><strong>Duplicates &amp; Rows</strong></td><td>Detect and remove exact or subset-key duplicates (keep first, keep last, drop all), filter rows, drop all-null rows, and slice/sample.</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <p>Every action is logged in <strong>Applied Steps</strong> with bounded Undo/Redo (up to 5 steps / 256 MiB) and automatic rollback if deleting a step breaks a downstream dependency.</p>
+        </section>
+
+        <section id="formulas-metrics">
+          <h2>4. Practical Tutorial: Calculated Columns &amp; Semantic Metrics</h2>
+          <p>Both engines use safe AST compilation with zero <code>eval()</code>. Currency strings like <code>$1,250.50</code> or <code>&#8377;12,000</code> are automatically parsed in numeric expressions.</p>
+          <h3>Calculated Column Examples (<code>Column Manager &rarr; Add Column</code>)</h3>
+          <pre class="code-block"><code>// Row-level profit and safe margin
+Revenue - Cost
+DIVIDE(Revenue - Cost, Revenue, 0)
+
+// Cross-table lookup across active relationships
+RELATED(Customers.Region)
+
+// Conditional bucketing
+IFS(Revenue >= 10000, "Enterprise", Revenue >= 2000, "Mid-Market", TRUE, "SMB")</code></pre>
+
+          <h3>Semantic Metric Examples (<code>Data Studio &rarr; Metrics</code>)</h3>
+          <pre class="code-block"><code>// Reusable ratio measure
+DIVIDE(SUM(Sales.Profit), SUM(Sales.Revenue))
+
+// Filter context override vs. slicer intersection
+CALCULATE(SUM(Sales.Revenue), Customers.Region == "North")
+CALCULATE(SUM(Sales.Revenue), KEEPFILTERS(Products.Category == "Solar"))
+
+// Time Intelligence (requires a marked Date Table)
+YTD(SUM(Sales.Revenue), Calendar.Date)
+DIVIDE(SUM(Sales.Revenue) - PREV_YEAR(SUM(Sales.Revenue), Calendar.Date), PREV_YEAR(SUM(Sales.Revenue), Calendar.Date))</code></pre>
+        </section>
+
+        <section id="visual-lab">
+          <h2>5. Visual Lab: 18 Analysis Types, 33 Palettes &amp; Dynamic Tooltips</h2>
+          <p>Visual Lab supports Descriptive Summary, Statistical Tests (t-test, ANOVA, Chi-Square, Mann-Whitney, Kruskal-Wallis), Distribution, Correlation, Categorical Bar (with dual-axis overlay &amp; Top-N), Pie &amp; Donut, Time Series, Line &amp; Area, Scatter, Matrix Heatmap, Pivot Table, Map Plot (Choropleth, GeoJSON, Point, Heatmap, 3D Extruded, 3D Globe), Nightingale Rose, Sankey, Sunburst, Treemap, Waterfall, and Funnel.</p>
+          <p>Under <strong>Typography Options</strong>, <strong>Tooltip text</strong> dynamically generates one input box per field on your chart (e.g., <code>Dimension</code>, <code>Metric 1</code>, <code>Metric 2</code>) and strips <code>TableName.</code> prefixes automatically by default.</p>
+        </section>
+
+        <section id="board-canvas">
+          <h2>6. Board Canvas &amp; Offline HTML / PDF / PNG Export</h2>
+          <ul>
+            <li><strong>6-Zone Page Tabs:</strong> Position page tabs at Top/Bottom Left, Center, or Right with custom width, height, fills, and image/GIF backgrounds.</li>
+            <li><strong>Slicers &amp; Cross-Filtering:</strong> Use Dropdowns, Checkboxes, Numeric/Currency/Date Range Sliders, Date Range Pickers, Search Boxes (plain text, <code>/regex/</code>, <code>&gt;100</code>), and Top-N filters.</li>
+            <li><strong>Standalone HTML Export:</strong> Bundles an embedded Web Worker (<code>lytrize_live_filter.js</code>) so recipients can switch tabs, drag sliders, sort tables, cross-filter charts, and evaluate Semantic Metrics completely offline.</li>
+          </ul>
+        </section>
+
+        <section id="video-tutorials">
+          <h2>7. Video Tutorials</h2>
+          <p>Walkthrough videos will appear below once published (configured centrally via <code>assets/js/site-config.js</code>).</p>
+          <div id="video-tutorials-grid" class="grid-3"></div>
+        </section>
+
+        <section id="faq">
+          <h2>8. Beginner-to-Advanced FAQ</h2>
+          <div class="faq-list">
+            <div class="faq-item">
+              <button type="button" class="faq-trigger" aria-expanded="false" aria-controls="faq-1">
+                <span>Does Lytrize send my datasets to any cloud server?</span>
+                <span class="faq-plus" aria-hidden="true">+</span>
+              </button>
+              <div id="faq-1" class="faq-panel">No. All files, transformations, models, and sessions stay locally on your device. Optional Google Drive and OneDrive/SharePoint connectors only fetch files you explicitly select.</div>
+            </div>
+            <div class="faq-item">
+              <button type="button" class="faq-trigger" aria-expanded="false" aria-controls="faq-2">
+                <span>When should I use a Calculated Column vs. a Semantic Metric?</span>
+                <span class="faq-plus" aria-hidden="true">+</span>
+              </button>
+              <div id="faq-2" class="faq-panel">Use a Calculated Column for row-level attributes (profit per order, customer tiers, date parts) or slicer axes. Use a Semantic Metric for dynamic aggregations (margins, YoY growth, % of total) that must recalculate when slicers change.</div>
+            </div>
+            <div class="faq-item">
+              <button type="button" class="faq-trigger" aria-expanded="false" aria-controls="faq-3">
+                <span>Will Lytrize run smoothly on an 8 GB RAM laptop?</span>
+                <span class="faq-plus" aria-hidden="true">+</span>
+              </button>
+              <div id="faq-3" class="faq-panel">Yes. Lytrize caps DuckDB memory at &le;1,024 MB on &le;8 GB systems, limits filter mask caches to 192 MiB, caps undo/redo checkpoints at 256 MiB, and prunes off-screen Chromium WebViews in Visual Lab.</div>
+            </div>
+            <div class="faq-item">
+              <button type="button" class="faq-trigger" aria-expanded="false" aria-controls="faq-4">
+                <span>Do exported HTML dashboards work without internet or Python installed?</span>
+                <span class="faq-plus" aria-hidden="true">+</span>
+              </button>
+              <div id="faq-4" class="faq-panel">Yes. Standalone HTML exports embed ECharts, chart payloads, and the live-filter Web Worker directly inside a single HTML file that runs offline in any modern browser.</div>
+            </div>
+          </div>
+        </section>
+
+        <section id="troubleshooting">
+          <h2>9. Troubleshooting</h2>
+          <ul>
+            <li><strong>Large CSV / Excel slowdowns:</strong> Convert datasets &gt;100 MB to <strong>Parquet</strong> and use <strong>Fast Sample (20,000 rows)</strong> in Data Cleaner Profile before running a full-dataset scan.</li>
+            <li><strong>Database session refresh prompts for password:</strong> By design, SQL passwords are never stored in <code>lytrize.db</code> or Session Packages; re-enter credentials when refreshing SQL-backed sessions.</li>
+            <li><strong>Cloud OAuth key error after OS profile change:</strong> Lytrize backs up unreadable DPAPI keys to <code>.key.bak</code> and rotates cleanly — sign in again from the Cloud Import dialog.</li>
+          </ul>
+        </section>
+
+        <section id="upcoming">
+          <h2>10. Upcoming Features &amp; Improvements</h2>
+          <ul>
+            <li>Streaming CSV/Excel ingestion for multi-gigabyte tables without eager full-table materialization.</li>
+            <li>Compact binary/columnar payloads for standalone HTML exports exceeding 250,000 rows.</li>
+            <li>Full <code>USERELATIONSHIP(...)</code> inactive-relationship evaluation inside offline HTML exports.</li>
+          </ul>
+        </section>
+      </div>
+    </div>
+  </main>
+
+  <div id="site-footer-mount"></div>
+  <script src="assets/js/site-config.js"></script>
+  <script src="assets/js/layout.js"></script>
+  <script src="assets/js/main.js"></script>
+</body>
+</html>

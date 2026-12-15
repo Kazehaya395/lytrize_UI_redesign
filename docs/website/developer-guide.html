@@ -1,0 +1,172 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Developer Guide — Lytrize Analytics Desktop v2.0.0</title>
+  <meta name="description" content="Lytrize Developer Guide: 3-layer architecture, repository layout, local setup, testing, packaging (.exe/.deb/.rpm), constraints, and roadmap.">
+  <link rel="icon" type="image/png" href="assets/img/lytrize.png">
+  <script>
+    try {
+      var t = localStorage.getItem("lytrize-site-theme");
+      if (t === "dark" || (!t && window.matchMedia("(prefers-color-scheme: dark)").matches)) {
+        document.documentElement.setAttribute("data-theme", "dark");
+      }
+    } catch (e) {}
+  </script>
+  <link rel="stylesheet" href="assets/css/styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+  <div id="site-header-mount"></div>
+
+  <main id="main-content">
+    <section class="page-hero">
+      <div class="container">
+        <span class="eyebrow">Architecture &amp; Contributors &middot; v2.0.0</span>
+        <h1>Lytrize Developer Guide</h1>
+        <p>Technical architecture, repository layout, environment setup, verification workflow, packaging pipelines, and known constraints.</p>
+      </div>
+    </section>
+
+    <div class="container docs-layout">
+      <aside class="docs-toc" aria-label="Developer Guide sections">
+        <h2>On This Page</h2>
+        <ul>
+          <li><a href="#architecture">1. System Architecture</a></li>
+          <li><a href="#repo-structure">2. Repository Structure</a></li>
+          <li><a href="#dev-setup">3. Environment Setup</a></li>
+          <li><a href="#contributing">4. Coding &amp; Security Rules</a></li>
+          <li><a href="#testing">5. Verification &amp; Tests</a></li>
+          <li><a href="#build-release">6. Build &amp; Packaging</a></li>
+          <li><a href="#limitations">7. Technical Constraints</a></li>
+          <li><a href="#roadmap">8. Engineering Roadmap</a></li>
+        </ul>
+      </aside>
+
+      <div class="docs-content">
+        <section id="architecture">
+          <h2>1. High-Level Architecture</h2>
+          <p>Lytrize separates its native Qt UI from a zero-Qt analytical backend and an ECharts/MapLibre browser-side rendering layer:</p>
+          <pre class="code-block"><code>┌─────────────────────────────────────────────────────────────────────────┐
+│ desktop/ (PySide6 UI, QWebEngineView, QThread Workers, SessionBridge)   │
+│  ├─ pages/        Home, Data Studio, Visual Lab, Board Canvas, Vault    │
+│  ├─ widgets/      ChartCard, EChartsView, ReportExporter (PDF/PNG)      │
+│  └─ session_bridge.py  Qt Signals + State + SQLite Draft Auto-Save      │
+├─────────────────────────────────────────────────────────────────────────┤
+│ backend/services/ (Core Engines — Zero Qt Dependency)                   │
+│  ├─ polars_engine.py, data_engine.py (DuckDB), data_source.py (SQL/FS)  │
+│  ├─ relationship_model.py, semantic_model.py, metric_engine.py          │
+│  ├─ expression_engine.py, transform_service.py, pipeline_service.py     │
+│  ├─ filter_service.py, slicer_service.py, chart_display.py              │
+│  ├─ export_service.py, session_bundle.py, session_refresh_service.py    │
+│  └─ cloud_connectors/ (Google Drive, OneDrive/SharePoint, DPAPI Store)  │
+├─────────────────────────────────────────────────────────────────────────┤
+│ backend/modules/ &amp; backend/assets/echarts/ (Rendering &amp; Persistence)    │
+│  ├─ database.py (SQLite WAL), echarts_export.py, report_editor.py       │
+│  └─ lytrize_adapter.js, lytrize_live_filter.js, lytrize_map_gl.js/3d.js │
+└─────────────────────────────────────────────────────────────────────────┘</code></pre>
+        </section>
+
+        <section id="repo-structure">
+          <h2>2. Repository Structure</h2>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Path</th><th>Role</th></tr></thead>
+              <tbody>
+                <tr><td><code>desktop/</code></td><td>PySide6 application entrypoints (<code>app.py</code>, <code>main_window.py</code>), <code>session_bridge.py</code>, background <code>workers.py</code>, theme tokens (<code>theme.py</code>), pages, and widgets.</td></tr>
+                <tr><td><code>backend/services/</code></td><td>Pure-Python/Polars/DuckDB services: modeling, AST formula &amp; metric compilers, cleaning pipeline, filtering, export orchestration, and OAuth connectors.</td></tr>
+                <tr><td><code>backend/modules/</code></td><td>SQLite WAL persistence (<code>database.py</code>), chart builders, live editor JS, and standalone HTML exporter (<code>echarts_export.py</code>).</td></tr>
+                <tr><td><code>backend/assets/</code></td><td>Bundled ECharts 6, MapLibre GL, custom JS workers/adapters, icons, fonts, and color themes.</td></tr>
+                <tr><td><code>plugins/</code></td><td>Extensible database connector plugin directory (see <code>docs/WRITING_DATABASE_PLUGINS.md</code>).</td></tr>
+                <tr><td><code>tests/</code></td><td>Headless unit, AST, SQLite, packaging, and Node.js contract tests.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <section id="dev-setup">
+          <h2>3. Local Development Environment</h2>
+          <p><strong>Prerequisites:</strong> Python <strong>3.11+</strong> and Node.js <strong>18+</strong> (used for JS syntax checks and headless <code>lytrize_live_filter.js</code> / <code>lytrize_adapter.js</code> tests).</p>
+          <pre class="code-block"><code>python -m venv .venv
+# Windows: .venv\Scripts\activate | Linux/macOS: source .venv/bin/activate
+pip install -r requirements.txt
+python desktop/main.py</code></pre>
+          <h3>Environment Variables</h3>
+          <div class="table-wrap">
+            <table>
+              <thead><tr><th>Variable</th><th>Behavior</th></tr></thead>
+              <tbody>
+                <tr><td><code>LYTRIZE_DUCKDB_MEMORY_LIMIT</code></td><td>Overrides auto-detected DuckDB cap (defaults to <code>&lt;=1024MB</code> on &le;8 GB RAM hosts).</td></tr>
+                <tr><td><code>LYTRIZE_DUCKDB_THREADS</code></td><td>Overrides DuckDB worker threads (defaults to <code>min(4, cpu_count)</code>).</td></tr>
+                <tr><td><code>LYTRIZE_MAX_CLOUD_DOWNLOAD_MB</code></td><td>Caps cloud download size in MB (default <code>500</code>).</td></tr>
+                <tr><td><code>LYTRIZE_GOOGLE_CLIENT_ID</code> / <code>LYTRIZE_MS_CLIENT_ID</code></td><td>Optional runtime OAuth client ID overrides.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <section id="contributing">
+          <h2>4. Contribution Guidelines &amp; Coding Standards</h2>
+          <ul>
+            <li><strong>Zero Qt in <code>backend/</code>:</strong> Keep <code>backend/services/</code> and <code>backend/modules/</code> free of PySide6 imports so engines remain headlessly testable.</li>
+            <li><strong>Safe AST Execution:</strong> Never use <code>eval()</code> or <code>exec()</code> in formula or metric evaluation.</li>
+            <li><strong>8 GB RAM Discipline:</strong> Respect bounded caches (<code>_MASK_CACHE_MAX_BYTES = 192 MiB</code>, <code>MAX_CHECKPOINT_BYTES = 256 MiB</code>, <code>max_alive = 2</code> off-screen WebViews).</li>
+            <li><strong>Credential Hygiene:</strong> Never commit, log, or package <code>backend/services/cloud_connectors/app_credentials.py</code> or raw database passwords.</li>
+          </ul>
+        </section>
+
+        <section id="testing">
+          <h2>5. Verification &amp; Regression Testing</h2>
+          <p>Run all three checks before opening a pull request or cutting a release:</p>
+          <pre class="code-block"><code># 1. Python bytecode compilation
+python3 -m compileall -q backend desktop plugins tests
+
+# 2. JavaScript syntax checks
+node --check backend/assets/echarts/lytrize_live_filter.js
+node --check backend/assets/echarts/lytrize_adapter.js
+node --check backend/assets/echarts/lytrize_map_gl.js
+node --check backend/assets/echarts/lytrize_map_3d.js
+
+# 3. Full headless unit, SQLite, AST &amp; Node.js contract suite
+python3 -m unittest discover -s tests -v</code></pre>
+        </section>
+
+        <section id="build-release">
+          <h2>6. Build &amp; Release Process</h2>
+          <ul>
+            <li><strong>Windows (.exe + Inno Setup):</strong> Run <code>build_exe.ps1 -MakeInstaller</code> (invokes <code>Lytrize.spec</code> and <code>Lytrize.iss</code> to produce <code>dist/Lytrize-Setup-2.0.0.exe</code>).</li>
+            <li><strong>Debian / Ubuntu (.deb):</strong> Run <code>bash build_deb.sh</code> (stages into <code>/opt/lytrize/venv</code> and outputs <code>build/lytrize_desktop_2.0.0_amd64.deb</code>).</li>
+            <li><strong>Fedora / RHEL (.rpm):</strong> Run <code>bash build_rpm.sh</code> using <code>rpm_packaging/lytrize.spec</code> (outputs <code>build/lytrize_desktop-2.0.0-1.x86_64.rpm</code>).</li>
+          </ul>
+        </section>
+
+        <section id="limitations">
+          <h2>7. Current Limitations &amp; Technical Constraints</h2>
+          <ul>
+            <li><strong><code>USERELATIONSHIP(...)</code> in Offline HTML:</strong> Inactive relationship overrides execute in the desktop Polars engine; standalone HTML exports evaluate active relationships only.</li>
+            <li><strong>Large Standalone HTML Payloads:</strong> Tables exceeding ~250,000 rows embed raw column arrays inline in HTML, increasing browser parse time.</li>
+            <li><strong>Eager CSV/Excel Materialization:</strong> Very large multi-gigabyte CSV/Excel imports still materialize into Polars frames in memory rather than full streaming execution.</li>
+            <li><strong>Cloud Warehouse Expansion:</strong> Dormant/unlaunched in v2.0.0; documented as an optional extension blueprint in <code>docs/CLOUD_WAREHOUSE_EXTENSION_GUIDE.md</code>.</li>
+          </ul>
+        </section>
+
+        <section id="roadmap">
+          <h2>8. Development Roadmap</h2>
+          <ul>
+            <li>Streaming ingestion for multi-GB CSV and Excel workbooks.</li>
+            <li>Compact binary/columnar encoding inside exported HTML dashboards.</li>
+            <li>Expanded community database connector plugins via <code>plugins/</code>.</li>
+            <li>Inactive relationship (<code>USERELATIONSHIP</code>) parity in <code>lytrize_live_filter.js</code>.</li>
+          </ul>
+        </section>
+      </div>
+    </div>
+  </main>
+
+  <div id="site-footer-mount"></div>
+  <script src="assets/js/site-config.js"></script>
+  <script src="assets/js/layout.js"></script>
+  <script src="assets/js/main.js"></script>
+</body>
+</html>

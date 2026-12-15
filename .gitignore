@@ -50,7 +50,7 @@ Old codebase(Do not delete)/
 tests/
 extra(Do Not Delete)
 log-journal
-docs
+docs/AI_AGENT_CODEBASE_CONTEXT.md
 
 # --- Secrets & OAuth Credentials (CRITICAL) ---
 backend/services/cloud_connectors/app_credentials.py

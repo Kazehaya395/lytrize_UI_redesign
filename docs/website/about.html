@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>About Lytrize — Origin, Evolution to v2.0.0 &amp; Vision</title>
+  <meta name="description" content="How Lytrize evolved from a May 25 Streamlit prototype and browser launcher into a full native PySide6, Polars, and DuckDB desktop BI overhaul in v2.0.0.">
+  <link rel="icon" type="image/png" href="assets/img/lytrize.png">
+  <script>
+    try {
+      var t = localStorage.getItem("lytrize-site-theme");
+      if (t === "dark" || (!t && window.matchMedia("(prefers-color-scheme: dark)").matches)) {
+        document.documentElement.setAttribute("data-theme", "dark");
+      }
+    } catch (e) {}
+  </script>
+  <link rel="stylesheet" href="assets/css/styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+  <div id="site-header-mount"></div>
+
+  <main id="main-content">
+    <section class="page-hero">
+      <div class="container">
+        <span class="eyebrow">Project Story &amp; Philosophy</span>
+        <h1>Built by an analyst, evolved into a native desktop BI engine.</h1>
+        <p>Why Lytrize jumped directly to v2.0.0 — the story of a 7-month journey from a Streamlit experiment to a completely re-architected native desktop application.</p>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="container">
+        <div class="section-header">
+          <span class="eyebrow">Development History</span>
+          <h2>From May 25 prototype to v2.0.0 native overhaul</h2>
+          <p>Lytrize v2.0.0 is not an incremental patch on v1 — it is a complete ground-up architectural rewrite driven by real-world analyst bottlenecks.</p>
+        </div>
+
+        <div class="timeline">
+          <article class="timeline-item">
+            <div class="timeline-date">Phase 1 &middot; May 25</div>
+            <div>
+              <h3 style="margin:0 0 6px;">The Streamlit Web Prototype</h3>
+              <p style="margin:0;color:var(--text-muted);">Lytrize started 7 months ago on May 25 as a Streamlit web application aimed at making CSV exploration and dashboarding faster without expensive BI licenses. While quick to prototype, running analytics inside a script-rerun web loop introduced state resets, browser memory limits, and friction for local file workflows.</p>
+            </div>
+          </article>
+
+          <article class="timeline-item">
+            <div class="timeline-date">Phase 2 &middot; Bridge Era</div>
+            <div>
+              <h3 style="margin:0 0 6px;">Desktop Streamlit Browser Launcher</h3>
+              <p style="margin:0;color:var(--text-muted);">The next iteration wrapped the Streamlit engine in a desktop launcher that opened in the user's browser. It proved demand for offline, zero-signup analytics, but still inherited browser-session constraints, awkward multi-table state management, and limited desktop integration.</p>
+            </div>
+          </article>
+
+          <article class="timeline-item">
+            <div class="timeline-date">Phase 3 &middot; v2.0.0</div>
+            <div>
+              <h3 style="margin:0 0 6px;">Full Native Desktop Overhaul (PySide6 + Polars + DuckDB)</h3>
+              <p style="margin:0;color:var(--text-muted);">After months of dedicated engineering, Lytrize was rebuilt from scratch as a true native desktop application — earning the direct jump to <strong>v2.0.0</strong>. The browser-launcher architecture was replaced with a native PySide6 Qt 6 shell, a zero-Qt Polars &amp; DuckDB analytical core, star-schema modeling, DAX-style semantic metrics, Apache ECharts 6 + MapLibre GL rendering, and a self-contained offline HTML export engine.</p>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section section-subtle">
+      <div class="container">
+        <div class="section-header">
+          <span class="eyebrow">Motivation &amp; Core Philosophy</span>
+          <h2>Three principles that guide every engineering decision</h2>
+        </div>
+
+        <div class="grid-3">
+          <article class="card">
+            <h3>1. Privacy by Architecture</h3>
+            <p>Analysts routinely handle confidential payroll, financial, customer, and operational data. Lytrize keeps all data on your local drive by default — optional Google Drive and OneDrive/SharePoint connectors only pull files you explicitly select, with tokens encrypted via OS-native key stores.</p>
+          </article>
+          <article class="card">
+            <h3>2. Simplicity Without Toy Limits</h3>
+            <p>Guided no-code builders sit alongside a real AST-compiled formula engine, star-schema relationships, 7-tab Data Cleaner pipelines, and 33 curated palettes — accessible to beginners while respecting experienced BI developers.</p>
+          </article>
+          <article class="card">
+            <h3>3. Universal Compatibility</h3>
+            <p>Insights shouldn't require every stakeholder to install desktop software. Lytrize's standalone HTML export embeds a live Web Worker engine so anyone with a web browser on Windows, macOS, or Linux can filter and explore your report offline.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="container">
+        <div class="card" style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:20px;">
+          <div style="max-width:65ch;">
+            <span class="eyebrow">Long-Term Vision</span>
+            <h2 style="margin:10px 0 8px;">An open, extensible BI platform owned by its community.</h2>
+            <p style="margin:0;color:var(--text-muted);">Lytrize aims to grow into a modular, plugin-friendly desktop BI suite — expanding database connectors, streaming ingestion for multi-gigabyte datasets, and richer offline export parity while staying fast on everyday 8 GB RAM laptops.</p>
+          </div>
+          <div style="display:flex;gap:12px;flex-wrap:wrap;">
+            <a class="btn btn-primary" href="downloads.html">Download v2.0.0</a>
+            <a class="btn btn-outline" href="developer-guide.html">Contribute on GitHub</a>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div id="site-footer-mount"></div>
+  <script src="assets/js/site-config.js"></script>
+  <script src="assets/js/layout.js"></script>
+  <script src="assets/js/main.js"></script>
+</body>
+</html>

@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://kazehaya395.github.io/lytrize_desktop/sitemap.xml

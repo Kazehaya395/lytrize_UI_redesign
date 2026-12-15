@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Downloads — Lytrize Analytics Desktop v2.0.0</title>
+  <meta name="description" content="Download Lytrize Analytics Desktop v2.0.0 for Windows (.exe) and Linux (.deb, .rpm), or build from source on Python 3.11+.">
+  <link rel="icon" type="image/png" href="assets/img/lytrize.png">
+  <script>
+    try {
+      var t = localStorage.getItem("lytrize-site-theme");
+      if (t === "dark" || (!t && window.matchMedia("(prefers-color-scheme: dark)").matches)) {
+        document.documentElement.setAttribute("data-theme", "dark");
+      }
+    } catch (e) {}
+  </script>
+  <link rel="stylesheet" href="assets/css/styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+  <div id="site-header-mount"></div>
+
+  <main id="main-content">
+    <section class="page-hero">
+      <div class="container">
+        <span class="eyebrow">Version 2.0.0 &middot; MIT License</span>
+        <h1>Download Lytrize Analytics Desktop</h1>
+        <p>Choose your operating system below. All packages run 100% locally with no account creation or telemetry.</p>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="container" data-tab-group="os-downloads">
+        <div class="tab-bar" role="tablist" aria-label="Operating system downloads">
+          <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-tab-target="os-windows">Windows (.exe)</button>
+          <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab-target="os-deb">Linux Debian / Ubuntu (.deb)</button>
+          <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab-target="os-rpm">Linux Fedora / RHEL (.rpm)</button>
+          <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab-target="os-source">Run from Source</button>
+        </div>
+
+        <div class="tab-panel active" data-tab-panel="os-windows">
+          <div class="card" data-download-key="windows">
+            <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;margin-bottom:14px;">
+              <div>
+                <h2 style="margin:0 0 4px;">Windows Installer (Inno Setup)</h2>
+                <p style="margin:0;color:var(--text-muted);" data-dl-arch>Windows 10 / 11 (x64)</p>
+              </div>
+              <span class="status-tag warning" data-dl-status>Release Link Pending</span>
+            </div>
+            <p>Per-user installation to <code>%LocalAppData%\Programs\Lytrize</code> — no administrator privileges required.</p>
+            <div class="table-wrap">
+              <table>
+                <tbody>
+                  <tr><th>Package File</th><td><code data-dl-filename>Lytrize-Setup-2.0.0.exe</code></td></tr>
+                  <tr><th>Version</th><td>2.0.0</td></tr>
+                  <tr><th>SHA-256</th><td><code data-dl-sha>Pending official release checksum</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+            <div style="display:flex;gap:12px;flex-wrap:wrap;margin-top:16px;">
+              <a class="btn btn-primary" href="#" data-dl-btn>View GitHub Releases</a>
+              <a class="btn btn-outline" href="user-guide.html#getting-started">Installation Guide</a>
+            </div>
+          </div>
+        </div>
+
+        <div class="tab-panel" data-tab-panel="os-deb">
+          <div class="card" data-download-key="linuxDeb">
+            <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;margin-bottom:14px;">
+              <div>
+                <h2 style="margin:0 0 4px;">Debian / Ubuntu Package (.deb)</h2>
+                <p style="margin:0;color:var(--text-muted);" data-dl-arch>amd64 (Ubuntu 22.04+, Debian 12+)</p>
+              </div>
+              <span class="status-tag warning" data-dl-status>Release Link Pending</span>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <tbody>
+                  <tr><th>Package File</th><td><code data-dl-filename>lytrize_desktop_2.0.0_amd64.deb</code></td></tr>
+                  <tr><th>Install Target</th><td><code>/opt/lytrize/venv</code> + desktop launcher</td></tr>
+                  <tr><th>SHA-256</th><td><code data-dl-sha>Pending official release checksum</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+            <pre class="code-block"><code>sudo apt install ./lytrize_desktop_2.0.0_amd64.deb</code></pre>
+            <div style="display:flex;gap:12px;flex-wrap:wrap;margin-top:16px;">
+              <a class="btn btn-primary" href="#" data-dl-btn>View GitHub Releases</a>
+            </div>
+          </div>
+        </div>
+
+        <div class="tab-panel" data-tab-panel="os-rpm">
+          <div class="card" data-download-key="linuxRpm">
+            <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;margin-bottom:14px;">
+              <div>
+                <h2 style="margin:0 0 4px;">Fedora / RHEL / openSUSE Package (.rpm)</h2>
+                <p style="margin:0;color:var(--text-muted);" data-dl-arch>x86_64 (Fedora 39+, RHEL 9+)</p>
+              </div>
+              <span class="status-tag warning" data-dl-status>Release Link Pending</span>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <tbody>
+                  <tr><th>Package File</th><td><code data-dl-filename>lytrize_desktop-2.0.0-1.x86_64.rpm</code></td></tr>
+                  <tr><th>Install Target</th><td><code>/opt/lytrize/venv</code> + desktop launcher</td></tr>
+                  <tr><th>SHA-256</th><td><code data-dl-sha>Pending official release checksum</code></td></tr>
+                </tbody>
+              </table>
+            </div>
+            <pre class="code-block"><code>sudo dnf install ./lytrize_desktop-2.0.0-1.x86_64.rpm</code></pre>
+            <div style="display:flex;gap:12px;flex-wrap:wrap;margin-top:16px;">
+              <a class="btn btn-primary" href="#" data-dl-btn>View GitHub Releases</a>
+            </div>
+          </div>
+        </div>
+
+        <div class="tab-panel" data-tab-panel="os-source">
+          <div class="card">
+            <h2 style="margin:0 0 8px;">Run or Build from Source (Python 3.11+)</h2>
+            <p>Ideal for contributors, macOS/ARM64 testers, or analysts who prefer running directly from the repository.</p>
+            <pre class="code-block"><code>git clone https://github.com/Kazehaya395/lytrize_desktop.git
+cd lytrize_desktop
+python -m venv .venv
+# Windows: .venv\Scripts\activate  |  Linux/macOS: source .venv/bin/activate
+pip install -r requirements.txt
+python desktop/main.py</code></pre>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section section-subtle">
+      <div class="container grid-2">
+        <article class="card">
+          <h3>v2.0.0 Release Highlights</h3>
+          <ul style="margin:10px 0 0;padding-left:20px;color:var(--text-muted);">
+            <li>Complete native PySide6 + Polars + DuckDB desktop overhaul replacing the v1 Streamlit launcher.</li>
+            <li>Star-schema Relationship Modeling, Date Table marking, Sort-by-Column, and DAX-style Semantic Metrics.</li>
+            <li>7-tab Data Cleaner with bounded 256 MiB undo/redo checkpoints and deterministic Applied Steps replay.</li>
+            <li>18 chart types, 33 curated palettes, dynamic per-field tooltip labels, and MapLibre GL 3D maps.</li>
+            <li>Self-contained offline HTML exports with embedded Web Worker filtering, cross-filtering, and table sorting.</li>
+            <li>8 GB RAM safeguards: dynamic &le;1,024 MB DuckDB cap, bounded filter caches, and WebView pruning.</li>
+          </ul>
+        </article>
+
+        <article class="card">
+          <h3>System Requirements</h3>
+          <div class="table-wrap" style="margin-top:12px;">
+            <table>
+              <tbody>
+                <tr><th>OS</th><td>Windows 10/11 (64-bit) or Linux (amd64 / x86_64)</td></tr>
+                <tr><th>RAM</th><td>8 GB minimum (tuned memory caps built-in); 16 GB+ recommended for multi-million-row joins</td></tr>
+                <tr><th>Python (Source)</th><td>Python 3.11+ (Node.js 18+ for developer JS validation)</td></tr>
+                <tr><th>Network</th><td>Not required for core BI; optional only for Google Drive / OneDrive connectors</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </article>
+      </div>
+    </section>
+  </main>
+
+  <div id="site-footer-mount"></div>
+  <script src="assets/js/site-config.js"></script>
+  <script src="assets/js/layout.js"></script>
+  <script src="assets/js/main.js"></script>
+</body>
+</html>

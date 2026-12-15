@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url>
+    <loc>https://kazehaya395.github.io/lytrize_desktop/index.html</loc>
+    <priority>1.0</priority>
+  </url>
+  <url>
+    <loc>https://kazehaya395.github.io/lytrize_desktop/about.html</loc>
+    <priority>0.8</priority>
+  </url>
+  <url>
+    <loc>https://kazehaya395.github.io/lytrize_desktop/user-guide.html</loc>
+    <priority>0.9</priority>
+  </url>
+  <url>
+    <loc>https://kazehaya395.github.io/lytrize_desktop/developer-guide.html</loc>
+    <priority>0.9</priority>
+  </url>
+  <url>
+    <loc>https://kazehaya395.github.io/lytrize_desktop/downloads.html</loc>
+    <priority>0.9</priority>
+  </url>
+</urlset>
