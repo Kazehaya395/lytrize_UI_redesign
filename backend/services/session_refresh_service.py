@@ -1027,7 +1027,7 @@ def validate_replacement_dataset(
             "added_columns": [],
             "dropped_columns": [],
             "pipeline_steps_count": len(requirements.get("enabled_pipeline_steps") or []),
-            "pipeline_errors": [],
+            "pipeline_errors": pipeline_errors,
             "db_validation": {"is_db": False, "old_table": "", "new_table": "", "table_match": None},
             "charts_count": int(requirements.get("charts_count") or 0),
             "kpis_count": int(requirements.get("kpis_count") or 0),
@@ -1377,6 +1377,7 @@ def _refresh_model_table_session(
     target_table: str,
     new_file_name: str,
     source_spec: Optional[dict] = None,
+    replay_pipeline: bool = True,
     allow_partial: bool = False,
 ) -> dict:
     """Replace one table inside a multi-table Relationship Model session and refresh all artifacts."""
@@ -1399,9 +1400,36 @@ def _refresh_model_table_session(
     old_tbl_rows = int(model.tables[target_table].rows or 0)
     old_tbl_cols = int(model.tables[target_table].cols or 0)
 
-    # 1. Persist new table snapshot and update the model in-place
-    tbl_hash, tbl_uri = save_dataset(new_df)
-    model.set_frame(target_table, new_df)
+    # 1. Replay saved Applied Steps for target_table (if enabled)
+    transformed_df = new_df
+    pipeline_errors: List[Dict[str, str]] = []
+    raw_pipe_json = meta.get("pipeline_json") or "[]"
+    if replay_pipeline and raw_pipe_json and raw_pipe_json != "[]":
+        try:
+            from services.pipeline_service import TransformationPipeline
+            pipe = TransformationPipeline()
+            pipe.load_json(raw_pipe_json, replace=True)
+            has_table_steps = any(
+                s.enabled and (not s.table or s.table == target_table)
+                for s in pipe.steps
+            )
+            if has_table_steps:
+                transformed_df, pipeline_errors = pipe.replay(
+                    new_df,
+                    data_model=model,
+                    active_table=target_table,
+                    target_table=target_table,
+                )
+                if transformed_df is None:
+                    transformed_df = new_df
+        except Exception as exc:
+            log.warning("refresh_model_table: pipeline replay failed: %s", exc)
+            pipeline_errors.append({"step_id": "", "label": "Pipeline", "error": str(exc)})
+            transformed_df = new_df
+
+    # 1b. Persist transformed table snapshot and update the model in-place
+    tbl_hash, tbl_uri = save_dataset(transformed_df)
+    model.set_frame(target_table, transformed_df)
     model.tables[target_table].dataset_uri = tbl_uri
     model.tables[target_table].dataset_hash = tbl_hash
     # Ensure all other tables have persisted URIs too
@@ -1433,7 +1461,7 @@ def _refresh_model_table_session(
             recipe.get("config") or recipe.get("engine") or recipe.get("chart_model_recipe")
         ):
             try:
-                rebuilt = run_chart_recipe(recipe, chart_df)
+                rebuilt = run_chart_recipe(recipe, chart_df, data_model=model, semantic_catalog=getattr(model, 'semantic_catalog', None))
             except Exception as exc:
                 log.warning("refresh_model_table: chart %r rebuild failed: %s", uid, exc)
                 rebuilt = None
@@ -1471,7 +1499,7 @@ def _refresh_model_table_session(
     kpis_refreshed = len(refreshed_top_kpis)
 
     # 4. Refresh top-level slicers against default analysis frame
-    default_af = model.build_analysis_frame(model.default_table, include_lookup_dims=True)
+    default_af = frame_cache.get((model.default_table, True)) or model.build_analysis_frame(model.default_table, include_lookup_dims=True)
     top_slicers = _safe_json_loads(meta.get("slicers_json"), [])
     refreshed_top_slicers, slicer_warns = _refresh_slicers(top_slicers, default_af)
     warnings.extend(slicer_warns)
@@ -1565,7 +1593,7 @@ def _refresh_model_table_session(
         "charts_failed": charts_failed,
         "kpis_refreshed": kpis_refreshed,
         "slicers_refreshed": slicers_refreshed,
-        "pipeline_errors": [],
+        "pipeline_errors": pipeline_errors,
         "dataset_uri": tbl_uri,
         "dataset_hash": tbl_hash,
         "model_json": updated_model_json,
@@ -1617,6 +1645,7 @@ def refresh_session_with_dataset(
             target_table=target_table,
             new_file_name=new_file_name,
             source_spec=source_spec,
+            replay_pipeline=replay_pipeline,
             allow_partial=allow_partial,
         )
 

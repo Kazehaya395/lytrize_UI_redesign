@@ -68,7 +68,7 @@ class PieChartSettings(StatisticalSettings):
         for attr in ('_combo_dim', '_combo_metric', '_combo_agg', '_combo_sort',
                      '_combo_palette', '_spin_topn', '_cb_textinfo', '_cb_pdir',
                      '_dh_spin', '_cb_center_total', '_pl_spin', '_pr_spin',
-                     '_pvs_spin', '_sw_pvc'):
+                     '_pvs_spin', '_sw_pvc', '_pie_center_font', '_pie_center_style'):
             if not hasattr(self, attr):
                 setattr(self, attr, None)
 
@@ -337,7 +337,7 @@ class PieChartSettings(StatisticalSettings):
         except (TypeError, ValueError):
             checkbox.setEnabled(False)
 
-    _mask_number_format = True
+    _mask_number_format = False
 
     def build_layout(self):
         """The shared Layout tab plus the pie-only rows, minus the bar rows."""
@@ -400,6 +400,35 @@ class PieChartSettings(StatisticalSettings):
         self._pie_center_color = center_color
         layout.addWidget(grid_row("Donut total size", center_size))
         layout.addWidget(grid_row("Donut total color", center_color))
+        from .statistical import FSTYLES, _fonts
+        fonts = _fonts()
+        center_font = QComboBox()
+        cap_widget(center_font, 220)
+        center_font.addItems(fonts)
+        want_cf = str(self._typo_opts.get(
+            "pie_center_total_family", self._typo_opts.get("family", "Inter")
+        ))
+        if want_cf not in fonts and fonts:
+            want_cf = fonts[0]
+        center_font.setCurrentText(want_cf)
+        center_font.currentTextChanged.connect(
+            lambda t: self._set_typo(discrete=True, pie_center_total_family=t)
+        )
+        self._pie_center_font = center_font
+        layout.addWidget(grid_row("Donut total font", center_font))
+
+        center_style = QComboBox()
+        cap_widget(center_style, 220)
+        center_style.addItems(FSTYLES)
+        want_cs = str(self._typo_opts.get("pie_center_total_style", "Bold"))
+        if want_cs not in FSTYLES:
+            want_cs = "Bold" if "Bold" in FSTYLES else FSTYLES[0]
+        center_style.setCurrentText(want_cs)
+        center_style.currentTextChanged.connect(
+            lambda t: self._set_typo(discrete=True, pie_center_total_style=t)
+        )
+        self._pie_center_style = center_style
+        layout.addWidget(grid_row("Donut total style", center_style))
         return root
 
     def prefill_typography(self, values):
@@ -444,6 +473,26 @@ class PieChartSettings(StatisticalSettings):
                                               self._layout_opts.get("pie_value_color", "auto"))))
             except RuntimeError:
                 pass
+        cfont = getattr(self, "_pie_center_font", None)
+        if cfont is not None:
+            try:
+                want_cf = str(values.get("pie_center_total_family", values.get("family", "Inter")))
+                cfont.blockSignals(True)
+                if cfont.findText(want_cf) >= 0:
+                    cfont.setCurrentText(want_cf)
+                cfont.blockSignals(False)
+            except RuntimeError:
+                pass
+        cstyle = getattr(self, "_pie_center_style", None)
+        if cstyle is not None:
+            try:
+                want_cs = str(values.get("pie_center_total_style", "Bold"))
+                cstyle.blockSignals(True)
+                if cstyle.findText(want_cs) >= 0:
+                    cstyle.setCurrentText(want_cs)
+                cstyle.blockSignals(False)
+            except RuntimeError:
+                pass
 
     def collect_typography(self):
         """Collect typography."""
@@ -474,5 +523,17 @@ class PieChartSettings(StatisticalSettings):
         swatch = getattr(self, "_pie_center_color", None)
         if swatch is not None:
             opts["pie_center_total_color"] = str(getattr(swatch, "_color_value", "auto"))
+        cfont = getattr(self, "_pie_center_font", None)
+        if cfont is not None:
+            try:
+                opts["pie_center_total_family"] = str(cfont.currentText() or "Inter")
+            except RuntimeError:
+                pass
+        cstyle = getattr(self, "_pie_center_style", None)
+        if cstyle is not None:
+            try:
+                opts["pie_center_total_style"] = str(cstyle.currentText() or "Bold")
+            except RuntimeError:
+                pass
         return opts
 

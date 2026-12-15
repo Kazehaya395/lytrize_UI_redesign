@@ -247,10 +247,7 @@ class AnalysisPage(QWidget):
         self._v_split.setHandleWidth(6)
         self._v_split.setChildrenCollapsible(False)
         # Same colored-bar handle styling as the outer splitter / other pages.
-        self._v_split.setStyleSheet(
-            "QSplitter::handle { background: #1e293b; }"
-            "QSplitter::handle:hover { background: #334155; }"
-        )
+        self._apply_splitter_theme()
 
         # TOP pane: tabbed config shell (tabs only in this phase).
         self.config_panel = AnalysisConfigPanel()
@@ -464,7 +461,28 @@ class AnalysisPage(QWidget):
         elif self._active_analysis:
             self._build_config_panel(self._active_analysis, bind=False)
 
+    def _apply_splitter_theme(self, mode: str | None = None) -> None:
+        split = getattr(self, "_v_split", None)
+        if split is None:
+            return
+        try:
+            from desktop.theme import current_mode
+            m = str(mode or current_mode() or "dark").lower()
+        except Exception:
+            m = "dark"
+        if m == "light":
+            split.setStyleSheet(
+                "QSplitter::handle { background: #cbd5e1; }"
+                "QSplitter::handle:hover { background: #94a3b8; }"
+            )
+        else:
+            split.setStyleSheet(
+                "QSplitter::handle { background: #1e293b; }"
+                "QSplitter::handle:hover { background: #334155; }"
+            )
+
     def _on_theme_changed(self, _mode: str) -> None:
+        self._apply_splitter_theme(_mode)
         """Re-apply the per-widget token styles on a dark<->light switch.
 
         Section/hint labels inside the chart-settings form are styled with
@@ -1410,6 +1428,10 @@ class AnalysisPage(QWidget):
         # labels had to carry the type name to disambiguate. Cards of the
         # other types stay alive in _chart_cards and are re-attached when the
         # user switches back, so nothing is regenerated.
+        for c in all_charts:
+            _uid, _fig = c[0], c[2]
+            if not self.bridge.get(f"chart_type_{_uid}", "") and isinstance(_fig, dict) and _fig.get("chart_type"):
+                self.bridge.set(f"chart_type_{_uid}", str(_fig.get("chart_type")))
         aid = self._active_analysis
         if aid and aid != "descriptive":
             charts = [c for c in all_charts

@@ -227,8 +227,19 @@ def _xlsx_row_count(file_path: Optional[str], sheet_name: str) -> Optional[int]:
 def _xlsx_sheet_part(zf, sheet_name: str, ElementTree) -> Optional[str]:
     """Zip path of *sheet_name*'s worksheet part, via workbook.xml + rels."""
     ns_r = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
+    _MAX_XML_BYTES = 10 * 1024 * 1024
+    def _safe_read_xml(member: str) -> bytes:
+        info = zf.getinfo(member)
+        if info.file_size > _MAX_XML_BYTES:
+            raise ValueError(f"XLSX XML part {member!r} exceeds 10 MB safety limit")
+        with zf.open(info) as fh:
+            raw = fh.read(_MAX_XML_BYTES + 1)
+        if len(raw) > _MAX_XML_BYTES:
+            raise ValueError(f"XLSX XML part {member!r} exceeded decompressed size limit")
+        return raw
+
     try:
-        wb = ElementTree.fromstring(zf.read("xl/workbook.xml"))
+        wb = ElementTree.fromstring(_safe_read_xml("xl/workbook.xml"))
         rel_id = None
         for sheet in wb.iter():
             if sheet.tag.endswith("}sheet") and sheet.get("name") == sheet_name:
@@ -236,7 +247,7 @@ def _xlsx_sheet_part(zf, sheet_name: str, ElementTree) -> Optional[str]:
                 break
         if not rel_id:
             return None
-        rels = ElementTree.fromstring(zf.read("xl/_rels/workbook.xml.rels"))
+        rels = ElementTree.fromstring(_safe_read_xml("xl/_rels/workbook.xml.rels"))
         for rel in rels:
             if rel.get("Id") == rel_id:
                 target = (rel.get("Target") or "").lstrip("/")

@@ -489,7 +489,7 @@ def _detect_csv_non_utf8_encoding(file_path: Path) -> Optional[str]:
     for enc in ("cp1252", "latin-1"):
         try:
             bad_chunk.decode(enc)
-            return enc
+            return _remember(enc)
         except UnicodeDecodeError:
             continue
     return _remember("latin-1")

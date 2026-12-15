@@ -67,11 +67,16 @@ def _resolve_db_path() -> str:
     except Exception:
         fallback = _pathlib.Path(_tempfile.gettempdir()) / "lytrize"
         try:
-            fallback.mkdir(parents=True, exist_ok=True)
+            fallback.mkdir(parents=True, exist_ok=True, mode=0o700)
+            try:
+                os.chmod(fallback, 0o700)
+            except OSError:
+                pass
             return str(fallback / "lytrize.db")
         except Exception:
             return "lytrize.db"
 
+CURRENT_SCHEMA_VERSION = 2
 DB_PATH = _resolve_db_path()
 
 
@@ -112,6 +117,7 @@ def _connect():
         os.chmod(DB_PATH, 0o600)
     except OSError:
         pass
+    conn.execute("PRAGMA foreign_keys=ON")
     conn.execute("PRAGMA busy_timeout=30000")
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
@@ -600,6 +606,18 @@ def init_db() -> None:
                 log.exception("init_db: unrecoverable — 'users' table could not be created")
 
 
+        try:
+            _cur_uv = int(c.execute("PRAGMA user_version").fetchone()[0] or 0)
+            if _cur_uv > CURRENT_SCHEMA_VERSION:
+                log.warning(
+                    "init_db: database schema version (%s) is newer than app schema version (%s); "
+                    "preserving existing schema without destructive downgrade.",
+                    _cur_uv, CURRENT_SCHEMA_VERSION,
+                )
+            elif _cur_uv < CURRENT_SCHEMA_VERSION:
+                c.execute(f"PRAGMA user_version = {int(CURRENT_SCHEMA_VERSION)}")
+        except Exception as _uv_exc:
+            log.warning("init_db: schema user_version check failed: %s", _uv_exc)
         conn.commit()
     finally:
         conn.close()
@@ -1847,6 +1865,8 @@ def import_sessions_from_dict(
 
     except Exception as e:
         log.warning("import_sessions_from_dict: %s", e)
+        imported = 0
+        updated = 0
 
 
     return imported, updated, skipped

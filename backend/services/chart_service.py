@@ -328,6 +328,8 @@ def deserialize_chart(item: dict) -> Optional[tuple]:
         if item.get("chart_model_json"):
             from modules.chart_model import chart_model_from_json
             fig = chart_model_from_json(item["chart_model_json"])
+            if not chart_type and isinstance(fig, dict):
+                chart_type = str(fig.get("chart_type") or "")
         else:
             # Read historical Plotly JSON as plain data and convert it at the
             # storage boundary. Plotly is not imported or executed.
@@ -346,7 +348,8 @@ def deserialize_chart(item: dict) -> Optional[tuple]:
 
 
 def charts_to_json(charts: list, notes: Optional[dict] = None,
-                   meta_map: Optional[dict] = None) -> str:
+                   meta_map: Optional[dict] = None,
+                   type_map: Optional[dict] = None) -> str:
     """Serialize a list of chart tuples to a JSON string.
 
     Each chart may be a 3-tuple ``(uid, title, fig)`` or a 6-tuple
@@ -364,6 +367,10 @@ def charts_to_json(charts: list, notes: Optional[dict] = None,
             desc = notes.get(uid, "")
         if len(chart) > 4 and chart[4]:
             chart_type = chart[4]
+        elif type_map is not None and type_map.get(uid):
+            chart_type = type_map.get(uid, "")
+        elif isinstance(fig, dict) and fig.get("chart_type"):
+            chart_type = str(fig.get("chart_type") or "")
         if len(chart) > 5 and chart[5]:
             meta = chart[5]
         elif meta_map is not None:

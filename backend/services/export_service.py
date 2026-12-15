@@ -186,6 +186,8 @@ EXPORT_DEFAULTS_LIGHT = {
     "ex_kpi_text_color": "#0f172a",
     "ex_title_color": "#4f46e5",
     "ex_notes_color": "#0f172a",
+    "ex_tab_text": "#334155",
+    "ex_tab_active_text": "#0f172a",
 }
 
 

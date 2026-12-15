@@ -279,7 +279,7 @@ class TimeSeriesSettings(StatisticalSettings):
             lambda t: self._set_layout(line_fill=t))
         self._add_option_row(root, grid_row('Fill', self._cb_lfill))
 
-    _mask_number_format = True
+    _mask_number_format = False
 
     def build_layout(self):
         """The shared Layout tab plus the line options, minus the bar rows."""

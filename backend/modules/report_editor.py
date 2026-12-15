@@ -212,7 +212,8 @@ EDITOR_CSS = """
 /* Hover toolbar, mirroring the Qt card's on-hover action bar. */
 .ly-bar { position: absolute; top: 3px; right: 3px; display: none;
   gap: 2px; z-index: 35; }
-.ly-editing .ly-bar { display: flex; }
+.ly-editing .ly-bar { display: flex; opacity: 0.14; transition: opacity 0.15s ease; }
+.ly-editing .tile:hover .ly-bar, .ly-editing .tile.ly-sel .ly-bar, .ly-editing .ly-bar:hover { opacity: 1; }
 /* 17px, not 22px. The bar is chrome, not content: at 22px three of them took
    more width than the KPI card's own value, and on a small filter card they
    covered the title. 17 still clears the minimum touch target for a one-glyph

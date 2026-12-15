@@ -15,6 +15,8 @@ uv pip install -r requirements.txt
 
 ## Documentation
 
+- **[User Guide](docs/USER_GUIDE.md)** — End-to-end workflows for Data Studio, Visual Lab, Board Canvas, Dashboard Blueprints, and Vault & Sync.
+- **[Formula & Metrics Guide](docs/FORMULA_AND_METRICS_GUIDE.md)** — Calculated Columns and Semantic Metric Measures reference.
 - **[Developer Guide & Extension Handbook](docs/DEVELOPER_GUIDE.md)** — Full architecture, module map, and step-by-step guides to adding **new charts (e.g., Line / Area charts)**, **KPIs**, **Slicers**, and **Database Connector Plugins**.
 - **[Writing Database Connector Plugins](docs/WRITING_DATABASE_PLUGINS.md)** — Plugin contract, discovery paths, URI templates, and `SqlSource` guide.
 - **[Map Boundaries](docs/MAP_BOUNDARIES.md)** — Offline Natural Earth GeoJSON assets.

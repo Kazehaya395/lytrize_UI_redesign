@@ -628,7 +628,20 @@ class _ResizableTabButton(QToolButton):
             p.setFont(font)
 
             if self.isChecked():
-                tc = QColor(str(ts.get("ex_tab_active_text") or "").strip())
+                raw_active_tc = str(ts.get("ex_tab_active_text") or "").strip()
+                raw_active_bg = str(ts.get("ex_tab_active_bg") or "").strip()
+                tc = QColor(raw_active_tc)
+                # Guard against legacy dark-mode default ("#ffffff") on a light
+                # translucent pill (no solid active fill) or light solid fill.
+                bg_col = QColor(raw_active_bg) if raw_active_bg else QColor()
+                is_light_surface = (
+                    (bg_col.isValid() and bg_col.lightness() > 155)
+                    or (not bg_col.isValid() and not has_img and self.palette().window().color().lightness() > 140)
+                )
+                if not tc.isValid():
+                    tc = QColor("#0f172a") if is_light_surface else QColor("#ffffff")
+                elif is_light_surface and raw_active_tc.lower() in ("#fff", "#ffffff", "white"):
+                    tc = QColor("#0f172a")
             else:
                 tc = QColor(str(ts.get("ex_tab_text") or "").strip())
             if not tc.isValid():
@@ -2818,6 +2831,10 @@ class DashboardPage(QWidget):
             self._sync_style_widgets_from_bridge()
         except Exception:
             log.debug("style widget sync failed", exc_info=True)
+        try:
+            self._sync_tab_accent()
+        except Exception:
+            log.debug("tab accent sync failed", exc_info=True)
 
     def _on_df_changed(self, _df=None) -> None:
         """Invalidate cached payload column tracking when the dataset changes."""
@@ -6347,11 +6364,15 @@ class DashboardPage(QWidget):
     _PNG_SETTLE_JS = (
         "(function(){try{"
         "if(!window.echarts){return 'wait';}"
-        "var rs=document.querySelectorAll('.chart'),ready=0;"
-        "for(var i=0;i<rs.length;i++){var c=echarts.getInstanceByDom(rs[i]);"
-        "if(!c||!rs[i].clientWidth||!rs[i].clientHeight){return 'wait';}"
-        "c.resize();ready++;}"
-        "return 'ok:'+ready;"
+        "var rs=document.querySelectorAll('.ly-page.on .chart');if(!rs.length){rs=document.querySelectorAll('.chart');}var maps=0;"
+        "for(var i=0;i<rs.length;i++){"
+        "if(!rs[i].clientWidth||!rs[i].clientHeight){return 'wait';}"
+        "var isMap=!!(rs[i].querySelector('canvas.maplibregl-canvas,canvas.lytrize-map-3d'));"
+        "if(isMap){maps++;continue;}"
+        "var c=echarts.getInstanceByDom(rs[i]);"
+        "if(!c){return 'wait';}"
+        "c.resize();}"
+        "return 'ok:'+maps;"
         "}catch(e){return 'ok:0';}})()"
     )
 
@@ -6596,7 +6617,17 @@ class DashboardPage(QWidget):
             uid: self.bridge.get_note(uid)
             for uid, _, _ in charts
         }
-        charts_json = charts_to_json(charts, notes=notes, meta_map=meta_map)
+        type_map = {
+            uid: (
+                self.bridge.get(f"chart_type_{uid}", "")
+                or (fig.get("chart_type") if isinstance(fig, dict) else "")
+                or ""
+            )
+            for uid, _, fig in charts
+        }
+        charts_json = charts_to_json(
+            charts, notes=notes, meta_map=meta_map, type_map=type_map
+        )
 
         df = self.bridge.df
         grid_cols_n = int(self.bridge.get("grid_cols_n", 2))
@@ -7311,14 +7342,21 @@ class DashboardPage(QWidget):
                 except Exception:
                     log.debug("Session name fallback resolve failed", exc_info=True)
             if loaded:
-                # Convert 6-tuples to 3-tuples for the bridge
-                charts = [(uid, title, fig) for uid, title, fig, *_ in loaded]
-                self.bridge.set("charts", charts)
+                # Populate per-chart metadata & chart_type BEFORE emitting charts
+                # so Visual Lab sees every restored chart under its chart type.
                 for uid, title, fig, desc, ctype, meta in loaded:
-                    self.bridge.set(f"chart_type_{uid}", ctype)
+                    resolved_ctype = (
+                        ctype
+                        or (meta.get("chart_type") if isinstance(meta, dict) else "")
+                        or (fig.get("chart_type") if isinstance(fig, dict) else "")
+                        or ""
+                    )
+                    self.bridge.set(f"chart_type_{uid}", resolved_ctype)
                     self.bridge.set(f"chart_meta_{uid}", meta)
                     if desc:
                         self.bridge.set_note(uid, desc)
+                charts = [(uid, title, fig) for uid, title, fig, *_ in loaded]
+                self.bridge.set("charts", charts)
 
             if sm is None:
                 sm = get_session_meta(view_sid, user_id)

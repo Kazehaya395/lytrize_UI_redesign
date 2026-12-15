@@ -427,6 +427,7 @@ class UploadPage(QWidget):
         self.bridge.theme_changed.connect(self._on_theme_changed)
         if hasattr(self.bridge, "data_model_changed"):
             self.bridge.data_model_changed.connect(self._sync_model_bar)
+        self.bridge.state_changed.connect(self._on_bridge_state_changed)
         self.cmb_model_table.currentIndexChanged.connect(self._on_model_table_selected)
 
     def _on_undo_pipeline(self) -> None:
@@ -1049,7 +1050,8 @@ class UploadPage(QWidget):
         self.bridge.set("file_signature", signature)
         self.bridge.set("source_spec", dict(source_spec or {}))
         self._user_resized_splitter = False
-        self.bridge.set_df(df)
+        same_dataset = bool(prev_sig) and prev_sig == signature
+        self.bridge.set_df(df, reset_pipeline=not same_dataset)
 
         # Update model -- through the preview path so the grid always shows
         # what the combo says (and the gutter is sized to those rows), not
@@ -1239,7 +1241,7 @@ class UploadPage(QWidget):
             if frame is not None:
                 self._switching_model_table = True
                 try:
-                    self.bridge.set_df(frame)
+                    self.bridge.set_df(frame, reset_pipeline=False)
                 finally:
                     self._switching_model_table = False
             self._sync_model_bar(updated)
@@ -1270,7 +1272,10 @@ class UploadPage(QWidget):
         self.bridge.set("active_model_table", str(table_name))
         self._switching_model_table = True
         try:
-            self.bridge.set_df(frame)
+            if hasattr(self.bridge, "switch_table_pipeline"):
+                self.bridge.switch_table_pipeline(prev_table, str(table_name), frame)
+            else:
+                self.bridge.set_df(frame, reset_pipeline=False)
             self.lbl_file.setText(
                 f"🧩 {table_name} ({model.tables[table_name].role.upper()}) — "
                 f"{frame.height:,} rows × {frame.width} columns"
@@ -1953,6 +1958,24 @@ class UploadPage(QWidget):
         }
         self.bridge.set("table_classifications", all_cls)
 
+    def _on_bridge_state_changed(self, key: str, value) -> None:
+        """Refresh classifier panel when classification is reverted from Applied Steps."""
+        if key != "table_classifications":
+            return
+        if self._classifier_panel is None or self.bridge.df is None:
+            return
+        table_key = self._current_table_key()
+        all_cls = value if isinstance(value, dict) else {}
+        saved = all_cls.get(table_key)
+        if isinstance(saved, dict):
+            try:
+                self._classifier_panel.populate(self.bridge.df, saved=saved)
+                self._classifier_panel._auto_num = list(saved.get("numeric") or [])
+                self._classifier_panel._auto_cat = list(saved.get("categorical") or [])
+                self._classifier_panel._auto_dt = list(saved.get("datetime") or [])
+            except Exception:
+                pass
+
     def _on_classification_confirmed(self, classification: dict) -> None:
         """Apply and persist column classification without leaving the Upload page."""
         cleaned = {
@@ -1960,19 +1983,79 @@ class UploadPage(QWidget):
             "categorical": list(classification.get("categorical", [])),
             "datetime": list(classification.get("datetime", [])),
         }
+        table_key = self._current_table_key()
+        all_cls = dict(self.bridge.get("table_classifications") or {})
+        prev_cls = all_cls.get(table_key)
+        if not isinstance(prev_cls, dict):
+            # Capture exact auto-detected baseline from classifier panel before writing cleaned
+            if self._classifier_panel is not None and hasattr(self._classifier_panel, "_auto_num"):
+                prev_cls = {
+                    "numeric": list(getattr(self._classifier_panel, "_auto_num", []) or []),
+                    "categorical": list(getattr(self._classifier_panel, "_auto_cat", []) or []),
+                    "datetime": list(getattr(self._classifier_panel, "_auto_dt", []) or []),
+                }
+            else:
+                prev_cls = {
+                    "numeric": list(self.bridge.get("num_cols") or []),
+                    "categorical": list(self.bridge.get("cat_cols") or []),
+                    "datetime": list(self.bridge.get("dt_cols") or []),
+                }
+        # Snapshot initial classification baseline before recording steps so toggle/delete can revert cleanly
+        if hasattr(self.bridge, "pipeline") and table_key not in self.bridge.pipeline.base_classifications:
+            self.bridge.pipeline.base_classifications[table_key] = {
+                "numeric": list(prev_cls.get("numeric") or []),
+                "categorical": list(prev_cls.get("categorical") or []),
+                "datetime": list(prev_cls.get("datetime") or []),
+            }
         # Store active table's classification in both global and per-table maps
         self.bridge.set("num_cols", cleaned["numeric"])
         self.bridge.set("cat_cols", cleaned["categorical"])
         self.bridge.set("dt_cols", cleaned["datetime"])
-        table_key = self._current_table_key()
-        all_cls = dict(self.bridge.get("table_classifications") or {})
         all_cls[table_key] = cleaned
         self.bridge.set("table_classifications", all_cls)
+        # Record individual per-column classification changes in Applied Steps
+        if hasattr(self.bridge, "record_pipeline_step") and self.bridge.df is not None:
+            role_labels = {"numeric": "Numeric", "categorical": "Categorical", "datetime": "Date/Time"}
+            prev_map = {}
+            for rk, rlbl in role_labels.items():
+                for c in (prev_cls.get(rk) or []):
+                    prev_map[c] = rlbl
+            changes = []
+            for rk, rlbl in role_labels.items():
+                for c in cleaned[rk]:
+                    old_rlbl = prev_map.get(c)
+                    if old_rlbl and old_rlbl != rlbl:
+                        changes.append((c, old_rlbl, rlbl))
+            if changes:
+                for col_name, old_rlbl, new_rlbl in changes:
+                    self.bridge.record_pipeline_step(
+                        "column_classification",
+                        f"Classify '{col_name}': {old_rlbl} → {new_rlbl}",
+                        {"table": table_key, "col": col_name, "from_role": old_rlbl, "to_role": new_rlbl},
+                        self.bridge.df,
+                        emit_df_changed=False,
+                        table=table_key,
+                    )
+            else:
+                n_num = len(cleaned["numeric"])
+                n_cat = len(cleaned["categorical"])
+                n_dt = len(cleaned["datetime"])
+                self.bridge.record_pipeline_step(
+                    "column_classification",
+                    f"Confirm Classification ({n_num} num, {n_cat} cat, {n_dt} dt)",
+                    {"table": table_key, **cleaned},
+                    self.bridge.df,
+                    emit_df_changed=False,
+                    table=table_key,
+                )
         # Baseline the value-profile fingerprint NOW so later Dtype
         # Transformer conversions (string -> date/time objects) are detected
         # as changes and the stats label re-derives those columns.
         self._update_preview_label()
         if self._classifier_panel is not None:
+            self._classifier_panel._auto_num = list(cleaned["numeric"])
+            self._classifier_panel._auto_cat = list(cleaned["categorical"])
+            self._classifier_panel._auto_dt = list(cleaned["datetime"])
             model = getattr(self.bridge, "data_model", None)
             if model is not None and table_key in getattr(model, "tables", {}):
                 self._classifier_panel.set_status(

@@ -418,9 +418,18 @@ def _apply_grouped_time_intel(grouped: "pl.DataFrame", dim_col: str, alias: str,
     if kind == "ytd":
         yr_expr = pl.col(dim_col).cast(pl.Utf8).str.slice(0, 4)
         return df_sorted.with_columns(pl.col(alias).fill_null(0.0).cum_sum().over(yr_expr).alias(alias))
-    if kind in ("qtd", "mtd"):
-        key_len = 7 if kind == "mtd" else 4
-        grp_expr = pl.col(dim_col).cast(pl.Utf8).str.slice(0, key_len)
+    if kind == "mtd":
+        grp_expr = pl.col(dim_col).cast(pl.Utf8).str.slice(0, 7)
+        return df_sorted.with_columns(pl.col(alias).fill_null(0.0).cum_sum().over(grp_expr).alias(alias))
+    if kind == "qtd":
+        dim_dtype = df_sorted.schema.get(dim_col)
+        if dim_dtype is not None and (dim_dtype == pl.Date or isinstance(dim_dtype, pl.Datetime)):
+            grp_expr = (pl.col(dim_col).dt.year().cast(pl.Utf8) + pl.lit("-Q") + pl.col(dim_col).dt.quarter().cast(pl.Utf8))
+        else:
+            parsed = pl.col(dim_col).cast(pl.Utf8).str.slice(0, 10).str.to_date("%Y-%m-%d", strict=False)
+            grp_expr = pl.when(parsed.is_not_null()).then(
+                parsed.dt.year().cast(pl.Utf8) + pl.lit("-Q") + parsed.dt.quarter().cast(pl.Utf8)
+            ).otherwise(pl.col(dim_col).cast(pl.Utf8).str.slice(0, 7))
         return df_sorted.with_columns(pl.col(alias).fill_null(0.0).cum_sum().over(grp_expr).alias(alias))
     if kind in ("prev_year", "prev_month", "prev_quarter"):
         return df_sorted.with_columns(pl.col(alias).shift(1).alias(alias))

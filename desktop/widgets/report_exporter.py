@@ -23,12 +23,43 @@ log = logging.getLogger(__name__)
 SETTLE_JS = (
     "(function(){try{"
     "if(!window.echarts){return 'wait';}"
-    "var rs=document.querySelectorAll('.ly-page.on .chart');if(!rs.length){rs=document.querySelectorAll('.chart');}var ready=0;"
-    "for(var i=0;i<rs.length;i++){var c=echarts.getInstanceByDom(rs[i]);"
-    "if(!c||!rs[i].clientWidth||!rs[i].clientHeight){return 'wait';}"
-    "c.resize();ready++;}"
-    "return 'ok:'+ready;"
+    "var rs=document.querySelectorAll('.ly-page.on .chart');if(!rs.length){rs=document.querySelectorAll('.chart');}var maps=0;"
+    "for(var i=0;i<rs.length;i++){"
+    "if(!rs[i].clientWidth||!rs[i].clientHeight){return 'wait';}"
+    "var isMap=!!(rs[i].querySelector('canvas.maplibregl-canvas,canvas.lytrize-map-3d'));"
+    "if(isMap){maps++;continue;}"
+    "var c=echarts.getInstanceByDom(rs[i]);"
+    "if(!c){return 'wait';}"
+    "c.resize();}"
+    "return 'ok:'+maps;"
     "}catch(e){return 'ok:0';}})()"
+)
+
+# Pre-print reveal pass: temporarily reveals hidden pages (2..N) and resizes
+# every ECharts/MapLibre instance so Chromium printToPdf renders non-active
+# pages at full width instead of 0x0 hidden containers.
+PRE_PRINT_REVEAL_JS = (
+    "(function(){try{"
+    "var pages=document.querySelectorAll('.ly-page');"
+    "for(var p=0;p<pages.length;p++){"
+    "pages[p].classList.add('on');pages[p].style.display='block';"
+    "var mh=parseInt(pages[p].getAttribute('data-min-height')||'0',10);"
+    "if(mh>0){pages[p].style.height=mh+'px';}"
+    "}"
+    "var cs=document.querySelectorAll('.chart');"
+    "for(var i=0;i<cs.length;i++){"
+    "var root=cs[i];var w=root.clientWidth||0,h=root.clientHeight||0;"
+    "if(!w||!h||!window.echarts)continue;"
+    "var inst=echarts.getInstanceByDom(root);"
+    "if(!inst)continue;"
+    "if(inst.__lytrizeModel&&window.LytrizeEChartsAdapter){"
+    "try{inst.setOption(window.LytrizeEChartsAdapter.buildOption(inst.__lytrizeModel,w,h,root),"
+    "{notMerge:true,lazyUpdate:false});}catch(_e){}}"
+    "try{inst.resize({width:w,height:h});}catch(_e){}"
+    "}"
+    "window.dispatchEvent(new Event('resize'));"
+    "return 'revealed:'+pages.length;"
+    "}catch(e){return 'revealed:0';}})()"
 )
 
 SETTLE_INTERVAL_MS = 250
@@ -156,7 +187,19 @@ class OffscreenPdfExporter:
                 raw = bytes(data) if data is not None else b""
                 self._complete(raw if raw else None)
 
-            self._view.page().printToPdf(_on_pdf_bytes, layout)
+            def _do_print(_revealed=None) -> None:
+                if self._view is None or self._finished:
+                    return
+                self._view.page().printToPdf(_on_pdf_bytes, layout)
+
+            try:
+                from PySide6.QtCore import QTimer
+                self._view.page().runJavaScript(
+                    PRE_PRINT_REVEAL_JS,
+                    lambda _res: QTimer.singleShot(150, lambda: _do_print(_res)),
+                )
+            except Exception:
+                _do_print()
         except Exception:
             log.exception("QWebEnginePage.printToPdf failed")
             self._complete(None)

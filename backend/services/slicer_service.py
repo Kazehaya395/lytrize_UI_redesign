@@ -30,6 +30,7 @@ Nothing here imports Qt or Plotly, so it is testable without a display.
 """
 
 from __future__ import annotations
+import json
 
 import datetime
 import logging
@@ -481,7 +482,7 @@ def filter_frames_by_chart(df, slicers: Optional[list], uids) -> dict:
     out: dict = {}
     for uid in uids:
         applicable = slicers_for_chart(slicers, uid)
-        key = tuple(sorted((str(s.get("uid") or ""), str(s.get("column") or s.get("col") or ""), str(s.get("values") or ""), str(s.get("low") or ""), str(s.get("high") or "")) for s in applicable))
+        key = tuple(sorted((str(s.get("uid") or ""), str(s.get("column") or s.get("col") or ""), json.dumps(slicer_spec(s), sort_keys=True, default=str)) for s in applicable))
         if key not in cache:
             cache[key] = filter_frame(df, applicable)
         out[uid] = cache[key]

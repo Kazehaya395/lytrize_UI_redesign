@@ -643,6 +643,7 @@ def apply_specs(df: pl.DataFrame, specs: Optional[Sequence[dict]]) -> pl.DataFra
 # Bounded + frame-held (STRONGLY, so ``id()`` cannot be recycled onto a
 # different object while the entry is live), like the distinct cache below.
 import threading
+from collections import OrderedDict
 
 _MASK_CACHE_LOCK = threading.RLock()
 _MASK_CACHE: Dict[tuple, tuple] = {}   # key -> (df, filtered)
@@ -972,7 +973,7 @@ def distinct_values(df: pl.DataFrame, column: str, *,
 # still gets its own answer. The frame is held STRONGLY so ``id()`` cannot be
 # recycled onto a different object while the entry is live.
 _DISTINCT_CACHE_LOCK = threading.RLock()
-_DISTINCT_CACHE: Dict[tuple, tuple] = {}   # key -> (df, values)
+_DISTINCT_CACHE: OrderedDict = OrderedDict()   # key -> (df, values)
 
 
 def clear_distinct_cache() -> None:
@@ -1000,8 +1001,7 @@ def _distinct_cache_get(df, column, limit):
     with _DISTINCT_CACHE_LOCK:
         hit = _DISTINCT_CACHE.get(key)
         if hit is not None and hit[0] is df:
-            # A copy: callers hand this straight to a QListWidget and may sort or
-            # filter it in place without poisoning the next reader.
+            _DISTINCT_CACHE.move_to_end(key)
             return list(hit[1])
     return None
 
@@ -1012,9 +1012,10 @@ def _distinct_cache_put(df, column, limit, values) -> None:
     if key is None:
         return
     with _DISTINCT_CACHE_LOCK:
-        if len(_DISTINCT_CACHE) >= 8:          # bounded; the live frame dominates
-            _DISTINCT_CACHE.clear()
         _DISTINCT_CACHE[key] = (df, list(values))
+        _DISTINCT_CACHE.move_to_end(key)
+        while len(_DISTINCT_CACHE) > 32:
+            _DISTINCT_CACHE.popitem(last=False)
 
 
 def clear_mask_cache() -> None:

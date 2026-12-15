@@ -58,6 +58,9 @@ class SessionBridge(QObject):
         from services.semantic_model import SemanticCatalog
         self._semantic_catalog = SemanticCatalog()
         self.pipeline = TransformationPipeline()
+        # Per-table pipelines for multi-table Relationship Models so switching
+        # tables in Data Studio preserves each table's Applied Steps independently.
+        self._table_pipelines: dict[str, TransformationPipeline] = {}
 
         # save_draft() is synchronous: the SQLite write is small enough
         # that handing it to a background thread was not worth the race
@@ -122,9 +125,26 @@ class SessionBridge(QObject):
         """
         df = self._coerce_polars(df)
         if reset_pipeline:
+            self._table_pipelines.clear()
             self.pipeline.reset(df)
             self.pipeline_changed.emit()
         self._manager.set_df(df)
+
+    def switch_table_pipeline(
+        self,
+        prev_table: str,
+        new_table: str,
+        new_frame: Optional[pl.DataFrame],
+    ) -> None:
+        """Switch active table frame while keeping ONE unified Applied Steps timeline across all relational tables."""
+        new_frame = self._coerce_polars(new_frame)
+        if prev_table and self._manager.df is not None and prev_table not in self.pipeline.base_dfs:
+            self.pipeline.base_dfs[str(prev_table)] = self._manager.df
+        key = str(new_table or "")
+        if key and new_frame is not None and key not in self.pipeline.base_dfs:
+            self.pipeline.base_dfs[key] = new_frame
+        self._manager.set_df(new_frame)
+        self.pipeline_changed.emit()
 
     def record_pipeline_step(
         self,
@@ -132,13 +152,25 @@ class SessionBridge(QObject):
         label: str,
         params: dict,
         new_df: Optional[pl.DataFrame],
+        *,
+        emit_df_changed: bool = True,
+        table: str = "",
     ) -> None:
-        """Record a transformation step, checkpoint the prior DataFrame, and apply ``new_df``."""
+        """Record a transformation step into the unified timeline and apply ``new_df``."""
         new_df = self._coerce_polars(new_df)
+        _dm = getattr(self, "data_model", None)
+        _is_multi = bool(_dm is not None and getattr(_dm, "tables", None) and len(_dm.tables) > 1)
+        _act_tbl = str(table or self.get("active_model_table", "") or (getattr(_dm, "default_table", "") if _dm else "") or "")
         if self.pipeline.base_df is None and self._manager.df is not None and not self.pipeline.steps:
             self.pipeline.base_df = self._manager.df
-        self.pipeline.record_step(step_type, label, params, self._manager.df)
-        self._manager.set_df(new_df)
+        if _act_tbl and self._manager.df is not None and _act_tbl not in self.pipeline.base_dfs:
+            self.pipeline.base_dfs[_act_tbl] = self._manager.df
+        display_label = str(label or step_type)
+        if _is_multi and _act_tbl and not display_label.startswith(f"[{_act_tbl}]"):
+            display_label = f"[{_act_tbl}] {display_label}"
+        self.pipeline.record_step(step_type, display_label, params, self._manager.df, table=_act_tbl)
+        if emit_df_changed:
+            self._manager.set_df(new_df)
         self.pipeline_changed.emit()
 
     def undo_pipeline(self) -> bool:
@@ -159,12 +191,57 @@ class SessionBridge(QObject):
         self.pipeline_changed.emit()
         return True
 
+    def _sync_classification_after_replay(self, target_table: str) -> None:
+        """Recompute and propagate column classifications after a pipeline toggle/delete."""
+        recomputed = self.pipeline.replay_classification(target_table)
+        if recomputed is None:
+            return
+        _dm = getattr(self, "data_model", None)
+        _act_tbl = str(
+            self.get("active_model_table", "")
+            or (getattr(_dm, "default_table", "") if _dm else "")
+            or ""
+        )
+        all_cls = dict(self.get("table_classifications") or {})
+        all_cls[str(target_table or "")] = recomputed
+        self.set("table_classifications", all_cls)
+        if not target_table or target_table == _act_tbl:
+            self.set("num_cols", list(recomputed["numeric"]))
+            self.set("cat_cols", list(recomputed["categorical"]))
+            self.set("dt_cols", list(recomputed["datetime"]))
+
+    def _propagate_table_replay(self, target_table: str, out_df: Optional[pl.DataFrame]) -> None:
+        """Apply replayed frame and notify Data Studio, Visual Lab, and Board Canvas."""
+        _dm = getattr(self, "data_model", None)
+        _act_tbl = str(
+            self.get("active_model_table", "")
+            or (getattr(_dm, "default_table", "") if _dm else "")
+            or ""
+        )
+        if _dm is not None and target_table and target_table in getattr(_dm, "tables", {}):
+            try:
+                _dm.set_frame(target_table, out_df)
+            except Exception:
+                pass
+        if not target_table or target_table == _act_tbl:
+            self._manager.set_df(out_df)
+        self._sync_classification_after_replay(target_table)
+        if _dm is not None and target_table:
+            self.data_model_changed.emit(_dm)
+            self.state_changed.emit("model_table_updated", target_table)
+
     def toggle_pipeline_step(self, step_id: str) -> tuple[bool, str]:
         """Toggle a step's enabled state and deterministically replay from base_df."""
         step = next((s for s in self.pipeline.steps if s.id == step_id), None)
         if step is None:
             return False, "Step not found."
-        if self.pipeline.base_df is None:
+        _dm = getattr(self, "data_model", None)
+        _act_tbl = str(self.get("active_model_table", "") or (getattr(_dm, "default_table", "") if _dm else "") or "")
+        _tgt_tbl = str(getattr(step, "table", "") or _act_tbl)
+        _base = self.pipeline.base_dfs.get(_tgt_tbl) if _tgt_tbl else None
+        if _base is None:
+            _base = self.pipeline.base_df
+        if _base is None:
             return False, (
                 "Cannot toggle this step because the original pre-transform dataset is "
                 "not available in this restored session. Steps are preserved for "
@@ -172,14 +249,14 @@ class SessionBridge(QObject):
             )
         previous = bool(step.enabled)
         step.enabled = not previous
-        _dm = getattr(self, "data_model", None)
-        _act_tbl = str(self.get("active_model_table", "") or (getattr(_dm, "default_table", "") if _dm else "") or "")
-        out_df, errors = self.pipeline.replay(self.pipeline.base_df, data_model=_dm, active_table=_act_tbl)
+        out_df, errors = self.pipeline.replay(
+            _base, data_model=_dm, active_table=_tgt_tbl, target_table=_tgt_tbl
+        )
         if errors:
             step.enabled = previous
             self.pipeline_changed.emit()
             return False, errors[0]["error"]
-        self._manager.set_df(out_df)
+        self._propagate_table_replay(_tgt_tbl, out_df)
         self.pipeline_changed.emit()
         return True, ""
 
@@ -188,7 +265,13 @@ class SessionBridge(QObject):
         step = next((s for s in self.pipeline.steps if s.id == step_id), None)
         if step is None:
             return False, "Step not found."
-        if self.pipeline.base_df is None:
+        _dm = getattr(self, "data_model", None)
+        _act_tbl = str(self.get("active_model_table", "") or (getattr(_dm, "default_table", "") if _dm else "") or "")
+        _tgt_tbl = str(getattr(step, "table", "") or _act_tbl)
+        _base = self.pipeline.base_dfs.get(_tgt_tbl) if _tgt_tbl else None
+        if _base is None:
+            _base = self.pipeline.base_df
+        if _base is None:
             return False, (
                 "Cannot delete/replay this step because the original pre-transform "
                 "dataset is not available in this restored session. Steps are "
@@ -199,41 +282,278 @@ class SessionBridge(QObject):
         ok = self.pipeline.delete_step(step_id, prev_df=self._manager.df)
         if not ok:
             return False, "Step not found."
-        _dm = getattr(self, "data_model", None)
-        _act_tbl = str(self.get("active_model_table", "") or (getattr(_dm, "default_table", "") if _dm else "") or "")
-        out_df, errors = self.pipeline.replay(self.pipeline.base_df, data_model=_dm, active_table=_act_tbl)
+        out_df, errors = self.pipeline.replay(
+            _base, data_model=_dm, active_table=_tgt_tbl, target_table=_tgt_tbl
+        )
         if errors:
             self.pipeline.steps = prev_steps_snapshot
             if len(self.pipeline._undo_stack) > prev_undo_len:
                 self.pipeline._undo_stack.pop()
             self.pipeline_changed.emit()
             return False, errors[0]["error"]
-        self._manager.set_df(out_df)
+        self._propagate_table_replay(_tgt_tbl, out_df)
         self.pipeline_changed.emit()
         return True, ""
 
-    def replay_pipeline(self) -> tuple[bool, str]:
-        """Replay all enabled steps on ``pipeline.base_df``."""
-        start = self.pipeline.base_df
-        if start is None and not self.pipeline.steps:
-            start = self._manager.df
-        if start is None:
-            return False, (
-                "Cannot replay pipeline because the original pre-transform dataset is "
-                "not available in this restored session."
-                if self.pipeline.steps
-                else "No dataset loaded."
-            )
-        if self.pipeline.base_df is None:
-            self.pipeline.base_df = start
+    def verify_pipeline_sync(self) -> Dict[str, str]:
+        """Verify enabled Applied Steps against current frames and column classifications."""
+        if not self.pipeline.steps:
+            return {}
         _dm = getattr(self, "data_model", None)
-        _act_tbl = str(self.get("active_model_table", "") or (getattr(_dm, "default_table", "") if _dm else "") or "")
-        out_df, errors = self.pipeline.replay(start, data_model=_dm, active_table=_act_tbl)
-        if errors:
-            self.pipeline_changed.emit()
-            return False, errors[0]["error"]
-        self._manager.set_df(out_df)
+        _act_tbl = str(
+            self.get("active_model_table", "")
+            or (getattr(_dm, "default_table", "") if _dm else "")
+            or ""
+        )
+        all_cls = dict(self.get("table_classifications") or {})
+        if _act_tbl and _act_tbl not in all_cls:
+            all_cls[_act_tbl] = {
+                "numeric": list(self.get("num_cols") or []),
+                "categorical": list(self.get("cat_cols") or []),
+                "datetime": list(self.get("dt_cols") or []),
+            }
+        return self.pipeline.verify_steps_against_state(
+            self._manager.df,
+            all_cls,
+            active_table=_act_tbl,
+            data_model=_dm,
+        )
+
+    def apply_steps_to_current_data(self) -> tuple[bool, str, int]:
+        """Re-apply enabled Applied Steps and classifications onto current live/updated data."""
+        if not self.pipeline.steps:
+            return False, "No Applied Steps to apply.", 0
+        _dm = getattr(self, "data_model", None)
+        _act_tbl = str(
+            self.get("active_model_table", "")
+            or (getattr(_dm, "default_table", "") if _dm else "")
+            or ""
+        )
+        discrepancies = self.verify_pipeline_sync()
+        if not discrepancies:
+            return True, "All enabled Applied Steps are already in sync with the current data.", 0
+
+        from services.pipeline_service import execute_pipeline_step
+        applied_count = 0
+        errors: list[str] = []
+
+        # Group target tables from enabled out-of-sync or all steps
+        tables_to_sync: list[str] = []
+        for s in self.pipeline.steps:
+            if not s.enabled:
+                continue
+            t = str(s.table or _act_tbl or "")
+            if t not in tables_to_sync:
+                tables_to_sync.append(t)
+
+        all_cls = dict(self.get("table_classifications") or {})
+        role_map = {
+            "numeric": "numeric",
+            "categorical": "categorical",
+            "date/time": "datetime",
+            "datetime": "datetime",
+        }
+
+        for tbl in tables_to_sync:
+            cur_df = None
+            if _dm is not None and tbl and hasattr(_dm, "get_frame"):
+                try:
+                    cur_df = _dm.get_frame(tbl)
+                except Exception:
+                    cur_df = None
+            if cur_df is None and (not tbl or tbl == _act_tbl):
+                cur_df = self._manager.df
+            if cur_df is None:
+                continue
+
+            # Replay only steps that need applying against cur_df
+            for s in self.pipeline.steps:
+                if not s.enabled:
+                    continue
+                stbl = str(s.table or _act_tbl or "")
+                if stbl != tbl:
+                    continue
+                if s.step_type == "column_classification":
+                    p = s.params or {}
+                    col = p.get("column")
+                    to_role = role_map.get(str(p.get("to_role") or "").strip().lower())
+                    if col and to_role:
+                        t_cls = dict(all_cls.get(tbl) or {})
+                        if not t_cls and cur_df is not None:
+                            t_cls = {
+                                "numeric": list(self.get("num_cols") or []),
+                                "categorical": list(self.get("cat_cols") or []),
+                                "datetime": list(self.get("dt_cols") or []),
+                            }
+                        buckets = {
+                            "numeric": list(t_cls.get("numeric") or []),
+                            "categorical": list(t_cls.get("categorical") or []),
+                            "datetime": list(t_cls.get("datetime") or []),
+                        }
+                        if col not in buckets[to_role]:
+                            for rk in ("numeric", "categorical", "datetime"):
+                                if col in buckets[rk]:
+                                    buckets[rk].remove(col)
+                            buckets[to_role].append(col)
+                            all_cls[tbl] = buckets
+                            if tbl not in self.pipeline.base_classifications:
+                                self.pipeline.base_classifications[tbl] = dict(t_cls)
+                            applied_count += 1
+                    continue
+
+                if s.id not in discrepancies:
+                    continue
+                try:
+                    cur_df = execute_pipeline_step(
+                        cur_df, s, data_model=_dm, active_table=tbl
+                    )
+                    s.last_error = None
+                    applied_count += 1
+                except Exception as exc:
+                    s.last_error = str(exc)
+                    errors.append(f"[{tbl or 'data'}] {s.label}: {exc}")
+
+            if _dm is not None and tbl and tbl in getattr(_dm, "tables", {}):
+                try:
+                    _dm.set_frame(tbl, cur_df)
+                except Exception:
+                    pass
+            if not tbl or tbl == _act_tbl:
+                self._manager.set_df(cur_df)
+
+        self.set("table_classifications", all_cls)
+        if _act_tbl in all_cls:
+            self.set("num_cols", list(all_cls[_act_tbl].get("numeric") or []))
+            self.set("cat_cols", list(all_cls[_act_tbl].get("categorical") or []))
+            self.set("dt_cols", list(all_cls[_act_tbl].get("datetime") or []))
+        if _dm is not None:
+            self.data_model_changed.emit(_dm)
         self.pipeline_changed.emit()
+        if errors:
+            return False, "; ".join(errors[:3]), applied_count
+        return True, f"Applied {applied_count} out-of-sync step(s) to current data.", applied_count
+
+    def replay_pipeline(self) -> tuple[bool, str]:
+        """Replay all enabled steps (per-table scoped for multi-table models) + classifications."""
+        _dm = getattr(self, "data_model", None)
+        _act_tbl = str(
+            self.get("active_model_table", "")
+            or (getattr(_dm, "default_table", "") if _dm else "")
+            or ""
+        )
+        _is_multi = bool(_dm is not None and getattr(_dm, "tables", None) and len(_dm.tables) > 1)
+        all_errors: list[str] = []
+
+        if _is_multi:
+            for tname in list(_dm.tables.keys()):
+                base_frame = self.pipeline.base_dfs.get(str(tname))
+                if base_frame is None and hasattr(_dm, "get_frame"):
+                    try:
+                        base_frame = _dm.get_frame(str(tname))
+                    except Exception:
+                        base_frame = None
+                if base_frame is None:
+                    continue
+                if str(tname) not in self.pipeline.base_dfs:
+                    self.pipeline.base_dfs[str(tname)] = base_frame
+                has_steps = any(
+                    s.enabled and (not s.table or s.table == str(tname))
+                    for s in self.pipeline.steps
+                )
+                if not has_steps:
+                    continue
+                out_df, errs = self.pipeline.replay(
+                    base_frame,
+                    data_model=_dm,
+                    active_table=str(tname),
+                    target_table=str(tname),
+                )
+                if out_df is not None:
+                    try:
+                        _dm.set_frame(str(tname), out_df)
+                    except Exception:
+                        pass
+                    if str(tname) == _act_tbl:
+                        self._manager.set_df(out_df)
+                for e in errs:
+                    all_errors.append(f"[{tname}] {e.get('error', '')}")
+        else:
+            start = self.pipeline.base_df
+            if start is None:
+                start = self._manager.df
+            if start is None:
+                return False, "No dataset loaded."
+            if self.pipeline.base_df is None:
+                self.pipeline.base_df = start
+            out_df, errs = self.pipeline.replay(
+                start, data_model=_dm, active_table=_act_tbl, target_table=_act_tbl
+            )
+            if out_df is not None:
+                if _dm is not None and _act_tbl and _act_tbl in getattr(_dm, "tables", {}):
+                    try:
+                        _dm.set_frame(_act_tbl, out_df)
+                    except Exception:
+                        pass
+                self._manager.set_df(out_df)
+            for e in errs:
+                all_errors.append(str(e.get("error", "")))
+
+        # Also apply any imported column_classification steps across tables
+        role_map = {
+            "numeric": "numeric",
+            "categorical": "categorical",
+            "date/time": "datetime",
+            "datetime": "datetime",
+        }
+        all_cls = dict(self.get("table_classifications") or {})
+        cls_changed = False
+        for s in self.pipeline.steps:
+            if not s.enabled or s.step_type != "column_classification":
+                continue
+            p = s.params or {}
+            col = p.get("column")
+            to_role = role_map.get(str(p.get("to_role") or "").strip().lower())
+            tbl = str(s.table or _act_tbl or "")
+            if not col or not to_role:
+                continue
+            t_cls = dict(all_cls.get(tbl) or {})
+            if not t_cls:
+                t_cls = {
+                    "numeric": list(self.get("num_cols") or []),
+                    "categorical": list(self.get("cat_cols") or []),
+                    "datetime": list(self.get("dt_cols") or []),
+                }
+            if tbl not in self.pipeline.base_classifications:
+                self.pipeline.base_classifications[tbl] = {
+                    "numeric": list(t_cls.get("numeric") or []),
+                    "categorical": list(t_cls.get("categorical") or []),
+                    "datetime": list(t_cls.get("datetime") or []),
+                }
+            buckets = {
+                "numeric": list(t_cls.get("numeric") or []),
+                "categorical": list(t_cls.get("categorical") or []),
+                "datetime": list(t_cls.get("datetime") or []),
+            }
+            if col not in buckets[to_role]:
+                for rk in ("numeric", "categorical", "datetime"):
+                    if col in buckets[rk]:
+                        buckets[rk].remove(col)
+                buckets[to_role].append(col)
+                all_cls[tbl] = buckets
+                cls_changed = True
+
+        if cls_changed:
+            self.set("table_classifications", all_cls)
+            if _act_tbl in all_cls:
+                self.set("num_cols", list(all_cls[_act_tbl].get("numeric") or []))
+                self.set("cat_cols", list(all_cls[_act_tbl].get("categorical") or []))
+                self.set("dt_cols", list(all_cls[_act_tbl].get("datetime") or []))
+
+        if _dm is not None:
+            self.data_model_changed.emit(_dm)
+        self.pipeline_changed.emit()
+        if all_errors:
+            return False, "; ".join(all_errors[:3])
         return True, ""
 
     @staticmethod
@@ -496,6 +816,7 @@ class SessionBridge(QObject):
         self._data_model = None
         from services.semantic_model import SemanticCatalog
         self._semantic_catalog = SemanticCatalog()
+        self._table_pipelines.clear()
         self.pipeline.reset(None)
         self.pipeline_changed.emit()
         self.data_model_changed.emit(None)

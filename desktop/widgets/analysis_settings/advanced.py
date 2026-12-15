@@ -560,7 +560,7 @@ class RoseSettings(PieChartSettings):
     def build_typography(self):
         """Build typography."""
         root = super().build_typography()
-        self._mask_rows(root, {"Donut total size", "Donut total color"})
+        self._mask_rows(root, {"Donut total size", "Donut total color", "Donut total font", "Donut total style"})
         return root
 
     def prefill_layout(self, values):

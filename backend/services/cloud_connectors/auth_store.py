@@ -184,7 +184,7 @@ def _encrypt_bytes(key: bytes, plaintext: bytes) -> bytes:
         nonce = secrets.token_bytes(12)
         ct = AESGCM(key).encrypt(nonce, plaintext, b"lytrize-cloud-v1")
         return b"v1:aesgcm:" + base64.b64encode(nonce + ct)
-    except Exception:
+    except ImportError:
         enc_key = hashlib.sha256(key + b":enc").digest()
         mac_key = hashlib.sha256(key + b":mac").digest()
         nonce = secrets.token_bytes(16)

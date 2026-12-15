@@ -326,12 +326,27 @@
     var labels = display.labels || {};
     var titleText = model.title || "";
     var topTitle = display.title_position !== "bottom";
+    // Power BI-style responsive tiers (enabled by default unless display.responsive === false):
+    // Progressive element hiding protects the main plot area when 3-4 charts share a row.
+    var responsiveOn = display.responsive !== false;
+    var isCompact = responsiveOn && (width < 400 || height < 245);
+    var isTight = responsiveOn && (width < 310 || height < 205);
+    var isUltraCompact = responsiveOn && (width < 235 || height < 165);
     var headerPx = Number(typography.header_size || display.title_size);
     if (!isFinite(headerPx) || headerPx <= 0) { headerPx = 20; }
-    var titleBand = titleText ? Math.max(34, headerPx + 16) : 12;
+    var effectiveHeaderPx = isTight ? Math.min(headerPx, 14) :
+      (isCompact ? Math.min(headerPx, 16) : headerPx);
+    var titleBand = titleText ? Math.max(isCompact ? 26 : 34, effectiveHeaderPx + (isCompact ? 10 : 16)) : 8;
     var legendPos = String(legend.position || "bottom center").toLowerCase().replace(/[_-]+/g, " ").replace(/\s+/g, " ").trim();
     var legendTitle = String(legend.title || "");
-    var hasLegend = legend.show !== false;
+    var _rawSeries = (model.data && Array.isArray(model.data.series)) ? model.data.series : [];
+    var _isCatChart = model.chart_type === "categorical" || model.chart_type === "bar";
+    // A lone single-series categorical bar chart has category names on its axis;
+    // ECharts only renders legend entries matching series[].name, so reserving a
+    // top/side legend band creates a phantom empty gap when no overlay series exists.
+    var isPhantomBarLegend = _isCatChart && _rawSeries.length === 1 && (_rawSeries[0].type !== "line");
+    // Progressive hiding step 1: drop legend on ultra-compact cards to preserve plot area.
+    var hasLegend = legend.show !== false && !isUltraCompact && !isPhantomBarLegend;
     var atTop = legendPos.indexOf("top") === 0;
     var atBottom = legendPos.indexOf("bottom") === 0;
     var atLeft = legendPos === "left";
@@ -342,18 +357,14 @@
     if (legendOrientation !== "vertical" && legendOrientation !== "horizontal") {
       legendOrientation = (atLeft || atRight) ? "vertical" : "horizontal";
     }
-    // A HORIZONTAL legend wraps. It used to get exactly ONE row here
-    // (font_size + 16 = 27px at 11px text), so any chart with more entries
-    // than fit that single row was forced into ECharts' scroll mode -- the
-    // "1/233" the user photographed, and still "1/4" after the case was
-    // folded down to 13 entries. The band now grows with the number of
-    // entries, up to a third of the card, and the plot is laid out above it.
     var legendEntryCount = 0;
     if (hasLegend) {
       if (Array.isArray(legend.data) && legend.data.length) {
         legendEntryCount = legend.data.length;
-      } else if (model.data && Array.isArray(model.data.series) && model.data.series.length) {
-        var _sv = model.data.series[0].values;
+      } else if (_rawSeries.length > 1) {
+        legendEntryCount = _rawSeries.length;
+      } else if (_rawSeries.length === 1) {
+        var _sv = _rawSeries[0].values;
         legendEntryCount = Array.isArray(_sv) ? _sv.length : 0;
       }
     }
@@ -361,25 +372,26 @@
     var legendRows = legendOrientation === "vertical" ? 0 :
       Math.max(1, Math.ceil((legendEntryCount * 92) / Math.max(160, width - 24)));
     var legendWantedBand = Math.max(30, legendRows * legendRowHeight + 10);
-    var legendMaxBand = Math.max(30, Math.round(height / 3));
-    var legendBand = !hasLegend ? 8 : legendOrientation === "vertical" ?
-      Math.min(Math.max(84, height * 0.30), Math.max(84, height * 0.48)) :
+    var legendMaxBand = isTight ? 24 : (isCompact ? Math.min(30, Math.round(height * 0.16)) : Math.max(30, Math.round(height / 3)));
+    var legendBand = !hasLegend ? 6 : legendOrientation === "vertical" ?
+      Math.min(Math.max(76, height * 0.28), Math.max(76, height * 0.44)) :
       Math.min(legendMaxBand, legendWantedBand);
-    // WRAPPING beats PAGING. A "scroll" legend is a single row by design, so
-    // it always ends up as "<< 1/233 >>" no matter how tall the band is --
-    // that pager is what the user photographed. A "plain" horizontal legend
-    // WRAPS onto as many rows as the band allows. So: plain whenever the
-    // entries fit the space we are willing to give them, and scroll only for
-    // the residual case where the reader has explicitly asked for more
-    // entries than the card can list (better a pager than silent truncation).
-    var legendMustScroll = hasLegend && legendOrientation !== "vertical" &&
-      legendWantedBand > legendMaxBand;
+    // Compact arrow pager (type: "scroll") for BOTH horizontal (top/bottom) and
+    // vertical (left/right) legends whenever entries exceed one clean line/column,
+    // preventing vertical legends from wrapping into column 2 over the chart.
+    var availVertLegendH = Math.max(40, height - titleBand - 20);
+    var vertLegendOverflows = legendOrientation === "vertical" &&
+      (legendEntryCount * (legendRowHeight + 2)) > availVertLegendH;
+    var legendMustScroll = hasLegend && (
+      (legendOrientation !== "vertical" && legendWantedBand > legendMaxBand) ||
+      vertLegendOverflows
+    );
     var legendTitleBand = hasLegend && legendTitle ? Math.max(20,
       Number(typography.legend_title_size || legend.title_font_size || 11) + 8) : 0;
     var sideLegend = atLeft || atRight;
     // Width a vertical left/right legend column occupies, so the plot
     // grid can leave room for it instead of sitting underneath it.
-    var sideLegendWidth = (sideLegend && legendOrientation === "vertical") ?
+    var sideLegendWidth = (hasLegend && sideLegend && legendOrientation === "vertical") ?
       Math.max(74, Math.min(150, width * 0.28)) : 0;
     var sideLegendGutter = sideLegendWidth ? sideLegendWidth + 18 : 0;
     var isRose = model.chart_type === "nightingale_rose";
@@ -491,15 +503,15 @@
         left: String(display.title_align || typography.header_align || "left").toLowerCase(),
         top: topTitle ? 4 : undefined,
         bottom: topTitle ? undefined : (hasLegend && !atTop ? legendBand + 2 : 4),
-        width: Math.max(80, width - 148),
+        width: Math.max(80, width - 18),
         overflow: "truncate",
         backgroundColor: satellite ? "rgba(15,23,42,0.58)" : undefined,
         borderRadius: satellite ? 6 : 0,
         textStyle: Object.assign(fontStyle(typography, "header",
-          typography.header_size || display.title_size,
+          effectiveHeaderPx,
           headerInk), {overflow: "truncate"},
           isDarkMap ? {textBorderColor: "rgba(15,23,42,0.88)", textBorderWidth: 2} : {}),
-        padding: [4, 8]
+        padding: isCompact ? [3, 6] : [4, 8]
       } : undefined,
       legend: hasLegend ? {
         type: legendMustScroll ? "scroll" : "plain",
@@ -513,9 +525,11 @@
           Math.max(40, width - legendTitleWidth - 16),
         height: sideLegend ? Math.max(40, height - titleBand - 12) : legendBand,
         pageIconSize: 9,
-        itemWidth: 10,
-        itemHeight: 10,
-        itemGap: 10,
+        pageButtonItemGap: 4,
+        pageTextStyle: {color: legendItemColor, fontSize: 10},
+        itemWidth: isCompact ? 8 : 10,
+        itemHeight: isCompact ? 8 : 10,
+        itemGap: isCompact ? 6 : 10,
         textStyle: fontStyle(typography, "body",
           typography.legend_item_size || legend.font_size,
           legendItemColor),
@@ -1472,23 +1486,23 @@
       // Fit the pie in the measured space left after the title and legend.
       // Fixed 33%/67% centers and a 48px minimum diameter pushed small charts
       // under their headers and left a large empty band beside side legends.
-      if (sideLegend && width < 300) {
+      if (sideLegend && hasLegend && width < 340) {
         // Preserve the user's requested position in the recipe. Temporarily
-        // move a side legend below the plot when a compact card cannot support
-        // two usable columns.
+        // move a side legend to a compact single-row scrollable bottom bar
+        // when a narrow card cannot support two usable columns.
         sideLegend = false;
         atLeft = false; atRight = false; atTop = false; atBottom = true;
         legendOrientation = "horizontal";
+        var compactPieLegH = Math.max(22, Number(legend.font_size || 11) + 10);
+        legendBand = compactPieLegH;
+        option.legend.type = "scroll";
         option.legend.orient = "horizontal";
         option.legend.left = "center";
         option.legend.right = undefined;
         option.legend.top = undefined;
-        option.legend.bottom = 2;
+        option.legend.bottom = (!topTitle && titleText ? titleBand + 2 : 4);
         option.legend.width = Math.max(32, width - 16);
-        option.legend.height = Math.max(24, Number(legend.font_size || 11) + 14);
-        // The shared legend-title graphic was initially positioned beside a
-        // vertical legend. Move it above the compact horizontal legend so it
-        // does not sit over the pie after the responsive fallback.
+        option.legend.height = compactPieLegH;
         if (legendTitle && Array.isArray(option.graphic) && option.graphic.length) {
           option.graphic[0].style.x = width / 2;
           option.graphic[0].style.textAlign = "center";
@@ -1497,38 +1511,51 @@
         }
       }
       var pieLegendWidth = sideLegend && hasLegend ?
-        Math.min(180, Math.max(76, width * 0.30)) : 0;
-      var pieTop = (topTitle && titleText ? titleBand + 5 : 8) +
+        Math.min(180, Math.max(76, width * 0.28)) : 0;
+      var pieTop = (topTitle && titleText ? titleBand + 4 : 6) +
         (atTop && hasLegend ? legendBand + legendTitleBand + 4 : 0);
-      var pieBottom = (!topTitle && titleText ? titleBand + 5 : 8) +
-        (atBottom && hasLegend ? legendBand + 4 : 0);
-      var pieLeft = 8, pieRight = Math.max(8, width - 8);
+      var pieBottom = (!topTitle && titleText ? titleBand + 4 : 6) +
+        (atBottom && hasLegend ? legendBand + 6 : 0);
+      var pieLeft = 6, pieRight = Math.max(6, width - 6);
       if (sideLegend && hasLegend) {
-        if (atLeft) pieLeft = pieLegendWidth + 14;
-        if (atRight) pieRight = Math.max(pieLeft, width - pieLegendWidth - 14);
+        if (atLeft) pieLeft = pieLegendWidth + 10;
+        if (atRight) pieRight = Math.max(pieLeft, width - pieLegendWidth - 10);
+        var pieLegAvailH = Math.max(24, height - pieTop - pieBottom);
         option.legend.width = pieLegendWidth;
-        option.legend.height = Math.max(24, height - pieTop - pieBottom);
+        option.legend.height = pieLegAvailH;
         option.legend.top = pieTop;
         option.legend.bottom = pieBottom;
         option.legend.left = atLeft ? 6 : undefined;
         option.legend.right = atRight ? 6 : undefined;
+        if ((pieData.length * (legendRowHeight + 2)) > pieLegAvailH) {
+          option.legend.type = "scroll";
+        }
       }
-      var labelGutter = labels.show !== false && labels.position !== "inside" ? 28 : 12;
-      var plotWidth = Math.max(0, pieRight - pieLeft - labelGutter);
-      var plotHeight = Math.max(0, height - pieTop - pieBottom - labelGutter);
+      var compactPie = width < 360 || height < 260;
+      var outsidePieLabels = labels.show !== false && labels.position !== "inside";
+      var labelGutterX = outsidePieLabels ? (compactPie ? 46 : 56) : 10;
+      var labelGutterY = outsidePieLabels ? (compactPie ? 22 : 30) : 10;
+      var plotWidth = Math.max(0, pieRight - pieLeft - labelGutterX);
+      var plotHeight = Math.max(0, height - pieTop - pieBottom - labelGutterY);
       var diameter = Math.max(0, Math.min(plotWidth, plotHeight));
       var cx = (pieLeft + pieRight) / 2;
       var cy = pieTop + Math.max(0, height - pieTop - pieBottom) / 2;
-      var outerRadius = Math.max(0, diameter * 0.46);
-      var compactPie = width < 380 || height < 280;
-      var pieLabelPosition = compactPie && labels.position !== "inside" ? "inside" :
+      var outerRadius = Math.max(0, Math.round(diameter * (compactPie ? 0.48 : 0.46)));
+      // Compute donut inner radius in pixels proportional to outerRadius so
+      // narrow cards never crush the ring against a full-canvas percentage.
+      var donutRatioFrac = Math.max(0.28, Math.min(0.68, Number(display.donut_ratio || 42) / 100));
+      var innerRadius = (!isRose && display.donut && outerRadius > 14) ?
+        Math.round(outerRadius * donutRatioFrac) : 0;
+      var pieLabelPosition = (compactPie && outerRadius < 56 && labels.position !== "inside") ? "inside" :
         (labels.position || "outside");
+      var pieMinAngle = compactPie ? Math.max(Number(labels.min_angle || 3), 16) : Number(labels.min_angle || 3);
+      var pieLabelSize = Number(labels.font_size || typography.value_label_size || typography.axis_tick_size || 11);
+      if (compactPie) pieLabelSize = Math.max(9, pieLabelSize - 1);
       option.series = [{
         id: source.id || "series-0", name: source.name || model.title,
         type: "pie", roseType: isRose ? (display.rose_type || "area") : undefined,
         universalTransition: animEnabled,
-        radius: [!isRose && display.donut ? (Number(display.donut_ratio || 38) + "%") : 0,
-          outerRadius],
+        radius: [innerRadius, outerRadius],
         center: [cx, cy], data: pieData,
         // boolean true means 'single' in ECharts 6; the Pull option pulls ALL slices.
         selectedMode: Number(display.pull_slices || 0) > 0 ? "multiple" : false,
@@ -1537,11 +1564,10 @@
         startAngle: Number(display.rotation || 0),
         clockwise: display.direction !== "counterclockwise",
         avoidLabelOverlap: true,
-        minShowLabelAngle: Number(labels.min_angle || 3),
+        minShowLabelAngle: pieMinAngle,
         labelLayout: {hideOverlap: true, moveOverlap: "shiftY"},
-        label: Object.assign(fontStyle(typography, "body", labels.font_size || typography.value_label_size ||
-          typography.axis_tick_size || 11, valueLabelColor), {
-          show: labels.show !== false, position: pieLabelPosition,
+        label: Object.assign(fontStyle(typography, "body", pieLabelSize, valueLabelColor), {
+          show: labels.show !== false && !isUltraCompact, position: pieLabelPosition,
           formatter: function (params) {
             var nm = String(params && params.name != null ? params.name : "");
             var pct = params && params.percent != null ? (params.percent + "%") : "";
@@ -1554,14 +1580,17 @@
             if (labels.formatter === "value") return valTxt;
             return nm;
           }}),
-        labelLine: {show: labels.show !== false && pieLabelPosition === "outside",
-          length: compactPie ? 6 : 10, length2: compactPie ? 5 : 8, smooth: 0.15}
+        labelLine: {show: labels.show !== false && !isUltraCompact && pieLabelPosition === "outside",
+          length: compactPie ? 5 : 10, length2: compactPie ? 4 : 8, smooth: 0.15}
       }];
-      if (!isRose && display.donut && display.donut_center_total && outerRadius >= 18) {
+      if (!isRose && display.donut && display.donut_center_total && innerRadius >= 22) {
         var centerTotal = pieData.reduce(function (sum, point) {
           return sum + (Number.isFinite(point.value) ? point.value : 0);
         }, 0);
         var totalText = formatLyValue(centerTotal, labelNumberFormat);
+        var baseCenterSz = Math.max(8, Math.min(28, Number(display.center_total_size || typography.pie_center_total_size || 12)));
+        var maxFitCenterSz = Math.max(9, Math.floor(innerRadius * 0.36));
+        var centerSz = Math.min(baseCenterSz, maxFitCenterSz);
         // ECharts graphic text honours textAlign/textVerticalAlign only
         // through style.x/style.y; style.align with left/top is silently
         // ignored and left-anchored the total beside the donut. Placing
@@ -1572,16 +1601,21 @@
           style: {text: "Total\n" + totalText,
             x: cx, y: cy,
             textAlign: "center", textVerticalAlign: "middle",
-            lineHeight: 18,
+            lineHeight: Math.round(centerSz * 1.28),
             fill: configuredColor(display.center_total_color || typography.pie_center_total_color, autoValueColor),
-            font: "600 " + Math.max(8, Math.min(28, Number(display.center_total_size || typography.pie_center_total_size || 12))) + "px " +
-              String(typography.family || "Inter")}
+            font: (function () {
+              var st = String(display.center_total_style || typography.pie_center_total_style || "Bold").toLowerCase();
+              var fam = String(display.center_total_family || typography.pie_center_total_family || typography.family || "Inter");
+              var italic = (st.indexOf("italic") >= 0 || st.indexOf("oblique") >= 0) ? "italic " : "";
+              var weight = st.indexOf("bold") >= 0 ? "700 " : "400 ";
+              return italic + weight + centerSz + "px \"" + fam.replace(/"/g, "") + "\"";
+            }())}
         }]);
       }
     } else if (isScatter) {
       var scatterTop = (topTitle ? titleBand : 12) + (atTop && hasLegend ? legendBand + legendTitleBand : 4);
       var scatterBottom = (!atTop && hasLegend ? legendBand + legendTitleBand : 8) + (!topTitle ? titleBand : 8);
-      option.grid = {left: 58, right: 20, top: scatterTop, bottom: scatterBottom,
+      option.grid = {left: isCompact ? 10 : 14, right: isCompact ? 10 : 16, top: scatterTop, bottom: scatterBottom,
         containLabel: true, show: !!display.show_border,
         borderWidth: display.show_border ? 1 : 0,
         borderColor: display.border_color || "#cbd5e1"};
@@ -1798,35 +1832,94 @@
         });
       });
       var horizontal = display.orientation === "horizontal";
-      var gridTop = (topTitle ? titleBand : 12) + (atTop && hasLegend ? legendBand + legendTitleBand : 4);
-      var gridBottom = (!atTop && hasLegend ? legendBand + legendTitleBand : 8) + (!topTitle ? titleBand : 8);
+      var gridTop = (topTitle && titleText ? titleBand : (isCompact ? 8 : 12)) +
+        (atTop && hasLegend ? legendBand + legendTitleBand + 2 : (isCompact ? 4 : 6));
+      var gridBottom = (!atTop && hasLegend ? legendBand + legendTitleBand + 2 : (isCompact ? 6 : 8)) +
+        (!topTitle && titleText ? titleBand : (isCompact ? 4 : 8));
       var axisColor = axisInk;
+      var tickFontSize = Number(typography.axis_tick_size || 11);
+      if (isTight) tickFontSize = Math.max(9, tickFontSize - 1);
       var axisLabelStyle = Object.assign(fontStyle(typography, "body",
-        typography.axis_tick_size, axisColor), {hideOverlap: true});
+        tickFontSize, axisColor), {hideOverlap: true, rotate: 0});
       var showBorder = display.show_border !== undefined ? !!display.show_border : !!layout.show_border;
+      // containLabel: true automatically reserves exact space for tick labels;
+      // keep outer margins tight so 3-4 charts per row use maximum plot area.
       option.grid = {
         show: showBorder,
         borderWidth: showBorder ? 1 : 0,
         borderColor: configuredColor(display.border_color || layout.border_color, "#cbd5e1"),
-        left: horizontal ? 68 : 54, right: 22, top: gridTop,
+        left: isCompact ? 8 : 12, right: isCompact ? 10 : 14, top: gridTop,
         bottom: gridBottom, containLabel: true};
       var dualXAxis = display.dual_axis && display.dual_axis_orientation === "x";
       var dualYAxis = display.dual_axis && !dualXAxis;
-      var primaryXAxis = horizontal ? {type: "value", name: display.x_title || ""} :
-        {type: "category", data: categories, name: display.x_title || "", axisLabel: axisLabelStyle};
-      var secondaryXAxis = {type: "value", name: display.x2_title || "",
-        position: "top", scale: true, axisLabel: axisLabelStyle,
+      // Progressive hiding step 2: drop axis titles on tight cards (<310px wide or <205px tall).
+      var showAxisTitles = !isTight;
+      var effXTitle = showAxisTitles ? (display.x_title || "") : "";
+      var effYTitle = showAxisTitles ? (display.y_title || "") : "";
+      var effX2Title = showAxisTitles ? (display.x2_title || "") : "";
+      var effY2Title = showAxisTitles ? (display.y2_title || "") : "";
+      // Progressive X-axis Auto-Tilt (30 / 45 / 60 deg) before skipping ticks:
+      // keeps the majority of month/weekday/country/product ticks visible on
+      // squeezed 3-4 column cards without clipping or overlapping.
+      var estPlotW = Math.max(80, width - (option.grid.left || 12) - (option.grid.right || 14) -
+        (dualYAxis ? 68 : 38) - (sideLegendGutter || 0));
+      var estPlotH = Math.max(60, height - gridTop - gridBottom - 26);
+      var catXLabelStyle = Object.assign({}, axisLabelStyle);
+      if (!horizontal && categories.length > 1) {
+        var totalCatChars = 0, maxCatChars = 0;
+        for (var ci = 0; ci < categories.length; ci++) {
+          var clen = Math.min(16, String(categories[ci] || "").length);
+          totalCatChars += clen;
+          if (clen > maxCatChars) maxCatChars = clen;
+        }
+        var effCatChars = Math.max(totalCatChars / categories.length, maxCatChars * 0.85);
+        var avgLabelPx = Math.max(38, effCatChars * (tickFontSize * 0.66) + 14);
+        var slotPxX = estPlotW / categories.length;
+        if (slotPxX >= avgLabelPx) {
+          catXLabelStyle.rotate = 0;
+          catXLabelStyle.interval = 0;
+        } else if (slotPxX >= avgLabelPx * 0.62) {
+          catXLabelStyle.rotate = 30;
+          catXLabelStyle.interval = 0;
+        } else if (slotPxX >= avgLabelPx * 0.42) {
+          catXLabelStyle.rotate = 45;
+          catXLabelStyle.interval = 0;
+        } else {
+          catXLabelStyle.rotate = 60;
+          var minTiltedSlot = Math.max(16, tickFontSize * 1.45);
+          if (slotPxX < minTiltedSlot) {
+            var maxTiltedTicks = Math.max(2, Math.floor(estPlotW / minTiltedSlot));
+            catXLabelStyle.interval = Math.max(1, Math.ceil(categories.length / maxTiltedTicks) - 1);
+            catXLabelStyle.showMinLabel = true;
+            catXLabelStyle.showMaxLabel = true;
+          } else {
+            catXLabelStyle.interval = 0;
+          }
+        }
+      }
+      var valXLabelStyle = Object.assign({}, axisLabelStyle);
+      if (horizontal && estPlotW < 235) {
+        valXLabelStyle.rotate = estPlotW < 165 ? 45 : 30;
+      }
+      var catYLabelStyle = Object.assign({}, axisLabelStyle);
+      if (horizontal && width < 380) {
+        catYLabelStyle.width = Math.max(54, Math.round(width * 0.28));
+        catYLabelStyle.overflow = "truncate";
+      }
+      var primaryXAxis = horizontal ? {type: "value", name: effXTitle, axisLabel: valXLabelStyle} :
+        {type: "category", data: categories, name: effXTitle, axisLabel: catXLabelStyle};
+      var secondaryXAxis = {type: "value", name: effX2Title,
+        position: "top", scale: true, axisLabel: Object.assign({}, axisLabelStyle),
         splitLine: {show: false}};
       option.xAxis = dualXAxis ? [primaryXAxis, secondaryXAxis] : primaryXAxis;
       var primaryYAxis = horizontal ? {type: "category", data: categories, inverse: true,
-        name: display.y_title || "", axisLabel: axisLabelStyle} :
-        {type: "value", name: display.y_title || "", scale: true, axisLabel: axisLabelStyle};
-      var secondaryYAxis = {type: "value", name: display.y2_title || "",
-        position: "right", scale: true, axisLabel: axisLabelStyle,
+        name: effYTitle, axisLabel: catYLabelStyle} :
+        {type: "value", name: effYTitle, scale: true, axisLabel: Object.assign({}, axisLabelStyle)};
+      var secondaryYAxis = {type: "value", name: effY2Title,
+        position: "right", scale: true, axisLabel: Object.assign({}, axisLabelStyle),
         splitLine: {show: false}};
       option.yAxis = dualYAxis ? [primaryYAxis, secondaryYAxis] : primaryYAxis;
-      if (dualYAxis) option.grid.right = Math.max(option.grid.right, 64);
-      if (dualXAxis) option.grid.top = gridTop + 24;
+      if (dualXAxis) option.grid.top = gridTop + 22;
       if (sideLegendGutter) {
         if (atLeft) option.grid.left += sideLegendGutter; else option.grid.right += sideLegendGutter;
       }
@@ -1848,19 +1941,23 @@
           }
         });
       }
-      var showGrid = (display.show_grid !== undefined) ? !!display.show_grid : (layout.show_grid !== false);
+      // Progressive hiding step 3: hide gridlines on ultra-compact cards.
+      var showGrid = !isUltraCompact && ((display.show_grid !== undefined) ? !!display.show_grid : (layout.show_grid !== false));
+      var effectiveAxisFmt = (axisNumberFormat && (axisNumberFormat.units || axisNumberFormat.decimals !== undefined))
+        ? axisNumberFormat : (isCompact ? {units: "auto"} : null);
       [].concat(option.xAxis, option.yAxis).forEach(function (axis) {
         axis.nameTextStyle = fontStyle(typography, "body",
           typography.axis_title_size, axisTitleInk);
         axis.axisLine = {lineStyle: {color: axisColor}};
         axis.splitLine = {show: showGrid && axis !== secondaryYAxis && axis.type === "value",
           lineStyle: {color: axisColor, opacity: 0.18}};
-        // Axis ticks carry the chosen number format too, so "1.2M" on the axis
-        // matches the tooltip instead of the axis printing 1200000 beside it.
-        if (axis.type === "value" && axisNumberFormat &&
-            (axisNumberFormat.units || axisNumberFormat.decimals !== undefined)) {
+        if (axis.type === "value" && isCompact) {
+          axis.splitNumber = isTight ? 3 : 4;
+        }
+        // Axis ticks carry the chosen number format (and auto-abbreviate on compact cards).
+        if (axis.type === "value" && effectiveAxisFmt) {
           axis.axisLabel = Object.assign({}, axis.axisLabel, {
-            formatter: function (value) { return formatLyValue(value, axisNumberFormat); }});
+            formatter: function (value) { return formatLyValue(value, effectiveAxisFmt); }});
         }
       });
       var paletteColors = (Array.isArray(display.palette) && display.palette.length) ? display.palette :
@@ -1982,41 +2079,82 @@
           areaStyle: lineAreaStyle,
           stack: !isLine && (display.bar_mode === "stack" || display.bar_mode === "relative") ?
             "lytrize-bars" : (isLine && isStackedArea && !isSecondaryAxis ? "lytrize-area" : undefined),
-          // The legacy bar-gap control means spacing between category groups.
-          // ECharts distinguishes that from barGap between series in a group.
+          // Bar Gap Compression (Power BI-style): narrow the empty space between
+          // bars before shrinking bars themselves when categories are dense.
           barCategoryGap: (isCategorical || model.chart_type === "distribution") ?
-            (Math.round(Math.max(0, Math.min(0.9,
-              Number(display.bar_gap == null ? 0.28 : display.bar_gap))) * 1000) / 10) + "%" : undefined,
+            (function () {
+              if (display.bar_gap != null) {
+                return (Math.round(Math.max(0, Math.min(0.9, Number(display.bar_gap))) * 1000) / 10) + "%";
+              }
+              var slotPx = (horizontal ? estPlotH : estPlotW) / Math.max(1, categories.length);
+              if (slotPx < 18) return "8%";
+              if (slotPx < 28) return "14%";
+              if (slotPx < 40 || isCompact) return "20%";
+              return "28%";
+            }()) : undefined,
           barGap: display.histogram_overlay || display.bar_mode === "overlay" ?
             "-100%" : undefined,
           itemStyle: isLine ? (lineColor ? {color: lineColor} : undefined) :
             (display.histogram_opacity !== undefined ? {opacity: Number(display.histogram_opacity)} : undefined),
           barMaxWidth: isCategorical ? 48 : undefined,
-          labelLayout: {hideOverlap: true},
-          label: {
-            show: axisLabelsVisible,
-            position: (labels.position || layout.label_position) === "inside" ? "inside" :
-              ((labels.position || layout.label_position) === "outside" ?
-                (horizontal ? "right" : "top") : ((labels.position || layout.label_position) || "top")),
-            color: valueLabelColor,
-            fontSize: Number(labels.font_size || typography.value_label_size || 11),
-            fontFamily: String(typography.family || "Inter"),
-            fontWeight: String(typography.font_style || "Normal").toLowerCase().indexOf("bold") >= 0 ? 700 : 400,
-            fontStyle: String(typography.font_style || "Normal").toLowerCase().indexOf("italic") >= 0 ? "italic" : "normal",
-            formatter: function (params) {
-              var value = params.value && typeof params.value === "object" ? params.value.value : params.value;
-              if (value == null) return "";
-              var n = Number(value);
-              if (isFinite(n) && n === 0) return "";
-              if (isLine && isStacked100 && !isSecondaryAxis && isFinite(n)) {
-                return n.toFixed(1).replace(/\.0$/, "") + "%";
+          labelLayout: {hideOverlap: true, moveOverlap: "shiftY"},
+          label: (function () {
+            // Collision Detection & Min/Max/First/Last Priority: on crowded or
+            // narrow charts, prioritize Min, Max, First, and Last values so
+            // key insights stay crisp without overlapping labels.
+            var slotPx = (horizontal ? estPlotH : estPlotW) / Math.max(1, categories.length);
+            var crowdedLabels = responsiveOn && categories.length > 4 && (
+              isTight ||
+              slotPx < 46 ||
+              (series.length >= 2 && width < 440)
+            );
+            var priorityIdx = null;
+            if (crowdedLabels) {
+              var firstIdx = -1, lastIdx = -1, minIdx = -1, maxIdx = -1;
+              var minVal = Infinity, maxVal = -Infinity;
+              for (var di = 0; di < data.length; di++) {
+                var rawD = data[di];
+                var dv = (rawD && typeof rawD === "object") ? (Array.isArray(rawD) ? rawD[0] : rawD.value) : rawD;
+                var dn = dv == null ? NaN : Number(dv);
+                if (!isFinite(dn)) continue;
+                if (firstIdx < 0) firstIdx = di;
+                lastIdx = di;
+                if (dn < minVal) { minVal = dn; minIdx = di; }
+                if (dn > maxVal) { maxVal = dn; maxIdx = di; }
               }
-              // Data-point labels follow the same value format as the tooltip,
-              // so the number on the bar and the number in the hover annotation
-              // can never disagree.
-              return isFinite(n) ? formatLyValue(n, labelNumberFormat) : String(value);
+              priorityIdx = Object.create(null);
+              if (firstIdx >= 0) priorityIdx[firstIdx] = true;
+              if (lastIdx >= 0) priorityIdx[lastIdx] = true;
+              if (minIdx >= 0) priorityIdx[minIdx] = true;
+              if (maxIdx >= 0) priorityIdx[maxIdx] = true;
             }
-          },
+            var baseLblSize = Number(labels.font_size || typography.value_label_size || 11);
+            var effLblSize = isCompact ? Math.max(9, baseLblSize - (isTight ? 2 : 1)) : baseLblSize;
+            return {
+              show: axisLabelsVisible && !isUltraCompact,
+              position: (labels.position || layout.label_position) === "inside" ? "inside" :
+                ((labels.position || layout.label_position) === "outside" ?
+                  (horizontal ? "right" : "top") : ((labels.position || layout.label_position) || "top")),
+              color: valueLabelColor,
+              fontSize: effLblSize,
+              fontFamily: String(typography.family || "Inter"),
+              fontWeight: String(typography.font_style || "Normal").toLowerCase().indexOf("bold") >= 0 ? 700 : 400,
+              fontStyle: String(typography.font_style || "Normal").toLowerCase().indexOf("italic") >= 0 ? "italic" : "normal",
+              formatter: function (params) {
+                if (priorityIdx && typeof params.dataIndex === "number" && !priorityIdx[params.dataIndex]) {
+                  return "";
+                }
+                var value = params.value && typeof params.value === "object" ? params.value.value : params.value;
+                if (value == null) return "";
+                var n = Number(value);
+                if (isFinite(n) && n === 0) return "";
+                if (isLine && isStacked100 && !isSecondaryAxis && isFinite(n)) {
+                  return n.toFixed(1).replace(/\.0$/, "") + "%";
+                }
+                return isFinite(n) ? formatLyValue(n, labelNumberFormat) : String(value);
+              }
+            };
+          }()),
           data: data};
       });
       if (option.legend) {
@@ -2100,7 +2238,7 @@
           if ((axis.position || "left") === "right") {
             if (typeof option.grid.right === "number") option.grid.right += pad;
           } else if (typeof option.grid.left === "number") {
-            option.grid.left = Math.max(option.grid.left, 28) + pad;
+            option.grid.left += pad;
           }
         }
       }

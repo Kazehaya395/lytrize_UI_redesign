@@ -2185,7 +2185,12 @@ class ColumnManagerPanel(QWidget):
         if spec_dict:
             self._commit_df(new_df, "transformation_spec", f"{calc_label}: {col_name}", spec_dict)
         else:
-            self.bridge.set_df(new_df)
+            self._commit_df(
+                new_df,
+                "add_column_manual",
+                f"{calc_label}: {col_name}",
+                {"col": col_name, "calc_type": calc_label},
+            )
         self.operation_applied.emit(f"Added column '{col_name}'")
         self._populate_preview_table(pl.DataFrame())
         self.lbl_preview_status.setText(

@@ -841,7 +841,9 @@ def _story_card_render(obj_id: str, props: dict, style_attr: str,
         style_attr += "background:transparent;"
         extra_attrs += ' data-ly-nostyle="1" data-ly-nostyle-bg="1"'
     elif bg_color and bg_color.lower() != "auto":
-        style_attr += f"background:{escape(bg_color)};"
+        safe_bg_col = _safe_color(bg_color, "")
+        if safe_bg_col:
+            style_attr += f"background:{escape(safe_bg_col)};"
         extra_attrs += ' data-ly-nostyle="1" data-ly-nostyle-bg="1"'
     if not show_border:
         style_attr += "border:none;"
@@ -1854,39 +1856,87 @@ window.__lytrizeApplyDashboardStyle=function(s,changed){
 })();"""
 
 
-# Print fallback for the free canvas: absolute pixels are meaningless on
-# paginated paper and overlapping screen tiles would print on top of each
-# other, so print falls back to document flow in the DOM order -- which is the
-# visual order (see the sorted emission in board_to_html).
+# Print stylesheet: preserve the percentage-based multi-column dashboard canvas
+# (2-4 charts per row in landscape) instead of collapsing tiles into a single
+# stacked column, while breaking cleanly between dashboard pages.
 _PRINT_CSS = (
     "@media print{"
-    "@page{margin:12mm}"
-    "html,body{overflow:visible !important;-webkit-print-color-adjust:exact;print-color-adjust:exact}"
-    "#board{height:auto !important;overflow:visible !important}"
+    "@page{margin:8mm}"
+    "html,body{margin:0 !important;padding:0 !important;overflow:visible !important;"
+    "-webkit-print-color-adjust:exact;print-color-adjust:exact}"
+    "#board,.ly-canvas{width:100% !important;overflow:visible !important}"
     "#ly-tabs{display:none !important}"
-    ".ly-page{display:block !important;height:auto !important;overflow:visible !important;"
-    "page-break-after:always}"
-    ".ly-page:last-of-type{page-break-after:auto}"
+    ".ly-page{display:block !important;position:relative !important;width:100% !important;"
+    "overflow:visible !important;page-break-after:always;break-after:page}"
+    ".ly-page:last-of-type{page-break-after:auto;break-after:auto}"
     ".ly-bg-layer{display:none !important}"
-    ".tile{position:relative !important;left:auto !important;top:auto !important;"
-    "width:100% !important;height:auto !important;margin:0 0 12px 0 !important;"
-    "page-break-inside:avoid}"
-    ".chart{height:320px !important}"
-    ".kpi,.slicer,.text-object{justify-content:flex-start !important}"
+    ".tile{page-break-inside:avoid;break-inside:avoid}"
     ".notes{max-height:none !important;overflow:visible !important}"
     "}"
 )
-# Refit the ECharts canvases once the print layout applies: the canvas drawing
-# buffer does not track CSS, and a stale buffer paints stretched.
+# Synchronously rebuild responsive ECharts options and resize every canvas on
+# beforeprint / print media entry so Chromium printToPdf never captures a stale
+# half-width canvas buffer.
 _PRINT_REFIT_JS = (
     "<script>(function(){"
-    "var pm=window.matchMedia&&window.matchMedia('print');"
-    "if(!pm||!pm.addEventListener)return;"
-    "pm.addEventListener('change',function(e){if(!e.matches)return;"
-    "setTimeout(function(){document.querySelectorAll('.chart').forEach(function(root){"
+    "function refitAll(){"
+    "document.querySelectorAll('.chart').forEach(function(root){"
     "var chart=window.echarts&&window.echarts.getInstanceByDom(root);"
-    "if(chart){try{chart.resize();}catch(err){}}});},50);});"
+    "if(!chart)return;"
+    "var w=root.clientWidth||0,h=root.clientHeight||0;"
+    "if(!w||!h)return;"
+    "try{"
+    "if(chart.__lytrizeModel&&window.LytrizeEChartsAdapter){"
+    "chart.setOption(window.LytrizeEChartsAdapter.buildOption(chart.__lytrizeModel,w,h,root),"
+    "{notMerge:true,lazyUpdate:false});}"
+    "chart.resize({width:w,height:h});"
+    "}catch(err){}});"
+    "}"
+    "window.addEventListener('beforeprint',refitAll);"
+    "var pm=window.matchMedia&&window.matchMedia('print');"
+    "if(pm&&pm.addEventListener){pm.addEventListener('change',function(e){if(e.matches)refitAll();});}"
     "})();</script>"
+)
+
+# Container-query responsive squeeze rules for non-chart cards (KPI, Slicer,
+# Title, Story, Timestamp). Tiles carry explicit width/height, so container-type:
+# size lets each card progressively compress padding, sparkline height, and
+# slicer controls without overriding user-chosen text sizes.
+_CARD_RESPONSIVE_CSS = (
+    ".kpi-card,.slicer-card,.title-card,.story-card,.timestamp-card{container-type:size}"
+    ".kpi-delta{line-height:1.15}"
+    ".slicer-body:has(> .slicer-select:not([multiple])){overflow:hidden;align-items:center}"
+    "@container (max-height:112px),(max-width:210px){"
+    ".kpi{padding:3px 6px !important}"
+    ".kpi-sparkline{height:20px !important;margin-top:2px !important}"
+    ".kpi-delta{margin-top:1px;line-height:1.1}"
+    "}"
+    "@container (max-height:88px){"
+    ".kpi{padding:2px 6px !important}"
+    ".kpi-sparkline{height:14px !important;margin-top:1px !important}"
+    "}"
+    "@container (max-height:70px){"
+    ".kpi-sparkline{display:none !important}"
+    "}"
+    "@container (max-height:92px),(max-width:210px){"
+    ".slicer{padding:5px 8px !important}"
+    ".slicer-body{margin-top:3px !important}"
+    ".slicer-select{min-height:22px !important;padding:2px 6px !important}"
+    ".slicer-list{gap:2px !important}"
+    ".slicer-list label{min-height:19px !important;gap:5px !important}"
+    ".ly-range{--ly-range-h:18px;--ly-range-thumb:13px}"
+    ".ly-range-ends .ly-range-date{height:19px;font-size:10px;padding:1px 4px}"
+    "}"
+    "@container (max-height:58px) and (min-width:150px){"
+    ".slicer{flex-direction:row !important;align-items:center !important;gap:6px !important;padding:3px 8px !important}"
+    ".slicer-head{flex:0 1 auto !important;max-width:45%}"
+    ".slicer-body{margin-top:0 !important;flex:1 1 auto !important;align-items:center !important}"
+    "}"
+    "@container (max-height:64px),(max-width:210px){"
+    ".title-card .text-object{padding:3px 8px !important;line-height:1.15 !important}"
+    ".story-card .story-content{padding:6px 8px !important;gap:3px !important}"
+    ".ly-timestamp{padding:2px 6px !important}"
+    "}"
 )
 
 def _hex_rgb(value):
@@ -2166,10 +2216,10 @@ def _page_tiles(board, *, width, text_color, index_offset=0, page_id=None,
                 geom = dict(geom, h=_need_h)
         style_attr = _tile_style_attr(geom, width, z_index)
         kpi_style = props.get("style") if isinstance(props.get("style"), dict) else {}
-        kpi_value_color = str(kpi_style.get("value_color") or "").strip()
-        kpi_label_color = str(kpi_style.get("label_color") or "").strip()
-        kpi_card_bg = str(kpi_style.get("card_bg") or "").strip()
-        kpi_border_color = str(kpi_style.get("border_color") or "").strip()
+        kpi_value_color = _safe_color(kpi_style.get("value_color"), "")
+        kpi_label_color = _safe_color(kpi_style.get("label_color"), "")
+        kpi_card_bg = _safe_color(kpi_style.get("card_bg"), "")
+        kpi_border_color = _safe_color(kpi_style.get("border_color"), "")
         kpi_radius = kpi_style.get("border_radius")
         kpi_val_size = kpi_style.get("val_size")
         kpi_label_size = kpi_style.get("label_size")
@@ -2196,10 +2246,10 @@ def _page_tiles(board, *, width, text_color, index_offset=0, page_id=None,
 
         # Slicer per-card appearance: isolated per slicer card.
         slicer_style = props.get("style") if isinstance(props.get("style"), dict) else {}
-        slicer_label_color = str(slicer_style.get("label_color") or "").strip()
-        slicer_value_color = str(slicer_style.get("value_color") or "").strip()
-        slicer_card_bg = str(slicer_style.get("card_bg") or "").strip()
-        slicer_border_color = str(slicer_style.get("border_color") or "").strip()
+        slicer_label_color = _safe_color(slicer_style.get("label_color"), "")
+        slicer_value_color = _safe_color(slicer_style.get("value_color"), "")
+        slicer_card_bg = _safe_color(slicer_style.get("card_bg"), "")
+        slicer_border_color = _safe_color(slicer_style.get("border_color"), "")
         slicer_label_size = slicer_style.get("label_size")
         slicer_value_size = slicer_style.get("value_size")
         slicer_radius = slicer_style.get("border_radius")
@@ -2432,10 +2482,11 @@ def _page_tiles(board, *, width, text_color, index_offset=0, page_id=None,
                 + slicer_title_open + label + '</b>'
                 + clear_btn_html + '</div>'
             )
+            static_dis = ' disabled aria-disabled="true"' if not live else ''
             if widget == "list":
                 selected_set = {str(v) for v in selected}
                 options = "".join(
-                    '<label><input type="checkbox" data-ly-slicer="' + idx + '" data-ly-uid="' + slicer_uid + '" data-ly-role="value" value="' + escape(str(value)) + '"' + (' checked' if str(value) in selected_set else '') + '><span>' + escape(str(value)) + '</span></label>'
+                    '<label><input type="checkbox" data-ly-slicer="' + idx + '" data-ly-uid="' + slicer_uid + '" data-ly-role="value" value="' + escape(str(value)) + '"' + (' checked' if str(value) in selected_set else '') + static_dis + '><span>' + escape(str(value)) + '</span></label>'
                     for value in choices)
                 list_cls = 'slicer-list slicer-list-horizontal' if slicer_list_orient == 'horizontal' else 'slicer-list'
                 content = ('<div class="slicer">' + slicer_header_html
@@ -2518,19 +2569,19 @@ def _page_tiles(board, *, width, text_color, index_offset=0, page_id=None,
                     content = ('<div class="slicer">' + slicer_header_html
                                + _range_body_open
                                + '<div class="ly-range-ends">'
-                               + '<input type="date" class="ly-range-date" data-ly-range-date="' + slicer_uid + '" data-ly-role="low-date" value="' + escape(_iso_day(low_ms)) + '">'
-                               + '<input type="date" class="ly-range-date" data-ly-range-date="' + slicer_uid + '" data-ly-role="high-date" value="' + escape(_iso_day(high_ms)) + '">'
+                               + '<input type="date" class="ly-range-date" data-ly-range-date="' + slicer_uid + '" data-ly-role="low-date" value="' + escape(_iso_day(low_ms)) + '"' + static_dis + '>'
+                               + '<input type="date" class="ly-range-date" data-ly-range-date="' + slicer_uid + '" data-ly-role="high-date" value="' + escape(_iso_day(high_ms)) + '"' + static_dis + '>'
                                + '</div>'
                                + '<div class="ly-range" data-ly-range="' + slicer_uid + '">'
                                + '<div class="ly-range-fill"></div>'
-                               + '<input class="slicer-select" ' + slicer_ctrl_attrs + ' data-ly-slicer="' + idx + '" data-ly-uid="' + slicer_uid + '" data-ly-role="low" data-ly-epoch="1" type="range" min="' + escape(str(lo_ms)) + '" max="' + escape(str(hi_ms)) + '" step="' + escape(str(spec.get("step", 86400000))) + '" value="' + escape(str(low_ms)) + '">'
-                               + '<input class="slicer-select" ' + slicer_ctrl_attrs + ' data-ly-slicer="' + idx + '" data-ly-uid="' + slicer_uid + '" data-ly-role="high" data-ly-epoch="1" type="range" min="' + escape(str(lo_ms)) + '" max="' + escape(str(hi_ms)) + '" step="' + escape(str(spec.get("step", 86400000))) + '" value="' + escape(str(high_ms)) + '">'
+                               + '<input class="slicer-select" ' + slicer_ctrl_attrs + ' data-ly-slicer="' + idx + '" data-ly-uid="' + slicer_uid + '" data-ly-role="low" data-ly-epoch="1" type="range" min="' + escape(str(lo_ms)) + '" max="' + escape(str(hi_ms)) + '" step="' + escape(str(spec.get("step", 86400000))) + '" value="' + escape(str(low_ms)) + '"' + static_dis + '>'
+                               + '<input class="slicer-select" ' + slicer_ctrl_attrs + ' data-ly-slicer="' + idx + '" data-ly-uid="' + slicer_uid + '" data-ly-role="high" data-ly-epoch="1" type="range" min="' + escape(str(lo_ms)) + '" max="' + escape(str(hi_ms)) + '" step="' + escape(str(spec.get("step", 86400000))) + '" value="' + escape(str(high_ms)) + '"' + static_dis + '>'
                                + '</div>'
                                + '</div></div>')
                 else:
                     content = ('<div class="slicer">' + slicer_header_html
-                               + slicer_body_open + '<input class="slicer-select"' + slicer_ctrl_attrs + ' data-ly-slicer="' + idx + '" data-ly-uid="' + slicer_uid + '" data-ly-role="low" type="range" min="' + escape(str(spec.get("min", 0))) + '" max="' + escape(str(spec.get("max", 100))) + '" step="' + escape(str(spec.get("step", 1))) + '" value="' + escape(str(low if low not in (None, "") else spec.get("min", 0))) + '">'
-                               + '<input class="slicer-select"' + slicer_ctrl_attrs + ' data-ly-slicer="' + idx + '" data-ly-uid="' + slicer_uid + '" data-ly-role="high" type="range" min="' + escape(str(spec.get("min", 0))) + '" max="' + escape(str(spec.get("max", 100))) + '" step="' + escape(str(spec.get("step", 1))) + '" value="' + escape(str(high if high not in (None, "") else spec.get("max", 100))) + '">'
+                               + slicer_body_open + '<input class="slicer-select"' + slicer_ctrl_attrs + ' data-ly-slicer="' + idx + '" data-ly-uid="' + slicer_uid + '" data-ly-role="low" type="range" min="' + escape(str(spec.get("min", 0))) + '" max="' + escape(str(spec.get("max", 100))) + '" step="' + escape(str(spec.get("step", 1))) + '" value="' + escape(str(low if low not in (None, "") else spec.get("min", 0))) + '"' + static_dis + '>'
+                               + '<input class="slicer-select"' + slicer_ctrl_attrs + ' data-ly-slicer="' + idx + '" data-ly-uid="' + slicer_uid + '" data-ly-role="high" type="range" min="' + escape(str(spec.get("min", 0))) + '" max="' + escape(str(spec.get("max", 100))) + '" step="' + escape(str(spec.get("step", 1))) + '" value="' + escape(str(high if high not in (None, "") else spec.get("max", 100))) + '"' + static_dis + '>'
                                + '</div></div>')
                 class_name = "slicer-card"
             elif widget == "date_range":
@@ -2545,9 +2596,9 @@ def _page_tiles(board, *, width, text_color, index_offset=0, page_id=None,
                 high = spec.get("high", selected[1] if isinstance(selected, list) and len(selected) > 1 else _dr_max)
                 content = ('<div class="slicer">' + slicer_header_html
                            + slicer_body_open + '<div class="ly-daterange">'
-                           + '<input class="slicer-select" ' + slicer_ctrl_attrs + ' data-ly-slicer="' + idx + '" data-ly-uid="' + slicer_uid + '" data-ly-role="low" type="date" min="' + escape(_dr_min[:10]) + '" max="' + escape(_dr_max[:10]) + '" value="' + escape(str(low if low not in (None, "") else _dr_min)[:10]) + '">'
+                           + '<input class="slicer-select" ' + slicer_ctrl_attrs + ' data-ly-slicer="' + idx + '" data-ly-uid="' + slicer_uid + '" data-ly-role="low" type="date" min="' + escape(_dr_min[:10]) + '" max="' + escape(_dr_max[:10]) + '" value="' + escape(str(low if low not in (None, "") else _dr_min)[:10]) + '"' + static_dis + '>'
                            + '<span class="ly-daterange-sep">\u2192</span>'
-                           + '<input class="slicer-select" ' + slicer_ctrl_attrs + ' data-ly-slicer="' + idx + '" data-ly-uid="' + slicer_uid + '" data-ly-role="high" type="date" min="' + escape(_dr_min[:10]) + '" max="' + escape(_dr_max[:10]) + '" value="' + escape(str(high if high not in (None, "") else _dr_max)[:10]) + '">'
+                           + '<input class="slicer-select" ' + slicer_ctrl_attrs + ' data-ly-slicer="' + idx + '" data-ly-uid="' + slicer_uid + '" data-ly-role="high" type="date" min="' + escape(_dr_min[:10]) + '" max="' + escape(_dr_max[:10]) + '" value="' + escape(str(high if high not in (None, "") else _dr_max)[:10]) + '"' + static_dis + '>'
                            + '</div></div></div>')
                 class_name = "slicer-card"
             elif widget == "search":
@@ -2556,7 +2607,7 @@ def _page_tiles(board, *, width, text_color, index_offset=0, page_id=None,
                 dl_id = "ly-dl-" + slicer_uid + (("-" + str(page_id)) if page_id else "")
                 dl_opts = "".join(f'<option value="{escape(str(v))}">' for v in choices)
                 content = ('<div class="slicer">' + slicer_header_html
-                           + slicer_body_open + '<input class="slicer-search"' + slicer_ctrl_attrs + ' list="' + dl_id + '" placeholder="Search text, /regex/, or >100…" autocomplete="off" data-ly-slicer="' + idx + '" data-ly-uid="' + slicer_uid + '" data-ly-role="value" type="text" value="' + escape(str(value)) + '">'
+                           + slicer_body_open + '<input class="slicer-search"' + slicer_ctrl_attrs + ' list="' + dl_id + '" placeholder="Search text, /regex/, or >100…" autocomplete="off" data-ly-slicer="' + idx + '" data-ly-uid="' + slicer_uid + '" data-ly-role="value" type="text" value="' + escape(str(value)) + '"' + static_dis + '>'
                            + '<datalist id="' + dl_id + '" data-ly-uid="' + slicer_uid + '">' + dl_opts + '</datalist>'
                            + '</div></div>')
                 class_name = "slicer-card"
@@ -2567,10 +2618,10 @@ def _page_tiles(board, *, width, text_color, index_offset=0, page_id=None,
                     if len(selected) > 0: mode = str(selected[0])
                     if len(selected) > 1: n = str(selected[1])
                 content = ('<div class="slicer">' + slicer_header_html
-                           + slicer_body_open + '<select data-ly-slicer="' + idx + '" data-ly-uid="' + slicer_uid + '" data-ly-role="mode" style="color:inherit">'
+                           + slicer_body_open + '<select data-ly-slicer="' + idx + '" data-ly-uid="' + slicer_uid + '" data-ly-role="mode" style="color:inherit"' + static_dis + '>'
                            + '<option value="largest"' + (' selected' if mode == 'largest' else '') + '>Largest</option>'
                            + '<option value="smallest"' + (' selected' if mode == 'smallest' or spec.get('least') else '') + '>Smallest</option>'
-                           + '</select><input data-ly-slicer="' + idx + '" data-ly-uid="' + slicer_uid + '" data-ly-role="n" type="number" min="1" value="' + escape(str(spec.get("n", n))) + '">'
+                           + '</select><input data-ly-slicer="' + idx + '" data-ly-uid="' + slicer_uid + '" data-ly-role="n" type="number" min="1" value="' + escape(str(spec.get("n", n))) + '"' + static_dis + '>'
                            + '</div></div>')
                 class_name = "slicer-card"
             else:
@@ -2663,6 +2714,19 @@ var first=bar.querySelector('.ly-tab');if(first)activate(first.getAttribute('dat
 })();</script>"""
 
 
+def _hex_luminance(col: str) -> float:
+    s = str(col or "").strip().lstrip("#")
+    if len(s) == 3:
+        s = "".join(c * 2 for c in s)
+    if len(s) != 6:
+        return 0.0
+    try:
+        r, g, b = int(s[0:2], 16) / 255.0, int(s[2:4], 16) / 255.0, int(s[4:6], 16) / 255.0
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b
+    except ValueError:
+        return 0.0
+
+
 def _tab_ui(raw_style, board_style, board_background):
     """Resolve the tab-bar look from the ex_* state, with safe defaults."""
     raw = raw_style if isinstance(raw_style, dict) else {}
@@ -2733,7 +2797,10 @@ def _tab_ui(raw_style, board_style, board_background):
         "size": _int("ex_tab_size", 13, 8, 28),
         "radius": _int("ex_tab_radius", 999, 0, 999),
         "active_bg": _safe_color(raw.get("ex_tab_active_bg"), accent),
-        "active_text": _safe_color(raw.get("ex_tab_active_text"), "#ffffff"),
+        "active_text": _safe_color(
+            raw.get("ex_tab_active_text"),
+            text if (style == "underline" or _hex_luminance(_safe_color(raw.get("ex_tab_active_bg"), accent)) > 0.62) else "#ffffff",
+        ),
         "text": _safe_color(raw.get("ex_tab_text"), text),
         "bar_bg": _safe_color(raw.get("ex_tab_bar_bg"), "transparent"),
         "border": _safe_color(raw.get("ex_tab_border"), border),
@@ -3296,8 +3363,8 @@ def board_to_html(document: dict = None, *, editor: bool = False,
 .chart-card{{--tile-image:var(--ly-chart-tile-image,none);--tile-image-opacity:var(--ly-chart-tile-image-opacity,0);--tile-image-blend:var(--ly-chart-tile-image-blend,normal);--tile-image-fit:var(--ly-chart-tile-image-fit,cover);--tile-image-repeat:var(--ly-chart-tile-image-repeat,no-repeat);--tile-image-position:var(--ly-chart-tile-image-position,center)}}.kpi-card{{--tile-image:var(--ly-kpi-tile-image,none);--tile-image-opacity:var(--ly-kpi-tile-image-opacity,0);--tile-image-blend:var(--ly-kpi-tile-image-blend,normal);--tile-image-fit:var(--ly-kpi-tile-image-fit,cover);--tile-image-repeat:var(--ly-kpi-tile-image-repeat,no-repeat);--tile-image-position:var(--ly-kpi-tile-image-position,center)}}.title-card{{--tile-image:var(--ly-title-tile-image,none);--tile-image-opacity:var(--ly-title-tile-image-opacity,0);--tile-image-blend:var(--ly-title-tile-image-blend,normal);--tile-image-fit:var(--ly-title-tile-image-fit,cover);--tile-image-repeat:var(--ly-title-tile-image-repeat,no-repeat);--tile-image-position:var(--ly-title-tile-image-position,center)}}
 .chart{{width:100%;height:100%;min-height:0}}.chart-card{{display:flex;flex-direction:column;padding:8px}}.chart-card.ly-map-card{{padding:10px}}.chart-card .chart{{flex:1;min-height:0}}.notes{{max-height:24%;overflow:auto;padding:4px 8px;font-size:12px}}
 .slicer,.text-object{{height:100%;width:100%;padding:14px;display:flex;flex-direction:column;justify-content:center;overflow:hidden;min-width:0;min-height:0}}.ly-range{{position:relative;--ly-range-h:24px;--ly-range-thumb:16px;height:var(--ly-range-h);display:block;margin:2px 0;flex:0 0 auto;min-height:var(--ly-range-h);width:100%;max-width:100%;box-sizing:border-box}}.ly-range-ends{{flex:0 0 auto}}.ly-range::before{{content:'';position:absolute;left:0;right:0;top:50%;height:3px;margin-top:-1.5px;border-radius:3px;background:rgba(148,163,184,.45)}}.ly-range-fill{{position:absolute;top:50%;height:4px;margin-top:-2px;border-radius:4px;background:var(--ly-range-accent,{accent});pointer-events:none}}.ly-range input[type=range]{{position:absolute;left:0;top:0;width:100%;height:var(--ly-range-h);margin:0;padding:0;border:0;min-height:0;box-sizing:border-box;background:transparent;-webkit-appearance:none;appearance:none;pointer-events:none}}.ly-range input[type=range]::-webkit-slider-runnable-track{{background:transparent;border:none;height:var(--ly-range-h)}}.ly-range input[type=range]::-moz-range-track{{background:transparent;border:none;height:var(--ly-range-h)}}.ly-range input[type=range]::-webkit-slider-thumb{{-webkit-appearance:none;appearance:none;pointer-events:auto;width:var(--ly-range-thumb);height:var(--ly-range-thumb);border-radius:50%;margin-top:calc((var(--ly-range-h) - var(--ly-range-thumb))/2);background:var(--ly-range-accent,{accent});border:2px solid #fff;box-shadow:0 1px 3px rgba(15,23,42,.35);cursor:grab}}.ly-range input[type=range]::-moz-range-thumb{{pointer-events:auto;width:var(--ly-range-thumb);height:var(--ly-range-thumb);border-radius:50%;background:var(--ly-range-accent,{accent});border:2px solid #fff;box-shadow:0 1px 3px rgba(15,23,42,.35);cursor:grab}}.ly-range input[type=range][data-ly-role=low]{{z-index:2}}.ly-range input[type=range][data-ly-role=high]{{z-index:3}}.ly-range-body{{flex-direction:column;align-items:stretch;overflow:visible;min-width:0;max-width:100%}}.ly-range-ends{{display:flex;gap:8px;margin:0 0 2px;flex:0 0 auto}}.ly-range-ends .ly-range-date{{flex:1 1 0;min-width:0;font:inherit;font-size:11px;font-variant-numeric:tabular-nums;padding:2px 5px;border-radius:5px;border:1px solid var(--ly-range-border,rgba(148,163,184,.55));background:var(--ly-range-box,transparent);color:inherit;text-align:center;box-sizing:border-box;height:22px}}.ly-range-ends .ly-range-date:focus{{outline:none;border-color:var(--ly-range-accent,#6163df)}}.ly-range-ends .ly-range-date.ly-range-date-tight{{padding:2px 2px;font-size:10px}}.ly-range-ends .ly-range-date.ly-range-date-tight::-webkit-calendar-picker-indicator{{display:none}}.ly-range-dates{{display:none}}.kpi{{height:100%;width:100%;padding:5px;row-gap:0;display:flex;flex-direction:column;justify-content:flex-start;overflow:hidden;min-width:0;min-height:0}}.title-card .text-object{{padding:8px 14px;font-weight:600}}.timestamp-card{{display:flex;align-items:center;justify-content:center}}.ly-timestamp{{width:100%;height:100%;display:flex;align-items:center;justify-content:center;text-align:center;font-variant-numeric:tabular-nums;letter-spacing:.01em;opacity:.92;padding:4px 10px;box-sizing:border-box}}
-.kpi strong{{font-size:clamp(20px,4vw,52px);color:{accent};overflow-wrap:anywhere}}.slicer{{justify-content:flex-start;padding:10px 12px}}.slicer-head{{display:flex;align-items:center;justify-content:space-between;gap:6px;flex:0 0 auto;min-width:0}}.slicer-title{{display:block;flex:1 1 auto;min-width:0;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}.slicer-clear{{appearance:none;border:none;background:rgba(148,163,184,.18);color:inherit;border-radius:4px;width:20px;height:20px;display:inline-flex;align-items:center;justify-content:center;cursor:pointer;font-size:12px;line-height:1;padding:0;flex:0 0 auto;opacity:.75;transition:opacity .15s,background-color .15s}}.slicer-clear:hover{{opacity:1;background:rgba(148,163,184,.34)}}body.ly-editing .slicer-clear{{display:none}}.slicer-body{{display:flex;flex:1 1 auto;min-height:0;min-width:0;margin-top:6px;overflow:auto}}.slicer-select{{display:block;width:100%;min-width:0;min-height:30px;max-height:100%;border:1px solid {border};border-radius:5px;padding:5px 8px;background:transparent;color:inherit;font:inherit}}.slicer-select[multiple]{{height:100%;overflow:auto}}.ly-static-status{{position:fixed;left:8px;bottom:8px;z-index:50;padding:4px 8px;border-radius:4px;background:{card_bg};color:{text_color};font-size:11px;opacity:.8}}.image{{display:block;width:100%;height:100%}}.story-card{{display:flex;flex-direction:column;overflow:hidden}}.story-card .story-bg{{position:absolute;inset:0;width:100%;height:100%;z-index:0;pointer-events:none}}.story-card .story-scrim{{position:absolute;inset:0;z-index:0;pointer-events:none}}.story-card .story-content{{position:relative;z-index:1;width:100%;height:100%;display:flex;flex-direction:column;gap:6px;overflow:auto;min-width:0;min-height:0;box-sizing:border-box}}.story-card .story-heading{{font-weight:700;line-height:1.25;word-break:break-word}}.story-card .story-body{{line-height:1.45;word-break:break-word;opacity:.94}}</style>
-{f'<style>{editor_css_block}</style>' if editor_css_block else ''}{mapgl_css}<style>.kpi-sparkline{{display:block;width:100%;max-width:100%;height:32px;margin-top:5px;overflow:visible}}.kpi-delta{{font-size:13px;font-weight:700}}.kpi-delta.up{{color:#34d399}}.kpi-delta.down{{color:#f87171}}.slicer-list{{display:flex;flex-direction:column;gap:4px;overflow:auto;width:100%}}.slicer-list.slicer-list-horizontal{{flex-direction:row;flex-wrap:wrap;column-gap:12px;row-gap:4px;align-content:flex-start}}.slicer-list.slicer-list-horizontal label{{white-space:nowrap;flex:0 0 auto}}.slicer-list label{{display:flex;gap:7px;align-items:center;min-height:24px;cursor:pointer}}.slicer-list input{{accent-color:{accent}}}</style><style>{print_css}</style></head>
+.kpi strong{{font-size:clamp(20px,4vw,52px);color:{accent};overflow-wrap:anywhere}}.slicer{{justify-content:flex-start;padding:10px 12px}}.slicer-head{{display:flex;align-items:center;justify-content:space-between;gap:6px;flex:0 0 auto;min-width:0}}.slicer-title{{display:block;flex:1 1 auto;min-width:0;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}.slicer-clear{{appearance:none;border:none;background:rgba(148,163,184,.18);color:inherit;border-radius:4px;width:20px;height:20px;display:inline-flex;align-items:center;justify-content:center;cursor:pointer;font-size:12px;line-height:1;padding:0;flex:0 0 auto;opacity:.75;transition:opacity .15s,background-color .15s}}.slicer-clear:hover{{opacity:1;background:rgba(148,163,184,.34)}}body.ly-editing .slicer-clear{{display:none}}.slicer-body{{display:flex;flex:1 1 auto;min-height:0;min-width:0;margin-top:6px;overflow:auto}}.slicer-select{{display:block;width:100%;min-width:0;min-height:30px;max-height:100%;border:1px solid {border};border-radius:5px;padding:5px 8px;background:transparent;color:inherit;font:inherit;color-scheme:{"light" if _hex_luminance(page_bg) > 0.5 else "dark"}}}.slicer-select option{{background:{card_bg};color:{text_color}}}.slicer-select[multiple]{{height:100%;overflow:auto}}.ly-static-status{{position:fixed;left:8px;bottom:8px;z-index:50;padding:4px 8px;border-radius:4px;background:{card_bg};color:{text_color};font-size:11px;opacity:.8}}.image{{display:block;width:100%;height:100%}}.story-card{{display:flex;flex-direction:column;overflow:hidden}}.story-card .story-bg{{position:absolute;inset:0;width:100%;height:100%;z-index:0;pointer-events:none}}.story-card .story-scrim{{position:absolute;inset:0;z-index:0;pointer-events:none}}.story-card .story-content{{position:relative;z-index:1;width:100%;height:100%;display:flex;flex-direction:column;gap:6px;overflow:auto;min-width:0;min-height:0;box-sizing:border-box}}.story-card .story-heading{{font-weight:700;line-height:1.25;word-break:break-word}}.story-card .story-body{{line-height:1.45;word-break:break-word;opacity:.94}}</style>
+{f'<style>{editor_css_block}</style>' if editor_css_block else ''}{mapgl_css}<style>.kpi-sparkline{{display:block;width:100%;max-width:100%;height:32px;margin-top:5px;overflow:visible}}.kpi-delta{{font-size:13px;font-weight:700}}.kpi-delta.up{{color:#34d399}}.kpi-delta.down{{color:#f87171}}.slicer-list{{display:flex;flex-direction:column;gap:4px;overflow:auto;width:100%}}.slicer-list.slicer-list-horizontal{{flex-direction:row;flex-wrap:wrap;column-gap:12px;row-gap:4px;align-content:flex-start}}.slicer-list.slicer-list-horizontal label{{white-space:nowrap;flex:0 0 auto}}.slicer-list label{{display:flex;gap:7px;align-items:center;min-height:24px;cursor:pointer}}.slicer-list input{{accent-color:{accent}}}</style><style>{_CARD_RESPONSIVE_CSS}</style><style>{print_css}</style></head>
 <body{body_class}>{body_boards}
 {live_banner}<template id="open-source-notices"><pre>{escape(notices)}</pre></template>
 <script>{echarts_js}</script><script>{adapter_js}</script><script>{map3d_js}</script>{mapgl_scripts}

@@ -41,9 +41,9 @@ _MAX_BACKUP_UNPACKED = 8 * 1024 * 1024 * 1024
 
 
 class _BackupSignals(QObject):
-    exported = Signal(str, int, object)  # path, session count, missing datasets
-    restored = Signal(object, object)    # sessions, warnings
-    failed = Signal(str, str)            # operation, error
+    exported = Signal(str, int, object)         # path, session count, missing datasets
+    restored = Signal(object, object, object)   # sessions, warnings, staged_restore
+    failed = Signal(str, str)                   # operation, error
 
 
 class _BackupTask(QRunnable):
@@ -66,8 +66,8 @@ class _BackupTask(QRunnable):
                 missing = _package_backup(self.path, sessions)
                 self.signals.exported.emit(str(self.path), len(sessions), missing)
             else:
-                sessions, warnings = _read_backup(self.path)
-                self.signals.restored.emit(sessions, warnings)
+                sessions, warnings, staged = _stage_backup(self.path)
+                self.signals.restored.emit(sessions, warnings, staged)
         except Exception as exc:
             log.exception("Backup %s failed", self.operation)
             self.signals.failed.emit(self.operation, str(exc))
@@ -138,7 +138,48 @@ def _package_backup(path: Path, sessions: list[dict]) -> list[str]:
     return sorted(missing)
 
 
+def _commit_staged_backup(staged: Optional[dict]) -> None:
+    """Install verified staged Parquet files into bundle_dir after DB commit."""
+    if not staged:
+        return
+    bundle_dir: Path = staged["bundle_dir"]
+    installs: list[tuple[Path, str, str]] = staged.get("installs") or []
+    for staged_file, uri, expected_hash in installs:
+        destination = bundle_dir / uri
+        current_hash = ""
+        if destination.is_file():
+            current = hashlib.sha256()
+            with destination.open("rb") as stream:
+                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                    current.update(chunk)
+            current_hash = current.hexdigest()
+        if current_hash != expected_hash:
+            os.replace(staged_file, destination)
+
+
+def _cleanup_staged_backup(staged: Optional[dict]) -> None:
+    """Always remove temporary restore staging directory."""
+    if not staged:
+        return
+    td = staged.get("staged_dir")
+    if td is not None:
+        try:
+            td.cleanup()
+        except Exception:
+            pass
+
+
 def _read_backup(path: Path) -> tuple[list[dict], list[str]]:
+    """Read, validate, and immediately commit a backup package (compat helper)."""
+    sessions, warnings, staged = _stage_backup(path)
+    try:
+        _commit_staged_backup(staged)
+    finally:
+        _cleanup_staged_backup(staged)
+    return sessions, warnings
+
+
+def _stage_backup(path: Path) -> tuple[list[dict], list[str], Optional[dict]]:
     """Read and validate a package, with backward compatibility for JSON v1.
 
     Package contents are staged and all checksums verified before any session
@@ -168,7 +209,7 @@ def _read_backup(path: Path) -> tuple[list[dict], list[str]]:
                     item["model_json"] = json.dumps(mdata)
                 except Exception:
                     pass
-        return sessions, ["Legacy JSON backup: dataset files were not included."]
+        return sessions, ["Legacy JSON backup: dataset files were not included."], None
 
     with zipfile.ZipFile(path, "r") as archive:
         infos = archive.infolist()
@@ -225,18 +266,6 @@ def _read_backup(path: Path) -> tuple[list[dict], list[str]]:
                     raise ValueError(f"Dataset asset checksum mismatch: {uri}")
                 installs.append((staged_file, uri, digest_expected))
 
-            for staged_file, uri, expected_hash in installs:
-                destination = bundle_dir / uri
-                current_hash = ""
-                if destination.is_file():
-                    current = hashlib.sha256()
-                    with destination.open("rb") as stream:
-                        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-                            current.update(chunk)
-                    current_hash = current.hexdigest()
-                if current_hash != expected_hash:
-                    os.replace(staged_file, destination)
-
             unavailable = set(str(uri) for uri in manifest.get("missing_datasets", []))
             for session in sessions:
                 uri = str(session.get("dataset_uri") or "")
@@ -263,9 +292,15 @@ def _read_backup(path: Path) -> tuple[list[dict], list[str]]:
                     except Exception:
                         pass
             warnings = ([f"Dataset unavailable: {uri}" for uri in sorted(unavailable)])
-            return sessions, warnings
-        finally:
+            staged = {
+                "staged_dir": staged_dir,
+                "bundle_dir": bundle_dir,
+                "installs": installs,
+            }
+            return sessions, warnings, staged
+        except Exception:
             staged_dir.cleanup()
+            raise
 
 
 class ProfilePage(QWidget):
@@ -298,6 +333,8 @@ class ProfilePage(QWidget):
 
         self._build_ui()
         self._connect_signals()
+        if hasattr(self.bridge, "theme_changed"):
+            self.bridge.theme_changed.connect(self._apply_privacy_badge_theme)
         self._refresh_user_info()
         self._populate_sessions_combo()
 
@@ -371,6 +408,58 @@ class ProfilePage(QWidget):
 
         backup_layout.addLayout(btn_row)
         root.addWidget(backup_group)
+
+        # -- Dashboard Blueprints (No Data) section --
+        _blueprint_tip = (
+            "Share reusable ETL steps, model metadata, metrics, and dashboards with zero raw data rows. "
+            "Export a lightweight Dashboard Blueprint (.lytrize-blueprint.json) containing Applied Steps, "
+            "column classifications, relationships, semantic metrics, chart recipes, and dashboard layout—"
+            "then load a matching dataset in Data Studio and apply the Blueprint in one click."
+        )
+        blueprint_group = QGroupBox("")
+        blueprint_layout = QVBoxLayout(blueprint_group)
+        blueprint_layout.setContentsMargins(16, 12, 16, 16)
+        blueprint_layout.setSpacing(10)
+
+        blueprint_head = QHBoxLayout()
+        blueprint_head.setSpacing(6)
+        blueprint_title_wrap, _ = make_icon_title(
+            "vault.session_packages",
+            "Dashboard Blueprints (No Data)",
+            icon_size=22,
+            title_class="cardTitle",
+            spacing=8,
+        )
+        blueprint_title_wrap.setToolTip(_blueprint_tip)
+        blueprint_head.addWidget(blueprint_title_wrap)
+        blueprint_head.addWidget(make_info_badge(_blueprint_tip))
+        blueprint_head.addStretch(1)
+        blueprint_layout.addLayout(blueprint_head)
+
+        bp_btn_row = QHBoxLayout()
+        bp_btn_row.setSpacing(8)
+
+        self.btn_export_blueprint = QPushButton("Export Blueprint (No Data)")
+        self.btn_export_blueprint.setToolTip(_blueprint_tip)
+        if not _ico_save.isNull():
+            self.btn_export_blueprint.setIcon(_ico_save)
+            self.btn_export_blueprint.setIconSize(QSize(20, 20))
+        self.btn_export_blueprint.setProperty("kind", "primary")
+        bp_btn_row.addWidget(self.btn_export_blueprint)
+
+        self.btn_import_blueprint = QPushButton("Apply Blueprint to Loaded Data")
+        self.btn_import_blueprint.setToolTip(
+            "Import a zero-data Dashboard Blueprint and run it on your currently loaded dataset."
+        )
+        if not _ico_open.isNull():
+            self.btn_import_blueprint.setIcon(_ico_open)
+            self.btn_import_blueprint.setIconSize(QSize(20, 20))
+        self.btn_import_blueprint.setProperty("kind", "ghost")
+        bp_btn_row.addWidget(self.btn_import_blueprint)
+        bp_btn_row.addStretch(1)
+
+        blueprint_layout.addLayout(bp_btn_row)
+        root.addWidget(blueprint_group)
 
         # -- Update Session Dataset section --
         _refresh_tip = (
@@ -541,17 +630,9 @@ class ProfilePage(QWidget):
             "vault.data_location", "Data Location", icon_size=22, title_class="cardTitle", spacing=8
         )
         data_head.addWidget(data_title_wrap)
-        privacy_badge = QLabel("Local-First Privacy")
-        privacy_badge.setStyleSheet(
-            "background: rgba(16, 185, 129, 0.18);"
-            "color: #059669;"
-            "border: 1px solid rgba(16, 185, 129, 0.45);"
-            "border-radius: 10px;"
-            "padding: 2px 10px;"
-            "font-size: 11px;"
-            "font-weight: 700;"
-        )
-        data_head.addWidget(privacy_badge)
+        self._privacy_badge = QLabel("Local-First Privacy")
+        self._apply_privacy_badge_theme(str(self.bridge.get("theme_mode", "dark") or "dark"))
+        data_head.addWidget(self._privacy_badge)
         data_head.addStretch(1)
         data_layout.addLayout(data_head)
 
@@ -580,6 +661,8 @@ class ProfilePage(QWidget):
         """Connect signals."""
         self.btn_backup.clicked.connect(self._on_backup)
         self.btn_restore.clicked.connect(self._on_restore)
+        self.btn_export_blueprint.clicked.connect(self._on_export_blueprint)
+        self.btn_import_blueprint.clicked.connect(self._on_import_blueprint)
         self.btn_refresh_sessions.clicked.connect(self._populate_sessions_combo)
         self.cmb_session.currentIndexChanged.connect(self._on_session_selection_changed)
         self.btn_pick_file.clicked.connect(self._on_pick_replacement_file)
@@ -1020,17 +1103,32 @@ class ProfilePage(QWidget):
         task = _BackupTask("restore", self._backup_signals, path=Path(file_path))
         QThreadPool.globalInstance().start(task)
 
-    @Slot(object, object)
-    def _on_backup_restored(self, sessions, warnings) -> None:
-        """Handle the backup restored event."""
+    def _apply_privacy_badge_theme(self, mode: str = "dark") -> None:
+        """Style the Local-First Privacy badge cleanly for light and dark themes."""
+        if not hasattr(self, "_privacy_badge") or self._privacy_badge is None:
+            return
+        is_dark = str(mode or "dark").lower() == "dark"
+        fg = "#34d399" if is_dark else "#059669"
+        bg = "rgba(16, 185, 129, 0.20)" if is_dark else "rgba(16, 185, 129, 0.14)"
+        bd = "rgba(52, 211, 153, 0.45)" if is_dark else "rgba(16, 185, 129, 0.45)"
+        self._privacy_badge.setStyleSheet(
+            f"background: {bg}; color: {fg}; border: 1px solid {bd};"
+            "border-radius: 10px; padding: 2px 10px; font-size: 11px; font-weight: 700;"
+        )
+
+    @Slot(object, object, object)
+    def _on_backup_restored(self, sessions, warnings, staged=None) -> None:
+        """Handle the backup restored event (commit staged Parquet files only after DB import)."""
         self._set_backup_busy(False)
         if not sessions:
+            _cleanup_staged_backup(staged)
             QMessageBox.warning(self, "Invalid Backup",
                                 "No sessions found in the backup file.")
             return
         user_id = self.bridge.get("user_id")
         try:
             imported, updated, skipped = import_sessions_from_dict(user_id, sessions)
+            _commit_staged_backup(staged)
             invalidate_sessions_cache()
             # Immediately expose restored sessions in the Update Session Dataset picker
             self._populate_sessions_combo()
@@ -1045,6 +1143,8 @@ class ProfilePage(QWidget):
         except Exception as exc:
             log.exception("Restoring sessions into the local database failed")
             QMessageBox.critical(self, "Restore Error", str(exc))
+        finally:
+            _cleanup_staged_backup(staged)
 
     @Slot(str, str)
     def _on_backup_failed(self, operation: str, error: str) -> None:
@@ -1060,6 +1160,126 @@ class ProfilePage(QWidget):
         self.btn_restore.setEnabled(not busy)
         self.btn_backup.setText("Working…" if busy else "Export Backup")
         self.btn_restore.setText("Working…" if busy else "Restore Backup")
+
+    # -- Dashboard Blueprints (No Data) -------------------------------------
+
+    def _on_export_blueprint(self) -> None:
+        """Export the active workspace as a zero-data reusable Dashboard Blueprint."""
+        from services.blueprint_service import (
+            export_blueprint_from_bridge,
+            write_blueprint_file,
+        )
+
+        has_steps = bool(getattr(getattr(self.bridge, "pipeline", None), "steps", None))
+        has_charts = bool(self.bridge.get("charts", []))
+        has_df = self.bridge.df is not None
+        if not (has_df or has_steps or has_charts):
+            QMessageBox.information(
+                self,
+                "Nothing to Export",
+                "Load a dataset or build charts in your current workspace before exporting a Blueprint.",
+            )
+            return
+
+        default_name = (
+            self.bridge.get("editing_session_name")
+            or self.bridge.get("dash_title")
+            or "lytrize_dashboard"
+        )
+        safe_slug = "".join(
+            c if (c.isalnum() or c in ("-", "_")) else "_" for c in str(default_name)
+        ).strip("_") or "lytrize_dashboard"
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export Dashboard Blueprint (No Data)",
+            f"{safe_slug}.lytrize-blueprint.json",
+            "Lytrize Blueprint (*.lytrize-blueprint.json *.json)",
+        )
+        if not path:
+            return
+        try:
+            bp = export_blueprint_from_bridge(self.bridge, name=str(default_name))
+            out_path = write_blueprint_file(bp, path)
+            QMessageBox.information(
+                self,
+                "Blueprint Exported",
+                f"Saved zero-data Dashboard Blueprint to:\n{out_path}\n\n"
+                f"• Applied Steps: {len(bp.get('pipeline_steps') or [])}\n"
+                f"• Charts: {len(bp.get('chart_recipes') or [])}\n"
+                f"• Raw Data Rows Included: 0",
+            )
+        except Exception as exc:
+            log.exception("Exporting Dashboard Blueprint failed")
+            QMessageBox.critical(self, "Blueprint Export Error", str(exc))
+
+    def _on_import_blueprint(self) -> None:
+        """Import a zero-data Dashboard Blueprint and apply it to the currently loaded dataset."""
+        from services.blueprint_service import (
+            apply_blueprint_to_bridge,
+            read_blueprint_file,
+            validate_blueprint_against_bridge,
+        )
+
+        if self.bridge.df is None and getattr(self.bridge, "data_model", None) is None:
+            QMessageBox.warning(
+                self,
+                "No Dataset Loaded",
+                "Load your new dataset in Data Studio first, then apply a Dashboard Blueprint.",
+            )
+            return
+
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Apply Dashboard Blueprint (No Data)",
+            "",
+            "Lytrize Blueprint (*.lytrize-blueprint.json *.json)",
+        )
+        if not path:
+            return
+        try:
+            bp = read_blueprint_file(path)
+            validation = validate_blueprint_against_bridge(bp, self.bridge)
+            if not validation["ok"]:
+                warn_text = "\n".join(f"• {w}" for w in validation["warnings"][:8])
+                reply = QMessageBox.question(
+                    self,
+                    "Schema Differences Detected",
+                    f"The loaded dataset differs slightly from the Blueprint schema:\n\n{warn_text}\n\n"
+                    "Apply matching steps, model metadata, and charts anyway?",
+                    QMessageBox.Yes | QMessageBox.No,
+                )
+                if reply != QMessageBox.Yes:
+                    return
+
+            res = apply_blueprint_to_bridge(bp, self.bridge, allow_partial=True)
+            lines = [
+                f"Applied Blueprint '{res['name']}' to your loaded dataset:",
+                "",
+                f"• Applied Steps replayed: {res['steps_replayed']}",
+                f"• Charts rebuilt: {res['charts_rebuilt']}",
+                f"• KPIs recomputed: {res['kpis_recomputed']}",
+                f"• Slicers refreshed: {res['slicers_refreshed']}",
+                f"• Semantic metrics loaded: {res['metrics_loaded']}",
+            ]
+            if res["relationships_applied"]:
+                lines.append(f"• Relationships applied: {res['relationships_applied']}")
+            if res["errors"]:
+                lines.append("\nStep errors:\n" + "\n".join(f"• {e}" for e in res["errors"][:5]))
+            elif res["warnings"]:
+                lines.append("\nWarnings:\n" + "\n".join(f"• {w}" for w in res["warnings"][:5]))
+
+            msg_box = QMessageBox(self)
+            msg_box.setWindowTitle("Blueprint Applied")
+            msg_box.setIcon(QMessageBox.Information)
+            msg_box.setText("\n".join(lines))
+            btn_open = msg_box.addButton("Open Board Canvas", QMessageBox.AcceptRole)
+            msg_box.addButton(QMessageBox.Ok)
+            msg_box.exec()
+            if msg_box.clickedButton() == btn_open and res["charts_rebuilt"] > 0:
+                self.navigate_requested.emit("dashboard")
+        except Exception as exc:
+            log.exception("Applying Dashboard Blueprint failed")
+            QMessageBox.critical(self, "Blueprint Apply Error", str(exc))
 
     # -- Public API ----------------------------------------------------------
 

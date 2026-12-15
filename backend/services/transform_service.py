@@ -587,32 +587,91 @@ def _merge_series(current: pl.Series, parsed: pl.Series) -> pl.Series:
     ).to_series()
 
 
+def _is_polars_datetime(dtype: Any) -> bool:
+    """Return True if *dtype* is a Polars Datetime (any time_unit/time_zone)."""
+    return dtype == pl.Datetime or isinstance(dtype, pl.Datetime) or str(dtype).startswith("Datetime")
+
+
+def _is_polars_duration(dtype: Any) -> bool:
+    """Return True if *dtype* is a Polars Duration (any time_unit)."""
+    return dtype == pl.Duration or isinstance(dtype, pl.Duration) or str(dtype).startswith("Duration")
+
+
 def _parse_time_of_day(series: pl.Series) -> pl.Series:
-    """Parse a column of times ("16:02:01", "4:02 PM") into a TIME."""
+    """Parse a column of times, Excel Datetimes ("1899-12-31 07:06:11"), or time strings into TIME."""
     if series.dtype == pl.Time:
         return series
+    if _is_polars_datetime(series.dtype):
+        return series.dt.time()
+    if _is_polars_duration(series.dtype):
+        ns = series.cast(pl.Int64, strict=False) % 86_400_000_000_000
+        return ns.cast(pl.Time)
     src = series.cast(pl.Utf8).str.strip_chars()
     result = pl.Series([None] * len(src), dtype=pl.Time)
-    for fmt in ("%H:%M:%S", "%H:%M", "%I:%M %p", "%I:%M:%S %p",
-                "%I %p", "%I:%M%p", "%I:%M:%S%p"):
+    for fmt in (
+        "%H:%M:%S%.f",
+        "%H:%M:%S",
+        "%H:%M",
+        "%I:%M %p",
+        "%I:%M:%S %p",
+        "%I %p",
+        "%I:%M%p",
+        "%I:%M:%S%p",
+    ):
         try:
             parsed = src.str.to_time(fmt, strict=False)
         except Exception:
             continue
-        # Each format only matches its own shape, so the results are merged:
-        # the first format that parses a value wins.
         result = _merge_series(result, parsed)
         if result.null_count() == 0:
             break
+    # Fallback: datetime strings such as "1899-12-31 07:06:11" or ISO timestamps
+    if result.null_count() > 0:
+        try:
+            dt_parsed = _parse_datetime_robust(series)
+            if dt_parsed is not None and _is_polars_datetime(dt_parsed.dtype):
+                result = _merge_series(result, dt_parsed.dt.time())
+        except Exception:
+            pass
     return result
 
 
 def _parse_timedelta(series: pl.Series) -> pl.Series:
-    """Parse a column of durations into a DURATION."""
-    if series.dtype == pl.Duration:
+    """Parse a column of Durations, Times, Excel Datetimes, numbers, or duration strings into DURATION."""
+    if _is_polars_duration(series.dtype):
         return series
+    if series.dtype == pl.Time:
+        return series.cast(pl.Int64, strict=False).cast(pl.Duration("ns"))
+    if _is_polars_datetime(series.dtype):
+        return series.dt.time().cast(pl.Int64, strict=False).cast(pl.Duration("ns"))
+    try:
+        if series.dtype.is_numeric():
+            ns = (series.cast(pl.Float64, strict=False) * 1_000_000_000).round(0).cast(pl.Int64, strict=False)
+            return ns.cast(pl.Duration("ns"))
+    except Exception:
+        pass
+
+    # String duration parsing (Polars has no str.to_duration)
     src = series.cast(pl.Utf8).str.strip_chars()
-    return src.str.to_duration(strict=False)
+    vals = src.to_list()
+    try:
+        import pandas as pd
+        td = pd.to_timedelta(vals, errors="coerce")
+        ns_list = [None if pd.isna(v) else int(v.value) for v in td]
+        out = pl.Series(name=series.name, values=ns_list, dtype=pl.Int64).cast(pl.Duration("ns"))
+        if out.null_count() < len(vals):
+            return out
+    except Exception:
+        pass
+
+    # Final fallback: try parsing as time-of-day / datetime strings -> duration since midnight
+    try:
+        t_parsed = _parse_time_of_day(series)
+        if t_parsed is not None and t_parsed.null_count() < len(t_parsed):
+            return t_parsed.cast(pl.Int64, strict=False).cast(pl.Duration("ns"))
+    except Exception:
+        pass
+    return pl.Series(name=series.name, values=[None] * len(series), dtype=pl.Duration("ns"))
 
 
 def _parse_bool(series: pl.Series) -> pl.Series:
@@ -668,7 +727,7 @@ def classify_columns(df: pl.DataFrame) -> dict:
 
     for col in df.columns:
         dtype = df[col].dtype
-        if dtype in (pl.Date, pl.Datetime, pl.Time, pl.Duration):
+        if (hasattr(dtype, 'is_temporal') and dtype.is_temporal()) or dtype in (pl.Date, pl.Datetime, pl.Time, pl.Duration):
             auto_dt.append(col)
             continue
         if dtype != pl.Utf8:

@@ -247,11 +247,80 @@ class CsvSource:
 # Simple identifier: no schema.table games, no injected SQL fragments. Anything
 # fancier belongs in an explicit ``query=`` instead of an unescaped table name.
 _SIMPLE_IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_$]*$")
+_DISALLOWED_SQL_RE = re.compile(
+    r"\b(?:DROP|DELETE|INSERT|UPDATE|ALTER|ATTACH|DETACH|PRAGMA|UNION|EXEC|EXECUTE|CREATE|REPLACE|GRANT|REVOKE|TRUNCATE|COPY|CALL)\b",
+    re.IGNORECASE,
+)
+_ALLOWED_FILTER_OPS = ("=", "!=", "<", "<=", ">", ">=", "IN", "IS NULL", "IS NOT NULL")
 
 
 def _quote_ident(name: str) -> str:
     """Quote ident."""
     return '"' + str(name).replace('"', '""') + '"'
+
+
+def _sql_literal(value: Any) -> str:
+    """Format a scalar value as a safely escaped SQL literal."""
+    if value is None:
+        return "NULL"
+    if isinstance(value, bool):
+        return "1" if value else "0"
+    if isinstance(value, (int, float)):
+        return str(value)
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def build_safe_where(filters: Optional[list[tuple[str, str, Any]]]) -> str:
+    """Compile structured ``(col, op, val)`` predicates into a safe SQL WHERE clause."""
+    if not filters:
+        return ""
+    parts: list[str] = []
+    for item in filters:
+        if not isinstance(item, (tuple, list)) or len(item) not in (2, 3):
+            raise DataSourceError("Each push-down filter must be (col, op[, value]).")
+        col = str(item[0] or "").strip()
+        op = str(item[1] or "").strip().upper()
+        val = item[2] if len(item) == 3 else None
+        if not _SIMPLE_IDENT.match(col):
+            raise DataSourceError(f"Filter column {col!r} is not a plain identifier.")
+        if op not in _ALLOWED_FILTER_OPS:
+            raise DataSourceError(f"Unsupported push-down filter operator: {op!r}")
+        qcol = _quote_ident(col)
+        if op in ("IS NULL", "IS NOT NULL"):
+            parts.append(f"{qcol} {op}")
+        elif op == "IN":
+            if not isinstance(val, (list, tuple, set)) or not val:
+                raise DataSourceError("IN filter requires a non-empty sequence of values.")
+            parts.append(f"{qcol} IN ({', '.join(_sql_literal(v) for v in val)})")
+        else:
+            parts.append(f"{qcol} {op} {_sql_literal(val)}")
+    return " AND ".join(parts)
+
+
+def _enforce_readonly_connection(conn: Any) -> None:
+    """Best-effort read-only session enforcement for DBAPI2 connections."""
+    if conn is None:
+        return
+    if isinstance(conn, sqlite3.Connection):
+        try:
+            conn.execute("PRAGMA query_only = ON")
+        except Exception:
+            pass
+        return
+    try:
+        if hasattr(conn, "readonly"):
+            setattr(conn, "readonly", True)
+            return
+    except Exception:
+        pass
+    try:
+        cur = conn.cursor()
+        try:
+            cur.execute("SET TRANSACTION READ ONLY")
+        finally:
+            cur.close()
+    except Exception:
+        pass
 
 
 class SqlSource:
@@ -336,6 +405,7 @@ class SqlSource:
         """Read the widget."""
         query = self.effective_query()
         if self.connection is not None:
+            _enforce_readonly_connection(self.connection)
             return pl.read_database(query, self.connection)
         sqlite_path = self._resolve_sqlite_path()
         if sqlite_path is not None:
@@ -386,13 +456,14 @@ class SqlSource:
             or self.connection is not None
 
     def aggregate_query(self, group_col: str, agg: str, metric_col: str = "",
-                        where: Optional[str] = None) -> str:
+                        where: Optional[str] = None,
+                        filters: Optional[list[tuple[str, str, Any]]] = None) -> str:
         """SQL for a grouped aggregate over this source's query.
 
         ``agg`` is validated against :data:`PUSHDOWN_AGGS`; ``group_col`` and
-        ``metric_col`` must be plain identifiers. Raises ``DataSourceError``
-        rather than emitting anything it is not certain about, because a
-        generated query is executed against a live warehouse.
+        ``metric_col`` must be plain identifiers. Prefer structured ``filters``
+        (compiled via :func:`build_safe_where`); raw ``where`` strings are
+        strictly validated against stacked statements, comments, and DDL/DML.
         """
         agg = str(agg or "").strip().lower()
         if agg not in self.PUSHDOWN_AGGS:
@@ -411,16 +482,22 @@ class SqlSource:
             select = (f"{agg.upper()}({_quote_ident(metric_col)}) AS ly_value")
         sql = (f"SELECT {_quote_ident(group_col)} AS ly_group, {select} "
                f"FROM ({self.effective_query()}) AS ly_src")
+        clauses: list[str] = []
+        if filters:
+            clauses.append(build_safe_where(filters))
         if where:
-            # `where` is only ever assembled by our own filter translation, but
-            # refuse anything that looks like a second statement regardless.
-            if ";" in where or "--" in where or "/*" in where:
+            stripped = re.sub(r"'(?:''|[^'])*'", "''", str(where))
+            if (";" in stripped or "--" in stripped or "/*" in stripped
+                    or "*/" in stripped or _DISALLOWED_SQL_RE.search(stripped)):
                 raise DataSourceError("push-down WHERE clause rejected")
-            sql += f" WHERE {where}"
+            clauses.append(f"({where})")
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
         return sql + f" GROUP BY {_quote_ident(group_col)}"
 
     def aggregate_frame(self, group_col: str, agg: str, metric_col: str = "",
-                        where: Optional[str] = None):
+                        where: Optional[str] = None,
+                        filters: Optional[list[tuple[str, str, Any]]] = None):
         """Run :meth:`aggregate_query` server-side and return a LazyFrame.
 
         The returned frame has ``ly_group`` and ``ly_value`` and is SMALL --
@@ -429,9 +506,10 @@ class SqlSource:
         """
         if not self.supports_pushdown():
             return None
-        sql = self.aggregate_query(group_col, agg, metric_col, where)
+        sql = self.aggregate_query(group_col, agg, metric_col, where=where, filters=filters)
         try:
             if self.connection is not None:
+                _enforce_readonly_connection(self.connection)
                 frame = pl.read_database(sql, self.connection)
             else:
                 sqlite_path = self._resolve_sqlite_path()

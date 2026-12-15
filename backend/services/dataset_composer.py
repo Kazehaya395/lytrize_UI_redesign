@@ -273,11 +273,11 @@ def compose_union(
         if source_column:
             col_name = str(source_column)
             lf = lf.with_columns(pl.lit(src.name).alias(col_name))
-        try:
-            cnt = int(lf.select(pl.len()).collect().item())
-        except Exception:
-            cnt = 0
-        source_rows[src.name] = cnt
+        else:
+            try:
+                source_rows[src.name] = int(lf.select(pl.len()).collect().item())
+            except Exception:
+                source_rows[src.name] = 0
         frames.append(lf)
 
     union_cols: list[str] = []
@@ -303,6 +303,15 @@ def compose_union(
     else:
         out_path = None
         df = combined_lf.collect()
+
+    if source_column and str(source_column) in df.columns:
+        col_name = str(source_column)
+        counts_map = {
+            str(k): int(v)
+            for k, v in df.group_by(col_name).len().iter_rows()
+        }
+        for src_name, _ in source_schemas:
+            source_rows[src_name] = counts_map.get(src_name, 0)
 
     log_lines = [
         f"Combined {len(specs)} datasets ({sum(source_rows.values()):,} total rows -> {df.height:,} rows x {df.width} cols)"
@@ -371,8 +380,6 @@ def compose_join(
     merged_lf = load_source_lazy(fact_source, n_rows=preview_rows)
     merge_log: list[str] = []
 
-    before_rows = int(merged_lf.select(pl.len()).collect().item())
-
     for cfg in (join_configs or []):
         dim_raw = cfg.get("dim_source") if cfg.get("dim_source") is not None else cfg.get("dim_df")
         if dim_raw is None:
@@ -386,10 +393,11 @@ def compose_join(
         if how not in VALID_JOIN_TYPES:
             how = "left"
 
+        # Never truncate dimension lookup tables with preview_rows (avoids false NULLs in preview joins)
         dim_lf = (
             _to_lazy(dim_raw)
             if isinstance(dim_raw, (pl.DataFrame, pl.LazyFrame)) or hasattr(dim_raw, "columns")
-            else load_source_lazy(dim_raw, n_rows=preview_rows)
+            else load_source_lazy(dim_raw)
         )
         dim_schema = dim_lf.collect_schema()
         fact_schema = merged_lf.collect_schema()
@@ -406,11 +414,7 @@ def compose_join(
             merged_lf = merged_lf.join(
                 dim_sub, left_on=fact_key, right_on=dim_key, how=how,
             )
-            cur_rows = int(merged_lf.select(pl.len()).collect().item())
-            merge_log.append(
-                f"✅ Filtered by {dim_name} ({how}): {before_rows:,} → {cur_rows:,} rows"
-            )
-            before_rows = cur_rows
+            merge_log.append(f"✅ Filtered by {dim_name} ({how})")
             continue
 
         raw_cols = cfg.get("cols_to_bring")
@@ -466,12 +470,8 @@ def compose_join(
                 suffix=f"_{dim_name}",
             )
 
-        cur_rows = int(merged_lf.select(pl.len()).collect().item())
         added_n = len(cols_to_bring)
-        merge_log.append(
-            f"✅ Joined {dim_name} ({how}): {before_rows:,} → {cur_rows:,} rows (+{added_n} cols)"
-        )
-        before_rows = cur_rows
+        merge_log.append(f"✅ Joined {dim_name} ({how}, +{added_n} cols)")
 
     if out_parquet is not None:
         out_path = Path(out_parquet).expanduser().resolve()
@@ -482,6 +482,7 @@ def compose_join(
         out_path = None
         df = merged_lf.collect()
 
+    merge_log.append(f"Result: {df.height:,} rows x {df.width} cols")
     return JoinResult(df=df, log_lines=merge_log, parquet_path=out_path)
 
 

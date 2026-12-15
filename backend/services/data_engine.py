@@ -137,7 +137,6 @@ def _safe_ident(name: str) -> str:
     return '"' + str(name).replace('"', '""') + '"'
 
 
-@contextmanager
 def _default_duckdb_memory_limit() -> str:
     """Compute a safe DuckDB memory ceiling (<=1024MB on 8 GB RAM systems)."""
     try:
@@ -151,6 +150,7 @@ def _default_duckdb_memory_limit() -> str:
     return "1024MB"
 
 
+@contextmanager
 def duckdb_connection(
     *,
     memory_limit: Optional[str] = None,

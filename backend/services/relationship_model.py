@@ -348,6 +348,8 @@ class RelationshipModel:
         if meta is not None:
             if meta.columns:
                 meta.columns = [new_c if c == old_c else c for c in meta.columns]
+            if isinstance(getattr(meta, "dtypes", None), dict) and old_c in meta.dtypes:
+                meta.dtypes[new_c] = meta.dtypes.pop(old_c)
             if meta.date_column == old_c:
                 meta.date_column = new_c
                 updated += 1
@@ -897,9 +899,20 @@ class RelationshipModel:
         else:
             detected = "M:N"
 
-        # Match rate (cast to String for safe cross-int/str key comparison)
-        set_from = set(nn_from.cast(str).unique().to_list()) if n_from else set()
-        set_to = set(nn_to.cast(str).unique().to_list()) if n_to else set()
+        # Match rate: normalize Date vs Datetime and Int vs Float before comparing
+        _f_cmp, _t_cmp = nn_from, nn_to
+        if n_from and n_to:
+            _fl, _tl = _dtype_family(_f_cmp.dtype), _dtype_family(_t_cmp.dtype)
+            if _fl == "datetime" and _tl == "datetime" and _f_cmp.dtype != _t_cmp.dtype:
+                if _f_cmp.dtype == pl.Date and hasattr(_t_cmp, "dt"):
+                    _t_cmp = _t_cmp.dt.date()
+                elif _t_cmp.dtype == pl.Date and hasattr(_f_cmp, "dt"):
+                    _f_cmp = _f_cmp.dt.date()
+            elif _fl == "numeric" and _tl == "numeric" and _f_cmp.dtype != _t_cmp.dtype:
+                _f_cmp = _f_cmp.cast(pl.Float64)
+                _t_cmp = _t_cmp.cast(pl.Float64)
+        set_from = set(_f_cmp.cast(str).unique().to_list()) if n_from else set()
+        set_to = set(_t_cmp.cast(str).unique().to_list()) if n_to else set()
         inter = len(set_from & set_to)
         rate_from = (inter / len(set_from)) if set_from else 0.0
         rate_to = (inter / len(set_to)) if set_to else 0.0
@@ -1074,6 +1087,7 @@ class RelationshipModel:
         # Map (table_name, col_name) -> actual column name in cur_lf
         col_alias: Dict[Tuple[str, str], str] = {(base_table, c): c for c in base_df.columns}
         joined_tables = {base_table}
+        semi_joined_tables: set[str] = set()
 
         def _cast_key_pair(
             left_lf: pl.LazyFrame,
@@ -1083,11 +1097,31 @@ class RelationshipModel:
             left_dtype: Any,
             right_dtype: Any,
         ) -> Tuple[pl.LazyFrame, pl.LazyFrame]:
-            if _dtype_family(left_dtype) != _dtype_family(right_dtype):
+            lfam = _dtype_family(left_dtype)
+            rfam = _dtype_family(right_dtype)
+            if lfam != rfam:
                 return (
                     left_lf.with_columns(pl.col(left_col).cast(pl.String)),
                     right_lf.with_columns(pl.col(right_col).cast(pl.String)),
                 )
+            # Align cross-subtype temporal keys (e.g. Date vs Datetime) and numeric keys (Int* vs Float*)
+            if left_dtype != right_dtype:
+                if lfam == "datetime":
+                    l_is_date = left_dtype == pl.Date
+                    r_is_date = right_dtype == pl.Date
+                    if l_is_date and not r_is_date:
+                        return left_lf, right_lf.with_columns(pl.col(right_col).dt.date())
+                    if r_is_date and not l_is_date:
+                        return left_lf.with_columns(pl.col(left_col).dt.date()), right_lf
+                    return (
+                        left_lf.with_columns(pl.col(left_col).cast(pl.Datetime("us"))),
+                        right_lf.with_columns(pl.col(right_col).cast(pl.Datetime("us"))),
+                    )
+                if lfam == "numeric":
+                    return (
+                        left_lf.with_columns(pl.col(left_col).cast(pl.Float64)),
+                        right_lf.with_columns(pl.col(right_col).cast(pl.Float64)),
+                    )
             return left_lf, right_lf
 
         # Order other_tables by path length from base_table so intermediate hops join first

@@ -73,6 +73,7 @@ class SessionManager:
         # -- Callbacks (Qt signals equivalent) --
         self._df_change_callbacks: list[Callable[[pl.DataFrame], None]] = []
         self._state_change_callbacks: list[Callable[[str, Any], None]] = []
+        self._snapshot_lock = threading.Lock()
 
     # ── Callback registration (the Qt-signal equivalent) ──────────────
 
@@ -248,21 +249,28 @@ class SessionManager:
             return
 
         path = self.df_cache_path(user_id)
-        try:
-            df.write_parquet(str(path), compression="zstd")
+        with self._snapshot_lock:
+            tmp_path = path.with_suffix(f".tmp.{os.getpid()}.{threading.get_ident()}.parquet")
             try:
-                path.chmod(0o600)
+                df.write_parquet(str(tmp_path), compression="zstd")
+                try:
+                    tmp_path.chmod(0o600)
+                except Exception as exc:
+                    log.debug("save_df_snapshot: chmod failed: %s", exc)
+                os.replace(tmp_path, path)
             except Exception as exc:
-                log.debug("save_df_snapshot: chmod failed: %s", exc)
-        except Exception as exc:
-            log.warning(
-                "save_df_snapshot: failed to write parquet for user %s "
-                "(shape=%s, path=%s): %s",
-                user_id,
-                getattr(df, "shape", "?"),
-                path,
-                exc,
-            )
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                log.warning(
+                    "save_df_snapshot: failed to write parquet for user %s "
+                    "(shape=%s, path=%s): %s",
+                    user_id,
+                    getattr(df, "shape", "?"),
+                    path,
+                    exc,
+                )
 
     def load_df_snapshot(self, user_id: int) -> Optional[pl.DataFrame]:
         """Restore the DataFrame from the parquet snapshot (Polars)."""

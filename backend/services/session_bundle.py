@@ -86,7 +86,11 @@ def _frame_hash(df: pd.DataFrame) -> str:
 #
 # Deliberately bounded to one entry: it exists to make the common repeated-save
 # case free, not to be a general cache.
-_LAST_SAVE: dict = {"key": None, "digest": "", "uri": ""}
+import threading as _threading
+import weakref as _weakref
+
+_LAST_SAVE_LOCK = _threading.Lock()
+_LAST_SAVE: dict = {"key": None, "ref": None, "digest": "", "uri": ""}
 
 
 def _save_memo_key(frame, kind: str) -> tuple:
@@ -98,6 +102,31 @@ def _save_memo_key(frame, kind: str) -> tuple:
         return (kind, id(frame), int(shape[0]), int(shape[1]))
     except Exception:
         return (kind, id(frame), -1, -1)
+
+
+def _last_save_lookup(frame, key: tuple, root: Path) -> Optional[tuple[str, str]]:
+    """Return cached (digest, uri) only if the exact weakref-tracked object is still alive."""
+    with _LAST_SAVE_LOCK:
+        if _LAST_SAVE.get("key") != key or not _LAST_SAVE.get("uri"):
+            return None
+        ref = _LAST_SAVE.get("ref")
+        if ref is None or ref() is not frame:
+            return None
+        digest = _LAST_SAVE["digest"]
+        uri = _LAST_SAVE["uri"]
+    if (root / uri).exists():
+        return digest, uri
+    return None
+
+
+def _last_save_store(frame, key: tuple, digest: str, uri: str) -> None:
+    """Record the last saved object via weakref so GC + id() reuse can never collide."""
+    try:
+        ref = _weakref.ref(frame)
+    except TypeError:
+        ref = None
+    with _LAST_SAVE_LOCK:
+        _LAST_SAVE.update({"key": key, "ref": ref, "digest": digest, "uri": uri})
 
 
 def save_dataset(df: Optional[pd.DataFrame]) -> tuple[str, str]:
@@ -133,12 +162,10 @@ def save_dataset(df: Optional[pd.DataFrame]) -> tuple[str, str]:
             # 2d: unchanged frame already hashed this session -> no write, no
             # hash. This is the common "save, tweak a chart, save again" case.
             key = _save_memo_key(df, "eager")
-            cached = _LAST_SAVE
-            if cached.get("key") == key and cached.get("uri"):
-                if (_bundle_dir() / cached["uri"]).exists():
-                    log.debug("session_bundle: dataset unchanged, reusing %s",
-                              cached["uri"])
-                    return cached["digest"], cached["uri"]
+            hit = _last_save_lookup(df, key, _bundle_dir())
+            if hit is not None:
+                log.debug("session_bundle: dataset unchanged, reusing %s", hit[1])
+                return hit
             root = _bundle_dir()
             import uuid as _uuid
             tmp = root / f".eager-{os.getpid()}-{_uuid.uuid4().hex[:10]}.parquet.tmp"
@@ -154,7 +181,7 @@ def save_dataset(df: Optional[pd.DataFrame]) -> tuple[str, str]:
                 tmp.unlink(missing_ok=True)
             else:
                 tmp.replace(target)
-            _LAST_SAVE.update({"key": key, "digest": frame_hash, "uri": uri})
+            _last_save_store(df, key, frame_hash, uri)
             return frame_hash, uri
         except Exception as exc:
             log.warning("session_bundle: could not persist Polars dataset: %s", exc)
@@ -198,12 +225,10 @@ def save_polars_dataset(dataset) -> tuple[str, str]:
         # revision) pair means the artifact is byte-identical, so reuse the
         # digest instead of re-sinking and re-hashing the file.
         key = _save_memo_key(dataset, f"lazy:{dataset.source}:{dataset.revision}")
-        cached = _LAST_SAVE
-        if cached.get("key") == key and cached.get("uri"):
-            if (root / cached["uri"]).exists():
-                log.debug("session_bundle: dataset unchanged, reusing %s",
-                          cached["uri"])
-                return cached["digest"], cached["uri"]
+        hit = _last_save_lookup(dataset, key, root)
+        if hit is not None:
+            log.debug("session_bundle: dataset unchanged, reusing %s", hit[1])
+            return hit
         temporary = root / (".polars-" + hashlib.sha256(
             (dataset.source + dataset.revision).encode("utf-8")).hexdigest()[:16]
             + ".parquet.tmp")
@@ -219,7 +244,7 @@ def save_polars_dataset(dataset) -> tuple[str, str]:
             temporary.unlink(missing_ok=True)
         else:
             temporary.replace(target)
-        _LAST_SAVE.update({"key": key, "digest": frame_hash, "uri": uri})
+        _last_save_store(dataset, key, frame_hash, uri)
         return frame_hash, uri
     except Exception as exc:
         log.warning("session_bundle: could not persist Polars dataset: %s", exc)

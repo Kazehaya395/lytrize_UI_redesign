@@ -54,6 +54,7 @@ class PipelineStep:
         default_factory=lambda: datetime.now(timezone.utc).isoformat(timespec="seconds")
     )
     last_error: Optional[str] = None
+    table: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         """Perform to dict."""
@@ -73,6 +74,7 @@ class PipelineStep:
                 or datetime.now(timezone.utc).isoformat(timespec="seconds")
             ),
             last_error=raw.get("last_error"),
+            table=str(raw.get("table") or (raw.get("params") or {}).get("table") or ""),
         )
 
 
@@ -281,6 +283,11 @@ def execute_pipeline_step(
         )
         return out_df
 
+    # Metadata / source-selection audit steps that do not mutate DataFrame rows
+    # during in-memory replay (preserving audit trail without breaking toggle/delete).
+    if st in ("column_classification", "excel_sheet", "excel_merge", "add_column_manual"):
+        return df
+
     raise ValueError(f"Unknown pipeline step type: {st}")
 
 
@@ -291,6 +298,8 @@ class TransformationPipeline:
         """Initialize the instance and its state."""
         self.max_checkpoints = max(1, int(max_checkpoints))
         self.base_df: Optional[pl.DataFrame] = None
+        self.base_dfs: Dict[str, pl.DataFrame] = {}
+        self.base_classifications: Dict[str, Dict[str, List[str]]] = {}
         self.steps: List[PipelineStep] = []
         # Each checkpoint stores (steps_copy, current_df)
         self._undo_stack: List[Tuple[List[PipelineStep], Optional[pl.DataFrame]]] = []
@@ -299,6 +308,8 @@ class TransformationPipeline:
     def reset(self, base_df: Optional[pl.DataFrame] = None) -> None:
         """Reset pipeline to a freshly uploaded base DataFrame."""
         self.base_df = base_df
+        self.base_dfs.clear()
+        self.base_classifications.clear()
         self.steps = []
         self._undo_stack.clear()
         self._redo_stack.clear()
@@ -348,6 +359,8 @@ class TransformationPipeline:
         label: str,
         params: Dict[str, Any],
         prev_df: Optional[pl.DataFrame],
+        *,
+        table: str = "",
     ) -> PipelineStep:
         """Push previous state onto bounded undo stack and append the new step."""
         self._undo_stack.append((self._snapshot_steps(), prev_df))
@@ -359,6 +372,7 @@ class TransformationPipeline:
             label=label,
             params=copy.deepcopy(params or {}),
             enabled=True,
+            table=str(table or ""),
         )
         self.steps.append(step)
         return step
@@ -421,13 +435,22 @@ class TransformationPipeline:
         *,
         data_model: Any = None,
         active_table: str = "",
+        target_table: str = "",
     ) -> Tuple[Optional[pl.DataFrame], List[Dict[str, str]]]:
-        """Replay all enabled steps deterministically from ``start_df`` or ``self.base_df``."""
-        cur = start_df if start_df is not None else self.base_df
+        """Replay enabled steps (optionally filtered to *target_table*) from base_df."""
+        tgt = str(target_table or "")
+        if start_df is not None:
+            cur = start_df
+        elif tgt and tgt in self.base_dfs:
+            cur = self.base_dfs[tgt]
+        else:
+            cur = self.base_df
         if cur is None:
             return None, [{"step_id": "", "label": "Pipeline", "error": "No base dataset available to replay."}]
         errors: List[Dict[str, str]] = []
         for s in self.steps:
+            if tgt and s.table and s.table != tgt:
+                continue
             s.last_error = None
             if not s.enabled:
                 continue
@@ -442,17 +465,184 @@ class TransformationPipeline:
                 break
         return cur, errors
 
+    def replay_classification(
+        self, target_table: str = ""
+    ) -> Optional[Dict[str, List[str]]]:
+        """Deterministically recompute column classification buckets from baseline + enabled steps."""
+        tgt = str(target_table or "")
+        base = self.base_classifications.get(tgt)
+        if base is None:
+            return None
+        buckets: Dict[str, List[str]] = {
+            "numeric": list(base.get("numeric") or []),
+            "categorical": list(base.get("categorical") or []),
+            "datetime": list(base.get("datetime") or []),
+        }
+        role_map = {
+            "numeric": "numeric",
+            "categorical": "categorical",
+            "date/time": "datetime",
+            "datetime": "datetime",
+        }
+        for s in self.steps:
+            if not s.enabled or s.step_type != "column_classification":
+                continue
+            if tgt and s.table and s.table != tgt:
+                continue
+            p = s.params or {}
+            col = p.get("column")
+            to_role = role_map.get(str(p.get("to_role") or "").strip().lower())
+            if col and to_role:
+                for rk in ("numeric", "categorical", "datetime"):
+                    if col in buckets[rk]:
+                        buckets[rk].remove(col)
+                buckets[to_role].append(col)
+            elif all(k in p for k in ("numeric", "categorical", "datetime")):
+                buckets = {
+                    "numeric": list(p.get("numeric") or []),
+                    "categorical": list(p.get("categorical") or []),
+                    "datetime": list(p.get("datetime") or []),
+                }
+        return buckets
+
+    def verify_steps_against_state(
+        self,
+        active_df: Optional[pl.DataFrame],
+        table_classifications: Optional[Dict[str, Dict[str, List[str]]]] = None,
+        *,
+        active_table: str = "",
+        data_model: Any = None,
+    ) -> Dict[str, str]:
+        """Return ``{step_id: discrepancy_reason}`` for enabled steps out of sync with live state."""
+        discrepancies: Dict[str, str] = {}
+        cls_map = table_classifications or {}
+        role_map = {
+            "numeric": "numeric",
+            "categorical": "categorical",
+            "date/time": "datetime",
+            "datetime": "datetime",
+        }
+        def _dtype_matches(actual_raw: Any, target_raw: str) -> bool:
+            actual = str(actual_raw or "").strip().lower()
+            target = str(target_raw or "").strip().lower()
+            if target in ("int", "int64", "int32"):
+                return "int" in actual
+            if target in ("float", "float64", "float32"):
+                return "float" in actual
+            if target in ("str", "string", "object", "utf8"):
+                return any(tok in actual for tok in ("string", "utf8", "str", "object"))
+            if target in ("category", "categorical"):
+                return any(tok in actual for tok in ("categorical", "cat", "enum"))
+            if target in ("bool", "boolean"):
+                return "bool" in actual
+            if target == "date":
+                return actual == "date" or (actual.startswith("date") and not actual.startswith("datetime"))
+            if target in ("datetime", "datetime64[ns]"):
+                return "datetime" in actual
+            if target == "time":
+                return actual == "time" or ("time" in actual and "datetime" not in actual and "timedelta" not in actual)
+            if target in ("duration", "timedelta64[ns]", "timedelta"):
+                return "duration" in actual or "timedelta" in actual
+            return target in actual
+
+        def _frame_for(tbl: str) -> Optional[pl.DataFrame]:
+            if data_model is not None and tbl and hasattr(data_model, "get_frame"):
+                try:
+                    fr = data_model.get_frame(tbl)
+                    if fr is not None:
+                        return fr
+                except Exception:
+                    pass
+            if not tbl or tbl == active_table:
+                return active_df
+            return None
+
+        # Only check the latest enabled step per (table, column, step_type) so earlier
+        # steps intentionally superseded by a later step on the same column are not flagged.
+        latest_step_for: Dict[Tuple[str, str, str], str] = {}
+        for s in self.steps:
+            if not s.enabled:
+                continue
+            tbl = str(s.table or active_table or "")
+            p = s.params or {}
+            if s.step_type == "column_classification" and p.get("column"):
+                latest_step_for[(tbl, str(p["column"]), "column_classification")] = s.id
+            elif s.step_type == "dtype_convert":
+                col = p.get("output_col") or p.get("col")
+                if col:
+                    latest_step_for[(tbl, str(col), "dtype_convert")] = s.id
+
+        for s in self.steps:
+            if not s.enabled:
+                continue
+            tbl = str(s.table or active_table or "")
+            p = s.params or {}
+            fr = _frame_for(tbl)
+
+            if s.step_type == "column_classification":
+                col = p.get("column")
+                if col and latest_step_for.get((tbl, str(col), "column_classification")) != s.id:
+                    continue
+                to_role = role_map.get(str(p.get("to_role") or "").strip().lower())
+                t_cls = cls_map.get(tbl)
+                if col and to_role and isinstance(t_cls, dict):
+                    if col not in (t_cls.get(to_role) or []):
+                        cur_role = next(
+                            (rk for rk in ("numeric", "categorical", "datetime") if col in (t_cls.get(rk) or [])),
+                            "unassigned",
+                        )
+                        discrepancies[s.id] = f"Column '{col}' is currently '{cur_role}', expected '{to_role}'"
+            elif s.step_type == "dtype_convert" and fr is not None:
+                col = p.get("output_col") or p.get("col")
+                if col and latest_step_for.get((tbl, str(col), "dtype_convert")) != s.id:
+                    continue
+                target = str(p.get("target") or "").strip().lower()
+                if col and col in getattr(fr, "columns", []):
+                    if not _dtype_matches(fr.schema.get(col, ""), target):
+                        discrepancies[s.id] = f"Column '{col}' is {fr.schema.get(col)}, expected {target}"
+            elif s.step_type == "rename_column" and fr is not None:
+                old_name = p.get("old_name")
+                new_name = p.get("new_name")
+                cols = set(getattr(fr, "columns", []))
+                if new_name and new_name not in cols and old_name in cols:
+                    discrepancies[s.id] = f"Column '{old_name}' has not been renamed to '{new_name}'"
+            elif s.step_type == "remove_columns" and fr is not None:
+                cols = set(getattr(fr, "columns", []))
+                still_present = [c for c in (p.get("cols") or []) if c in cols]
+                if still_present:
+                    discrepancies[s.id] = f"Removed column(s) still present: {', '.join(still_present[:3])}"
+        return discrepancies
+
+    RECIPE_FORMAT = "lytrize_recipe_v1"
+    RECIPE_SCHEMA_VERSION = 1
+
     def to_json(self) -> str:
-        """Serialize pipeline steps to compact JSON for DB storage or recipe export."""
+        """Serialize pipeline steps to compact JSON for DB storage."""
         return json.dumps([s.to_dict() for s in self.steps], ensure_ascii=False)
 
+    def to_recipe_json(self) -> str:
+        """Serialize pipeline steps into a versioned portable recipe envelope."""
+        payload = {
+            "format": self.RECIPE_FORMAT,
+            "schema_version": self.RECIPE_SCHEMA_VERSION,
+            "steps": [s.to_dict() for s in self.steps],
+        }
+        return json.dumps(payload, indent=2, ensure_ascii=False)
+
     def load_json(self, raw_json: Optional[str], *, replace: bool = True) -> List[PipelineStep]:
-        """Load steps from JSON string cleanly."""
+        """Load steps from either a versioned recipe envelope or a legacy JSON list."""
         if not raw_json:
             if replace:
                 self.steps = []
             return self.steps
+        if len(raw_json) > 25 * 1024 * 1024:
+            raise ValueError("Pipeline JSON exceeds 25 MB safety limit.")
         data = json.loads(raw_json)
+        if isinstance(data, dict):
+            steps_raw = data.get("steps")
+            if not isinstance(steps_raw, list):
+                raise ValueError("Versioned recipe JSON must contain a 'steps' list.")
+            data = steps_raw
         if not isinstance(data, list):
             raise ValueError("Pipeline JSON must be a list of step objects.")
         parsed = [PipelineStep.from_dict(item) for item in data if isinstance(item, dict)]

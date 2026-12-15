@@ -46,6 +46,7 @@ log = logging.getLogger(__name__)
 
 _KIND_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 _ENV_VAR = "LYTRIZE_PLUGINS_DIR"
+_ALLOW_CUSTOM_PLUGINS_ENV = "LYTRIZE_ALLOW_CUSTOM_PLUGINS"
 _EXPERIMENTAL_ENV_VAR = "LYTRIZE_ENABLE_EXPERIMENTAL_CONNECTORS"
 VALID_AUTH_MODES = ("basic", "none", "oauth", "token", "keypair")
 
@@ -170,10 +171,20 @@ def plugin_dirs() -> list[Path]:
     dirs.append(_REPO_ROOT / "plugins")
     dirs.append(_DEFAULT_USER_DIR)
     env = os.environ.get(_ENV_VAR) or ""
-    for raw in env.split(os.pathsep):
-        raw = raw.strip()
-        if raw:
-            dirs.append(Path(raw).expanduser())
+    if env.strip():
+        allow_custom = str(os.environ.get(_ALLOW_CUSTOM_PLUGINS_ENV, "") or "").strip().lower() in (
+            "1", "true", "yes", "on",
+        )
+        if allow_custom:
+            for raw in env.split(os.pathsep):
+                raw = raw.strip()
+                if raw:
+                    dirs.append(Path(raw).expanduser())
+        else:
+            log.warning(
+                "Ignoring %s because %s=1 is not set (explicit opt-in required for external plugin directories).",
+                _ENV_VAR, _ALLOW_CUSTOM_PLUGINS_ENV,
+            )
     unique: list[Path] = []
     for d in dirs:
         if d not in unique:
@@ -237,8 +248,32 @@ def driver_status(spec: ConnectorSpec) -> str:
     return f"no reader installed — {hint}"
 
 
+def _check_plugin_permissions(path: Path) -> None:
+    """Reject world-writable or untrusted-owner plugin files/dirs on POSIX."""
+    if os.name != "posix":
+        return
+    try:
+        import stat
+        euid = os.geteuid() if hasattr(os, "geteuid") else None
+        for target in (path.parent, path):
+            st = target.stat()
+            if st.st_mode & stat.S_IWOTH:
+                raise PermissionError(
+                    f"Refusing to load plugin from world-writable path: {target}"
+                )
+            if euid is not None and st.st_uid not in (euid, 0):
+                raise PermissionError(
+                    f"Refusing to load plugin owned by another user (uid={st.st_uid}): {target}"
+                )
+    except PermissionError:
+        raise
+    except OSError as exc:
+        raise PermissionError(f"Cannot verify plugin permissions for {path}: {exc}") from exc
+
+
 def _load_one(path: Path) -> ConnectorSpec:
     """Load one."""
+    _check_plugin_permissions(path)
     name = f"lytrize_connector_{path.stem}_{abs(hash(str(path))) % 10**8}"
     spec = importlib.util.spec_from_file_location(name, path)
     if spec is None or spec.loader is None:

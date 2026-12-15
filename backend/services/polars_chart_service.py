@@ -509,6 +509,12 @@ def _display(layout: Optional[dict], typography: Optional[dict], palette) -> dic
         "center_total_size": int(typography.get("pie_center_total_size", pie_value_size or 12)),
         "center_total_color": typography.get("pie_center_total_color",
                                               layout.get("pie_value_color", "auto")),
+        "center_total_family": str(
+            typography.get("pie_center_total_family")
+            or typography.get("family")
+            or "Inter"
+        ),
+        "center_total_style": str(typography.get("pie_center_total_style") or "Bold"),
         "pull_slices": max(0.0, min(0.5, float(layout.get("pull_slices", 0.0) or 0.0))),
         "rotation": int(layout.get("pie_rotation", 0) or 0),
         "direction": layout.get("pie_direction", "clockwise"),

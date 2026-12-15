@@ -29,6 +29,10 @@ class AppliedStepsPanel(QWidget):
         self._build_ui()
         if hasattr(self.bridge, "pipeline_changed"):
             self.bridge.pipeline_changed.connect(self.refresh)
+        if hasattr(self.bridge, "df_changed"):
+            self.bridge.df_changed.connect(lambda _df: self.refresh())
+        if hasattr(self.bridge, "state_changed"):
+            self.bridge.state_changed.connect(lambda k, _v: self.refresh() if k in ("table_classifications", "num_cols", "cat_cols", "dt_cols") else None)
         self.refresh()
 
     def _build_ui(self) -> None:
@@ -39,8 +43,9 @@ class AppliedStepsPanel(QWidget):
 
         hdr = QHBoxLayout()
         hdr.setSpacing(6)
-        title = QLabel("📜 Applied Steps")
-        title.setProperty("class", "sectionTitle")
+        self.lbl_title = QLabel("📜 Applied Steps")
+        self.lbl_title.setProperty("class", "sectionTitle")
+        title = self.lbl_title
         self.lbl_count = QLabel("0 steps")
         self.lbl_count.setProperty("class", "muted")
         hdr.addWidget(title)
@@ -75,7 +80,12 @@ class AppliedStepsPanel(QWidget):
         self.btn_export.clicked.connect(self._on_export)
         self.btn_import = QPushButton("📥 Import Recipe")
         self.btn_import.clicked.connect(self._on_import)
-        for btn in (self.btn_toggle, self.btn_rename, self.btn_delete, self.btn_export, self.btn_import):
+        self.btn_apply_sync = QPushButton("▶ Apply to Current Data")
+        self.btn_apply_sync.setToolTip(
+            "Verify Applied Steps against current data/classifications and re-apply any out-of-sync steps."
+        )
+        self.btn_apply_sync.clicked.connect(self._on_apply_sync)
+        for btn in (self.btn_toggle, self.btn_rename, self.btn_delete, self.btn_apply_sync, self.btn_export, self.btn_import):
             actions.addWidget(btn)
         actions.addStretch(1)
         root.addLayout(actions)
@@ -88,21 +98,56 @@ class AppliedStepsPanel(QWidget):
         cur_id = self._selected_step_id()
         self.list_steps.blockSignals(True)
         self.list_steps.clear()
+        discrepancies = (
+            self.bridge.verify_pipeline_sync()
+            if hasattr(self.bridge, "verify_pipeline_sync")
+            else {}
+        )
         for idx, step in enumerate(pipe.steps, start=1):
-            icon = "✅" if step.enabled else "⏸️"
-            err_suffix = f" ⚠ ({step.last_error})" if step.last_error else ""
+            sync_warn = discrepancies.get(step.id, "")
+            if not step.enabled:
+                icon = "⏸️"
+            elif step.last_error or sync_warn:
+                icon = "⚠️"
+            else:
+                icon = "✅"
+            err_suffix = (
+                f" ⚠ ({step.last_error})"
+                if step.last_error
+                else (f" — Out of sync ({sync_warn})" if sync_warn else "")
+            )
             text = f"{idx}. {icon} {step.label}{err_suffix}"
             item = QListWidgetItem(text)
             item.setData(Qt.UserRole, step.id)
-            item.setToolTip(f"Type: {step.step_type}\nCreated: {step.created_at}")
+            tip = f"Type: {step.step_type}\nCreated: {step.created_at}"
+            if sync_warn:
+                tip += f"\nDiscrepancy: {sync_warn}\nClick 'Apply to Current Data' to re-apply."
+            item.setToolTip(tip)
             self.list_steps.addItem(item)
             if cur_id and step.id == cur_id:
                 self.list_steps.setCurrentItem(item)
         self.list_steps.blockSignals(False)
 
+        model = getattr(self.bridge, "data_model", None)
+        if model is not None and getattr(model, "tables", None) and len(model.tables) > 1:
+            self.lbl_title.setText("📜 Applied Steps (All Tables)")
+        else:
+            self.lbl_title.setText("📜 Applied Steps")
         total = len(pipe.steps)
         active = sum(1 for s in pipe.steps if s.enabled)
-        self.lbl_count.setText(f"{active}/{total} active" if total else "0 steps")
+        if discrepancies:
+            self.lbl_count.setText(
+                f"{active}/{total} active · ⚠ {len(discrepancies)} out of sync"
+            )
+        else:
+            self.lbl_count.setText(f"{active}/{total} active" if total else "0 steps")
+        if hasattr(self, "btn_apply_sync"):
+            self.btn_apply_sync.setEnabled(active > 0)
+            self.btn_apply_sync.setText(
+                f"▶ Apply {len(discrepancies)} Out-of-Sync"
+                if discrepancies
+                else "▶ Apply to Current Data"
+            )
         self.btn_undo.setEnabled(pipe.can_undo())
         self.btn_redo.setEnabled(pipe.can_redo())
         self.btn_export.setEnabled(total > 0)
@@ -129,6 +174,18 @@ class AppliedStepsPanel(QWidget):
         """Handle the redo event."""
         if hasattr(self.bridge, "redo_pipeline") and self.bridge.redo_pipeline():
             self.status_message.emit("↪️ Redid transformation step")
+
+    def _on_apply_sync(self) -> None:
+        """Verify and apply any out-of-sync Applied Steps to current data/classifications."""
+        if not hasattr(self.bridge, "apply_steps_to_current_data"):
+            return
+        ok, msg, count = self.bridge.apply_steps_to_current_data()
+        if not ok:
+            QMessageBox.warning(self, "Apply Steps Warning", msg)
+        elif count == 0:
+            QMessageBox.information(self, "Applied Steps Verified", msg)
+        else:
+            self.status_message.emit(f"✅ {msg}")
 
     def _on_toggle(self) -> None:
         """Handle the toggle event."""
@@ -179,7 +236,7 @@ class AppliedStepsPanel(QWidget):
         if pipe is None or not pipe.steps:
             return
         path, _ = QFileDialog.getSaveFileName(
-            self, "Export Transformation Recipe", "lytrize_pipeline.json", "JSON (*.json)"
+            self, "Export Lytrize Recipe", "lytrize_recipe.json", "Lytrize Recipe (*.json)"
         )
         if not path:
             return
@@ -193,7 +250,7 @@ class AppliedStepsPanel(QWidget):
         if pipe is None:
             return
         path, _ = QFileDialog.getOpenFileName(
-            self, "Import Transformation Recipe", "", "JSON (*.json)"
+            self, "Import Lytrize Recipe", "", "Lytrize Recipe (*.json)"
         )
         if not path:
             return
