@@ -480,6 +480,12 @@ class MainWindow(QMainWindow):
         # Refresh page-specific data when navigating
         if key == "home" and hasattr(self, "home_page"):
             self.home_page.refresh()
+        elif key == "upload" and hasattr(self, "upload_page"):
+            if self.bridge.df is not None and hasattr(self.upload_page, "_on_df_changed"):
+                try:
+                    self.upload_page._on_df_changed(self.bridge.df)
+                except Exception:
+                    log.debug("upload_page refresh on nav failed", exc_info=True)
         elif key == "analysis" and hasattr(self, "analysis_page"):
             self.analysis_page.refresh()
         elif key == "dashboard" and hasattr(self, "dashboard_page"):

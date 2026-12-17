@@ -15,7 +15,7 @@ uv pip install -r requirements.txt
 
 ## Documentation
 
-- **[User Guide](docs/USER_GUIDE.md)** — End-to-end workflows for Data Studio (including **Derived / Calculated Tables**), Visual Lab (**19 analysis types** including **Data Table**), Board Canvas, Dashboard Blueprints, and Vault & Sync.
+- **[User Guide](docs/USER_GUIDE.md)** — End-to-end workflows for Data Studio (including **Derived / Calculated Tables**), Visual Lab (**20 analysis types** including **Data Table** and **Radial Gauge**), Board Canvas, Dashboard Blueprints, and Vault & Sync.
 - **[Formula & Metrics Guide](docs/FORMULA_AND_METRICS_GUIDE.md)** — Complete reference for all **42 Calculated Column functions**, **Derived / Calculated Tables** (7 modes, conditional aggregations, and 10 table-wide macros), and **Semantic Metric Measures**.
 - **[Developer Guide & Extension Handbook](docs/DEVELOPER_GUIDE.md)** — Full architecture, module map, and step-by-step guides to adding **new charts**, **KPIs**, **Slicers**, and **Database Connector Plugins**.
 - **[Writing Database Connector Plugins](docs/WRITING_DATABASE_PLUGINS.md)** — Plugin contract, discovery paths, URI templates, and `SqlSource` guide.

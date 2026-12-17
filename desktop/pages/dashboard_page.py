@@ -5791,6 +5791,9 @@ class DashboardPage(QWidget):
         else:
             size_note = ("\n\nStatic copy: no dataset embedded (slicers show "
                          "snapshots only).")
+        advisories = self._html_export_advisories(n_rows)
+        if advisories:
+            size_note += "\n\n" + "\n".join(advisories)
         file_path, _ = QFileDialog.getSaveFileName(
             self, "Save Dashboard" + size_note,
             str(Path.home() / f"{safe_file}.html"),
@@ -5821,87 +5824,53 @@ class DashboardPage(QWidget):
         self.btn_export_pdf.setEnabled(True)
         self.btn_export_pdf.setText("Export PDF")
 
-    def _render_html_to_png(self, html: str, safe_file: str) -> None:
-        """Render the exported HTML report to a full-page PNG using a
-        dedicated, offscreen QWebEngineView.
-
-        Flow: write HTML to a temp file (setHtml() has a real ~2MB limit
-        that the CDN/inline-JS chart rewrite already ran into once in
-        this codebase -- see item A -- a multi-chart report can easily
-        exceed that), load it, measure the page's actual rendered height
-        via JS once loaded, resize the view to that full height, give
-        Plotly's own async chart rendering a moment to finish (page
-        loadFinished fires before Plotly.newPlot() completes its work),
-        then grab() the view and save.
-        """
-        import tempfile
-        from PySide6.QtCore import QUrl, QTimer, QSize, Qt
-        from PySide6.QtWidgets import QWidget
-
+    def _html_export_advisories(self, n_rows: int) -> list[str]:
+        """Return non-blocking advisories for large datasets or USERELATIONSHIP() metrics."""
+        notes: list[str] = []
+        if int(n_rows or 0) > 250_000:
+            notes.append(
+                "Large dataset advisory: embedding >250,000 rows in standalone HTML "
+                "may take a few seconds to open in a web browser."
+            )
         try:
-            from PySide6.QtWebEngineWidgets import QWebEngineView
+            cat = getattr(self.bridge, "semantic_catalog", None)
+            metrics = list(cat.list_metrics()) if cat is not None and hasattr(cat, "list_metrics") else []
+            if any("USERELATIONSHIP(" in str(getattr(m, "expression", "") or "").upper() for m in metrics):
+                notes.append(
+                    "Note: Semantic metrics using USERELATIONSHIP() display their "
+                    "pre-computed snapshot values in standalone HTML."
+                )
+        except Exception:
+            pass
+        return notes
+
+    def _render_html_to_png(self, html: str, safe_file: str) -> None:
+        """Render every dashboard page (1..N) to a tight single-page PNG offscreen."""
+        try:
+            from PySide6.QtWebEngineWidgets import QWebEngineView  # noqa: F401
         except ImportError:
             self._reset_export_buttons()
-            QMessageBox.critical(self, "PNG Export Unavailable",
-                                 "QtWebEngine is not available in this build, "
-                                 "so PNG rendering can't run. HTML export still works.")
+            QMessageBox.critical(
+                self,
+                "PNG Export Unavailable",
+                "QtWebEngine is not available in this build, "
+                "so PNG rendering can't run. HTML export still works.",
+            )
             return
+
+        from desktop.widgets.report_exporter import OffscreenPngExporter
 
         width_map = {"Auto": 1200, "Narrow": 1000, "Wide": 1500, "Full": 1200}
         render_width = width_map.get(self._current_style_dict().get("ex_width", "Auto"), 1200)
 
-        tmp_dir = Path(tempfile.gettempdir()) / "lytrize_png_export"
-        tmp_dir.mkdir(parents=True, exist_ok=True)
-        html_path = tmp_dir / f"{safe_file}_render.html"
-        html_path.write_text(html, encoding="utf-8")
-        self._png_render_html_path = html_path
-
-        # Keep references alive on self -- a local variable view/timer would
-        # get garbage-collected before the async load/render finishes.
-        self._png_render_view = QWebEngineView()
-        # CRITICAL, confirmed by direct testing: a QWebEngineView that is
-        # never shown never actually produces rendered frames for grab()
-        # to capture, even after loadFinished fires and JS executes
-        # successfully -- grab() silently returns a blank/near-blank image.
-        # WA_DontShowOnScreen + show() forces the compositor to render
-        # without putting a visible window on the user's screen (verified:
-        # first attempt without this produced an image with only 1 distinct
-        # color bucket across the whole render; with this fix, real chart
-        # colors show up correctly).
-        self._png_render_view.setAttribute(Qt.WA_DontShowOnScreen, True)
-        self._png_render_view.resize(render_width, 800)  # placeholder height, corrected after load
-        self._png_render_view.show()
-
-        def on_load_finished(ok: bool) -> None:
-            if not ok:
-                self._finish_png_export(None, safe_file)
-                return          # nothing left to measure on a failed load
-
-            def on_height(height):
-                try:
-                    full_height = max(int(height), 400)
-                except (TypeError, ValueError):
-                    full_height = 1200
-                full_height = min(full_height, 20000)  # sanity cap
-                self._png_render_view.resize(render_width, full_height)
-                # Wait for the charts to ACTUALLY paint instead of guessing a
-                # fixed delay. Plotly's newPlot/react run after page
-                # loadFinished, and a map's tiles keep loading after that --
-                # grabbing at a fixed 1200 ms caught maps mid-paint with
-                # low-resolution placeholder tiles, which is exactly the
-                # "blurry/low-quality map in the PNG" report. The poll also
-                # nudges any stale MapLibre canvas back to device resolution
-                # before the capture.
-                self._png_settle_deadline = time.monotonic() + 10.0
-                self._png_settle_oks = 0
-                self._poll_png_settle(safe_file)
-
-            self._png_render_view.page().runJavaScript(
-                "document.body.scrollHeight", on_height
-            )
-
-        self._png_render_view.loadFinished.connect(on_load_finished)
-        self._png_render_view.load(QUrl.fromLocalFile(str(html_path)))
+        prev = getattr(self, "_png_exporter", None)
+        if prev is not None:
+            prev.cleanup()
+        self._png_exporter = OffscreenPngExporter(
+            on_done=self._finish_png_export,
+            render_width=render_width,
+        )
+        self._png_exporter.start(html, safe_file)
     # One-shot JS predicate run against the offscreen export page. Returns
     # "wait" until ECharts has initialized and sized every chart before PNG
     # capture. The data and map boundaries are local and do not need tiles.
@@ -6001,34 +5970,83 @@ class DashboardPage(QWidget):
             except Exception:
                 pass
 
-    def _finish_png_export(self, pixmap, safe_file: str) -> None:
-        """Perform finish png export."""
+    def _finish_png_export(self, captures, safe_file: str) -> None:
+        """Save one PNG for single-page dashboards or one PNG per page for multi-page dashboards."""
         self._reset_export_buttons()
+        self._report_image_warnings()
+        self._png_exporter = None
 
-        if pixmap is None or pixmap.isNull():
-            QMessageBox.critical(self, "PNG Export Failed",
-                                 "Could not render the dashboard to an image.")
-            # was missing a return: the code went on to open a save dialog and
-            # then called save() on the null pixmap it had just reported.
+        # Normalize either a single QPixmap (legacy callers) or list[(page_name, QPixmap)]
+        if isinstance(captures, list):
+            valid = [
+                (str(name or f"page{idx + 1}"), pm)
+                for idx, (name, pm) in enumerate(captures)
+                if pm is not None and not pm.isNull()
+            ]
+        elif captures is not None and not captures.isNull():
+            valid = [("page1", captures)]
+        else:
+            valid = []
+
+        if not valid:
+            QMessageBox.critical(
+                self,
+                "PNG Export Failed",
+                "Could not render the dashboard to an image.",
+            )
             self._cleanup_png_render()
             return
 
+        dialog_title = (
+            "Save Dashboard as Image"
+            if len(valid) == 1
+            else f"Save {len(valid)} Dashboard Pages as PNG (Base Filename)"
+        )
         file_path, _ = QFileDialog.getSaveFileName(
-            self, "Save Dashboard as Image", str(Path.home() / f"{safe_file}.png"),
+            self,
+            dialog_title,
+            str(Path.home() / f"{safe_file}.png"),
             "PNG Files (*.png)",
         )
         if file_path:
-            if pixmap.save(file_path, "PNG"):
+            base = Path(file_path)
+            saved_paths: list[str] = []
+            if len(valid) == 1:
+                if valid[0][1].save(str(base), "PNG"):
+                    saved_paths.append(str(base))
+            else:
+                import re
+                stem = base.stem or safe_file
+                parent = base.parent
+                for idx, (page_name, pm) in enumerate(valid, start=1):
+                    slug = re.sub(r"[^A-Za-z0-9_-]+", "_", page_name).strip("_")[:32] or f"p{idx}"
+                    out_path = parent / f"{stem}_page{idx}_{slug}.png"
+                    if pm.save(str(out_path), "PNG"):
+                        saved_paths.append(str(out_path))
+
+            if saved_paths:
                 try:
                     self.bridge.record_report_built(
                         self.session_name.text().strip() or self.dash_title.text().strip() or safe_file,
-                        "png")
+                        "png",
+                    )
                 except Exception:
                     log.debug("report-built bookkeeping failed", exc_info=True)
-                QMessageBox.information(self, "Export Complete",
-                                        f"Dashboard image saved to:\n{file_path}")
+                if len(saved_paths) == 1:
+                    QMessageBox.information(
+                        self,
+                        "Export Complete",
+                        f"Dashboard image saved to:\n{saved_paths[0]}",
+                    )
+                else:
+                    listing = "\n".join(saved_paths)
+                    QMessageBox.information(
+                        self,
+                        "Export Complete",
+                        f"Saved {len(saved_paths)} dashboard page images:\n{listing}",
+                    )
             else:
-                QMessageBox.critical(self, "Export Error", "Failed to save the PNG file.")
+                QMessageBox.critical(self, "Export Error", "Failed to save the PNG file(s).")
 
         self._cleanup_png_render()
 
@@ -7121,9 +7139,43 @@ class DashboardPage(QWidget):
                         self.preset_gallery.select(preset)
                 finally:
                     self._syncing_widgets = False
-            # Leaving a saved session clears its missing-data notice too.
-            self.data_notice.setVisible(False)
-            self.btn_reupload.setVisible(False)
+            # If resuming a draft whose parquet snapshot was missing/unavailable,
+            # auto-load from its saved local source_spec or show the re-link banner.
+            draft_charts = self.bridge.get("charts") or []
+            if self.bridge.df is None and draft_charts:
+                from services.session_refresh_service import is_database_source
+                draft_spec = dict(self.bridge.get("source_spec") or {})
+                has_local_target = bool(
+                    draft_spec.get("source_path")
+                    or draft_spec.get("file_path")
+                    or isinstance(draft_spec.get("compose_spec"), dict)
+                    or (isinstance(draft_spec.get("cloud_ref"), dict) and draft_spec["cloud_ref"].get("file_id"))
+                )
+                draft_sm = {
+                    "file_name": self.bridge.get("file_name") or "",
+                    "pipeline_json": self.bridge.pipeline.to_json() if hasattr(self.bridge, "pipeline") else "[]",
+                }
+                if has_local_target and not is_database_source(draft_spec):
+                    self._start_session_autoload(
+                        sid=self.bridge.get("editing_session_id"),
+                        user_id=self.bridge.get("user_id"),
+                        sm=draft_sm,
+                        source_spec=draft_spec,
+                        loaded_charts=[],
+                    )
+                else:
+                    self._show_missing_dataset_notice(
+                        draft_sm,
+                        draft_spec,
+                        reason="no_source_path",
+                    )
+            else:
+                self.data_notice.setVisible(False)
+                self.btn_reupload.setVisible(False)
+            # Ensure resumed charts always render cleanly if canvas hasn't painted them yet.
+            if draft_charts and not self._rendered_uids:
+                self._rendered_uids = None
+                self._rendered_fig_sigs = {}
         self._needs_refresh = False
         self._refresh_charts()
         self._refresh_kpis()

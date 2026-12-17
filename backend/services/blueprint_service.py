@@ -26,6 +26,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 log = logging.getLogger(__name__)
 
 BLUEPRINT_FORMAT = "lytrize_blueprint_v1"
+BLUEPRINT_SCHEMA_VERSION = 2
 BLUEPRINT_APP_VERSION = "2.0.0"
 
 
@@ -49,6 +50,7 @@ def _extract_model_meta(data_model: Any) -> Optional[Dict[str, Any]]:
     table_roles: Dict[str, str] = {}
     date_tables: Dict[str, Dict[str, Any]] = {}
     sort_by: Dict[str, Dict[str, str]] = {}
+    derived_tables: Dict[str, Dict[str, Any]] = {}
     for tname, entry in tables.items():
         table_roles[str(tname)] = str(getattr(entry, "role", "fact") or "fact")
         if bool(getattr(entry, "is_date_table", False)):
@@ -59,6 +61,12 @@ def _extract_model_meta(data_model: Any) -> Optional[Dict[str, Any]]:
         sb_map = getattr(entry, "sort_by", None) or {}
         if isinstance(sb_map, dict) and sb_map:
             sort_by[str(tname)] = {str(k): str(v) for k, v in sb_map.items()}
+        if bool(getattr(entry, "is_derived", False)):
+            recipe = getattr(entry, "derivation_recipe", None)
+            derived_tables[str(tname)] = {
+                "is_derived": True,
+                "derivation_recipe": copy.deepcopy(recipe) if isinstance(recipe, dict) else {},
+            }
     rels = []
     for r in getattr(data_model, "relationships", None) or []:
         if hasattr(r, "to_dict"):
@@ -71,6 +79,7 @@ def _extract_model_meta(data_model: Any) -> Optional[Dict[str, Any]]:
         "table_roles": table_roles,
         "date_tables": date_tables,
         "sort_by": sort_by,
+        "derived_tables": derived_tables,
     }
 
 
@@ -181,6 +190,7 @@ def export_blueprint_from_bridge(bridge: Any, *, name: str = "") -> Dict[str, An
 
     return {
         "format": BLUEPRINT_FORMAT,
+        "schema_version": BLUEPRINT_SCHEMA_VERSION,
         "app_version": BLUEPRINT_APP_VERSION,
         "exported_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "name": bp_name,
@@ -210,15 +220,35 @@ def write_blueprint_file(blueprint: Dict[str, Any], path: str | Path) -> Path:
     return out
 
 
-def read_blueprint_file(path: str | Path) -> Dict[str, Any]:
-    """Read and validate a ``lytrize_blueprint_v1`` JSON file."""
-    raw = json.loads(Path(path).read_text(encoding="utf-8"))
+def migrate_blueprint(raw: Dict[str, Any]) -> Dict[str, Any]:
+    """Upgrade older blueprint schemas (v1 -> v2) and reject unsupported future versions."""
     if not isinstance(raw, dict) or raw.get("format") != BLUEPRINT_FORMAT:
         raise ValueError(
             "Selected file is not a valid Lytrize Dashboard Blueprint "
             f"(expected format '{BLUEPRINT_FORMAT}')."
         )
-    return raw
+    ver = raw.get("schema_version", 1)
+    if isinstance(ver, bool) or not isinstance(ver, int) or ver < 1:
+        raise ValueError(f"Invalid Lytrize Blueprint schema_version: {ver!r}.")
+    if ver > BLUEPRINT_SCHEMA_VERSION:
+        raise ValueError(
+            f"This Lytrize Blueprint was created by a newer version of Lytrize Analytics Desktop "
+            f"(schema v{ver}, supported up to v{BLUEPRINT_SCHEMA_VERSION}). "
+            f"Please update Lytrize and try again."
+        )
+    out = copy.deepcopy(raw)
+    if ver < 2:
+        meta = out.get("data_model_meta")
+        if isinstance(meta, dict) and "derived_tables" not in meta:
+            meta["derived_tables"] = {}
+    out["schema_version"] = BLUEPRINT_SCHEMA_VERSION
+    return out
+
+
+def read_blueprint_file(path: str | Path) -> Dict[str, Any]:
+    """Read, validate, and migrate a Lytrize Blueprint JSON file."""
+    raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    return migrate_blueprint(raw)
 
 
 def validate_blueprint_against_bridge(blueprint: Dict[str, Any], bridge: Any) -> Dict[str, Any]:
@@ -406,7 +436,10 @@ def apply_blueprint_to_bridge(
         if vals:
             bridge.set(key, vals)
 
-    # 3. Apply RelationshipModel metadata (relationships, roles, Date Tables, Sort-by)
+    # Normalize / migrate in-memory blueprints too
+    blueprint = migrate_blueprint(blueprint)
+
+    # 3. Apply RelationshipModel metadata (relationships, roles, Date Tables, Sort-by, Derived Tables)
     relationships_applied = 0
     model_meta = blueprint.get("data_model_meta")
     if isinstance(model_meta, dict) and dm is not None and getattr(dm, "tables", None):
@@ -428,6 +461,30 @@ def apply_blueprint_to_bridge(
                     for col, scol in sb_map.items():
                         if col in tcols and scol in tcols:
                             dm.set_sort_by(tname, col, scol)
+            for tname, dinfo in (model_meta.get("derived_tables") or {}).items():
+                if not isinstance(dinfo, dict):
+                    continue
+                recipe = dinfo.get("derivation_recipe")
+                if tname in dm.tables:
+                    dm.tables[tname].is_derived = bool(dinfo.get("is_derived", True))
+                    if isinstance(recipe, dict) and recipe:
+                        dm.tables[tname].derivation_recipe = copy.deepcopy(recipe)
+                elif isinstance(recipe, dict) and recipe:
+                    try:
+                        from services.derived_table_service import build_derived_table
+                        derived_df = build_derived_table(dm, recipe)
+                        if derived_df is not None and hasattr(dm, "add_table"):
+                            dm.add_table(
+                                tname,
+                                derived_df,
+                                role=str((model_meta.get("table_roles") or {}).get(tname) or "fact"),
+                                is_derived=True,
+                                derivation_recipe=copy.deepcopy(recipe),
+                            )
+                    except Exception as exc:
+                        warnings.append(
+                            f"Could not rebuild derived table '{tname}' from blueprint recipe: {exc}"
+                        )
             existing_sig = {
                 (r.from_table, r.from_column, r.to_table, r.to_column)
                 for r in (getattr(dm, "relationships", None) or [])

@@ -89,6 +89,14 @@ class AdvancedChartSettings(CategoricalSettings):
                     ("segment_col", ["None"] + dims, "None"),
                     ("top_n", ["20", "60", "120", "All"], "60"),
                     ("palette", pals, pals[0])]
+        if self.family == "radial_gauge":
+            return [("value_col", ["Row count"] + nums, nums[0] if nums else "Row count"),
+                    ("agg", ADV_AGGS, "Avg"),
+                    ("target_mode", ["None", "Manual number", "Column aggregation"], "None"),
+                    ("target_value", "__line_edit__", ""),
+                    ("target_col", ["None", "Row count"] + all_cols, "None"),
+                    ("target_agg", ADV_AGGS, "Avg"),
+                    ("palette", pals, pals[0])]
         return []
 
     def _build_advanced_generate(self):
@@ -125,6 +133,10 @@ class AdvancedChartSettings(CategoricalSettings):
             'step_type_col': ('Step type column', 'Start, Delta, Subtotal, or Total'),
             'breakdown_col': ('Driver column', 'Tooltip contributor breakdown'),
             'segment_col': ('Segment column', 'Split stage tooltip by segment'),
+            'target_mode': ('Target source', 'None, manual number, or column aggregation'),
+            'target_value': ('Manual target value', 'Numeric benchmark (when Target source = Manual number)'),
+            'target_col': ('Target column', 'Any column to aggregate as goal / benchmark'),
+            'target_agg': ('Target aggregation', 'Aggregation for Target column (Sum, Avg, Count, …)'),
             'palette': ('Colour palette', 'Palette for chart elements'),
             'heatmap_colorscale': ('Colour scale', 'Continuous day intensity ramp'),
         }
@@ -136,6 +148,12 @@ class AdvancedChartSettings(CategoricalSettings):
                 widget.set_selection(sel or default)
                 widget.selection_changed.connect(lambda selected, k=key: self._on_extra(k, selected))
                 selected_val = widget.current_selected()
+            elif choices == "__line_edit__":
+                widget = QLineEdit()
+                widget.setPlaceholderText("e.g. 85 or 100000")
+                widget.setText("" if want in (None, "") else str(want))
+                widget.textChanged.connect(lambda text, k=key: self._on_extra(k, text))
+                selected_val = widget.text()
             else:
                 widget = QComboBox()
                 str_choices = [str(item) for item in choices] or [""]
@@ -163,7 +181,26 @@ class AdvancedChartSettings(CategoricalSettings):
             self._pending[key] = selected_val
         rl.addWidget(flow)
         rl.addStretch()
+        self._sync_radial_target_controls()
         return root
+
+    def _sync_radial_target_controls(self):
+        """Enable only the active Radial Gauge target controls matching Target source."""
+        if self.family != "radial_gauge":
+            return
+        mode = str(self._pending.get("target_mode") or "None").strip().lower()
+        w_val = self._extra_fields.get("target_value")
+        w_col = self._extra_fields.get("target_col")
+        w_agg = self._extra_fields.get("target_agg")
+        try:
+            if w_val is not None:
+                w_val.setEnabled(mode == "manual number")
+            if w_col is not None:
+                w_col.setEnabled(mode == "column aggregation")
+            if w_agg is not None:
+                w_agg.setEnabled(mode == "column aggregation")
+        except RuntimeError:
+            pass
 
     def build_generate(self):
         # These families have a different semantic field set from a
@@ -210,12 +247,15 @@ class AdvancedChartSettings(CategoricalSettings):
                             sw._retint(sv)
                 except Exception:
                     pass
+        if key == "target_mode":
+            self._sync_radial_target_controls()
         self._mark_dirty(emit=True)
 
     def collect_values(self):
         """Collect values."""
         values = dict(super().collect_values())
-        for key in ("source_col", "target_col", "stage3_col", "stage4_col",
+        for key in ("source_col", "target_col", "target_mode", "target_value", "target_agg",
+                    "stage3_col", "stage4_col",
                     "value_col", "agg", "entity_col", "null_policy",
                     "missing_policy", "color_scale_mode", "order_mode",
                     "order_col", "step_type_col", "breakdown_col",
@@ -231,6 +271,7 @@ class AdvancedChartSettings(CategoricalSettings):
         """Perform prefill."""
         super().prefill(values)
         values = dict(values or {})
+        defaults_by_key = {k: dflt for k, _choices, dflt in self._choices()}
         for key, widget in self._extra_fields.items():
             selected = values.get(key)
             if key == "palette" and isinstance(selected, (list, tuple)):
@@ -247,15 +288,28 @@ class AdvancedChartSettings(CategoricalSettings):
                 if key == "path_cols":
                     widget.set_selection(list(selected or []))
                     self._pending[key] = widget.current_selected()
+                elif isinstance(widget, QLineEdit):
+                    widget.setText("" if selected is None else str(selected))
+                    self._pending[key] = widget.text()
                 else:
                     items = [widget.itemText(i) for i in range(widget.count())]
+                    dflt = defaults_by_key.get(key)
+                    dmatch = (
+                        next((t for t in items if t.lower() == str(dflt).strip().lower()), None)
+                        if dflt is not None and str(dflt).strip()
+                        else None
+                    )
                     if selected is not None and str(selected).strip():
                         want = str(selected).strip().lower()
                         match = next((t for t in items if t.lower() == want), None)
                         if match is not None:
                             widget.setCurrentText(match)
+                        elif dmatch is not None:
+                            widget.setCurrentText(dmatch)
                         elif items:
                             widget.setCurrentIndex(0)
+                    elif dmatch is not None:
+                        widget.setCurrentText(dmatch)
                     elif items:
                         widget.setCurrentIndex(0)
                     self._pending[key] = widget.currentText()
@@ -279,6 +333,7 @@ class AdvancedChartSettings(CategoricalSettings):
                     widget.blockSignals(False)
                 except Exception:
                     pass
+        self._sync_radial_target_controls()
 
     def prefill_layout(self, values):
         """Perform prefill layout."""
@@ -296,12 +351,21 @@ class AdvancedChartSettings(CategoricalSettings):
                 continue
             try:
                 widget.blockSignals(True)
-                if hasattr(widget, "_retint"):
+                if hasattr(widget, "_auto_chk"):
+                    sval = str(val or "").strip()
+                    is_auto = not sval or sval.lower() == "auto"
+                    widget._auto_chk.blockSignals(True)
+                    widget._auto_chk.setChecked(is_auto)
+                    widget._auto_chk.blockSignals(False)
+                    widget._retint(self._gauge_palette_color(key) if is_auto else sval)
+                elif hasattr(widget, "_retint"):
                     widget._retint(str(val or ""))
                 elif isinstance(widget, QCheckBox):
                     widget.setChecked(bool(val))
                 elif isinstance(widget, QSpinBox):
                     widget.setValue(int(val))
+                elif isinstance(widget, QLineEdit):
+                    widget.setText("" if val is None else str(val))
                 else:
                     items = [widget.itemText(i) for i in range(widget.count())]
                     sval = str(val)
@@ -386,13 +450,26 @@ class AdvancedChartSettings(CategoricalSettings):
                        ("funnel_gap", "Stage gap (px)", [], "Gap between stages"),
                        ("funnel_min_size", "Minimum width (%)", [], "Narrowest stage percentage"),
                        ("funnel_max_size", "Maximum width (%)", [], "Widest stage percentage")],
+            "radial_gauge": [("palette", "Colour palette", pals, "Gauge accent & zone colour palette"),
+                             ("gauge_style", "Gauge style", ["progress", "zones", "speedometer"], "Progress arc, Red/Amber/Green zones, or Speedometer"),
+                             ("gauge_arc", "Arc sweep (°)", ["220", "180", "270", "300"], "Sweep angle of the radial dial"),
+                             ("gauge_min", "Min value", "float", "Scale minimum (leave blank for Auto)"),
+                             ("gauge_max", "Max value", "float", "Scale maximum (leave blank for Auto)"),
+                             ("gauge_target", "Target value", "float", "Optional goal marker value (overrides Target column)"),
+                             ("gauge_value_color", "Accent colour", "color_auto", "Progress arc & pointer colour (Auto follows Colour palette)"),
+                             ("gauge_target_color", "Target colour", "color_auto", "Goal marker pin colour (Auto follows Colour palette)"),
+                             ("gauge_show_pointer", "Show needle pointer", "bool", "Display dial needle pointing to current value"),
+                             ("gauge_show_progress", "Show progress arc", "bool", "Fill arc from minimum up to current value"),
+                             ("gauge_show_ticks", "Show ticks && labels", "bool", "Display radial scale ticks and axis numbers")],
         }.get(self.family, [])
 
         self._extra_layout_fields = {}
         self._extra_layout_defaults = {}
-        bool_defaults = {"show_colorbar": True, "waterfall_connectors": True, "waterfall_labels": True}
+        bool_defaults = {"show_colorbar": True, "waterfall_connectors": True, "waterfall_labels": True,
+                         "gauge_show_pointer": True, "gauge_show_progress": True, "gauge_show_ticks": True}
         color_defaults = {"increase_color": "#10b981", "decrease_color": "#ef4444",
-                          "total_color": "#6366f1", "funnel_border_color": "#ffffff"}
+                          "total_color": "#6366f1", "funnel_border_color": "#ffffff",
+                          "gauge_value_color": "", "gauge_target_color": ""}
         numeric_defaults = {"sankey_node_gap": 10, "sankey_node_width": 18,
                             "sankey_iterations": 32,
                             "sunburst_inner_radius": 0, "waterfall_start": 0,
@@ -408,6 +485,37 @@ class AdvancedChartSettings(CategoricalSettings):
                 self._extra_layout_defaults[key] = dflt
                 widget.setToolTip(hint_txt)
                 row_w = grid_row(label, widget)
+            elif spec == "color_auto":
+                cur_val = str(self._layout_opts.get(key, "") or "").strip()
+                is_auto = not cur_val or cur_val.lower() == "auto"
+                preview_hex = self._gauge_palette_color(key) if is_auto else cur_val
+                auto_chk = QCheckBox("Auto")
+                auto_chk.setChecked(is_auto)
+                auto_chk.setToolTip("Follow the selected Colour palette automatically")
+                def _on_auto_pick(c, k=key, chk=auto_chk):
+                    chk.blockSignals(True)
+                    chk.setChecked(False)
+                    chk.blockSignals(False)
+                    self._set_extra_layout(k, c)
+                widget = color_swatch(preview_hex, _on_auto_pick)
+                widget._auto_chk = auto_chk
+                def _on_auto_toggled(checked, k=key, sw=widget):
+                    if checked:
+                        sw._retint(self._gauge_palette_color(k))
+                        self._set_extra_layout(k, "")
+                    else:
+                        self._set_extra_layout(k, str(sw._color_value or self._gauge_palette_color(k)))
+                auto_chk.toggled.connect(_on_auto_toggled)
+                self._extra_layout_defaults[key] = ""
+                widget.setToolTip(hint_txt)
+                pair = QWidget()
+                pl_ = QHBoxLayout(pair)
+                pl_.setContentsMargins(0, 0, 0, 0)
+                pl_.setSpacing(8)
+                pl_.addWidget(auto_chk)
+                pl_.addWidget(widget)
+                pl_.addStretch()
+                row_w = grid_row(label, pair)
             elif spec == "bool":
                 dflt = bool_defaults.get(key, True)
                 widget = QCheckBox(label)
@@ -416,6 +524,14 @@ class AdvancedChartSettings(CategoricalSettings):
                 widget.toggled.connect(lambda v, k=key: self._set_extra_layout(k, bool(v)))
                 self._extra_layout_defaults[key] = dflt
                 row_w = self._check_row(widget)
+            elif spec == "float":
+                widget = QLineEdit(str(self._layout_opts.get(key, "") or ""))
+                cap_widget(widget, 200)
+                widget.setPlaceholderText("Auto" if key != "gauge_target" else "None / from Target col")
+                widget.setToolTip(hint_txt)
+                widget.textChanged.connect(lambda t, k=key: self._set_extra_layout(k, t.strip()))
+                self._extra_layout_defaults[key] = ""
+                row_w = grid_row(label, widget)
             elif isinstance(spec, list) and spec:
                 widget = QComboBox()
                 cap_widget(widget, 200)
@@ -492,6 +608,20 @@ class AdvancedChartSettings(CategoricalSettings):
                                "Legend size", "Legend color"})
         return root
 
+    def _gauge_palette_color(self, key: str) -> str:
+        """Return the preview swatch hex for a gauge auto-colour from the active palette."""
+        try:
+            from services.chart_service import PALETTES
+            pal_name = str(self._layout_opts.get("palette") or self._pending.get("palette") or "")
+            colors = PALETTES.get(pal_name)
+            if isinstance(colors, (list, tuple)) and colors:
+                if key == "gauge_target_color":
+                    return str(colors[2] if len(colors) > 2 else colors[-1])
+                return str(colors[0])
+        except Exception:
+            pass
+        return "#f97316" if key == "gauge_target_color" else "#6366f1"
+
     def _set_extra_layout(self, key, value):
         """Set extra layout."""
         self._layout_opts[key] = value
@@ -508,6 +638,16 @@ class AdvancedChartSettings(CategoricalSettings):
                         gw.blockSignals(False)
                     except Exception:
                         pass
+            if key == "palette":
+                # Re-sync Auto gauge colours to the newly chosen palette so palette
+                # selection always updates the gauge cleanly without fighting overrides.
+                for gkey, gwidget in getattr(self, "_extra_layout_fields", {}).items():
+                    if hasattr(gwidget, "_auto_chk"):
+                        gwidget._auto_chk.blockSignals(True)
+                        gwidget._auto_chk.setChecked(True)
+                        gwidget._auto_chk.blockSignals(False)
+                        gwidget._retint(self._gauge_palette_color(gkey))
+                        self._layout_opts[gkey] = ""
         self._dirty = True
         self.values_changed.emit({"layout": dict(self._layout_opts), "discrete": True})
 
@@ -516,12 +656,16 @@ class AdvancedChartSettings(CategoricalSettings):
         opts = super().collect_layout()
         for key, widget in getattr(self, "_extra_layout_fields", {}).items():
             try:
-                if hasattr(widget, "_color_value"):
+                if hasattr(widget, "_auto_chk"):
+                    opts[key] = "" if widget._auto_chk.isChecked() else str(widget._color_value or "").strip()
+                elif hasattr(widget, "_color_value"):
                     opts[key] = str(widget._color_value or "").strip()
                 elif isinstance(widget, QCheckBox):
                     opts[key] = bool(widget.isChecked())
                 elif isinstance(widget, QSpinBox):
                     opts[key] = widget.value()
+                elif isinstance(widget, QLineEdit):
+                    opts[key] = str(widget.text() or "").strip()
                 else:
                     opts[key] = str(widget.currentText() or "").strip()
             except Exception:
@@ -536,6 +680,14 @@ class CalendarHeatmapSettings(AdvancedChartSettings): family = "calendar_heatmap
 class GlobeMapSettings(AdvancedChartSettings): family = "globe_extruded_map"
 class WaterfallSettings(AdvancedChartSettings): family = "waterfall"
 class FunnelSettings(AdvancedChartSettings): family = "funnel"
+class RadialGaugeSettings(AdvancedChartSettings):
+    family = "radial_gauge"
+
+    def build_typography(self):
+        """Expose tick size & tick colour in Typography Options for Radial Gauge."""
+        root = super(AdvancedChartSettings, self).build_typography()
+        self._mask_rows(root, {"Title size", "Title color", "Legend size", "Legend color"})
+        return root
 class RoseSettings(PieChartSettings):
     family = "nightingale_rose"
     _mask_number_format = False

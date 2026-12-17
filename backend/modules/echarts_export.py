@@ -550,49 +550,220 @@ def _table_model_fragment(model: dict, *, key: Optional[str] = None) -> str:
     title_align = str(display.get("title_align", "left")).strip().lower()
     if title_align not in {"left", "center", "right"}:
         title_align = "left"
+    # Power BI / Tableau Matrix options
+    is_pivot = bool(display.get("table_is_pivot") or ((model.get("recipe") or {}).get("chart_type") == "matrix_table"))
+    has_row_total = bool(is_pivot and display.get("table_has_row_total", True) and len(headers) >= 3)
+    hide_row_total = bool(is_pivot and not display.get("table_has_row_total", True) and len(headers) >= 3)
+    raw_col_totals = display.get("table_col_totals") if isinstance(display.get("table_col_totals"), list) else None
+    if hide_row_total:
+        headers = headers[:-1]
+        rows = [list(r[:-1]) for r in rows]
+        if raw_col_totals and len(raw_col_totals) == len(headers) + 1:
+            raw_col_totals = list(raw_col_totals[:-1])
+    has_col_total = bool(is_pivot and display.get("table_has_col_total", True) and raw_col_totals and len(raw_col_totals) == len(headers))
+    style_mode = str(display.get("table_style_mode") or "").strip().lower()
+    if style_mode not in {"clean", "heat", "data_bars"}:
+        style_mode = "heat" if bool(display.get("table_heat_enabled", False)) else "clean"
+    show_values_as = str(display.get("table_show_values_as", "actual") or "actual").strip().lower()
+    if show_values_as not in {"actual", "pct_row", "pct_col", "pct_grand"}:
+        show_values_as = "actual"
+    accent_color = safe_color("table_heat_color", "#3b82f6")
+    if not re.fullmatch(r"#[0-9a-fA-F]{6}", accent_color):
+        accent_color = "#3b82f6"
+    ar, ag, ab = int(accent_color[1:3], 16), int(accent_color[3:5], 16), int(accent_color[5:7], 16)
+    sr, sg, sb = (15, 23, 42) if theme_mode == "dark" else (255, 255, 255)
+
+    def _is_num(v):
+        return isinstance(v, (int, float)) and not isinstance(v, bool) and (float(v) == float(v)) and abs(float(v)) != float("inf")
+
+    body_end = len(headers) - 1 if has_row_total else len(headers)
+    body_nums = []
+    row_sums = []
+    col_sums = [0.0] * len(headers)
+    for _r in rows:
+        _rs = 0.0
+        for _ci in range(1, body_end):
+            _v = _r[_ci] if _ci < len(_r) else None
+            if _is_num(_v):
+                _fv = float(_v)
+                body_nums.append(_fv)
+                _rs += _fv
+                col_sums[_ci] += _fv
+        row_sums.append(_rs)
+    grand_sum = sum(row_sums)
+    g_min = min(body_nums) if body_nums else 0.0
+    g_max = max(body_nums) if body_nums else 0.0
+
+    def _fmt_pct(v, d):
+        if not _is_num(v) or not _is_num(d):
+            return "—"
+        return "0.0%" if abs(float(d)) < 1e-12 else f"{(float(v) / float(d)) * 100.0:.1f}%"
+
+    def _display_val(v, ri, ci, is_tot_row=False, is_tot_col=False):
+        if ci == 0 or not _is_num(v) or show_values_as == "actual":
+            return cell_text(v)
+        if show_values_as == "pct_row":
+            return "100.0%" if is_tot_col else _fmt_pct(v, grand_sum if is_tot_row else row_sums[ri])
+        if show_values_as == "pct_col":
+            return "100.0%" if is_tot_row else _fmt_pct(v, grand_sum if is_tot_col else col_sums[ci])
+        if show_values_as == "pct_grand":
+            return "100.0%" if (is_tot_row and is_tot_col) else _fmt_pct(v, grand_sum)
+        return cell_text(v)
+
+    tip_cfg = display.get("tooltip") if isinstance(display.get("tooltip"), dict) else {}
+    tip_labels = tip_cfg.get("labels") if isinstance(tip_cfg.get("labels"), dict) else {}
+    tip_size = max(10, min(20, int(tip_cfg.get("font_size", 12) or 12)))
+    tip_color = str(tip_cfg.get("color", "auto") or "auto").strip()
+    if tip_color.lower() in {"", "auto", "none"}:
+        tip_color = "#0f172a" if theme_mode == "light" else "#f8fafc"
+    row_lbl = str(tip_labels.get("__row__") or tip_labels.get("__header__") or display.get("table_row_label") or (headers[0] if headers else "Row")).strip()
+    col_lbl = str(tip_labels.get("__col__") or display.get("table_col_label") or "Column").strip()
+    metric_lbl = str(tip_labels.get("__value__") or "").strip()
+    if not metric_lbl:
+        for _tk, _tv in tip_labels.items():
+            if not str(_tk).startswith("__") and str(_tv or "").strip():
+                metric_lbl = str(_tv).strip()
+                break
+    if not metric_lbl:
+        metric_lbl = str(display.get("table_metric_name") or "Value").strip()
+
+    def _cell_tip(row_name, col_name, v, disp_v, ri, ci, is_tot_row=False, is_tot_col=False):
+        parts = []
+        if is_tot_row:
+            parts.append(f"<b>{escape(row_name)} · {escape(col_name)}</b>")
+        else:
+            parts.append(f"<b>{escape(row_lbl)}: {escape(row_name)}</b>")
+            parts.append(f"{escape(col_lbl)}: <b>{escape(col_name)}</b>")
+        parts.append(f"{escape(metric_lbl)}: <b>{escape(disp_v)}</b>")
+        if _is_num(v):
+            exact = format(v, ",") if isinstance(v, int) else format(float(v), ",.4f")
+            if exact != disp_v:
+                parts.append(f"<span class=\'ly-tip-muted\'>Exact: {escape(exact)}</span>")
+            sh = []
+            if not is_tot_col and not is_tot_row and abs(row_sums[ri]) > 1e-12:
+                sh.append(f"Row: <b>{_fmt_pct(v, row_sums[ri])}</b>")
+            if not is_tot_row and abs(col_sums[ci]) > 1e-12:
+                sh.append(f"Col: <b>{_fmt_pct(v, col_sums[ci])}</b>")
+            if not is_tot_row and not is_tot_col and abs(grand_sum) > 1e-12:
+                sh.append(f"Total: <b>{_fmt_pct(v, grand_sum)}</b>")
+            if sh:
+                parts.append(f"<span class=\'ly-tip-share\'>{' · '.join(sh)}</span>")
+        return "<br>".join(parts)
+
+    total_bg = "#f1f5f9" if theme_mode == "light" else "#1e293b"
+    divider_c = "#cbd5e1" if theme_mode == "light" else "#334155"
+    hover_bg = "rgba(99,102,241,0.10)" if theme_mode == "light" else "rgba(129,140,248,0.18)"
+
     title = escape(str(model.get("title") or "Table"))
-    head = "".join(
-        f'<th scope="col" tabindex="0" data-sort-column="{index}" '
-        'aria-sort="none" title="Sort by this column">'
-        f'{escape(str(value))}<span class="sort-indicator" aria-hidden="true"></span></th>'
-        for index, value in enumerate(headers))
+    head_cells = []
+    for index, value in enumerate(headers):
+        h_align = align_first if index == 0 else align_data
+        cls_extra = " ly-idx-col" if index == 0 else (" ly-tot-col" if (has_row_total and index == len(headers) - 1) else "")
+        head_cells.append(
+            f'<th scope="col" class="{cls_extra.strip()}" tabindex="0" data-sort-column="{index}" '
+            f'aria-sort="none" title="Click to sort" style="text-align:{h_align}">'
+            f'{escape(str(value))}<span class="sort-indicator" aria-hidden="true"></span></th>'
+        )
+    head = "".join(head_cells)
+
     body_rows = []
     for index, row in enumerate(rows):
         bg = even_color if index % 2 == 0 else odd_color
+        row_name = str(row[0]) if row else ""
         cells = []
         for column, value in enumerate(row):
             align = align_first if column == 0 else align_data
-            content = escape(cell_text(value))
+            is_tot_col = has_row_total and (column == len(headers) - 1)
+            disp_v = _display_val(value, index, column, False, is_tot_col)
+            content = escape(disp_v)
+            cell_bg = total_bg if is_tot_col else bg
+            cell_ink = font_color
+            extra_style = ""
+            extra_cls = []
+            if column == 0:
+                extra_cls.append("ly-idx-col")
+            elif is_tot_col:
+                extra_cls.append("ly-tot-col")
+            else:
+                extra_cls.append("ly-num")
+                if _is_num(value):
+                    if style_mode == "heat" and g_max > g_min:
+                        ratio = max(0.0, min(1.0, (float(value) - g_min) / (g_max - g_min)))
+                        alpha = 0.08 + ratio * 0.64
+                        br = round(sr * (1.0 - alpha) + ar * alpha)
+                        bg_c = round(sg * (1.0 - alpha) + ag * alpha)
+                        bb = round(sb * (1.0 - alpha) + ab * alpha)
+                        cell_bg = f"rgb({br},{bg_c},{bb})"
+                        lum = (0.2126 * br + 0.7152 * bg_c + 0.0722 * bb) / 255.0
+                        cell_ink = "#0f172a" if lum > 0.56 else "#f8fafc"
+                    elif style_mode == "data_bars" and g_max > min(0.0, g_min):
+                        base_lo = min(0.0, g_min)
+                        pct_bar = max(0.0, min(100.0, ((float(value) - base_lo) / (g_max - base_lo)) * 100.0))
+                        bar_alpha = 0.24 if theme_mode == "light" else 0.34
+                        extra_style = f"background-image:linear-gradient(90deg,rgba({ar},{ag},{ab},{bar_alpha}) {pct_bar:.1f}%,transparent {pct_bar:.1f}%);"
+            tip_attr = ""
+            if column > 0:
+                col_name = str(headers[column]) if column < len(headers) else ""
+                tip_html = _cell_tip(row_name, col_name, value, disp_v, index, column, False, is_tot_col)
+                tip_attr = f' data-tip="{escape(tip_html, quote=True)}"'
             if column == 0 and index < len(hierarchy):
                 meta = hierarchy[index]
                 depth = max(0, min(2, int(meta.get("depth", 0))))
                 if meta.get("has_children"):
                     content = (f'<button type="button" class="tree-toggle" aria-expanded="false" '
                                f'data-row="{index}" aria-label="Expand {content}">▸</button>') + content
-                cells.append(f'<td class="tree-cell" data-depth="{depth}" style="text-align:{align};background:{bg};">{content}</td>')
+                extra_cls.append("tree-cell")
+                cells.append(f'<td class="{" ".join(extra_cls)}" data-depth="{depth}" style="text-align:{align};background-color:{cell_bg};color:{cell_ink};{extra_style}">{content}</td>')
             else:
-                cells.append(f'<td style="text-align:{align};background:{bg};">{content}</td>')
+                cells.append(f'<td class="{" ".join(extra_cls)}"{tip_attr} style="text-align:{align};background-color:{cell_bg};color:{cell_ink};{extra_style}">{content}</td>')
         depth = int(hierarchy[index].get("depth", 0)) if index < len(hierarchy) else 0
         hidden = ' hidden' if hierarchy and depth > 0 else ''
         body_rows.append(f'<tr data-row="{index}" data-depth="{depth}"{hidden}>' + "".join(cells) + "</tr>")
+
+    foot_html = ""
+    if has_col_total and raw_col_totals:
+        f_cells = []
+        f_row_name = str(raw_col_totals[0]) if raw_col_totals else "Grand Total"
+        for column, value in enumerate(raw_col_totals):
+            align = align_first if column == 0 else align_data
+            is_tot_col = has_row_total and (column == len(headers) - 1)
+            disp_v = _display_val(value, -1, column, True, is_tot_col)
+            cls = "ly-idx-col ly-tot-row" if column == 0 else ("ly-tot-col ly-tot-row ly-num" if is_tot_col else "ly-tot-row ly-num")
+            tip_attr = ""
+            if column > 0:
+                col_name = str(headers[column]) if column < len(headers) else ""
+                tip_html = _cell_tip(f_row_name, col_name, value, disp_v, -1, column, True, is_tot_col)
+                tip_attr = f' data-tip="{escape(tip_html, quote=True)}"'
+            f_cells.append(f'<td class="{cls}"{tip_attr} style="text-align:{align};background-color:{total_bg};color:{font_color}">{escape(disp_v)}</td>')
+        foot_html = f'<tfoot><tr class="ly-grand-total">{"".join(f_cells)}</tr></tfoot>'
+
     table_id_attr = f' id="table-{escape(str(key))}"' if key is not None else ""
     num_fmt_attr = f' data-numfmt="{escape(number_format)}" data-numunits="{escape(nf_units)}" data-numdec="{escape(str(nf_dec))}"'
-    stripe_attr = f' data-even="{even_color}" data-odd="{odd_color}" data-ialign="{align_first}" data-dalign="{align_data}"'
+    stripe_attr = f' data-even="{even_color}" data-odd="{odd_color}" data-ialign="{align_first}" data-dalign="{align_data}" data-totbg="{total_bg}"'
+    tip_bg = "#ffffff" if theme_mode == "light" else "#0f172a"
+    tip_border = "#cbd5e1" if theme_mode == "light" else "#334155"
     return (
         f'<div class="table-model"{table_id_attr}{num_fmt_attr}{stripe_attr} style="color:{font_color};font-size:{font_size}px;font-family:\'{table_font}\',sans-serif">'
         f'<h2 style="font-size:{safe_size("title_size", 20, 8, 48)}px;text-align:{title_align};color:{title_color};font-family:\'{table_header_font}\',sans-serif;font-weight:{title_weight};font-style:{title_font_style}">{title}</h2>'
         '<div class="table-scroll"><table aria-label="Sortable pivot table"><thead><tr>'
-        f'{head}</tr></thead><tbody>{"".join(body_rows)}</tbody></table></div>'
-        f'<style>.table-model{{height:100%;display:flex;flex-direction:column;padding:8px;box-sizing:border-box;overflow:hidden}}'
+        f'{head}</tr></thead><tbody>{"".join(body_rows)}</tbody>{foot_html}</table></div>'
+        '<div class="ly-tbl-tip" role="tooltip" hidden></div>'
+        f'<style>.table-model{{position:relative;height:100%;display:flex;flex-direction:column;padding:8px;box-sizing:border-box;overflow:hidden}}'
         f'.table-model h2{{margin:0 0 8px;color:{safe_color("text_color", "#e2e8f0")};font-family:\'{table_header_font}\',sans-serif;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}}'
-        '.table-scroll{overflow:auto;flex:1;min-height:0}table{border-collapse:collapse;min-width:max-content;width:100%}'
-        f'th{{position:sticky;top:0;z-index:1;height:{header_height}px;padding:4px 8px;background:{header_color};color:{font_color if header_color == "transparent" else "white"};font-weight:700;font-size:{header_size}px;text-align:left;white-space:nowrap;cursor:pointer;user-select:none;border-bottom:1px solid rgba(100,116,139,.35)}}th:focus-visible{{outline:2px solid #fff;outline-offset:-2px}}.sort-indicator{{display:inline-block;min-width:1em;margin-left:4px}}'
-        f'td{{height:{row_height}px;padding:3px 8px;color:{font_color};white-space:nowrap;border-bottom:1px solid rgba(100,116,139,.28)}}'
-        f'.tree-cell{{padding-left:calc(8px + var(--depth,0)*16px)}}.tree-cell[data-depth="1"]{{padding-left:24px}}.tree-cell[data-depth="2"]{{padding-left:40px}}'
+        f'.table-scroll{{overflow:auto;flex:1;min-height:0;border:1px solid {divider_c};border-radius:6px}}table{{border-collapse:separate;border-spacing:0;min-width:max-content;width:100%}}'
+        f'th{{position:sticky;top:0;z-index:2;height:{header_height}px;padding:4px 10px;background:{header_color};color:{font_color if header_color == "transparent" else "white"};font-weight:700;font-size:{header_size}px;white-space:nowrap;cursor:pointer;user-select:none;border-bottom:2px solid {divider_c};border-right:1px solid rgba(255,255,255,0.16)}}'
+        'th:first-child{left:0;z-index:3}th:focus-visible{outline:2px solid #fff;outline-offset:-2px}.sort-indicator{display:inline-block;min-width:1em;margin-left:4px;font-size:.85em}'
+        f'td{{height:{row_height}px;padding:4px 10px;color:{font_color};white-space:nowrap;border-bottom:1px solid rgba(148,163,184,.22)}}'
+        f'td.ly-num{{font-variant-numeric:tabular-nums}}td.ly-idx-col{{position:sticky;left:0;z-index:1;font-weight:500;border-right:1px solid {divider_c}}}'
+        f'td.ly-tot-col{{font-weight:700;border-left:1px solid {divider_c}}}tfoot td.ly-tot-row{{position:sticky;bottom:0;z-index:2;font-weight:700;border-top:2px solid {divider_c}}}tfoot td.ly-idx-col{{z-index:3}}'
+        f'tbody tr:hover td{{box-shadow:inset 0 0 0 9999px {hover_bg}}}'
+        f'.ly-tbl-tip{{position:fixed;z-index:9999;pointer-events:none;background:{tip_bg};color:{tip_color};border:1px solid {tip_border};border-radius:8px;padding:8px 10px;font-size:{tip_size}px;line-height:1.45;box-shadow:0 8px 24px rgba(15,23,42,.18);max-width:300px}}'
+        '.ly-tip-muted{opacity:.72;font-size:.9em}.ly-tip-share{display:inline-block;margin-top:4px;padding-top:4px;border-top:1px solid rgba(148,163,184,.3);opacity:.85;font-size:.9em}'
+        '.tree-cell{padding-left:calc(10px + var(--depth,0)*16px)}.tree-cell[data-depth="1"]{padding-left:26px}.tree-cell[data-depth="2"]{padding-left:42px}'
         '.tree-toggle{border:0;background:transparent;color:inherit;cursor:pointer;margin-right:5px;font:inherit}.table-model tr[hidden]{display:none}'
         '</style></div>'
         '<script>(function(){var root=document.currentScript.previousElementSibling;'
-        'var table=root&&root.querySelector("table");if(!table)return;'
+        'var table=root&&root.querySelector("table"),tip=root&&root.querySelector(".ly-tbl-tip");if(!table)return;'
         'function sort(head){if(table.querySelector(".tree-toggle"))return;var col=Number(head.getAttribute("data-sort-column"));'
         'var dir=head.getAttribute("aria-sort")==="ascending"?"descending":"ascending";'
         'table.querySelectorAll("th[data-sort-column]").forEach(function(h){h.setAttribute("aria-sort","none");'
@@ -602,11 +773,16 @@ def _table_model_fragment(model: dict, *, key: Optional[str] = None) -> str:
         'var body=table.tBodies[0];if(!body)return;var rows=Array.prototype.slice.call(body.rows);'
         'rows.sort(function(a,b){var x=(a.cells[col]&&a.cells[col].textContent||"").trim();'
         'var y=(b.cells[col]&&b.cells[col].textContent||"").trim();'
-        'var nx=Number(x.replace(/,/g,"")),ny=Number(y.replace(/,/g,""));'
+        'var nx=Number(x.replace(/[,%]/g,"")),ny=Number(y.replace(/[,%]/g,""));'
         'var cmp=Number.isFinite(nx)&&Number.isFinite(ny)?nx-ny:x.localeCompare(y,undefined,{numeric:true,sensitivity:"base"});'
         'return dir==="ascending"?cmp:-cmp;});rows.forEach(function(row){body.appendChild(row);});}'
         'table.addEventListener("click",function(ev){var h=ev.target&&ev.target.closest?ev.target.closest("th[data-sort-column]"):null;if(h&&table.contains(h))sort(h);});'
         'table.addEventListener("keydown",function(ev){if(ev.key==="Enter"||ev.key===" "){var h=ev.target&&ev.target.closest?ev.target.closest("th[data-sort-column]"):null;if(h&&table.contains(h)){ev.preventDefault();sort(h);}}});'
+        'if(tip){table.addEventListener("mousemove",function(ev){var td=ev.target&&ev.target.closest?ev.target.closest("td[data-tip]"):null;'
+        'if(!td||!table.contains(td)){tip.hidden=true;return;}tip.innerHTML=td.getAttribute("data-tip")||"";tip.hidden=false;'
+        'var x=ev.clientX+14,y=ev.clientY+14,w=tip.offsetWidth||180,h=tip.offsetHeight||60;'
+        'if(x+w>window.innerWidth-8)x=Math.max(8,ev.clientX-w-12);if(y+h>window.innerHeight-8)y=Math.max(8,ev.clientY-h-12);'
+        'tip.style.left=x+"px";tip.style.top=y+"px";});table.addEventListener("mouseleave",function(){tip.hidden=true;});}'
         'var expanded=new Set();function refreshTree(){var rows=Array.prototype.slice.call(table.tBodies[0].rows),stack=[];'
         'rows.forEach(function(row,i){var depth=Number(row.getAttribute("data-depth")||0);stack=stack.slice(0,depth);'
         'row.hidden=!stack.every(function(parent){return expanded.has(parent);});var button=row.querySelector(".tree-toggle");'
@@ -1352,7 +1528,7 @@ function smoothSvgPath(coords){if(!coords.length)return '';var d='M '+coords[0][
 function paintKpiTrend(card,trend,delta,direction,sparkCfg,valText){var svg=card.querySelector('.kpi-sparkline');if(!svg)return;while(svg.firstChild)svg.removeChild(svg.firstChild);var cfg=sparkCfg;if(!cfg){try{cfg=JSON.parse(svg.getAttribute('data-ly-sparkline')||'{}');}catch(e){cfg={};}}cfg=cfg||{};if(cfg.enabled===false||!Array.isArray(trend)||trend.length<2){svg.style.display='none';return;}svg.style.display='block';var vals=trend.map(function(p){return Number(p[1]);}).filter(function(n){return isFinite(n);});if(vals.length<2){svg.style.display='none';return;}var lo=Math.min.apply(null,vals),hi=Math.max.apply(null,vals),span=hi-lo||1,n=vals.length;var coords=vals.map(function(v,i){return [4+i*112/(n-1),27-(v-lo)*21/span];});var vStr=String(valText||(card.querySelector('.kpi-value')&&card.querySelector('.kpi-value').textContent)||'').trim();var headNeg=vStr.indexOf('-')===0||vStr.indexOf('\u2212')===0;var numUp=(delta===null||delta===undefined)?vals[n-1]>=vals[0]:Number(delta)>=0;var effUp=(direction==='up'||direction==='down')?direction==='up':((!headNeg)&&numUp);var cMode=String(cfg.color_mode||'auto').toLowerCase();var color=(cMode==='custom'&&cfg.line_color)?String(cfg.line_color):(effUp?'#22c55e':'#ef4444');var sType=String(cfg.type||'line').toLowerCase(),lw=Math.max(1,Math.min(5,Number(cfg.line_width||2.3)));var ns='http://www.w3.org/2000/svg';if(sType==='column'){var slot=112/Math.max(1,n),bw=Math.max(1.5,Math.min(10,slot*0.72)),hiI=vals.indexOf(hi),loI=vals.indexOf(lo);vals.forEach(function(v,i){var bx=4+i*slot+(slot-bw)*0.5,bh=hi!==lo?Math.max(2.5,((v-lo)/span)*23):12,by=29-bh,bc=color;if(cfg.marker_high&&i===hiI)bc='#22c55e';else if(cfg.marker_low&&i===loI)bc='#ef4444';var r=document.createElementNS(ns,'rect');r.setAttribute('x',bx.toFixed(1));r.setAttribute('y',by.toFixed(1));r.setAttribute('width',bw.toFixed(1));r.setAttribute('height',bh.toFixed(1));r.setAttribute('rx','1.2');r.setAttribute('fill',bc);r.setAttribute('fill-opacity','0.88');svg.appendChild(r);});}else{if(cfg.smooth){var d=smoothSvgPath(coords);if(sType==='area'){var ap=document.createElementNS(ns,'path');ap.setAttribute('d',d+' L '+coords[n-1][0].toFixed(1)+' 30.0 L '+coords[0][0].toFixed(1)+' 30.0 Z');ap.setAttribute('fill',color);ap.setAttribute('fill-opacity','0.20');svg.appendChild(ap);}var lp=document.createElementNS(ns,'path');lp.setAttribute('d',d);lp.setAttribute('fill','none');lp.setAttribute('stroke',color);lp.setAttribute('stroke-width',String(lw));lp.setAttribute('stroke-linecap','round');lp.setAttribute('stroke-linejoin','round');svg.appendChild(lp);}else{var pts=coords.map(function(c){return c[0].toFixed(1)+','+c[1].toFixed(1);}).join(' ');if(sType==='area'){var poly=document.createElementNS(ns,'polygon');poly.setAttribute('points',coords[0][0].toFixed(1)+',30.0 '+pts+' '+coords[n-1][0].toFixed(1)+',30.0');poly.setAttribute('fill',color);poly.setAttribute('fill-opacity','0.20');svg.appendChild(poly);}var line=document.createElementNS(ns,'polyline');line.setAttribute('points',pts);line.setAttribute('fill','none');line.setAttribute('stroke',color);line.setAttribute('stroke-width',String(lw));line.setAttribute('stroke-linecap','round');line.setAttribute('stroke-linejoin','round');svg.appendChild(line);}if(cfg.marker_high){var hiIdx=vals.indexOf(hi),hc=document.createElementNS(ns,'circle');hc.setAttribute('cx',coords[hiIdx][0].toFixed(1));hc.setAttribute('cy',coords[hiIdx][1].toFixed(1));hc.setAttribute('r','2.8');hc.setAttribute('fill','#22c55e');hc.setAttribute('stroke','#0f172a');hc.setAttribute('stroke-width','0.8');svg.appendChild(hc);}if(cfg.marker_low){var loIdx=vals.indexOf(lo),lc=document.createElementNS(ns,'circle');lc.setAttribute('cx',coords[loIdx][0].toFixed(1));lc.setAttribute('cy',coords[loIdx][1].toFixed(1));lc.setAttribute('r','2.8');lc.setAttribute('fill','#ef4444');lc.setAttribute('stroke','#0f172a');lc.setAttribute('stroke-width','0.8');svg.appendChild(lc);}if(cfg.marker_last){var ec=document.createElementNS(ns,'circle');ec.setAttribute('cx',coords[n-1][0].toFixed(1));ec.setAttribute('cy',coords[n-1][1].toFixed(1));ec.setAttribute('r','2.8');ec.setAttribute('fill',color);ec.setAttribute('stroke','#ffffff');ec.setAttribute('stroke-width','0.9');svg.appendChild(ec);}}svg.setAttribute('aria-label',(effUp?'Positive':'Negative')+' trend'+(delta==null?'':': '+Math.abs(Number(delta)).toFixed(1)+' percent'));}
 window.__lytrizePaintKpiTrend=paintKpiTrend;
 function fmtTableCell(v,fmt,units,rawDec){if(v===null||v===undefined)return '—';if(typeof v==='boolean')return String(v);if(typeof v==='number'&&isFinite(v)){var m=/(,)?\\.(\\d+)f/.exec(String(fmt||',.2f'));var dec=m?parseInt(m[2],10):2,comma=!!(m&&m[1]);if(rawDec!==undefined&&rawDec!==null&&rawDec!==''&&String(rawDec).toLowerCase()!=='auto'){var pd=parseInt(rawDec,10);if(isFinite(pd))dec=Math.max(0,Math.min(6,pd));}var u=String(units||'').toLowerCase();if(!u&&fmt==='compact')u='auto';if(u==='auto'||u==='thousands'||u==='millions'||u==='billions'||u==='trillions'){var av=Math.abs(v),div=1,suf='';if(u==='auto'){if(av>=1e12){div=1e12;suf='T';}else if(av>=1e9){div=1e9;suf='B';}else if(av>=1e6){div=1e6;suf='M';}else if(av>=1e3){div=1e3;suf='K';}}else if(u==='trillions'&&av>=1e10){div=1e12;suf='T';}else if(u==='billions'){if(av>=1e12){div=1e12;suf='T';}else if(av>=1e7){div=1e9;suf='B';}}else if(u==='millions'){if(av>=1e12){div=1e12;suf='T';}else if(av>=1e9){div=1e9;suf='B';}else if(av>=1e4){div=1e6;suf='M';}}else if(u==='thousands'){if(av>=1e12){div=1e12;suf='T';}else if(av>=1e9){div=1e9;suf='B';}else if(av>=1e6){div=1e6;suf='M';}else if(av>=1e1){div=1e3;suf='K';}}if(suf){var sc=v/div;if(Math.abs(Number(sc.toFixed(dec)))>=1000){if(suf==='K'){sc/=1e3;suf='M';}else if(suf==='M'){sc/=1e3;suf='B';}else if(suf==='B'){sc/=1e3;suf='T';}}return (comma?sc.toLocaleString('en-US',{minimumFractionDigits:dec,maximumFractionDigits:dec}):sc.toFixed(dec))+suf;}}if(Number.isInteger(v)&&String(fmt||'').indexOf('.0f')>=0)dec=0;return comma?v.toLocaleString('en-US',{minimumFractionDigits:dec,maximumFractionDigits:dec}):v.toFixed(dec);}return String(v);}
-function paintTable(troot,model){var tbl=troot.querySelector('table');if(!tbl)return;var headers=(model.data&&model.data.dimensions)||[],s0=(model.data&&model.data.series&&model.data.series[0])||{},rows=s0.values||[];var fmt=troot.getAttribute('data-numfmt')||',.2f',units=troot.getAttribute('data-numunits')||'',rawDec=troot.getAttribute('data-numdec')||'auto',even=troot.getAttribute('data-even')||'transparent',odd=troot.getAttribute('data-odd')||'transparent',ia=troot.getAttribute('data-ialign')||'left',da=troot.getAttribute('data-dalign')||'right';var thead=tbl.tHead||tbl.querySelector('thead'),tbody=tbl.tBodies[0]||tbl.querySelector('tbody');if(thead){var tr=thead.rows[0]||thead.appendChild(document.createElement('tr'));while(tr.firstChild)tr.removeChild(tr.firstChild);headers.forEach(function(h,i){var th=document.createElement('th');th.scope='col';th.tabIndex=0;th.setAttribute('data-sort-column',String(i));th.setAttribute('aria-sort','none');th.textContent=String(h);var sp=document.createElement('span');sp.className='sort-indicator';sp.setAttribute('aria-hidden','true');th.appendChild(sp);tr.appendChild(th);});}if(tbody){while(tbody.firstChild)tbody.removeChild(tbody.firstChild);rows.forEach(function(r,ri){var tr=document.createElement('tr');tr.setAttribute('data-row',String(ri));tr.setAttribute('data-depth','0');var bg=(ri%2===0)?even:odd;(r||[]).forEach(function(cell,ci){var td=document.createElement('td');td.style.textAlign=(ci===0)?ia:da;td.style.background=bg;td.textContent=fmtTableCell(cell,fmt,units,rawDec);tr.appendChild(td);});tbody.appendChild(tr);});}}
+function paintTable(troot,model){var tbl=troot.querySelector('table');if(!tbl)return;var disp=model.display||{},headers=(model.data&&model.data.dimensions)||[],s0=(model.data&&model.data.series&&model.data.series[0])||{},rows=s0.values||[];var fmt=troot.getAttribute('data-numfmt')||',.2f',units=troot.getAttribute('data-numunits')||'',rawDec=troot.getAttribute('data-numdec')||'auto',even=troot.getAttribute('data-even')||'transparent',odd=troot.getAttribute('data-odd')||'transparent',totbg=troot.getAttribute('data-totbg')||odd,ia=troot.getAttribute('data-ialign')||'left',da=troot.getAttribute('data-dalign')||'right';var hasRowTot=disp.table_has_row_total!==false&&headers.length>=3;var thead=tbl.tHead||tbl.querySelector('thead'),tbody=tbl.tBodies[0]||tbl.querySelector('tbody');if(thead){var tr=thead.rows[0]||thead.appendChild(document.createElement('tr'));while(tr.firstChild)tr.removeChild(tr.firstChild);headers.forEach(function(h,i){var th=document.createElement('th');th.scope='col';th.tabIndex=0;th.style.textAlign=(i===0)?ia:da;if(i===0)th.className='ly-idx-col';else if(hasRowTot&&i===headers.length-1)th.className='ly-tot-col';th.setAttribute('data-sort-column',String(i));th.setAttribute('aria-sort','none');th.textContent=String(h);var sp=document.createElement('span');sp.className='sort-indicator';sp.setAttribute('aria-hidden','true');th.appendChild(sp);tr.appendChild(th);});}if(tbody){while(tbody.firstChild)tbody.removeChild(tbody.firstChild);rows.forEach(function(r,ri){var tr=document.createElement('tr');tr.setAttribute('data-row',String(ri));tr.setAttribute('data-depth','0');var bg=(ri%2===0)?even:odd;(r||[]).forEach(function(cell,ci){var td=document.createElement('td');var isTot=hasRowTot&&ci===headers.length-1;td.className=(ci===0)?'ly-idx-col':(isTot?'ly-tot-col ly-num':'ly-num');td.style.textAlign=(ci===0)?ia:da;td.style.backgroundColor=isTot?totbg:bg;td.textContent=fmtTableCell(cell,fmt,units,rawDec);tr.appendChild(td);});tbody.appendChild(tr);});}var tfoot=tbl.tFoot||tbl.querySelector('tfoot');var cTot=disp.table_col_totals;if(disp.table_has_col_total!==false&&Array.isArray(cTot)&&cTot.length===headers.length){if(!tfoot){tfoot=document.createElement('tfoot');tbl.appendChild(tfoot);}while(tfoot.firstChild)tfoot.removeChild(tfoot.firstChild);var ftr=document.createElement('tr');ftr.className='ly-grand-total';cTot.forEach(function(cell,ci){var td=document.createElement('td');var isTot=hasRowTot&&ci===headers.length-1;td.className=(ci===0)?'ly-idx-col ly-tot-row':(isTot?'ly-tot-col ly-tot-row ly-num':'ly-tot-row ly-num');td.style.textAlign=(ci===0)?ia:da;td.style.backgroundColor=totbg;td.textContent=fmtTableCell(cell,fmt,units,rawDec);ftr.appendChild(td);});tfoot.appendChild(ftr);}else if(tfoot){tfoot.remove();}}
 function paint(result){if(result.slicerOptions)applySlicerOptions(result.slicerOptions);var keys=Object.keys(result.charts||{});requestAnimationFrame(function(){keys.forEach(function(key){var model=result.charts[key];if(model&&model.chart_type==='data_table'){var troot=document.getElementById('table-'+key);if(troot)paintTable(troot,model);return;}if(window.__lytrizeApplyModel){window.__lytrizeApplyModel(key,model);return;}var root=document.getElementById('chart-'+key);if(!root||!window.LytrizeEChartsAdapter)return;var view=String((model.display&&model.display.map_visualization)||'').toLowerCase();if(view==='globe'||view==='extruded'){root.__lytrize3dModel=model;var old=echarts.getInstanceByDom(root);if(old)old.dispose();var registered=echarts.getMap(model.data.map.id);if(registered&&window.Lytrize3DMap)Lytrize3DMap.render(root,model,registered.geoJSON||registered.geoJson||registered);return;}var oldCanvas=root.querySelector('canvas.lytrize-map-3d');if(oldCanvas){oldCanvas.remove();var oldTip=root.querySelector('.lytrize-map-3d-tip');if(oldTip)oldTip.remove();}var chart=echarts.getInstanceByDom(root);if(!chart){var renderer=model.display&&model.display.renderer==='svg'?'svg':'canvas';try{chart=echarts.init(root,null,{renderer:renderer});}catch(error){return;}}chart.__lytrizeModel=model;try{chart.setOption(window.LytrizeEChartsAdapter.buildOption(model,root.clientWidth||600,root.clientHeight||320,root),{notMerge:false,replaceMerge:['series'],lazyUpdate:true});window.LytrizeEChartsAdapter.applySatelliteBasemap(chart,model,root);}catch(error){}});(result.kpis||[]).forEach(function(kpi){var card=document.querySelector('[data-ly-kpi="'+kpi.index+'"]');if(!card)return;var value=card.querySelector('.kpi-value');var fullVal=kpi.prefix+kpi.value+kpi.suffix;if(value)value.textContent=fullVal;var sCfg=kpi.sparkline||null;var delta=card.querySelector('[data-ly-kpi-delta]');if(delta){var hideD=sCfg&&sCfg.show_delta===false;delta.textContent=hideD?'':(kpi.delta||'');var isDown=(kpi.trend_direction==='down'||String(kpi.value||'').trim().indexOf('-')===0||(kpi.delta&&(String(kpi.delta).indexOf('\u25bc')===0||kpi.delta[0]==='-')));delta.style.color=isDown?'#f87171':'#34d399';delta.title=isDown?'Negative trend':'Positive trend';}paintKpiTrend(card,kpi.trend,kpi.trend_change_pct,kpi.trend_direction,sCfg,fullVal);});var banner=document.getElementById('ly-live-banner');if(banner)banner.textContent='Interactive: '+result.selected+' / '+result.total+' rows';});}
 if(worker){
 worker.onmessage=function(event){var message=event.data||{};if(message.type==='ready'){ready=true;var hadPending=false;if(pendingCols.length){pendingCols.forEach(function(c){worker.postMessage({type:'append-columns',columns:c.columns,rows:c.rows,dtypes:c.dtypes,total_rows:c.total_rows,selection:selection()});});pendingCols=[];hadPending=true;}if(pendingModels){worker.postMessage({type:'models',models:pendingModels});pendingModels=null;}if(pendingSlicers){worker.postMessage({type:'slicers',revision:pendingSlicers.revision,slicers:pendingSlicers.slicers,selection:selection()});pendingSlicers=null;hadPending=true;}if(pendingKpis){worker.postMessage({type:'kpis',kpis:pendingKpis});pendingKpis=null;hadPending=true;}if(!hadPending)update();}else if(message.type==='columns-ready'){if(message.total)metaData.total_rows=message.total;if(message.options)applySlicerOptions(message.options);hadActiveSelection=true;update(10);}else if(message.type==='slicers-ready'){if(message.revision===slicerSyncRevision){applySlicerOptions(message.options);hadActiveSelection=true;update(10);}}else if(message.type==='models-ready'){if(window.__lytrizeHasActiveSlicers&&window.__lytrizeHasActiveSlicers()){hadActiveSelection=true;update(10);}}else if(message.type==='kpis-ready'){hadActiveSelection=true;update(10);}else if(message.type==='result'&&message.request===request)paint(message);else if(message.type==='error'){var banner=document.getElementById('ly-live-banner');if(banner)banner.textContent=message.message;}};
@@ -1867,7 +2043,8 @@ _PRINT_CSS = (
     "#board,.ly-canvas{width:100% !important;overflow:visible !important}"
     "#ly-tabs{display:none !important}"
     ".ly-page{display:block !important;position:relative !important;width:100% !important;"
-    "overflow:visible !important;page-break-after:always;break-after:page}"
+    "overflow:visible !important;box-sizing:border-box;page-break-inside:avoid;"
+    "break-inside:avoid;page-break-after:always;break-after:page}"
     ".ly-page:last-of-type{page-break-after:auto;break-after:auto}"
     ".ly-bg-layer{display:none !important}"
     ".tile{page-break-inside:avoid;break-inside:avoid}"

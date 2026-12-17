@@ -1206,6 +1206,48 @@ def build_matrix_table_chart(dataset: PolarsDataset, config: dict, *,
     except Exception:
         totals = {}
 
+    # Compute column-wise summary totals and the overall Grand Total for the
+    # pinned bottom summary row (Power BI Matrix / Tableau Grand Totals).
+    col_totals_map = {}
+    grand_total = None
+    try:
+        col_frame = dataset.frame.select(
+            pl.col(columns_col).alias("__col"),
+            pl.col(values_col).alias("__metric"),
+        )
+        valid_cols = pl.col("__col").is_not_null()
+        if dataset.schema[columns_col].is_float():
+            valid_cols = valid_cols & ~pl.col("__col").is_nan()
+        if operation == "count":
+            agg_expr = pl.col("__metric").count().alias("__total")
+        else:
+            agg_expr = _aggregate_expression(operation, "__metric").alias("__total")
+        col_tot_df, grand_df = pl.collect_all([
+            col_frame.filter(valid_cols).group_by("__col").agg(agg_expr),
+            dataset.frame.select(pl.col(values_col).alias("__metric")).select(agg_expr),
+        ])
+        col_totals_map = {
+            str(_json_scalar(r["__col"])): _json_scalar(r["__total"])
+            for r in col_tot_df.to_dicts()
+        }
+        grand_dicts = grand_df.to_dicts()
+        if grand_dicts:
+            grand_total = _json_scalar(grand_dicts[0].get("__total"))
+    except Exception:
+        col_totals_map = {}
+        grand_total = None
+
+    grand_label = {
+        "sum": "Grand Total", "mean": "Overall Average",
+        "median": "Overall Median", "min": "Overall Minimum",
+        "max": "Overall Maximum", "count": "Grand Count",
+    }.get(operation, "Grand Total")
+    col_totals_row = [
+        grand_label,
+        *[col_totals_map.get(str(column)) for column in columns],
+        grand_total,
+    ]
+
     headers = [str(index_col), *columns, total_header]
     table_rows = [
         [row, *[values.get((str(row), str(column))) for column in columns],
@@ -1293,29 +1335,53 @@ def build_matrix_table_chart(dataset: PolarsDataset, config: dict, *,
         table_theme = current_mode()
     except Exception:
         table_theme = "light"
+    _raw_style_mode = str(layout.get("table_style_mode") or "").strip().lower()
+    if _raw_style_mode not in {"clean", "heat", "data_bars"}:
+        _raw_style_mode = "heat" if bool(layout.get("table_heat_enabled", False)) else "clean"
+    _raw_show_as = str(layout.get("table_show_values_as", "actual") or "actual").strip().lower()
+    if _raw_show_as not in {"actual", "pct_row", "pct_col", "pct_grand"}:
+        _raw_show_as = "actual"
+    _typo = dict(typography or {})
     table_display = {
+        "table_is_pivot": True,
+        "table_row_label": str(index_col),
+        "table_col_label": str(columns_col),
+        "table_metric_name": f"{operation.upper()}({values_col})" if values_col else operation.upper(),
+        "table_agg": operation,
+        "table_col_totals": col_totals_row,
+        "table_has_row_total": bool(layout.get("table_show_row_totals", True)),
+        "table_has_col_total": bool(layout.get("table_show_col_totals", True)),
+        "table_style_mode": _raw_style_mode,
+        "table_show_values_as": _raw_show_as,
+        "table_heat_enabled": _raw_style_mode == "heat",
+        "table_heat_color": str(layout.get("table_heat_color", "#3b82f6")),
         "table_font_size": int(layout.get("table_font_size", 11)),
         "table_header_font_size": int(layout.get("table_header_font_size", 12)),
-        "table_row_height": int(layout.get("table_row_height", 26)),
-        "table_header_height": int(layout.get("table_header_height", 28)),
+        "table_row_height": int(layout.get("table_row_height", 28)),
+        "table_header_height": int(layout.get("table_header_height", 32)),
         "table_index_align": str(layout.get("table_index_align", "left")),
         "table_data_align": str(layout.get("table_data_align", "right")),
         "table_number_format": str(layout.get("table_number_format", ",.2f")),
         "number_format": _number_format(layout),
         "table_font_color": str(layout.get("table_font_color", "auto")),
-        "table_header_color": str(layout.get("table_header_color", "#6163df")),
+        "table_header_color": str(layout.get("table_header_color", "#4f46e5")),
         "table_stripe_even_color": str(layout.get("table_stripe_even_color", "auto")),
         "table_stripe_odd_color": str(layout.get("table_stripe_odd_color", "auto")),
-        "theme_mode": str((typography or {}).get("theme_mode") or table_theme),
+        "theme_mode": str(_typo.get("theme_mode") or table_theme),
         "table_hierarchy": hierarchy_meta,
-        "table_font_family": str((typography or {}).get("family", "Inter")),
-        "table_header_font_family": str((typography or {}).get(
-            "header_family", (typography or {}).get("family", "Inter"))),
-        "title_size": int((typography or {}).get("header_size", 20)),
-        "title_color": str((typography or {}).get("header_color", "auto")),
-        "title_font_style": str((typography or {}).get("header_font_style", "Bold")),
-        "title_align": _header_align((typography or {}).get("header_align")),
-        "text_color": str((typography or {}).get("axis_tick_color", "auto")),
+        "table_font_family": str(_typo.get("family", "Inter")),
+        "table_header_font_family": str(_typo.get(
+            "header_family", _typo.get("family", "Inter"))),
+        "title_size": int(_typo.get("header_size", 20)),
+        "title_color": str(_typo.get("header_color", "auto")),
+        "title_font_style": str(_typo.get("header_font_style", "Bold")),
+        "title_align": _header_align(_typo.get("header_align")),
+        "text_color": str(_typo.get("axis_tick_color", "auto")),
+        "tooltip": {
+            "font_size": int(_typo.get("tooltip_size", 12)),
+            "color": str(_typo.get("tooltip_color", "auto")),
+            "labels": dict(_typo.get("tooltip_labels") or {}),
+        },
         "chart_background": "transparent",
     }
     return make_chart_model(
@@ -2566,6 +2632,97 @@ def build_advanced_chart(dataset: PolarsDataset, config: dict, *,
         }
         title = f"Funnel: {metric_name} by {dimension}"
         notice_str = f"{omitted_stages} stage(s) omitted (cap={cap})" if omitted_stages else ""
+    elif kind == "radial_gauge":
+        val_row = dataset.frame.select(metric_agg_expr).collect().to_dicts()
+        raw_val = val_row[0].get("__value") if val_row else None
+        val = float(_json_scalar(raw_val) or 0.0) if raw_val is not None else 0.0
+        if not math.isfinite(val):
+            return _empty_adv("Radial Gauge", f"No finite numeric values in '{metric or 'Rows'}'.", [])
+
+        target_mode = str(config.get("target_mode") or "").strip().lower()
+        raw_target_col = config.get("target_col")
+        is_row_count_target = str(raw_target_col or "").strip().lower() == "row count"
+        target_col = None if (
+            raw_target_col in ("", "None", None, "Row count")
+            or raw_target_col not in schema
+            or raw_target_col == dataset.row_id
+        ) else raw_target_col
+
+        def _opt_float(raw):
+            if raw is None:
+                return None
+            s = str(raw).strip()
+            if not s or s.lower() in {"auto", "none", "null"}:
+                return None
+            try:
+                fv = float(s.replace(",", ""))
+                return fv if math.isfinite(fv) else None
+            except (TypeError, ValueError):
+                return None
+
+        # Priority: explicit Layout override -> Generate Manual number -> Generate Column aggregation
+        g_target = _opt_float(layout.get("gauge_target"))
+        target_label = "Target"
+        if g_target is None and target_mode in {"manual", "manual number", ""}:
+            manual_t = _opt_float(config.get("target_value"))
+            if manual_t is not None:
+                g_target = manual_t
+                target_label = "Target"
+        if g_target is None and target_mode in {"column", "column aggregation", ""} and (target_col is not None or is_row_count_target):
+            raw_t_agg = str(config.get("target_agg") or operation or "mean").strip()
+            t_cfg = {"agg": raw_t_agg}
+            t_entity = target_col if raw_t_agg.lower() in {"nunique", "distinct", "distinct count"} else None
+            t_op, t_expr, t_err = _resolve_adv_agg(dataset, t_cfg, schema, target_col, t_entity)
+            if not t_err:
+                t_row = dataset.frame.select(t_expr.alias("__target")).collect().to_dicts()
+                raw_t = t_row[0].get("__target") if t_row else None
+                if raw_t is not None:
+                    tv = float(_json_scalar(raw_t) or 0.0)
+                    if math.isfinite(tv):
+                        g_target = tv
+                        t_agg_lbl = {"sum": "Sum", "mean": "Avg", "median": "Median",
+                                     "min": "Min", "max": "Max", "count": "Count",
+                                     "nunique": "Distinct"}.get(t_op, t_op.upper())
+                        target_label = f"Target ({t_agg_lbl}({target_col or 'Rows'}))"
+
+        g_min = _opt_float(layout.get("gauge_min"))
+        g_max = _opt_float(layout.get("gauge_max"))
+        ref_hi = max(val, g_target if g_target is not None else val)
+        ref_lo = min(val, g_target if g_target is not None else val)
+        if g_min is None:
+            g_min = 0.0 if ref_lo >= 0.0 else float(math.floor(ref_lo * 1.15))
+        if g_max is None or g_max <= g_min:
+            if 0.0 <= ref_hi <= 100.0 and g_min == 0.0:
+                g_max = 100.0
+            elif ref_hi > g_min:
+                span = ref_hi - g_min
+                mag = 10.0 ** math.floor(math.log10(max(span, 1e-9)))
+                g_max = float(math.ceil((ref_hi * 1.2) / mag) * mag)
+            else:
+                g_max = g_min + 100.0
+
+        span = max(g_max - g_min, 1e-9)
+        pct_of_max = round(((val - g_min) / span) * 100.0, 2)
+        pct_of_target = round((val / g_target) * 100.0, 2) if (g_target is not None and abs(g_target) > 1e-12) else None
+        delta_target = round(val - g_target, 4) if g_target is not None else None
+
+        data = {
+            "dimensions": [],
+            "series": [{"id": metric or "count", "name": metric_name, "type": "gauge", "values": [[metric_name, val]]}],
+            "gauge": {
+                "value": val,
+                "min": g_min,
+                "max": g_max,
+                "target": g_target,
+                "target_label": target_label,
+                "pct_of_max": pct_of_max,
+                "pct_of_target": pct_of_target,
+                "delta_target": delta_target,
+                "metric_name": metric_name,
+            },
+        }
+        title = f"Radial Gauge: {metric_name}"
+        notice_str = ""
     else:
         return None
 
@@ -2656,7 +2813,7 @@ def apply_chart_model_display_options(model: dict, layout: dict,
         result["display"]["theme_mode"] = theme_mode
         return _finish_display(result)
     if model.get("chart_type") in {"sankey", "sunburst", "calendar_heatmap",
-                                   "waterfall", "funnel", }:
+                                   "waterfall", "funnel", "radial_gauge"}:
         result = dict(model)
         previous = dict(model.get("display") or {})
         num_fmt = _number_format(layout)
@@ -2700,6 +2857,16 @@ def apply_chart_model_display_options(model: dict, layout: dict,
             "funnel_gap": max(0, min(40, int((layout or {}).get("funnel_gap", previous.get("funnel_gap", 2))))),
             "funnel_min_size": max(0, min(100, int((layout or {}).get("funnel_min_size", previous.get("funnel_min_size", 0))))),
             "funnel_max_size": max(1, min(100, int((layout or {}).get("funnel_max_size", previous.get("funnel_max_size", 100))))),
+            "gauge_style": str((layout or {}).get("gauge_style", previous.get("gauge_style", "progress"))),
+            "gauge_arc": str((layout or {}).get("gauge_arc", previous.get("gauge_arc", "220"))),
+            "gauge_min": (layout or {}).get("gauge_min", previous.get("gauge_min", "")),
+            "gauge_max": (layout or {}).get("gauge_max", previous.get("gauge_max", "")),
+            "gauge_target": (layout or {}).get("gauge_target", previous.get("gauge_target", "")),
+            "gauge_show_pointer": bool((layout or {}).get("gauge_show_pointer", previous.get("gauge_show_pointer", True))),
+            "gauge_show_progress": bool((layout or {}).get("gauge_show_progress", previous.get("gauge_show_progress", True))),
+            "gauge_show_ticks": bool((layout or {}).get("gauge_show_ticks", previous.get("gauge_show_ticks", True))),
+            "gauge_value_color": str((layout or {}).get("gauge_value_color", previous.get("gauge_value_color", "")) or ""),
+            "gauge_target_color": str((layout or {}).get("gauge_target_color", previous.get("gauge_target_color", "")) or ""),
             "heatmap_colors": (
                 _heatmap_palette(
                     layout["heatmap_colorscale"],
@@ -2856,30 +3023,53 @@ def apply_chart_model_display_options(model: dict, layout: dict,
         result = dict(model)
         previous = model.get("display") or {}
         layout, typography = dict(layout or {}), dict(typography or {})
+        _prev_mode = str(previous.get("table_style_mode") or "").strip().lower()
+        if _prev_mode not in {"clean", "heat", "data_bars"}:
+            _prev_mode = "heat" if bool(previous.get("table_heat_enabled", False)) else "clean"
+        _mode = str(layout.get("table_style_mode") or "").strip().lower()
+        if _mode not in {"clean", "heat", "data_bars"}:
+            if "table_heat_enabled" in layout:
+                _mode = "heat" if bool(layout.get("table_heat_enabled")) else "clean"
+            else:
+                _mode = _prev_mode
+        _show_as = str(layout.get("table_show_values_as", previous.get("table_show_values_as", "actual")) or "actual").strip().lower()
+        if _show_as not in {"actual", "pct_row", "pct_col", "pct_grand"}:
+            _show_as = "actual"
+        _prev_tip = previous.get("tooltip") if isinstance(previous.get("tooltip"), dict) else {}
+        _tip_labels = typography.get("tooltip_labels") if isinstance(typography.get("tooltip_labels"), dict) else _prev_tip.get("labels", {})
         result["display"] = {
             **previous,
             "theme_mode": theme_mode,
+            "table_style_mode": _mode,
+            "table_show_values_as": _show_as,
+            "table_has_row_total": bool(layout.get("table_show_row_totals", previous.get("table_has_row_total", True))),
+            "table_has_col_total": bool(layout.get("table_show_col_totals", previous.get("table_has_col_total", True))),
             "table_font_size": int(layout.get("table_font_size", previous.get("table_font_size", 11))),
             "table_header_font_size": int(layout.get("table_header_font_size", previous.get("table_header_font_size", 12))),
-            "table_row_height": int(layout.get("table_row_height", previous.get("table_row_height", 26))),
-            "table_header_height": int(layout.get("table_header_height", previous.get("table_header_height", 28))),
+            "table_row_height": int(layout.get("table_row_height", previous.get("table_row_height", 28))),
+            "table_header_height": int(layout.get("table_header_height", previous.get("table_header_height", 32))),
             "table_index_align": str(layout.get("table_index_align", previous.get("table_index_align", "left"))),
             "table_data_align": str(layout.get("table_data_align", previous.get("table_data_align", "right"))),
             "table_number_format": str(layout.get("table_number_format", previous.get("table_number_format", ",.2f"))),
             "number_format": _number_format(layout) if layout.get("number_format") is not None else (previous.get("number_format") or _number_format(layout)),
             "table_font_color": str(layout.get("table_font_color", previous.get("table_font_color", "auto"))),
-            "table_header_color": str(layout.get("table_header_color", previous.get("table_header_color", "#6163df"))),
+            "table_header_color": str(layout.get("table_header_color", previous.get("table_header_color", "#4f46e5"))),
             "table_stripe_even_color": str(layout.get("table_stripe_even_color", previous.get("table_stripe_even_color", "auto"))),
             "table_stripe_odd_color": str(layout.get("table_stripe_odd_color", previous.get("table_stripe_odd_color", "auto"))),
-            "table_heat_enabled": bool(layout.get("table_heat_enabled", previous.get("table_heat_enabled", True))),
-            "table_heat_color": str(layout.get("table_heat_color", previous.get("table_heat_color", "#1e40af"))),
+            "table_heat_enabled": _mode == "heat",
+            "table_heat_color": str(layout.get("table_heat_color", previous.get("table_heat_color", "#3b82f6"))),
             "table_font_family": str(typography.get("family", previous.get("table_font_family", "Inter"))),
             "table_header_font_family": str(typography.get("header_family", typography.get("family", previous.get("table_header_font_family", "Inter")))),
-            "title_size": int(typography.get("header_size", previous.get("title_size", 14))),
+            "title_size": int(typography.get("header_size", previous.get("title_size", 20))),
             "title_font_style": str(typography.get("header_font_style", previous.get("title_font_style", "Bold"))),
             "title_align": _header_align(typography.get("header_align", previous.get("title_align", "left"))),
             "title_color": str(typography.get("header_color", previous.get("title_color", "auto"))),
             "text_color": str(typography.get("axis_tick_color", previous.get("text_color", "auto"))),
+            "tooltip": {
+                "font_size": int(typography.get("tooltip_size", _prev_tip.get("font_size", 12))),
+                "color": str(typography.get("tooltip_color", _prev_tip.get("color", "auto"))),
+                "labels": dict(_tip_labels or {}),
+            },
         }
         title = str(layout.get("title") or "").strip()
         if title:

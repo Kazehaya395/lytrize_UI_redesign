@@ -224,7 +224,7 @@ def compose_uri(spec: ConnectorSpec, *, host: str, port: int,
 def driver_status(spec: ConnectorSpec) -> str:
     """One-line availability summary for ``spec`` (never raises)."""
     if not spec.driver_modules:
-        return "reader: managed by the connector itself"
+        return "Built-in reader (managed by connector — no extra driver required)"
     try:
         import importlib.metadata as md
     except ImportError:  # pragma: no cover
@@ -232,15 +232,19 @@ def driver_status(spec: ConnectorSpec) -> str:
     found: list[str] = []
     for module in spec.driver_modules:
         try:
-            mod = importlib.import_module(module)
+            if importlib.util.find_spec(module) is None:
+                continue
         except Exception:
             continue
-        version = getattr(mod, "__version__", "")
-        if not version and md is not None:
-            try:
-                version = md.version(module.replace("_", "-"))
-            except Exception:
-                version = ""
+        version = ""
+        if md is not None:
+            for dist_name in (module, module.replace("_", "-")):
+                try:
+                    version = md.version(dist_name)
+                    if version:
+                        break
+                except Exception:
+                    continue
         found.append(f"{module} {version}".strip())
     if found:
         return "reader available: " + ", ".join(found)
@@ -248,23 +252,66 @@ def driver_status(spec: ConnectorSpec) -> str:
     return f"no reader installed — {hint}"
 
 
+def _bundled_plugin_dirs() -> list[Path]:
+    """Return resolved directories for app-bundled plugins."""
+    bundled: list[Path] = []
+    if getattr(sys, "frozen", False):
+        frozen_root = Path(getattr(sys, "_MEIPASS", Path(sys.executable).resolve().parent))
+        bundled.append((frozen_root / "plugins").resolve())
+        exe_plugins = (Path(sys.executable).resolve().parent / "plugins").resolve()
+        if exe_plugins not in bundled:
+            bundled.append(exe_plugins)
+    repo_plugins = (_REPO_ROOT / "plugins").resolve()
+    if repo_plugins not in bundled:
+        bundled.append(repo_plugins)
+    return bundled
+
+
+def _is_bundled_plugin_dir(directory: Path) -> bool:
+    """True when ``directory`` is one of the application's own bundled plugin folders."""
+    try:
+        resolved = directory.resolve()
+    except OSError:
+        return False
+    return resolved in _bundled_plugin_dirs()
+
+
 def _check_plugin_permissions(path: Path) -> None:
-    """Reject world-writable or untrusted-owner plugin files/dirs on POSIX."""
+    """Reject world-writable or untrusted-owner plugin files/dirs on POSIX.
+
+    Bundled plugins shipped inside the application's own ``plugins/`` folder
+    log a warning instead of failing when extracted from a zip archive or
+    stored on a shared/NTFS mount with permissive POSIX mode bits.
+    External/user plugin directories remain strictly enforced.
+    """
     if os.name != "posix":
         return
+    bundled = _is_bundled_plugin_dir(path.parent)
     try:
         import stat
         euid = os.geteuid() if hasattr(os, "geteuid") else None
         for target in (path.parent, path):
             st = target.stat()
             if st.st_mode & stat.S_IWOTH:
-                raise PermissionError(
-                    f"Refusing to load plugin from world-writable path: {target}"
-                )
+                if bundled:
+                    log.warning(
+                        "Bundled plugin path %s is world-writable; loading bundled connector anyway.",
+                        target,
+                    )
+                else:
+                    raise PermissionError(
+                        f"Refusing to load plugin from world-writable path: {target}"
+                    )
             if euid is not None and st.st_uid not in (euid, 0):
-                raise PermissionError(
-                    f"Refusing to load plugin owned by another user (uid={st.st_uid}): {target}"
-                )
+                if bundled:
+                    log.warning(
+                        "Bundled plugin path %s is owned by uid=%s; loading bundled connector anyway.",
+                        target, st.st_uid,
+                    )
+                else:
+                    raise PermissionError(
+                        f"Refusing to load plugin owned by another user (uid={st.st_uid}): {target}"
+                    )
     except PermissionError:
         raise
     except OSError as exc:

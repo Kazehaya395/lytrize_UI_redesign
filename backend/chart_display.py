@@ -11,6 +11,7 @@ existing callers (analysis settings widgets, theme, tests) continue to work.
 from __future__ import annotations
 
 import re
+import sys
 
 import logging
 from typing import Iterable, Optional
@@ -64,12 +65,27 @@ _installed_families_cache: Optional[set] = None
 
 
 def installed_font_families() -> set:
-    """Family names fontconfig can actually resolve on this machine."""
+    """Family names resolvable on this machine (QFontDatabase on Windows, fontconfig on Linux)."""
     global _installed_families_cache
     if _installed_families_cache is not None:
         return _installed_families_cache
 
     families: set = set()
+    if sys.platform == "win32":
+        try:
+            from PySide6.QtGui import QFontDatabase
+            from PySide6.QtWidgets import QApplication
+            if QApplication.instance() is not None:
+                for name in QFontDatabase.families():
+                    cleaned = str(name or "").strip()
+                    if cleaned:
+                        families.add(cleaned)
+        except Exception:
+            pass
+        if families:
+            _installed_families_cache = families
+        return families
+
     try:
         import subprocess
         out = subprocess.run(
@@ -851,6 +867,29 @@ def extract_tooltip_fields(chart_model: dict | None = None, config: dict | None 
             sz = _cfg_str("size_col", "size")
             if sz:
                 _add(sz, "Size", sz)
+        elif ctype == "radial_gauge":
+            gmeta = data.get("gauge") if isinstance(data.get("gauge"), dict) else {}
+            mname = str(gmeta.get("metric_name") or display.get("value_title") or _cfg_str("value_col") or "Value")
+            _add("__header__", "Header", mname)
+            _add("__value__", "Metric", mname)
+            if gmeta.get("target") is not None or _cfg_str("target_col", "target_value"):
+                tname = str(gmeta.get("target_label") or "Target")
+                _add("__target__", "Target", tname)
+        elif ctype == "data_table":
+            recipe_ct = str((model.get("recipe") or {}).get("chart_type") or "").strip().lower()
+            dims = data.get("dimensions") if isinstance(data.get("dimensions"), list) else []
+            is_pivot = bool(display.get("table_is_pivot") or recipe_ct == "matrix_table" or _cfg_str("index_col", "columns_col"))
+            if is_pivot:
+                row_def = display.get("table_row_label") or _cfg_str("index_col", "row_col") or (str(dims[0]) if dims else "Row")
+                col_def = display.get("table_col_label") or _cfg_str("columns_col", "col_col") or "Column"
+                val_def = display.get("table_metric_name") or _cfg_str("values_col", "value_col", "metric") or "Value"
+                _add("__row__", "Row", row_def)
+                _add("__col__", "Column", col_def)
+                _add("__value__", "Metric", val_def)
+            else:
+                row_def = str(dims[0]) if dims else "Row"
+                _add("__row__", "Row", row_def)
+                _add("__value__", "Value", "Value")
         elif is_special_single:
             hdr_role = "Date" if ctype == "calendar" else ("Stage" if ctype == "funnel" else "Category")
             _add("__header__", hdr_role, display.get("x_title") or _cfg_str("x", "date_col", "stage_col", "source_col", "dim_col") or hdr_role)

@@ -47,6 +47,7 @@ ANALYSIS_OPTIONS = [
     {"id": "calendar_heatmap", "icon": "🗓️", "name": "Calendar Heatmap", "desc": "Daily activity patterns"},
     {"id": "waterfall", "icon": "🌊", "name": "Waterfall", "desc": "Cumulative changes"},
     {"id": "funnel", "icon": "🔻", "name": "Funnel", "desc": "Stage conversion"},
+    {"id": "radial_gauge", "icon": "⏲️", "name": "Radial Gauge", "desc": "KPI progress & target dial"},
 ]
 
 _NATIVE_BUILDERS = {
@@ -69,6 +70,7 @@ _NATIVE_BUILDERS = {
     "calendar_heatmap": "build_advanced_chart",
     "waterfall": "build_advanced_chart",
     "funnel": "build_advanced_chart",
+    "radial_gauge": "build_advanced_chart",
 }
 
 _NEEDS_AXES = {"statistical", "distribution", "correlation", "categorical",
@@ -288,6 +290,12 @@ WIDGET_SPEC = {
         ("entity_col", "entity_col", "scalar"), ("segment_col", "segment_col", "scalar"),
         ("top_n", "top_n", "scalar"), ("agg", "agg", "scalar"), ("palette", "palette", "palette"),
     ],
+    "radial_gauge": [
+        ("value_col", "value_col", "scalar"), ("y", "y_cols", "scalar"),
+        ("target_mode", "target_mode", "scalar"), ("target_value", "target_value", "scalar"),
+        ("target_col", "target_col", "scalar"), ("target_agg", "target_agg", "scalar"),
+        ("agg", "agg", "scalar"), ("palette", "palette", "palette"),
+    ],
 }
 
 
@@ -468,6 +476,19 @@ def build_analysis_config(aid: str, df: pd.DataFrame,
             entity_col=_single_choice_value(g("entity_col", NONE), NONE),
             segment_col=_single_choice_value(g("segment_col", NONE), NONE),
             top_n=g("top_n", 60),
+        )
+    elif aid == "radial_gauge":
+        y = _single_choice_value(g("value_col", g("y", num[0] if num else NONE)), NONE)
+        raw_agg = g("agg", "Avg")
+        raw_tmode = str(g("target_mode", "None") or "None").strip()
+        raw_tagg = g("target_agg", raw_agg)
+        kwargs.update(
+            y=y, value_col=y,
+            target_mode=raw_tmode,
+            target_value=str(g("target_value", "") or "").strip(),
+            target_col=_single_choice_value(g("target_col", NONE), NONE),
+            target_agg=AGG_FUNCS.get(raw_tagg, str(raw_tagg).lower()),
+            agg=AGG_FUNCS.get(raw_agg, str(raw_agg).lower()),
         )
     elif aid == "sankey":
         raw_agg = g("agg", "Sum")
@@ -848,7 +869,7 @@ def run_analysis(aid: str, df: pd.DataFrame, roles: Optional[dict] = None,
                     config["sort"] = config["sort_by"]
                 config["chart_type"] = aid
             elif aid in {"sankey", "sunburst", "calendar_heatmap",
-                         "waterfall", "funnel"}:
+                         "waterfall", "funnel", "radial_gauge"}:
                 config["chart_type"] = aid
             builder = getattr(builders, builder_name)
             built = builder(dataset, config, roles=roles, layout=layout,

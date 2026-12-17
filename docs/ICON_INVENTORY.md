@@ -1,6 +1,6 @@
 # Lytrize UI Icon Inventory
 
-Lytrize uses a bundled **61-icon PNG pack** (63 PNG files on disk; 61 registered in `icon_registry.py`) stored under `backend/assets/Icons/` and loaded through `desktop/widgets/icon_registry.py`.
+Lytrize uses a bundled **62-icon PNG pack** (64 PNG files on disk; 62 registered in `icon_registry.py`) stored under `backend/assets/Icons/` and loaded through `desktop/widgets/icon_registry.py`.
 
 `icon_registry.py` automatically trims excess outer transparent padding around each high-resolution PNG (preserving a centered square aspect ratio with a ~2% visual margin), scales smoothly for HiDPI displays (`devicePixelRatio = 2.0`), and caches `QIcon` / `QPixmap` instances in memory.
 
@@ -17,7 +17,7 @@ Lytrize uses a bundled **61-icon PNG pack** (63 PNG files on disk; 61 registered
 
 ---
 
-## Complete Icon Inventory (61 Registered PNGs)
+## Complete Icon Inventory (62 Registered PNGs)
 
 ### 1. Sidebar & Main Workspaces (`Lytrize main pages left bar/` — 6 icons)
 | Logical Key | File Path (under `backend/assets/Icons/`) | Used For |
@@ -58,7 +58,7 @@ Lytrize uses a bundled **61-icon PNG pack** (63 PNG files on disk; 61 registered
 | `unify.model` | `Data Studio/Unify/Relationship Model (Star Schema).png` | Relationship Model (Star Schema) mode |
 | `unify.preview` | `Data Studio/Unify/Test & Preview Schema (50 rows).png` | Test & Preview Schema button |
 
-### 4. Visual Lab — 19 Analysis Types (`Visual Lab/` — 19 icons)
+### 4. Visual Lab — 20 Analysis Types (`Visual Lab/` — 20 icons)
 | Logical Key | File Path (under `backend/assets/Icons/`) | Analysis Type |
 | :--- | :--- | :--- |
 | `analysis.descriptive` | `Visual Lab/Descriptive.png` | Descriptive |
@@ -80,6 +80,7 @@ Lytrize uses a bundled **61-icon PNG pack** (63 PNG files on disk; 61 registered
 | `analysis.calendar` | `Visual Lab/Calendar Heatmap.png` | Calendar Heatmap |
 | `analysis.waterfall` | `Visual Lab/Waterfall.png` | Waterfall |
 | `analysis.funnel` | `Visual Lab/Funnel.png` | Funnel |
+| `analysis.radial_gauge` | `Visual Lab/Radial Gauge.png` | Radial Gauge |
 
 ### 5. Board Canvas — Inspector & Action Toolbar (`Board Canvas/` — 15 icons)
 | Logical Key | File Path (under `backend/assets/Icons/`) | Inspector Section |

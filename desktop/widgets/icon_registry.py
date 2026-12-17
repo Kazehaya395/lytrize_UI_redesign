@@ -99,6 +99,7 @@ ICON_PATHS: dict[str, str] = {
     "analysis.calendar": "Visual Lab/Calendar Heatmap.png",
     "analysis.waterfall": "Visual Lab/Waterfall.png",
     "analysis.funnel": "Visual Lab/Funnel.png",
+    "analysis.radial_gauge": "Visual Lab/Radial Gauge.png",
 
     # -- Board Canvas (10 Collapsible Sections) --
     "canvas.session_info": "Board Canvas/Dashboard Info.png",
@@ -176,6 +177,9 @@ _ANALYSIS_ALIASES: dict[str, str] = {
     "calendar_heatmap": "analysis.calendar",
     "waterfall": "analysis.waterfall",
     "funnel": "analysis.funnel",
+    "radial_gauge": "analysis.radial_gauge",
+    "radial gauge": "analysis.radial_gauge",
+    "gauge": "analysis.radial_gauge",
 }
 
 

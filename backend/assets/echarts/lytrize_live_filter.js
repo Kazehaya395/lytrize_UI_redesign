@@ -1126,15 +1126,31 @@ function rebuild(model, payload, idx, rootPayloadArg, idxByTableArg) {
       if (!xt) return null;
       if (ct === "matrix_table" || model.chart_type === "data_table") {
         var totHdr = ({sum:"Overall Total",mean:"Overall Average",median:"Overall Median",min:"Overall Minimum",max:"Overall Maximum",count:"Overall Count"})[effOp] || "Overall Total";
+        var grandLbl = ({sum:"Grand Total",mean:"Overall Average",median:"Overall Median",min:"Overall Minimum",max:"Overall Maximum",count:"Grand Count"})[effOp] || "Grand Total";
         out.data.dimensions = [rCol].concat(xt.cols).concat([totHdr]);
-        out.data.series = [{id: "pivot", name: "Pivot Table", type: "table",
-          values: xt.rows.map(function (rk) {
-            return [rk].concat(xt.cols.map(function (ck) {
-              var bucket = xt.cells[rk + "\u0000" + ck];
-              return bucket && bucket.length ? calcList(bucket, effOp) : null;
-            })).concat([xt.rowTotals[rk] && xt.rowTotals[rk].length ? calcList(xt.rowTotals[rk], effOp) : null]);
-          })}];
-        if (out.display) out.display.table_hierarchy = [];
+        var colBuckets = xt.cols.map(function () { return []; });
+        var allBucket = [];
+        var tRows = xt.rows.map(function (rk) {
+          var rowVals = xt.cols.map(function (ck, ci) {
+            var bucket = xt.cells[rk + "\u0000" + ck];
+            if (bucket && bucket.length) {
+              for (var bi = 0; bi < bucket.length; bi++) {
+                colBuckets[ci].push(bucket[bi]);
+                allBucket.push(bucket[bi]);
+              }
+              return calcList(bucket, effOp);
+            }
+            return null;
+          });
+          var rTot = xt.rowTotals[rk] && xt.rowTotals[rk].length ? calcList(xt.rowTotals[rk], effOp) : null;
+          return [rk].concat(rowVals).concat([rTot]);
+        });
+        out.data.series = [{id: "pivot", name: "Pivot Table", type: "table", values: tRows}];
+        out.display = out.display || {};
+        out.display.table_hierarchy = [];
+        out.display.table_col_totals = [grandLbl].concat(colBuckets.map(function (b) {
+          return b.length ? calcList(b, effOp) : null;
+        })).concat([allBucket.length ? calcList(allBucket, effOp) : null]);
         return out;
       }
       var hPts = [], hVals = [];
@@ -1694,6 +1710,61 @@ function rebuild(model, payload, idx, rootPayloadArg, idxByTableArg) {
       out.data.series = [{id: wfS0.id || "wf", name: wfS0.name || "value", type: "bar", values: wfPairs}];
       out.data.waterfall_totals = wfTotals;
       out.data.waterfall_steps = wfSteps;
+      return out;
+    }
+    if (ct === "radial_gauge") {
+      var gValCol = firstCol(cfg, METK);
+      var gVi = (gValCol && gValCol !== "Row count") ? payload.columns.indexOf(gValCol) : -1;
+      var gTgtMode = String(cfg.target_mode || "").trim().toLowerCase();
+      var gTgtCol = (cfg.target_col && cfg.target_col !== "None") ? cfg.target_col : null;
+      var gTgtRowCount = gTgtCol === "Row count";
+      var gTi = (gTgtCol && !gTgtRowCount) ? payload.columns.indexOf(gTgtCol) : -1;
+      var gRawTOp = String(cfg.target_agg || op || "mean").trim().toLowerCase();
+      var gTOp = gRawTOp === "avg" ? "mean" : (gRawTOp === "distinct" || gRawTOp === "distinct count" ? "nunique" : (gRawTOp === "row count" ? "count" : gRawTOp));
+      var gVals = [], gEnts = [], gTgts = [], gTgtEnts = [];
+      idx.forEach(function (r) {
+        var v = gVi >= 0 ? numVal(payload.rows[gVi][r]) : 1;
+        if (v !== null && isFinite(v)) gVals.push(v);
+        if (op === "nunique") gEnts.push(gVi >= 0 ? payload.rows[gVi][r] : r);
+        if (gTi >= 0) {
+          var rawTv = payload.rows[gTi][r];
+          if (gTOp === "nunique") {
+            if (rawTv !== null && rawTv !== undefined && rawTv !== "") gTgtEnts.push(rawTv);
+          } else if (gTOp === "count") {
+            if (rawTv !== null && rawTv !== undefined && rawTv !== "") gTgts.push(1);
+          } else {
+            var tv = numVal(rawTv);
+            if (tv !== null && isFinite(tv)) gTgts.push(tv);
+          }
+        }
+      });
+      var gNewVal = advCalc(gVals, gEnts, gVi >= 0 ? op : "count");
+      if (!isFinite(gNewVal)) gNewVal = 0;
+      var prevGauge = Object.assign({}, (model.data && model.data.gauge) || {});
+      var gNewTgt = prevGauge.target != null ? Number(prevGauge.target) : null;
+      if (gTgtMode === "none") {
+        gNewTgt = null;
+      } else if (gTgtMode === "manual number" || gTgtMode === "manual") {
+        var parsedM = Number(String(cfg.target_value || "").replace(/,/g, ""));
+        gNewTgt = isFinite(parsedM) && String(cfg.target_value || "").trim() !== "" ? parsedM : gNewTgt;
+      } else if (gTgtRowCount) {
+        gNewTgt = idx.length;
+      } else if (gTi >= 0) {
+        gNewTgt = advCalc(gTgts, gTgtEnts, gTOp);
+      }
+      var gMinV = prevGauge.min != null ? Number(prevGauge.min) : 0;
+      var gMaxV = prevGauge.max != null ? Number(prevGauge.max) : 100;
+      if (gMaxV <= gMinV) gMaxV = gMinV + 100;
+      var gSpanV = Math.max(gMaxV - gMinV, 1e-9);
+      prevGauge.value = gNewVal;
+      prevGauge.target = gNewTgt;
+      prevGauge.pct_of_max = Math.round(((gNewVal - gMinV) / gSpanV) * 10000) / 100;
+      prevGauge.pct_of_target = (gNewTgt !== null && Math.abs(gNewTgt) > 1e-12)
+        ? Math.round((gNewVal / gNewTgt) * 10000) / 100 : null;
+      prevGauge.delta_target = gNewTgt !== null ? Math.round((gNewVal - gNewTgt) * 10000) / 10000 : null;
+      out.data.gauge = prevGauge;
+      var gS0 = (out.data.series && out.data.series[0]) || {id: gValCol || "count", name: prevGauge.metric_name || "Value", type: "gauge"};
+      out.data.series = [Object.assign({}, gS0, {values: [[gS0.name || prevGauge.metric_name || "Value", gNewVal]]})];
       return out;
     }
     if (ct === "funnel") {

@@ -1,0 +1,523 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Lytrize — Open-Source Local-First Desktop BI &amp; Analytics</title>
+  <meta name="description" content="An open-source analytics tool for analysts, built by an analyst — with privacy, simplicity, and universal compatibility at its core.">
+  <meta property="og:title" content="Lytrize Analytics Desktop">
+  <meta property="og:description" content="Offline-first desktop Business Intelligence powered by PySide6, Polars, DuckDB, Apache ECharts 6, and MapLibre GL.">
+  <meta property="og:type" content="website">
+  <link rel="icon" type="image/png" href="assets/img/lytrize.png">
+  <script>
+    try {
+      var t = localStorage.getItem("lytrize-site-theme");
+      if (t === "dark" || (!t && window.matchMedia("(prefers-color-scheme: dark)").matches)) {
+        document.documentElement.setAttribute("data-theme", "dark");
+      }
+    } catch (e) {}
+  </script>
+  <link rel="stylesheet" href="assets/css/styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+  <div id="site-header-mount"></div>
+
+  <main id="main-content">
+    <!-- 1. Enterprise Editorial Hero -->
+    <section class="hero">
+      <div class="container hero-inner">
+        <div>
+          <span class="eyebrow">Lytrize Analytics Desktop &middot; Open Source (MIT)</span>
+          <h1>Turn raw local data into interactive decisions.</h1>
+          <p class="hero-lead">
+            An open-source analytics tool for analysts, built by an analyst — with privacy, simplicity, and universal compatibility at its core.
+          </p>
+          <div class="hero-actions">
+            <a class="btn btn-primary" href="downloads.html">Download for Windows &amp; Linux</a>
+            <a class="btn btn-outline" href="user-guide.html">Read User Guide</a>
+          </div>
+          <div class="hero-specs">
+            <div>
+              <span class="hero-spec-val">100% Local</span>
+              <span class="hero-spec-lbl">SQLite WAL &amp; Parquet storage</span>
+            </div>
+            <div>
+              <span class="hero-spec-val">8 GB RAM Tuned</span>
+              <span class="hero-spec-lbl">Polars &amp; capped DuckDB core</span>
+            </div>
+            <div>
+              <span class="hero-spec-val">Zero-Server HTML</span>
+              <span class="hero-spec-lbl">Offline interactive exports</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Realistic KDE Plasma Breeze Desktop Preview -->
+        <div class="kde-window" data-tab-group="hero-app">
+          <div class="kde-titlebar">
+            <span class="kde-titlebar-left">
+              <img src="assets/img/lytrize.png" alt="" width="16" height="16">
+              <span>Lytrize Analytics Desktop</span>
+            </span>
+            <span class="kde-controls" aria-hidden="true">
+              <span class="kde-btn" title="Minimize">
+                <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 6l5 5 5-5"/></svg>
+              </span>
+              <span class="kde-btn" title="Maximize">
+                <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 10l5-5 5 5"/></svg>
+              </span>
+              <span class="kde-btn kde-btn-close" title="Close">
+                <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+              </span>
+            </span>
+          </div>
+
+          <div class="app-shell">
+            <div class="app-sidebar" role="tablist" aria-label="Lytrize workspaces">
+              <button type="button" class="app-nav-item active" role="tab" aria-selected="true" data-tab-target="h-canvas">
+                <img src="assets/img/icons/board-canvas.png" alt=""> Board Canvas
+              </button>
+              <button type="button" class="app-nav-item" role="tab" aria-selected="false" data-tab-target="h-studio">
+                <img src="assets/img/icons/data-studio.png" alt=""> Data Studio
+              </button>
+              <button type="button" class="app-nav-item" role="tab" aria-selected="false" data-tab-target="h-lab">
+                <img src="assets/img/icons/visual-lab.png" alt=""> Visual Lab
+              </button>
+              <button type="button" class="app-nav-item" role="tab" aria-selected="false" data-tab-target="h-vault">
+                <img src="assets/img/icons/vault-sync.png" alt=""> Vault &amp; Sync
+              </button>
+            </div>
+
+            <div class="app-stage">
+              <!-- Board Canvas Preview -->
+              <div class="tab-panel active" data-tab-panel="h-canvas">
+                <div class="app-stage-header">
+                  <span class="app-stage-title">Executive Overview &middot; Multi-Page Board</span>
+                  <span class="status-tag success">Offline HTML Ready</span>
+                </div>
+                <div class="app-kpi-row" style="margin-top:12px;">
+                  <div class="app-kpi">
+                    <span class="app-kpi-label">Net Revenue</span>
+                    <span class="app-kpi-value">$2.48M</span>
+                  </div>
+                  <div class="app-kpi">
+                    <span class="app-kpi-label">Gross Margin</span>
+                    <span class="app-kpi-value">41.6%</span>
+                  </div>
+                  <div class="app-kpi">
+                    <span class="app-kpi-label">Active Slicers</span>
+                    <span class="app-kpi-value">FY 2026</span>
+                  </div>
+                </div>
+                <div class="app-chart-box" style="margin-top:10px;">
+                  <div style="display:flex;justify-content:space-between;font-size:0.75rem;color:var(--text-muted);">
+                    <span>Revenue &amp; Margin % by Quarter (Dual-Axis)</span>
+                    <span>ECharts 6</span>
+                  </div>
+                  <div class="mini-bars" aria-hidden="true">
+                    <div class="mini-bar" style="height:48%"></div>
+                    <div class="mini-bar" style="height:64%"></div>
+                    <div class="mini-bar" style="height:58%"></div>
+                    <div class="mini-bar alt" style="height:82%"></div>
+                    <div class="mini-bar" style="height:74%"></div>
+                    <div class="mini-bar" style="height:90%"></div>
+                    <div class="mini-bar alt" style="height:96%"></div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Data Studio Preview -->
+              <div class="tab-panel" data-tab-panel="h-studio">
+                <div class="app-stage-header">
+                  <span class="app-stage-title">Data Studio &middot; 7-Tab Data Cleaner</span>
+                  <span class="status-tag">Star Schema Active</span>
+                </div>
+                <div class="app-chart-box" style="margin-top:12px;padding:0;overflow:hidden;">
+                  <table class="mini-table">
+                    <thead>
+                      <tr><th>Order_ID</th><th>Region</th><th>Revenue</th><th>Margin %</th></tr>
+                    </thead>
+                    <tbody>
+                      <tr><td>ORD-4102</td><td>North</td><td>$14,200</td><td>43.2%</td></tr>
+                      <tr><td>ORD-4103</td><td>West</td><td>$9,850</td><td>39.8%</td></tr>
+                      <tr><td>ORD-4104</td><td>East</td><td>$21,400</td><td>45.1%</td></tr>
+                      <tr><td>ORD-4105</td><td>South</td><td>$11,640</td><td>40.5%</td></tr>
+                    </tbody>
+                  </table>
+                </div>
+                <div style="margin-top:10px;font-size:0.76rem;color:var(--text-muted);">
+                  Applied Steps: Trim Text &rarr; Cast Int64 &rarr; Remove Duplicates &rarr; <code>DIVIDE(Profit, Revenue)</code>
+                </div>
+              </div>
+
+              <!-- Visual Lab Preview -->
+              <div class="tab-panel" data-tab-panel="h-lab">
+                <div class="app-stage-header">
+                  <span class="app-stage-title">Visual Lab &middot; 20 Analysis Types</span>
+                  <span class="status-tag">33 Palettes</span>
+                </div>
+                <div class="app-chart-box" style="margin-top:12px;">
+                  <div style="font-size:0.76rem;color:var(--text-muted);margin-bottom:8px;">
+                    Dynamic per-field tooltip labels &middot; Colorblind-safe &amp; dual-axis presets
+                  </div>
+                  <div style="display:flex;gap:6px;margin-bottom:12px;">
+                    <span style="width:22px;height:22px;border-radius:4px;background:#3b49df;"></span>
+                    <span style="width:22px;height:22px;border-radius:4px;background:#f97366;"></span>
+                    <span style="width:22px;height:22px;border-radius:4px;background:#0ea5e9;"></span>
+                    <span style="width:22px;height:22px;border-radius:4px;background:#10b981;"></span>
+                    <span style="width:22px;height:22px;border-radius:4px;background:#f59e0b;"></span>
+                  </div>
+                  <div style="font-size:0.78rem;color:var(--text-secondary);line-height:1.5;">
+                    Bar, Dual-Axis, Line/Area, Time Series, Scatter, Heatmap, Pivot Table, MapLibre 3D Map, Waterfall, Funnel, Sankey, Treemap, Sunburst, Rose &amp; Statistical Tests.
+                  </div>
+                </div>
+              </div>
+
+              <!-- Vault & Sync Preview -->
+              <div class="tab-panel" data-tab-panel="h-vault">
+                <div class="app-stage-header">
+                  <span class="app-stage-title">Vault &amp; Sync &middot; Local SQLite WAL</span>
+                  <span class="status-tag">Up to 200 Sessions</span>
+                </div>
+                <div class="app-chart-box" style="margin-top:12px;">
+                  <div style="font-size:0.8rem;color:var(--text-secondary);line-height:1.6;">
+                    <strong>Portable Session Packages:</strong> Back up sessions, models, semantic metrics, and Applied Steps into a single archive.<br><br>
+                    <strong>Update Session Dataset:</strong> Point any saved dashboard at a newer CSV, Parquet, Excel, or SQL table and replay transformations automatically.
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 2. Sticky In-Page Sub-Navigation (Power BI style) -->
+    <nav class="subnav-bar" aria-label="Page sections">
+      <div class="container subnav-inner">
+        <ul class="subnav-links">
+          <li><a href="#workspaces" class="active">Workspaces</a></li>
+          <li><a href="#capabilities">Capabilities</a></li>
+          <li><a href="#architecture">Engineering</a></li>
+          <li><a href="#faq">FAQ</a></li>
+        </ul>
+        <a class="text-link" href="downloads.html" style="font-size:0.84rem;white-space:nowrap;">
+          Get v2.0.0
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12h14M13 5l7 7-7 7"/></svg>
+        </a>
+      </div>
+    </nav>
+
+    <!-- 3. Power BI Style Split-Accordion Workspace Showcase -->
+    <section id="workspaces" class="section">
+      <div class="container">
+        <div class="section-header">
+          <span class="eyebrow">Integrated Workflow</span>
+          <h2>From messy spreadsheets to board-ready reports in one desktop app.</h2>
+          <p>Five purpose-built workspaces share a unified session state, transformation pipeline, and local SQLite persistence.</p>
+        </div>
+
+        <div class="showcase-grid" data-showcase>
+          <div class="accordion-rail">
+            <div class="rail-item active" data-showcase-target="sc-studio">
+              <button type="button" class="rail-trigger" aria-expanded="true">
+                <span>Data Studio &amp; 7-Tab Data Cleaner</span>
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 9l6 6 6-6"/></svg>
+              </button>
+              <div class="rail-body">
+                Import CSV, Parquet, Excel, SQLite/SQL, Google Drive, or OneDrive/SharePoint. Clean text, regex-replace, validate rules, handle numeric outliers, profile datasets, and remove duplicates with bounded 256 MiB undo/redo.
+                <div style="margin-top:10px;"><a class="text-link" href="user-guide.html#data-studio">Explore Data Studio <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12h14M13 5l7 7-7 7"/></svg></a></div>
+              </div>
+            </div>
+
+            <div class="rail-item" data-showcase-target="sc-modeling">
+              <button type="button" class="rail-trigger" aria-expanded="false">
+                <span>Star-Schema Modeling &amp; Semantic Metrics</span>
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 9l6 6 6-6"/></svg>
+              </button>
+              <div class="rail-body">
+                Link tables with cardinality, cross-filter direction, Date Table marking, and Sort-by-Column rules. Write safe AST-compiled DAX-style measures (<code>SUMX</code>, <code>CALCULATE</code>, <code>KEEPFILTERS</code>, <code>YTD</code>, <code>PREV_YEAR</code>) with zero <code>eval()</code>.
+                <div style="margin-top:10px;"><a class="text-link" href="user-guide.html#formulas-metrics">View Formula Reference <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12h14M13 5l7 7-7 7"/></svg></a></div>
+              </div>
+            </div>
+
+            <div class="rail-item" data-showcase-target="sc-visual">
+              <button type="button" class="rail-trigger" aria-expanded="false">
+                <span>Visual Lab: 20 Analysis Types &amp; 33 Palettes</span>
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 9l6 6 6-6"/></svg>
+              </button>
+              <div class="rail-body">
+                Explore statistical tests, dual-axis bars, heatmaps, pivot tables, waterfalls, funnels, Sankey diagrams, and 3D MapLibre GL maps — styled with 33 palettes and dynamic per-field tooltip text editing.
+                <div style="margin-top:10px;"><a class="text-link" href="user-guide.html#visual-lab">Explore Visual Lab <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12h14M13 5l7 7-7 7"/></svg></a></div>
+              </div>
+            </div>
+
+            <div class="rail-item" data-showcase-target="sc-board">
+              <button type="button" class="rail-trigger" aria-expanded="false">
+                <span>Board Canvas &amp; Zero-Server HTML Export</span>
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 9l6 6 6-6"/></svg>
+              </button>
+              <div class="rail-body">
+                Build responsive multi-page dashboards (3–4 charts per row with dynamic X-axis auto-tilt, progressive clutter hiding, and container-responsive KPIs &amp; slicers). Export to multi-column Landscape PDF, PNG, or a single self-contained HTML file that runs completely offline in any browser.
+                <div style="margin-top:10px;"><a class="text-link" href="user-guide.html#board-canvas">Learn About Exports <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12h14M13 5l7 7-7 7"/></svg></a></div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Right Dynamic KDE Preview Panel -->
+          <div class="kde-window">
+            <div class="kde-titlebar">
+              <span class="kde-titlebar-left">
+                <img src="assets/img/lytrize.png" alt="" width="16" height="16">
+                <span>Lytrize &middot; Interactive Preview</span>
+              </span>
+              <span class="kde-controls" aria-hidden="true">
+                <span class="kde-btn"><svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 6l5 5 5-5"/></svg></span>
+                <span class="kde-btn"><svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 10l5-5 5 5"/></svg></span>
+                <span class="kde-btn kde-btn-close"><svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 4l8 8M12 4l-8 8"/></svg></span>
+              </span>
+            </div>
+
+            <div style="padding:28px;">
+              <div class="tab-panel active" data-showcase-panel="sc-studio">
+                <img src="assets/img/icons/data-studio.png" alt="Data Studio" width="44" height="44" style="margin-bottom:14px;">
+                <h3 style="margin:0 0 8px;">Deterministic Data Preparation</h3>
+                <p style="margin:0 0 16px;color:var(--text-muted);font-size:0.94rem;">Every cleaning step previews its exact row impact before committing, writes a reproducible JSON step to Applied Steps, and rolls back automatically if a deleted step breaks a downstream column.</p>
+                <div class="table-wrap" style="margin:0;">
+                  <table class="mini-table">
+                    <thead><tr><th>Cleaner Tab</th><th>Key Operations</th></tr></thead>
+                    <tbody>
+                      <tr><td><strong>Text &amp; Regex</strong></td><td>Trim, case, strip HTML/digits, regex find &amp; replace</td></tr>
+                      <tr><td><strong>Numeric &amp; Profile</strong></td><td>Round (0–12), clamp (<code>&plusmn;inf</code> safe), IQR/Z-score outliers</td></tr>
+                      <tr><td><strong>Dtype &amp; Rows</strong></td><td>Direct <code>Int64</code> casting, exact &amp; subset deduplication</td></tr>
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              <div class="tab-panel" data-showcase-panel="sc-modeling">
+                <img src="assets/img/icons/data-studio.png" alt="Semantic Metrics" width="44" height="44" style="margin-bottom:14px;">
+                <h3 style="margin:0 0 8px;">Safe AST Formula &amp; Metric Compiler</h3>
+                <p style="margin:0 0 14px;color:var(--text-muted);font-size:0.94rem;">Leaf aggregation deduplication compiles shared sub-expressions once, cutting Polars and JS aggregation work by 33–40% on ratio and YoY measures.</p>
+                <pre class="code-block" style="margin:0;"><code>// YoY Revenue Growth (compiled into 2 deduplicated leaves)
+DIVIDE(
+  SUM(Sales.Revenue) - PREV_YEAR(SUM(Sales.Revenue), Calendar.Date),
+  PREV_YEAR(SUM(Sales.Revenue), Calendar.Date)
+)</code></pre>
+              </div>
+
+              <div class="tab-panel" data-showcase-panel="sc-visual">
+                <img src="assets/img/icons/visual-lab.png" alt="Visual Lab" width="44" height="44" style="margin-bottom:14px;">
+                <h3 style="margin:0 0 8px;">Apache ECharts 6 &amp; MapLibre GL</h3>
+                <p style="margin:0 0 14px;color:var(--text-muted);font-size:0.94rem;">33 curated palettes including dual-axis high-contrast pairs and Okabe-Ito / IBM colorblind-safe themes. Dynamic tooltip fields strip <code>TableName.</code> prefixes automatically and debounce edits smoothly.</p>
+                <div class="callout" style="margin:0;">
+                  <strong>8 GB RAM WebView Pruner:</strong> Visual Lab keeps at most 2 hidden Chromium views alive, reclaiming 160–300 MB of renderer memory automatically.
+                </div>
+              </div>
+
+              <div class="tab-panel" data-showcase-panel="sc-board">
+                <img src="assets/img/icons/board-canvas.png" alt="Board Canvas" width="44" height="44" style="margin-bottom:14px;">
+                <h3 style="margin:0 0 8px;">Interactive Offline HTML Dashboards</h3>
+                <p style="margin:0 0 14px;color:var(--text-muted);font-size:0.94rem;">Share a single HTML file over email or Slack. An embedded Web Worker (<code>lytrize_live_filter.js</code>) handles numeric/date sliders, cross-filtering, delegated table sorting, and grouped time-intelligence measures offline.</p>
+                <div class="callout" style="margin:0;">
+                  <strong>Benchmark (100,000 rows):</strong> Numeric slider filter + bar rebuild completes in <strong>20.3 ms</strong> inside the browser worker.
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 4. High-Contrast Enterprise Capability Band (Power BI / SAP style) -->
+    <section id="capabilities" class="section-band">
+      <div class="container">
+        <div class="section-header">
+          <span class="eyebrow">Core Capabilities</span>
+          <h2>See what you can do with Lytrize</h2>
+          <p>Engineered to replace fragmented spreadsheet macros and costly cloud BI seats with a single fast desktop workflow.</p>
+        </div>
+
+        <div class="band-grid">
+          <article class="band-item">
+            <div class="band-icon">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+            </div>
+            <h3>Local-First by Design</h3>
+            <p>Zero mandatory accounts, zero telemetry, and local SQLite WAL persistence. Optional Google Drive and OneDrive connectors use OS-native encrypted token storage.</p>
+          </article>
+
+          <article class="band-item">
+            <div class="band-icon">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+            </div>
+            <h3>Polars + DuckDB Performance</h3>
+            <p>Columnar lazy execution with cached CSV encoding detection, bounded 192 MiB filter mask caches, and automatic &le;1,024 MB DuckDB memory caps on 8 GB laptops.</p>
+          </article>
+
+          <article class="band-item">
+            <div class="band-icon">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><path d="M8.59 13.51l6.83 3.98M15.41 6.51l-6.82 3.98"/></svg>
+            </div>
+            <h3>Multi-Table Star Schemas</h3>
+            <p>Model fact and dimension tables with cardinality rules, single/bidirectional cross-filtering, Date Tables, and lookup deduplication without fan-out inflation.</p>
+          </article>
+
+          <article class="band-item">
+            <div class="band-icon">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 3v18h18"/><path d="M7 16l4-4 4 4 5-6"/></svg>
+            </div>
+            <h3>20 Interactive Visuals</h3>
+            <p>From executive dual-axis bars and waterfalls to statistical hypothesis tests, pivot tables, Sankey flows, and MapLibre GL 3D extruded globes.</p>
+          </article>
+
+          <article class="band-item">
+            <div class="band-icon">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+            </div>
+            <h3>Self-Contained HTML Exports</h3>
+            <p>Export responsive multi-page boards with 6-zone tabs, sliders, search/Top-N slicers, and cross-filtering into one standalone offline HTML file — or print pixel-faithful multi-column Landscape PDFs and PNGs.</p>
+          </article>
+
+          <article class="band-item">
+            <div class="band-icon">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+            </div>
+            <h3>Portable Session Vault</h3>
+            <p>Package entire dashboards into portable backups or swap in next month's CSV/Parquet/SQL table while replaying every cleaning step automatically.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- 5. Alternating Editorial Spotlights (SAP / Tableau style) -->
+    <section id="architecture" class="section">
+      <div class="container">
+        <div class="spotlight-row">
+          <div class="spotlight-copy">
+            <span class="eyebrow">Built for Everyday Hardware</span>
+            <h3>Engineered specifically for 8 GB RAM laptops.</h3>
+            <p>Heavy BI tools routinely exhaust memory on standard work laptops. Lytrize v2.0.0 enforces hard, transparent memory budgets across every subsystem.</p>
+            <ul class="check-list">
+              <li><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><polyline points="20 6 9 17 4 12"/></svg><span>DuckDB auto-scales to <strong>&le; 1,024 MB</strong> and cleans temp spill files on exit.</span></li>
+              <li><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><polyline points="20 6 9 17 4 12"/></svg><span>Filter mask cache bounded at <strong>4 entries / 192 MiB</strong>; undo/redo capped at <strong>256 MiB</strong>.</span></li>
+              <li><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><polyline points="20 6 9 17 4 12"/></svg><span>Off-screen Chromium views pruned to 2 alive, saving 160–300 MB RAM.</span></li>
+            </ul>
+            <a class="text-link" href="developer-guide.html#architecture">Read Architecture Guide <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12h14M13 5l7 7-7 7"/></svg></a>
+          </div>
+          <div class="spotlight-visual">
+            <div class="card">
+              <h3 style="margin-bottom:12px;">v2.0.0 Memory &amp; Speed Profile</h3>
+              <div class="table-wrap" style="margin:0;">
+                <table>
+                  <thead><tr><th>Subsystem</th><th>v2.0.0 Guardrail / Result</th></tr></thead>
+                  <tbody>
+                    <tr><td>DuckDB Limit (&le;8 GB host)</td><td><code>&lt;= 1024 MB</code>, <code>&lt;= 4</code> threads</td></tr>
+                    <tr><td>CSV Encoding Detection</td><td>64-entry cache (<strong>3.3&times;–100&times; faster</strong>)</td></tr>
+                    <tr><td>Metric Leaf Compilation</td><td><strong>33%–40% fewer</strong> aggregations</td></tr>
+                    <tr><td>HTML 100K-Row Filter</td><td><strong>20.3 ms</strong> filter + bar rebuild</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="spotlight-row reverse">
+          <div class="spotlight-copy">
+            <span class="eyebrow">Why v2.0.0?</span>
+            <h3>Seven months of evolution — from Streamlit prototype to native Qt 6 desktop.</h3>
+            <p>Started on May 25 as a Streamlit web prototype and later a browser-based desktop launcher, Lytrize was completely re-architected into a native PySide6 + Polars + DuckDB application to eliminate browser-loop limitations.</p>
+            <a class="text-link" href="about.html">Read the Full Story <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12h14M13 5l7 7-7 7"/></svg></a>
+          </div>
+          <div class="spotlight-visual">
+            <div class="card">
+              <div class="timeline" style="gap:10px;">
+                <div style="display:flex;justify-content:space-between;padding-bottom:10px;border-bottom:1px solid var(--border);">
+                  <strong>May 25</strong><span style="color:var(--text-muted);font-size:0.9rem;">Initial Streamlit web prototype</span>
+                </div>
+                <div style="display:flex;justify-content:space-between;padding-bottom:10px;border-bottom:1px solid var(--border);">
+                  <strong>Mid-Year</strong><span style="color:var(--text-muted);font-size:0.9rem;">Desktop Streamlit browser launcher</span>
+                </div>
+                <div style="display:flex;justify-content:space-between;">
+                  <strong style="color:var(--brand-ink);">v2.0.0</strong><span style="color:var(--text);font-size:0.9rem;font-weight:600;">Full native PySide6 + Polars + DuckDB overhaul</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 6. SAP-Style Horizontal CTA Banner -->
+    <section class="section" style="padding-top:0;">
+      <div class="container">
+        <div class="cta-banner">
+          <div>
+            <h2>Open-source, MIT licensed, and ready for your datasets.</h2>
+            <p>Download native installers for Windows and Linux (.deb / .rpm), or clone the repository and run from Python 3.11+.</p>
+          </div>
+          <div style="display:flex;gap:12px;flex-wrap:wrap;">
+            <a class="btn btn-white" href="downloads.html">Download v2.0.0</a>
+            <a class="btn btn-outline" href="developer-guide.html" style="color:#ffffff;border-color:rgba(255,255,255,0.32);">Developer Guide</a>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 7. Enterprise Hairline FAQ (Power BI / SAP style) -->
+    <section id="faq" class="section section-subtle">
+      <div class="container">
+        <div class="faq-header">
+          <div>
+            <span class="eyebrow">Answers</span>
+            <h2 style="margin:0;font-size:clamp(1.6rem,2.6vw,2.1rem);letter-spacing:-0.025em;">Frequently asked questions</h2>
+          </div>
+          <div class="faq-controls">
+            <button type="button" data-faq-action="expand">Expand all</button>
+            <span style="color:var(--border-strong);">|</span>
+            <button type="button" data-faq-action="collapse">Collapse all</button>
+          </div>
+        </div>
+
+        <div class="faq-list">
+          <div class="faq-item">
+            <button type="button" class="faq-trigger" aria-expanded="false" aria-controls="hfaq-1">
+              <span>Is Lytrize really free and offline-first?</span>
+              <span class="faq-plus" aria-hidden="true">+</span>
+            </button>
+            <div id="hfaq-1" class="faq-panel">Yes. Lytrize is open-source under the MIT License. All datasets, models, dashboards, and sessions are stored locally in SQLite and Parquet on your machine with no telemetry or mandatory cloud account.</div>
+          </div>
+          <div class="faq-item">
+            <button type="button" class="faq-trigger" aria-expanded="false" aria-controls="hfaq-2">
+              <span>Can stakeholders open my dashboards without installing Lytrize?</span>
+              <span class="faq-plus" aria-hidden="true">+</span>
+            </button>
+            <div id="hfaq-2" class="faq-panel">Yes. Exporting a Board Canvas to Interactive HTML produces a single self-contained HTML file with an embedded Web Worker. Recipients can switch tabs, drag numeric/date sliders, sort tables, and cross-filter charts offline in any modern browser.</div>
+          </div>
+          <div class="faq-item">
+            <button type="button" class="faq-trigger" aria-expanded="false" aria-controls="hfaq-3">
+              <span>Which platforms and file formats are supported?</span>
+              <span class="faq-plus" aria-hidden="true">+</span>
+            </button>
+            <div id="hfaq-3" class="faq-panel">Installers are packaged for Windows (.exe) and Linux (.deb and .rpm), with full source execution on Python 3.11+. Data Studio imports CSV, TSV, Parquet, Excel (.xlsx/.xls), read-only SQLite, SQL databases via DBAPI/SQLAlchemy, and optional Google Drive / OneDrive / SharePoint files.</div>
+          </div>
+          <div class="faq-item">
+            <button type="button" class="faq-trigger" aria-expanded="false" aria-controls="hfaq-4">
+              <span>Are there any current limitations I should know about?</span>
+              <span class="faq-plus" aria-hidden="true">+</span>
+            </button>
+            <div id="hfaq-4" class="faq-panel"><code>USERELATIONSHIP(...)</code> inactive-relationship overrides evaluate in the desktop Polars engine only (standalone HTML evaluates active relationships). For tables exceeding 250,000 rows, pre-aggregating before HTML export or exporting to PDF/PNG is recommended.</div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div id="site-footer-mount"></div>
+  <script src="assets/js/site-config.js"></script>
+  <script src="assets/js/layout.js"></script>
+  <script src="assets/js/main.js"></script>
+</body>
+</html>

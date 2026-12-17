@@ -129,15 +129,28 @@ def make_board(objects: Iterable[dict], *, style: Optional[dict] = None,
     }
 
 
-def validate_board(document: Any) -> dict:
-    """Validate an untrusted JSON document and return a normalized copy."""
+def migrate_board_model(document: Any) -> dict:
+    """Upgrade older board schemas to BOARD_VERSION; reject future versions clearly."""
     if not isinstance(document, dict):
         raise BoardModelError("board document must be an object")
     version = document.get("version")
-    if version != BOARD_VERSION:
+    if isinstance(version, bool) or not isinstance(version, int) or version < 1:
         raise BoardModelError(
             f"unsupported board version {version!r}; expected {BOARD_VERSION}"
         )
+    if version > BOARD_VERSION:
+        raise BoardModelError(
+            f"board version {version} requires a newer version of Lytrize Analytics Desktop "
+            f"(supported up to v{BOARD_VERSION})"
+        )
+    out = dict(document)
+    out["version"] = BOARD_VERSION
+    return out
+
+
+def validate_board(document: Any) -> dict:
+    """Validate (and migrate if needed) an untrusted JSON document and return a normalized copy."""
+    document = migrate_board_model(document)
     objects = document.get("objects")
     if not isinstance(objects, list):
         raise BoardModelError("board objects must be a list")

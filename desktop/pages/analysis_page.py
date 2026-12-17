@@ -1772,11 +1772,42 @@ class AnalysisPage(QWidget):
         self._refresh_charts()
         self.bridge.save_draft()
 
+    def _resolve_edit_chart_type(self, uid: str) -> str:
+        """Resolve and normalize a chart's Visual Lab analysis ID from bridge state."""
+        _aliases = {
+            "bar": "categorical",
+            "pie": "pie_chart",
+            "pie_donut": "pie_chart",
+            "line": "line_area",
+            "area": "line_area",
+            "scatter": "scatter_plot",
+            "heatmap": "matrix_heatmap",
+            "rose": "nightingale_rose",
+            "gauge": "radial_gauge",
+            "map": "map_plot",
+            "pivot": "matrix_table",
+            "table": "data_table",
+        }
+        raw = str(self.bridge.get(f"chart_type_{uid}", "") or "").strip()
+        if not raw:
+            meta = self.bridge.get(f"chart_meta_{uid}", {})
+            if isinstance(meta, dict):
+                raw = str(meta.get("chart_type") or "").strip()
+        if not raw:
+            for entry in (self.bridge.get("charts", []) or []):
+                if entry and str(entry[0]) == str(uid) and len(entry) >= 3 and isinstance(entry[2], dict):
+                    raw = str(entry[2].get("chart_type") or "").strip()
+                    break
+        resolved = _aliases.get(raw.lower(), raw)
+        if resolved:
+            self.bridge.set(f"chart_type_{uid}", resolved)
+        return resolved
+
     def _on_edit_chart(self, uid: str) -> None:
         """Edit a chart: load its analysis type + stored settings (all three
         tabs) into the form and bind it as the Re-Generate target, so the
         user only has to change what they actually want."""
-        chart_type = self.bridge.get(f"chart_type_{uid}", "")
+        chart_type = self._resolve_edit_chart_type(uid)
         if not chart_type:
             return
 
@@ -1972,5 +2003,5 @@ class AnalysisPage(QWidget):
             pending = self.bridge.pop("_pending_edit_chart", None)
         except Exception:
             pending = None
-        if pending and self.bridge.get(f"chart_type_{pending}", ""):
+        if pending and self._resolve_edit_chart_type(pending):
             self._on_edit_chart(pending)

@@ -91,13 +91,26 @@ def make_chart_model(*, uid: str, chart_type: str, title: str,
     }
 
 
-def validate_chart_model(value: Any) -> dict:
-    """Validate a decoded or caller-supplied chart model."""
+def migrate_chart_model(value: Any) -> dict:
+    """Upgrade older chart model schemas to CHART_MODEL_VERSION; reject future versions clearly."""
     if not isinstance(value, dict):
         raise ChartModelError("chart model must be an object")
     version = value.get("schema_version")
-    if isinstance(version, bool) or version != CHART_MODEL_VERSION:
+    if isinstance(version, bool) or not isinstance(version, int) or version < 1:
         raise ChartModelError(f"unsupported chart model version: {version!r}")
+    if version > CHART_MODEL_VERSION:
+        raise ChartModelError(
+            f"chart model version {version} requires a newer version of Lytrize Analytics Desktop "
+            f"(supported up to v{CHART_MODEL_VERSION})"
+        )
+    out = dict(value)
+    out["schema_version"] = CHART_MODEL_VERSION
+    return out
+
+
+def validate_chart_model(value: Any) -> dict:
+    """Validate (and migrate if needed) a decoded or caller-supplied chart model."""
+    value = migrate_chart_model(value)
     return make_chart_model(
         uid=value.get("uid"), chart_type=value.get("chart_type"),
         title=value.get("title", ""), data=value.get("data"),

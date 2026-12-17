@@ -401,6 +401,7 @@
     var isCalendar = model.chart_type === "calendar_heatmap";
     var isWaterfall = model.chart_type === "waterfall";
     var isFunnel = model.chart_type === "funnel";
+    var isGauge = model.chart_type === "radial_gauge";
     var isGlobeMap = false;
     var isCategorical = model.chart_type === "categorical" || model.chart_type === "bar";
     var isScatter = model.chart_type === "scatter_plot" || model.chart_type === "scatter";
@@ -988,6 +989,203 @@
         labelLine: {show: display.funnel_label_position === "outside"},
         itemStyle: {borderColor: display.funnel_border_color || "#fff", borderWidth: Number(display.funnel_border_width || 1)},
         emphasis: {label: {fontWeight: "bold"}}}];
+    } else if (isGauge) {
+      var gMeta = (model.data && model.data.gauge) || {};
+      var gSeries0 = series[0] || {};
+      var gRawVal = gMeta.value != null ? cleanNumber(gMeta.value)
+        : (gSeries0.values && gSeries0.values[0] ? cleanNumber(gSeries0.values[0][1]) : 0);
+      var gVal = gRawVal !== null ? gRawVal : 0;
+      var parseOptNum = function (v) {
+        if (v === null || v === undefined) return null;
+        var s = String(v).trim();
+        if (!s || s.toLowerCase() === "auto" || s.toLowerCase() === "none") return null;
+        var n = Number(s);
+        return isFinite(n) ? n : null;
+      };
+      var gMinDisp = parseOptNum(display.gauge_min);
+      var gMaxDisp = parseOptNum(display.gauge_max);
+      var gTgtDisp = parseOptNum(display.gauge_target);
+      var gMin = gMinDisp !== null ? gMinDisp : (cleanNumber(gMeta.min) !== null ? cleanNumber(gMeta.min) : 0);
+      var gMax = gMaxDisp !== null ? gMaxDisp : (cleanNumber(gMeta.max) !== null ? cleanNumber(gMeta.max) : 100);
+      if (gMax <= gMin) gMax = gMin + 100;
+      var gTarget = gTgtDisp !== null ? gTgtDisp : cleanNumber(gMeta.target);
+      var gMetricName = String(gMeta.metric_name || gSeries0.name || display.value_title || "Value");
+      var gStyle = String(display.gauge_style || "progress").toLowerCase();
+      var gArcDeg = String(display.gauge_arc || "220");
+      var gAngles = {
+        "180": [180, 0],
+        "220": [200, -20],
+        "270": [225, -45],
+        "300": [240, -60]
+      }[gArcDeg] || [200, -20];
+      var gStartAngle = gAngles[0], gEndAngle = gAngles[1];
+      var gShowPtr = display.gauge_show_pointer !== false;
+      var gShowProg = display.gauge_show_progress !== false;
+      var gShowTicks = display.gauge_show_ticks !== false;
+      var gPal0 = (Array.isArray(color) && color.length) ? color[0] : "#6366f1";
+      var gPal1 = (Array.isArray(color) && color.length > 1) ? color[1] : "#06b6d4";
+      var gPal2 = (Array.isArray(color) && color.length > 2) ? color[2] : (gPal1 || "#f97316");
+      var gValColorRaw = String(display.gauge_value_color || "").trim();
+      var gTgtColorRaw = String(display.gauge_target_color || "").trim();
+      var gAccent = (gValColorRaw && gValColorRaw.toLowerCase() !== "auto") ? gValColorRaw : gPal0;
+      var gTargetColor = (gTgtColorRaw && gTgtColorRaw.toLowerCase() !== "auto") ? gTgtColorRaw : gPal2;
+      var isDarkTheme = String(display.theme_mode || "").toLowerCase() === "dark";
+      var gTrackColor = isDarkTheme ? "rgba(148,163,184,0.22)" : "rgba(15,23,42,0.10)";
+      var gZoneColors = gStyle === "zones"
+        ? [[0.5, "#ef4444"], [0.8, "#f59e0b"], [1, "#10b981"]]
+        : (gStyle === "speedometer"
+          ? [[0.3, gAccent], [0.7, gPal1], [1, gTargetColor]]
+          : [[1, gTrackColor]]);
+      // Compute pixel-exact bounding box below top title (or above bottom title)
+      // so the gauge arc, outer ticks, and target needle never collide with the title
+      // even when squeezed into a compact dashboard card.
+      var gOuterExtra = (gTarget !== null ? 9 : 0) + (gShowTicks ? 7 : 0);
+      var gTopPad = (titleText && topTitle ? (titleBand + 8) : 8) + gOuterExtra;
+      var gBottomPad = (titleText && !topTitle ? (titleBand + 8) : 8) + (gShowTicks ? 4 : 0);
+      var gAvailH = Math.max(52, height - gTopPad - gBottomPad);
+      var gAvailW = Math.max(68, width - 16 - gOuterExtra * 2);
+      var gBotFactor = gArcDeg === "180" ? 0.20 : (gArcDeg === "220" ? 0.54 : (gArcDeg === "270" ? 0.78 : 0.90));
+      var gRadiusPx = Math.max(24, Math.floor(Math.min(gAvailW * 0.48, gAvailH / (1 + gBotFactor))));
+      var gSpanH = gRadiusPx * (1 + gBotFactor);
+      var gCenterYPx = Math.round(gTopPad + gRadiusPx + Math.max(0, (gAvailH - gSpanH) * 0.5));
+      var minDim = Math.max(64, gRadiusPx * 2);
+      var gCompact = minDim < 180;
+      var gLineWidth = Math.max(7, Math.min(18, Math.round(gRadiusPx * 0.14)));
+      var gCenterY = gCenterYPx;
+      var gRadius = gRadiusPx;
+      var gDetailSize = Math.max(12, Math.min(34, Math.round(gRadiusPx * 0.28)));
+      var gTitleSize = Math.max(10, Math.min(14, Math.round(gRadiusPx * 0.11)));
+      var gSpan = Math.max(gMax - gMin, 1e-9);
+      var gPctMax = ((gVal - gMin) / gSpan) * 100;
+      var gPctTgt = (gTarget !== null && Math.abs(gTarget) > 1e-12) ? (gVal / gTarget) * 100 : null;
+      var gDeltaTgt = gTarget !== null ? (gVal - gTarget) : null;
+
+      option.legend = {show: false};
+      option.tooltip.trigger = "item";
+      option.tooltip.formatter = function () {
+        var customHdr = (customTooltipMap.__header__ && String(customTooltipMap.__header__).trim())
+          ? String(customTooltipMap.__header__).trim() : gMetricName;
+        var rawValMapped = customTooltipMap["__value__"] || customTooltipMap[gMetricName]
+          || customTooltipMap[stripTablePrefix(gMetricName)] || customTooltipMap["__series_0__"];
+        var valLbl = (rawValMapped && String(rawValMapped).trim())
+          ? String(rawValMapped).trim()
+          : resolveTooltipLabel(gMetricName, display.value_title || gMetricName || "Value", 0);
+        var lines = [
+          "<b>" + escHtml(customHdr) + "</b>",
+          escHtml(valLbl) + ": " + escHtml(tooltipValueFormatter(gVal)),
+          "Scale: " + escHtml(formatLyValue(gMin, labelNumberFormat)) + " &ndash; " + escHtml(formatLyValue(gMax, labelNumberFormat)) + " (" + gPctMax.toFixed(1) + "%)"
+        ];
+        if (gTarget !== null) {
+          var tDefault = String(gMeta.target_label || "Target");
+          var tLbl = resolveTooltipLabel("__target__", tDefault);
+          lines.push(escHtml(tLbl) + ": " + escHtml(tooltipValueFormatter(gTarget)) +
+            (gPctTgt !== null ? " (" + gPctTgt.toFixed(1) + "% achieved)" : ""));
+          var sign = gDeltaTgt >= 0 ? "+" : "";
+          lines.push("Delta vs " + escHtml(tLbl) + ": " + sign + escHtml(tooltipValueFormatter(gDeltaTgt)));
+        }
+        return lines.join("<br/>");
+      };
+
+      var gaugeSeries = [{
+        id: "radial-gauge-0",
+        type: "gauge",
+        universalTransition: animEnabled,
+        min: gMin,
+        max: gMax,
+        startAngle: gStartAngle,
+        endAngle: gEndAngle,
+        center: ["50%", gCenterY],
+        radius: gRadius,
+        splitNumber: gCompact ? 4 : 5,
+        progress: {
+          show: gShowProg && gStyle !== "zones",
+          roundCap: true,
+          width: gLineWidth,
+          itemStyle: {color: gAccent}
+        },
+        pointer: {
+          show: gShowPtr,
+          icon: gStyle === "speedometer" ? "path://M2.9,0.7L2.9,0.7c1.4,0,2.6,1.2,2.6,2.6v115c0,1.4-1.2,2.6-2.6,2.6l0,0c-1.4,0-2.6-1.2-2.6-2.6V3.3C0.3,1.9,1.4,0.7,2.9,0.7z" : "triangle",
+          length: gStyle === "speedometer" ? "64%" : "58%",
+          width: gStyle === "speedometer" ? 5 : 8,
+          offsetCenter: [0, gStyle === "speedometer" ? "-8%" : "-12%"],
+          itemStyle: {color: gAccent}
+        },
+        anchor: {
+          show: gShowPtr,
+          showAbove: true,
+          size: gCompact ? 10 : 14,
+          itemStyle: {borderWidth: 3, borderColor: gAccent, color: isDarkTheme ? "#0f172a" : "#ffffff"}
+        },
+        axisLine: {
+          roundCap: gStyle === "progress",
+          lineStyle: {width: gLineWidth, color: gZoneColors}
+        },
+        axisTick: {
+          show: gShowTicks && !gCompact,
+          distance: -gLineWidth - 6,
+          length: 5,
+          lineStyle: {color: axisInk, width: 1, opacity: 0.45}
+        },
+        splitLine: {
+          show: gShowTicks,
+          distance: -gLineWidth - 8,
+          length: gCompact ? 6 : 10,
+          lineStyle: {color: axisInk, width: 1.5, opacity: 0.6}
+        },
+        axisLabel: Object.assign(
+          fontStyle(typography, "body", Math.max(9, Number(typography.axis_tick_size || 10)), axisInk),
+          {
+            show: gShowTicks && !gCompact,
+            distance: Math.round(gLineWidth + Math.max(20, Math.max(9, Number(typography.axis_tick_size || 10)) * 1.7)),
+            formatter: function (v) { return formatLyValue(v, labelNumberFormat); }
+          }
+        ),
+        title: Object.assign(
+          fontStyle(typography, "body", gTitleSize, axisInk),
+          {
+            show: !gCompact,
+            offsetCenter: [0, gArcDeg === "180" ? "16%" : "48%"]
+          }
+        ),
+        detail: Object.assign(fontStyle(typography, "body", gDetailSize, valueLabelColor), {
+          valueAnimation: animEnabled,
+          fontWeight: 700,
+          offsetCenter: [0, gArcDeg === "180" ? "-12%" : "28%"],
+          formatter: function (v) { return formatLyValue(v, labelNumberFormat); }
+        }),
+        data: [{value: gVal, name: gMetricName}]
+      }];
+
+      if (gTarget !== null) {
+        gaugeSeries.push({
+          id: "radial-gauge-target",
+          type: "gauge",
+          silent: true,
+          min: gMin,
+          max: gMax,
+          startAngle: gStartAngle,
+          endAngle: gEndAngle,
+          center: ["50%", gCenterY],
+          radius: gRadius,
+          axisLine: {show: false},
+          axisTick: {show: false},
+          splitLine: {show: false},
+          axisLabel: {show: false},
+          detail: {show: false},
+          title: {show: false},
+          pointer: {
+            show: true,
+            icon: "rect",
+            length: Math.max(12, gLineWidth + 8),
+            width: 3,
+            offsetCenter: [0, -(100 - Math.round((gLineWidth / Math.max(gRadiusPx * 2, 1)) * 100)) + "%"],
+            itemStyle: {color: gTargetColor, shadowBlur: 4, shadowColor: "rgba(0,0,0,0.25)"}
+          },
+          data: [{value: gTarget}]
+        });
+      }
+      option.series = gaugeSeries;
     } else if (isMap) {
       var mapMeta = model.data.map || {};
       var mapDisplay = display;

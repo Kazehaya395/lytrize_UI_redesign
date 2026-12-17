@@ -393,12 +393,15 @@ class SqlSource:
         return self.query
 
     def _resolve_sqlite_path(self) -> Optional[Path]:
-        """Resolve sqlite path."""
+        """Resolve sqlite path (handles POSIX and Windows drive-letter URIs)."""
         raw = self.uri
         m = re.match(r"^sqlite:///(.+)$", raw)
         if not m:
             return None
-        target = Path(m.group(1)).expanduser()
+        raw_path = m.group(1).strip()
+        if re.match(r"^/[A-Za-z]:", raw_path):
+            raw_path = raw_path[1:]
+        target = Path(raw_path).expanduser()
         return target if target.is_file() else None
 
     def _read(self):
@@ -409,8 +412,7 @@ class SqlSource:
             return pl.read_database(query, self.connection)
         sqlite_path = self._resolve_sqlite_path()
         if sqlite_path is not None:
-            from urllib.parse import quote as _url_quote
-            ro_uri = f"file:{_url_quote(str(sqlite_path.resolve()))}?mode=ro"
+            ro_uri = f"{sqlite_path.resolve().as_uri()}?mode=ro"
             conn = sqlite3.connect(ro_uri, uri=True)
             try:
                 conn.execute("PRAGMA query_only = ON")

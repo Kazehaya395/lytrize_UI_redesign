@@ -18,7 +18,7 @@ from .map_plot import MapPlotSettings
 from .outlier import OutlierSettings
 from .advanced import (SankeySettings, SunburstSettings, CalendarHeatmapSettings,
                        GlobeMapSettings, WaterfallSettings, FunnelSettings,
-                       RoseSettings)
+                       RadialGaugeSettings, RoseSettings)
 
 # Every analysis type the old app declared, in ``chart_settings.py`` order. The
 # chain is deliberate: each builder inherits the nearest one whose tab shape it
@@ -42,6 +42,7 @@ _REGISTRY['sunburst'] = SunburstSettings
 _REGISTRY['calendar_heatmap'] = CalendarHeatmapSettings
 _REGISTRY['waterfall'] = WaterfallSettings
 _REGISTRY['funnel'] = FunnelSettings
+_REGISTRY['radial_gauge'] = RadialGaugeSettings
 _REGISTRY['outlier'] = OutlierSettings
 def register(aid: str, cls: Type[AnalysisSettingsBase]) -> None:
     """Register the value."""

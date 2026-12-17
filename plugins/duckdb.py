@@ -32,9 +32,10 @@ def _compose_duckdb_uri(
     raw = str(database or "").strip() or str(host or "").strip()
     if not raw:
         return "duckdb:///"
-    if raw.startswith("duckdb:///"):
+    if raw.lower().startswith("duckdb:///"):
         return raw
-    return f"duckdb:///{raw}"
+    normalized = raw.replace("\\", "/")
+    return f"duckdb:///{normalized}"
 
 
 class DuckDBSource(SqlSource):
@@ -47,6 +48,8 @@ class DuckDBSource(SqlSource):
         m = re.match(r"^duckdb:///(.+)$", raw, flags=re.IGNORECASE)
         target_str = m.group(1) if m else raw
         target_str = target_str.strip()
+        if re.match(r"^/[A-Za-z]:", target_str):
+            target_str = target_str[1:]
         if not target_str:
             raise DataSourceError(
                 "DuckDB connector requires a path to a .duckdb file."

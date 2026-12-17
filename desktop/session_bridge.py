@@ -966,17 +966,17 @@ class SessionBridge(QObject):
         if not draft:
             return False
 
-        # -- DataFrame (separate parquet snapshot, not in the draft row) --
-        if self._manager.df is None:
+        # -- Load parquet snapshot first (applied after scalar/source metadata below) --
+        df = self._manager.df
+        loaded_snapshot_df = None
+        if df is None:
             try:
-                df = self._manager.load_df_snapshot(user_id)
+                loaded_snapshot_df = self._manager.load_df_snapshot(user_id)
+                df = loaded_snapshot_df
             except Exception as exc:
                 log.warning("restore_draft: load_df_snapshot failed: %s", exc)
+                loaded_snapshot_df = None
                 df = None
-            if df is not None:
-                # Use bridge.set_df() so df_changed/cache/polars invariants run.
-                # Do not reset pipeline here; pipeline_json is restored below.
-                self.set_df(df, reset_pipeline=False)
 
         # -- Charts: one bulk write so charts_changed fires once --
         try:
@@ -1070,6 +1070,14 @@ class SessionBridge(QObject):
             log.warning("restore_draft: model_json failed: %s", exc)
             self.set_data_model(None)
 
+        # Apply the restored DataFrame AFTER file_name, pipeline, and source_spec
+        # are populated so every df_changed listener (Data Studio, Visual Lab, Board)
+        # sees complete dataset metadata on the first signal.
+        if loaded_snapshot_df is not None:
+            self.set_df(loaded_snapshot_df, reset_pipeline=False)
+            if not self.pipeline.steps:
+                self.pipeline.base_df = self._manager.df
+
         # -- Free-canvas placement BEFORE charts_changed fires --
         try:
             tile_geometry = json.loads(draft.get("tile_geometry_json") or "{}")
@@ -1080,17 +1088,54 @@ class SessionBridge(QObject):
                 tile_geometry["__mode__"] = "free"
             self._manager.set("tile_geometry", tile_geometry)
 
+        try:
+            fallback_meta_map = json.loads(draft.get("chart_meta_json") or "{}")
+            if not isinstance(fallback_meta_map, dict):
+                fallback_meta_map = {}
+        except (ValueError, TypeError):
+            fallback_meta_map = {}
+
+        _CT_ALIASES = {
+            "bar": "categorical",
+            "pie": "pie_chart",
+            "pie_donut": "pie_chart",
+            "line": "line_area",
+            "area": "line_area",
+            "scatter": "scatter_plot",
+            "heatmap": "matrix_heatmap",
+            "rose": "nightingale_rose",
+            "gauge": "radial_gauge",
+            "map": "map_plot",
+            "pivot": "matrix_table",
+            "table": "data_table",
+        }
+
         charts: list = []
         for entry in (restored or []):
             uid, title, model = entry[0], entry[1], entry[2]
             desc = entry[3] if len(entry) > 3 else ""
             chart_type = entry[4] if len(entry) > 4 else ""
-            meta = entry[5] if len(entry) > 5 else {}
+            raw_meta = entry[5] if len(entry) > 5 and isinstance(entry[5], dict) else {}
+            fb_meta = fallback_meta_map.get(uid) if isinstance(fallback_meta_map.get(uid), dict) else {}
+            meta = dict(fb_meta)
+            meta.update(raw_meta)
+            # Backfill recipe config into meta if missing so Visual Lab edit settings prefill
+            if isinstance(model, dict):
+                recipe_cfg = (model.get("recipe") or {}).get("config")
+                if isinstance(recipe_cfg, dict) and recipe_cfg and not meta.get("config"):
+                    meta.setdefault("config", dict(recipe_cfg))
+            raw_ct = str(
+                chart_type
+                or meta.get("chart_type")
+                or (model.get("chart_type") if isinstance(model, dict) else "")
+                or ""
+            ).strip()
+            resolved_ct = _CT_ALIASES.get(raw_ct.lower(), raw_ct)
             charts.append((uid, title, model))
             if desc:
                 self._manager.set_note(uid, desc)
-            if chart_type:
-                self._manager.set(f"chart_type_{uid}", chart_type)
+            if resolved_ct:
+                self._manager.set(f"chart_type_{uid}", resolved_ct)
             if meta:
                 self._manager.set(f"chart_meta_{uid}", dict(meta))
 
@@ -1125,6 +1170,10 @@ class SessionBridge(QObject):
                 page_state.apply_to_bridge(self._manager.set, None)
         except Exception as exc:
             log.warning("restore_draft: page state failed: %s", exc)
+
+        # Notify Visual Lab & Board Canvas after page_state + metadata are all in place.
+        if charts:
+            self.charts_changed.emit(charts)
 
         log.info("restore_draft: restored %d chart(s) for user %s",
                  len(charts), user_id)

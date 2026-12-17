@@ -100,8 +100,8 @@ def _guard_crasher_emoji_fonts() -> bool:
         conf_path = conf_dir / "fonts.conf"
         # Rewrite only when changed: fontconfig caches on mtime and a fresh
         # write on every launch would force a full font re-scan each start.
-        if not conf_path.exists() or conf_path.read_text() != conf:
-            conf_path.write_text(conf)
+        if not conf_path.exists() or conf_path.read_text(encoding="utf-8") != conf:
+            conf_path.write_text(conf, encoding="utf-8")
         os.environ["FONTCONFIG_FILE"] = str(conf_path)
         return True
     except OSError as exc:
@@ -127,8 +127,21 @@ def main() -> int:
     _guard_crasher_emoji_fonts()
 
     # Prevent Chromium Linux GPU/Vulkan rasterization compositor dropouts
-    os.environ.setdefault("QTWEBENGINE_CHROMIUM_FLAGS",
-                          "--disable-vulkan-surface --disable-gpu-rasterization --disable-zero-copy")
+    if sys.platform.startswith("linux"):
+        os.environ.setdefault(
+            "QTWEBENGINE_CHROMIUM_FLAGS",
+            "--disable-vulkan-surface --disable-gpu-rasterization --disable-zero-copy",
+        )
+
+    # Set explicit Windows taskbar AppUserModelID so the app icon groups cleanly
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+                "Lytrize.Analytics.Desktop.2"
+            )
+        except Exception:
+            pass
 
     # High-DPI: crisp fractional geometry and high-res pixmaps at any DPI.
     # Both attributes are deprecated and no-ops in Qt 6 (high-DPI scaling is

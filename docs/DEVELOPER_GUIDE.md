@@ -14,7 +14,7 @@ Lytrize strictly separates its native **PySide6 (Qt 6)** UI shell from a zero-Qt
 │  ├─ pages/        Home, Data Studio, Visual Lab, Board Canvas, Vault,   │
 │  │                Column Manager, Data Cleaner, Semantic Metrics Studio │
 │  ├─ widgets/      ChartCard, EChartsView, NewTableDialog, PageTabBar,   │
-│  │                CombineDialog, analysis_settings/ (19), ReportExporter│
+│  │                CombineDialog, analysis_settings/ (20), ReportExporter│
 │  └─ session_bridge.py  Qt Signals + In-Memory State + Draft Auto-Save   │
 ├─────────────────────────────────────────────────────────────────────────┤
 │ backend/services/ (Core Engines — Strictly Zero Qt Dependency)          │
@@ -44,7 +44,7 @@ Lytrize strictly separates its native **PySide6 (Qt 6)** UI shell from a zero-Qt
 | `desktop/app.py`, `main_window.py` | Application bootstrap, theme manager (`desktop/theme.py`), sidebar navigation, and SQLite auto-draft recovery prompt. |
 | `desktop/session_bridge.py` | Central Qt signal bus wrapping `SessionManager`: holds active `df`, `PolarsDataset`, `RelationshipModel`, `SemanticCatalog`, `TransformationPipeline`, charts, KPIs, slicers, pages, and draft auto-save/restore. |
 | `desktop/workers.py` | Background `QThread` workers for file import, `TransformWorker`, `AnalysisWorker`, `SlicerPushdownWorker`, `ReportInputsWorker`, and `RefreshWorker`. |
-| `desktop/widgets/icon_registry.py` | **61-PNG registered** bundled icon loader (`get_icon`, `get_pixmap`, `make_icon_title`) with auto-trim & HiDPI scaling (tracked in `docs/ICON_INVENTORY.md`). |
+| `desktop/widgets/icon_registry.py` | **62-PNG registered** bundled icon loader (`get_icon`, `get_pixmap`, `make_icon_title`) with auto-trim & HiDPI scaling (tracked in `docs/ICON_INVENTORY.md`). |
 | `desktop/pages/home_page.py` | **Lytrize Hub:** Up to 200 recent sessions, workspace stats, and strict unique-ID rename/delete/launch actions. |
 | `desktop/pages/upload_page.py` | **Data Studio:** Local/DB/cloud import, **New Table / Edit Definition** derived-table actions, Cloud Sync bar, opt-in Auto-Sync, Unify/Relationship dialog, preview grid (`DataFrameModel`), and 6 prep tabs. |
 | `desktop/widgets/new_table_dialog.py` | **Derived Table Builder:** `NewTableDialog`, `_PreviewWorker(QThread)`, `_UniqueValuesPickerDialog`, and `_FilterValueCell` supporting all 7 modes, searchable unique-values picker, conditional aggregations, post-agg formulas, and `N:1` auto-linking. |
@@ -52,7 +52,7 @@ Lytrize strictly separates its native **PySide6 (Qt 6)** UI shell from a zero-Qt
 | `desktop/pages/column_manager_panel.py` | Add Column (Formula + Guided Builders: Conditional, SWITCH, Group/Recode, Binning, Date Diff, Window), Remove Column, and Rename Column with live Preview & Relationship/Metric impact check. |
 | `desktop/pages/data_cleaner_panel.py` | 7-tab Data Cleaner UI (Text Clean, Find & Replace, Validate, String Ops, Numeric Clean, Profile, Duplicates & Rows). |
 | `desktop/pages/metrics_panel.py` | **Semantic Metrics Studio:** Guided Builder + `fx` formula editor, folders, formatting, live validation, and portable JSON pack export/import. |
-| `desktop/pages/analysis_page.py` & `desktop/widgets/analysis_settings/` | **Visual Lab:** All **19 analysis types** registered in `analysis_settings/__init__.py::_REGISTRY` (including `data_table.py::DataTableSettings`), linked-table column toggle (`chk_include_lookups`), dynamic tooltip sync, and hidden WebView pruner (`max_alive=2`). |
+| `desktop/pages/analysis_page.py` & `desktop/widgets/analysis_settings/` | **Visual Lab:** All **20 analysis types** registered in `analysis_settings/__init__.py::_REGISTRY` (including `data_table.py::DataTableSettings`), linked-table column toggle (`chk_include_lookups`), dynamic tooltip sync, and hidden WebView pruner (`max_alive=2`). |
 | `desktop/pages/dashboard_page.py` & `desktop/widgets/page_tab_bar.py` | **Board Canvas:** Free/grid layout, extracted 6-zone resizable tab bar (`_ResizableTabButton`, `_PageTabBar`), cached slicer bounds/distinct values, KPI/story/slicer dialogs, save/restore (`_semantic_catalog` persisted in `source_spec_json`), and HTML/PDF/PNG exports. |
 | `desktop/widgets/report_exporter.py` | Offscreen `QWebEngineView` PDF/PNG capture using `SETTLE_JS` (with MapLibre/3D canvas detection) and `PRE_PRINT_REVEAL_JS` to reveal and resize pages `2..N` before `printToPdf`. |
 | `desktop/pages/profile_page.py` | **Vault & Sync:** Atomic `.lybackup` temp-dir staging (`_stage_backup` / `_commit_staged_backup`), zero-data Dashboard Blueprints, and multi-table session dataset refresh. |
@@ -69,7 +69,7 @@ Lytrize strictly separates its native **PySide6 (Qt 6)** UI shell from a zero-Qt
 | `metric_engine.py` | Safe recursive-descent Metric AST parser & DAG compiler (zero `eval()`): `AGGREGATE_FUNCTIONS` (21 aliases), `SCOPE_FUNCTIONS`, `TIME_INTEL_FUNCTIONS` (14 aliases), `POST_AGG_FUNCTIONS` (14), cycle detection, and `LeafAggregate` deduplication. |
 | `semantic_query_planner.py` | Multi-grain relationship-aware planner: groups `LeafAggregate`s by native grain, propagates slicers, joins pre-aggregated results (zero fan-out), and evaluates post-agg AST. |
 | `expression_engine.py` | Safe Polars AST compiler for Calculated Columns & Derived Table post-agg formulas: **42 whitelisted `ALLOWED_FORMULA_FUNCTIONS`**, quote-aware standalone `[Column Name]` & backtick rewriting in `formula_to_node()`, currency-safe `_to_numeric_expr()`, and `RELATED()`. |
-| `polars_chart_service.py` & `polars_map_chart_service.py` | Builders for all **19 visual types** returning `ChartModel` JSON v1 (including `build_data_table_chart`), plus `apply_chart_model_display_options()`. All 9 map/choropleth/GeoJSON/flow/route builders live in `polars_map_chart_service.py` (bottom helper import avoids circular imports). |
+| `polars_chart_service.py` & `polars_map_chart_service.py` | Builders for all **20 visual types** returning `ChartModel` JSON v1 (including `build_data_table_chart`), plus `apply_chart_model_display_options()`. All 9 map/choropleth/GeoJSON/flow/route builders live in `polars_map_chart_service.py` (bottom helper import avoids circular imports). |
 | `analysis_service.py` & `kpi_service.py` | Visual Lab dispatch layer and KPI card / sparkline evaluation engine. |
 | `filter_service.py` & `slicer_service.py` | Polars row-mask evaluation (`dtype.is_temporal()`, boolean coercion, null-safe `not_in`), 32-entry LRU `_DISTINCT_CACHE`, serialized slicer cache keys, and bounded mask cache (`_MASK_CACHE_MAX_ENTRIES = 4`, `192 MiB`). |
 | `transform_service.py`, `pipeline_service.py`, `transformation_models.py` | Vectorized Polars cleaning/dtype ops (including Excel `Datetime` → `time`/`timedelta64[ns]`), unified Preview/Apply `TransformationSpec` contract, `lytrize_recipe_v1` envelope (25 MB cap + legacy bare-list compat), `verify_steps_against_state()`, and bounded checkpoints (`5` / `256 MiB`). |
@@ -201,7 +201,7 @@ node --check docs/website/assets/js/layout.js
 node --check docs/website/assets/js/main.js
 node --check docs/website/assets/js/site-config.js
 
-# 3. Full headless unit, SQLite, AST, real-dataset, and live Node.js suite (124 tests)
+# 3. Full headless unit, SQLite, AST, real-dataset, and live Node.js suite (129 tests)
 python3 -m unittest tests/test_packaging_and_contracts.py tests/test_full_audit_hardening_r27.py -v
 
 # 4. Headless Qt / Visual Lab verification (when PySide6 + Polars venv is installed)

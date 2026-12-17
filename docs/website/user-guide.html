@@ -1,0 +1,732 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Complete User Guide &amp; Formula Reference — Lytrize Analytics Desktop v2.0.0</title>
+  <meta name="description" content="Complete Arch Wiki-style Lytrize v2.0.0 User Guide: Data Studio, Derived Tables, all 42 Calculated Column functions, all 10 table-wide macros, all Semantic Metric functions, 19 Visual Lab charts, Board Canvas, Vault &amp; Sync, and Troubleshooting.">
+  <link rel="icon" type="image/png" href="assets/img/lytrize.png">
+  <script>
+    try {
+      var t = localStorage.getItem("lytrize-site-theme");
+      if (t === "dark" || (!t && window.matchMedia("(prefers-color-scheme: dark)").matches)) {
+        document.documentElement.setAttribute("data-theme", "dark");
+      }
+    } catch (e) {}
+  </script>
+  <link rel="stylesheet" href="assets/css/styles.css">
+  <style>
+    .guide-search-bar {
+      display: flex;
+      gap: 0.75rem;
+      align-items: center;
+      margin-bottom: 2rem;
+      padding: 0.85rem 1rem;
+      border: 1px solid var(--border, #d0d7de);
+      border-radius: 10px;
+      background: var(--surface-alt, rgba(127, 127, 127, 0.06));
+    }
+    .guide-search-bar input {
+      flex: 1;
+      background: transparent;
+      border: none;
+      outline: none;
+      color: inherit;
+      font-size: 0.96rem;
+    }
+    .guide-search-count {
+      font-size: 0.82rem;
+      opacity: 0.75;
+      white-space: nowrap;
+    }
+    .docs-toc .toc-sub {
+      margin: 0.25rem 0 0.45rem 0.95rem;
+      font-size: 0.86rem;
+      opacity: 0.88;
+    }
+    .docs-toc .toc-sub li {
+      margin-bottom: 0.2rem;
+    }
+    .fn-sig {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.85rem;
+      white-space: nowrap;
+    }
+    .kbd-chip {
+      display: inline-block;
+      padding: 0.1rem 0.42rem;
+      font-size: 0.8rem;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      border: 1px solid var(--border, #888);
+      border-radius: 5px;
+      background: rgba(127, 127, 127, 0.12);
+    }
+    .search-hidden {
+      display: none !important;
+    }
+  </style>
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+  <div id="site-header-mount"></div>
+
+  <main id="main-content">
+    <section class="page-hero">
+      <div class="container">
+        <span class="eyebrow">Complete Reference Manual &middot; v2.0.0</span>
+        <h1>Lytrize User Guide &amp; Formula Reference</h1>
+        <p>The complete, self-contained manual for Lytrize Analytics Desktop — every workspace, every Data Cleaner tool, all 7 Derived Table modes, all 42 formula functions, all 10 table-wide macros, all Semantic Metric functions, all 20 Visual Lab analysis types, Board Canvas exports, and exact error fixes.</p>
+      </div>
+    </section>
+
+    <div class="container docs-layout">
+      <aside class="docs-toc" aria-label="User Guide sections">
+        <h2>On This Page</h2>
+        <ul>
+          <li><a href="#getting-started">1. Getting Started &amp; Install</a></li>
+          <li><a href="#workspaces">2. The Five Workspaces</a></li>
+          <li><a href="#import-modeling">3. Import, DB, Cloud &amp; Modeling</a></li>
+          <li><a href="#data-studio-tools">4. Data Studio &amp; 7-Tab Cleaner</a></li>
+          <li>
+            <a href="#derived-tables">5. Derived / Calculated Tables</a>
+            <ul class="toc-sub">
+              <li><a href="#dt-modes">7 Derivation Modes</a></li>
+              <li><a href="#dt-filters">Filter Operators &amp; Pick&hellip;</a></li>
+              <li><a href="#dt-aggs">Standard &amp; Conditional Aggs</a></li>
+              <li><a href="#dt-macros">All 10 Table-Wide Macros</a></li>
+              <li><a href="#dt-walkthrough">EU Energy Scorecard Walkthrough</a></li>
+            </ul>
+          </li>
+          <li>
+            <a href="#formula-reference">6. Complete Formula &amp; Metric Reference</a>
+            <ul class="toc-sub">
+              <li><a href="#fn-decision">Column vs. Table vs. Metric</a></li>
+              <li><a href="#fn-syntax">Syntax, Brackets &amp; Currency</a></li>
+              <li><a href="#fn-math">Math Functions (13)</a></li>
+              <li><a href="#fn-logic">Logic &amp; Lookup (7)</a></li>
+              <li><a href="#fn-text">Text / String Functions (12)</a></li>
+              <li><a href="#fn-date">Date &amp; Time Functions (10)</a></li>
+              <li><a href="#fn-metric-agg">Metric Aggregates &amp; Iterators</a></li>
+              <li><a href="#fn-metric-scope">Filter Context Modifiers</a></li>
+              <li><a href="#fn-metric-time">Time Intelligence Functions</a></li>
+              <li><a href="#fn-metric-post">Post-Agg Scalar Functions</a></li>
+            </ul>
+          </li>
+          <li><a href="#visual-lab">7. Visual Lab (All 20 Visuals)</a></li>
+          <li><a href="#board-canvas">8. Board Canvas &amp; Exports</a></li>
+          <li><a href="#vault-sync">9. Sessions &amp; Vault &amp; Sync</a></li>
+          <li><a href="#video-tutorials">10. Video Tutorials</a></li>
+          <li><a href="#troubleshooting">11. Troubleshooting &amp; Error Index</a></li>
+          <li><a href="#faq">12. Beginner-to-Advanced FAQ</a></li>
+        </ul>
+      </aside>
+
+      <div class="docs-content">
+        <div class="guide-search-bar" role="search">
+          <input id="guide-search-input" type="search" placeholder="Filter any function, macro, operator, visual, or error (e.g. DIVIDE, MIN_MAX_SCALE, count_if, RELATED, Data Table, YTD)..." aria-label="Filter functions and reference tables">
+          <span id="guide-search-count" class="guide-search-count">Type to filter all reference tables</span>
+        </div>
+
+        <!-- =============================================================== -->
+        <!-- SECTION 1                                                       -->
+        <!-- =============================================================== -->
+        <section id="getting-started">
+          <h2>1. Getting Started &amp; Installation</h2>
+          <p>Lytrize is an <strong>offline-first desktop Business Intelligence (BI) application</strong> for <strong>Windows and Linux</strong> powered by PySide6, Polars, DuckDB, FastExcel, Apache ECharts 6, and MapLibre GL. All datasets, models, dashboards, and sessions live locally on your computer with zero mandatory cloud server.</p>
+          <p>Install Lytrize from the <a href="downloads.html">Downloads page</a> for Windows (<code>Lytrize-Setup-2.0.0.exe</code>) or Linux (<code>.deb</code> / <code>.rpm</code>), or run directly from source with Python 3.11+:</p>
+          <pre class="code-block"><code>python -m venv .venv
+# Windows: .venv\Scripts\activate   |   Linux: source .venv/bin/activate
+pip install -r requirements.txt
+python -m desktop.app</code></pre>
+          <div class="callout">
+            <strong>Auto-Draft Recovery &amp; 8 GB RAM Safeguards:</strong> Unsaved layouts, charts, KPIs, slicers, cleaning steps, derived tables, and models are automatically checkpointed to your local SQLite database (<code>lytrize.db</code>) and offered for one-click restore on next launch. On &le;8 GB RAM laptops, Lytrize automatically caps DuckDB memory at &le;1,024 MB, bounds filter caches to 192 MiB, bounds Undo/Redo checkpoints to 256 MiB, and prunes off-screen Visual Lab Chromium views (keeping at most 2 alive).
+          </div>
+        </section>
+
+        <!-- =============================================================== -->
+        <!-- SECTION 2                                                       -->
+        <!-- =============================================================== -->
+        <section id="workspaces">
+          <h2>2. The Five Workspaces</h2>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr><th>Workspace</th><th>Primary Purpose &amp; Key Actions</th></tr>
+              </thead>
+              <tbody>
+                <tr><td><strong>1. Lytrize Hub</strong></td><td>Browse up to 200 recent sessions, view workspace stats, resume auto-saved drafts, and safely rename, open, or delete sessions by unique ID.</td></tr>
+                <tr><td><strong>2. Data Studio</strong></td><td>Import local files (CSV, TSV, Parquet, Excel), read-only SQLite/SQL databases, or cloud files (Google Drive, OneDrive/SharePoint); unify tables into star-schema relationships; build <strong>Derived / Calculated Tables</strong> (<code>New Table</code> / <code>Edit Definition</code>); clean data across 7 tabs; transform dtypes; create Calculated Columns and Semantic Metrics; and audit/replay Applied Steps.</td></tr>
+                <tr><td><strong>3. Visual Lab</strong></td><td>Build and customize <strong>20 chart, table, and statistical analysis types</strong> (including <strong>Data Table</strong> and <strong>Pivot Table</strong>) with live previews, 33 curated color palettes, full Units &amp; Decimals parity, and dynamic per-field tooltip labels.</td></tr>
+                <tr><td><strong>4. Board Canvas</strong></td><td>Assemble multi-page interactive dashboards with 6-zone resizable page tabs, charts, Data Tables, KPI sparklines, story cards, 6 slicer widget types, cross-filtering, and standalone offline HTML, PDF, and PNG exports.</td></tr>
+                <tr><td><strong>5. Vault &amp; Sync</strong></td><td>Export/restore SHA-256 verified Session Packages (<code>.lybackup</code>), share zero-data <strong>Dashboard Blueprints</strong> (<code>.lytrize-blueprint.json</code>), refresh saved sessions with newer datasets while replaying Applied Steps &amp; Derived Tables, and inspect local storage.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- =============================================================== -->
+        <!-- SECTION 3                                                       -->
+        <!-- =============================================================== -->
+        <section id="import-modeling">
+          <h2>3. Importing Data, Databases, Cloud Sync &amp; Relationship Modeling</h2>
+
+          <h3>3.1 Local File Import (<span class="kbd-chip">Import</span>)</h3>
+          <ul>
+            <li><strong>Supported Formats:</strong> CSV, TSV, Parquet (<code>.parquet</code>, <code>.pq</code>), and Excel (<code>.xlsx</code>, <code>.xls</code> with worksheet picker).</li>
+            <li><strong>Automatic Encoding Detection:</strong> Non-UTF-8 CSVs (Latin-1, CP1252, UTF-16) are detected and cached per file (<code>path</code>, <code>size</code>, <code>mtime</code>) so re-opens skip rescanning.</li>
+            <li><strong>Currency Auto-Recognition:</strong> Formatted text values like <code>$1,250.50</code>, <code>&euro;99.00</code>, <code>&pound;450</code>, or <code>&#8377;12,000</code> are automatically parsed as numbers inside Calculated Columns, Derived Tables, Semantic Metrics, and Range Sliders.</li>
+          </ul>
+
+          <h3>3.2 Database Import (<span class="kbd-chip">Database</span>)</h3>
+          <ul>
+            <li><strong>Built-in SQLite:</strong> Opens <code>.db</code>/<code>.sqlite</code> files strictly in read-only mode (<code>mode=ro</code>, <code>PRAGMA query_only = ON</code>) with table browsing and custom SQL query support.</li>
+            <li><strong>SQL Servers &amp; Plugins:</strong> PostgreSQL, MySQL, and SQL Server work via installed DBAPI/SQLAlchemy drivers using connection URIs. Passwords are always redacted before saving session metadata.</li>
+          </ul>
+
+          <h3>3.3 Cloud File Connectors (Google Drive, OneDrive, SharePoint)</h3>
+          <ul>
+            <li>Authenticate via local loopback OAuth 2.0 + PKCE (Google Drive) or MSAL (OneDrive / SharePoint). Tokens are encrypted locally on disk (Windows DPAPI or owner-only <code>0o600</code> POSIX key).</li>
+            <li>Click <strong>Sync Now</strong> in Data Studio to pull the latest version of a cloud file while preserving all charts, slicers, relationships, and derived tables.</li>
+            <li><strong>Auto-Sync</strong> is strictly opt-in per live session and never polls automatically when restoring an archived session.</li>
+          </ul>
+
+          <h3>3.4 Combining Tables &amp; Star-Schema Modeling (<span class="kbd-chip">Unify</span> / <span class="kbd-chip">Edit Relationships</span>)</h3>
+          <ul>
+            <li>Combine multiple tables into a <strong>Relationship Model</strong> (star or snowflake schema).</li>
+            <li>Configure each link with <strong>From Table / Column</strong>, <strong>To Table / Column</strong>, <strong>Cardinality</strong> (<code>many_to_one</code> / <code>N:1</code>, <code>one_to_one</code> / <code>1:1</code>, <code>one_to_many</code> / <code>1:N</code>, <code>many_to_many</code> / <code>M:N</code>), <strong>Cross-Filter Direction</strong> (<code>single</code> or <code>both</code>), and <strong>Active / Inactive</strong> toggle.</li>
+            <li>Mark a dedicated <strong>Calendar / Date Table</strong> (required for Time Intelligence functions like <code>YTD</code> and <code>PREVIOUS_YEAR</code>) and assign <strong>Sort-by-Column</strong> rules (e.g., sort <code>MonthName</code> by <code>MonthNum</code>) so axes and slicers never sort alphabetically by mistake.</li>
+            <li>Use the <strong>Inspect / Clean Table</strong> dropdown in Data Studio to switch between any source or derived table; all cleaning, renames, and column additions propagate automatically across the model.</li>
+          </ul>
+        </section>
+
+        <!-- =============================================================== -->
+        <!-- SECTION 4                                                       -->
+        <!-- =============================================================== -->
+        <section id="data-studio-tools">
+          <h2>4. Data Studio Preparation Tools &amp; 7-Tab Data Cleaner</h2>
+          <p>Below the live preview table in Data Studio, six tabs cover every data preparation task:</p>
+
+          <h3>4.1 Column Classification</h3>
+          <p>Review or override each column's semantic role: <strong>Numeric</strong>, <strong>Categorical</strong>, <strong>Datetime</strong>, <strong>Geographic</strong>, or <strong>ID / Key</strong>. Roles guide default chart axes, aggregations, map lookups, and slicer widgets.</p>
+
+          <h3>4.2 Column Manager (Add, Remove, Rename)</h3>
+          <ul>
+            <li><strong>Add Column — Formula Mode:</strong> Write Polars-compiled expressions using any of the 42 whitelisted functions in <a href="#formula-reference">Section 6</a>. Supports bare column names, <code>[Column Name]</code> brackets for names with spaces, and <code>RELATED(DimTable.Col)</code> lookups.</li>
+            <li><strong>Add Column — Guided Builders:</strong> No-code UI for <em>Conditional Rules</em> (<code>IF / ELSE IF / ELSE</code> with Literal, Column, or Formula outputs), <em>SWITCH / Group-Recode</em>, <em>Numeric Binning / Bucketing</em>, <em>Date Difference</em> (vs. Today or another date column), and <em>Window / Grouped Calculations</em> (<code>OVER (PARTITION BY ...)</code>).</li>
+            <li><strong>Rename Column:</strong> Click <strong>Preview</strong> first to inspect sample rows and see every impacted relationship, sort-by rule, and semantic metric before committing. Renames propagate automatically.</li>
+            <li><strong>Remove Column:</strong> Displays an upfront dependency warning before dropping any column referenced by a relationship or metric.</li>
+          </ul>
+
+          <h3>4.3 Semantic Metrics Studio (<span class="kbd-chip">Metrics</span>)</h3>
+          <p>Create dynamic, filter-context-aware measures (DAX-style syntax) that recalculate live whenever slicers or cross-filters change. Group measures into <strong>Folders</strong>, assign default display formats (<code>auto</code>, <code>number</code>, <code>currency</code>, <code>percent</code>, compact units <code>K</code>/<code>M</code>/<code>B</code>/<code>T</code>, decimals), validate live, and export/import <strong>Portable Metric Packs</strong> (<code>.json</code>).</p>
+
+          <h3>4.4 Data Cleaner (All 7 Tabs)</h3>
+          <div class="table-wrap">
+            <table class="searchable-table">
+              <thead><tr><th>Tab</th><th>Operations &amp; Capabilities</th></tr></thead>
+              <tbody>
+                <tr><td><strong>1. Text Clean</strong></td><td>Trim leading/trailing whitespace, collapse internal spaces, case conversion (<code>UPPER</code>, <code>lower</code>, <code>Title</code>, <code>Sentence</code>), strip punctuation/digits/non-ASCII/HTML tags, standardize missing tokens (<code>N/A</code>, <code>null</code>, <code>-</code>, <code>""</code> &rarr; true <code>null</code>), and live changed-row preview.</td></tr>
+                <tr><td><strong>2. Find &amp; Replace</strong></td><td>Literal or regular-expression find-and-replace on any column with case-sensitivity toggle, whole-cell vs. substring mode, and exact match-count preview.</td></tr>
+                <tr><td><strong>3. Validate</strong></td><td>Check emails, URLs, phone numbers, numeric ranges, regex patterns, allowed lists, or not-null constraints. Actions: flag invalid rows into a boolean column, replace invalid values with <code>null</code>, or drop invalid rows.</td></tr>
+                <tr><td><strong>4. String Ops</strong></td><td>Split column by delimiter into multiple columns, extract regex capture group, concatenate columns with custom separator, pad/truncate, and add prefix or suffix.</td></tr>
+                <tr><td><strong>5. Numeric Clean</strong></td><td>Round (<code>0&ndash;12</code> decimals), clamp/clip to <code>[min, max]</code> (safely preserving <code>&plusmn;inf</code>/<code>NaN</code>), IQR or Z-score outlier capping/replacement, replace <code>NaN</code>/<code>&plusmn;inf</code> with <code>null</code>/zero/median/mean, min-max or z-score scaling, and quality counts.</td></tr>
+                <tr><td><strong>6. Profile</strong></td><td>Dataset overview (rows, columns, exact duplicates) and per-column statistics (valid %, null count, distinct count, min/max/mean/median/std, histogram). Choose <strong>Fast Sample (20,000 rows)</strong> or <strong>Entire Dataset</strong>.</td></tr>
+                <tr><td><strong>7. Duplicates &amp; Rows</strong></td><td>Detect and remove exact or subset-key duplicates (keep first, keep last, or drop all), filter rows by condition, drop all-null rows, and slice/sample rows.</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h3>4.5 Dtype Transformer</h3>
+          <p>Cast columns to <code>int64</code> (direct 64-bit integer parsing first to preserve IDs above 2<sup>53</sup>), <code>float64</code>, <code>utf8</code>, <code>bool</code>, <code>category</code>, <code>date</code>, <code>datetime</code>, <code>time</code> (including extracting time-of-day from Excel <code>1899-12-31 HH:MM:SS</code> cells), and <code>timedelta64[ns]</code>. Live preview reports conversion success % and sample failing values before applying.</p>
+
+          <h3>4.6 Applied Steps (Undo / Redo, Sync &amp; Portable Recipes)</h3>
+          <ul>
+            <li>Unified timeline across all tables in your model with bounded Undo/Redo (5 steps / 256 MiB RAM cap).</li>
+            <li><strong>Sync Verification (<code>Apply Sync</code>):</strong> After refreshing a dataset, flags any step whose target drifted (<code>Out of sync</code>) for one-click replay.</li>
+            <li><strong>Export / Import Recipe (<code>lytrize_recipe.json</code>):</strong> Versioned <code>lytrize_recipe_v1</code> JSON envelope for deterministic replay on new datasets.</li>
+            <li><strong>Safe Rollback:</strong> Disabling or deleting a step replays cleanly from raw data and automatically rolls back if a downstream dependency breaks.</li>
+          </ul>
+        </section>
+
+        <!-- =============================================================== -->
+        <!-- SECTION 5: DERIVED TABLES                                       -->
+        <!-- =============================================================== -->
+        <section id="derived-tables">
+          <h2>5. Derived / Calculated Tables (<span class="kbd-chip">New Table</span> &amp; <span class="kbd-chip">Edit Definition</span>)</h2>
+          <p>Create new materialized tables directly inside your Data Model from existing loaded tables (analogous to Power BI's <em>New Table</em> / DAX <code>SUMMARIZE</code>, <code>VALUES</code>, <code>FILTER</code>, <code>CALENDAR</code>, or SQL CTEs). Click <strong>New Table</strong> in Data Studio's toolbar to create one, or select any existing derived table in the table switcher and click <strong>Edit Definition</strong> to modify and rebuild it in place.</p>
+
+          <h3 id="dt-modes">5.1 All 7 Derivation Modes</h3>
+          <div class="table-wrap">
+            <table class="searchable-table">
+              <thead><tr><th>Mode</th><th>Internal ID</th><th>What It Builds &amp; When to Use It</th></tr></thead>
+              <tbody>
+                <tr><td><strong>1. Summarize / Group By</strong></td><td><code>summarize</code></td><td>Pre-filters rows (optional), groups by one or more key columns, computes standard + conditional aggregations, and evaluates post-aggregation calculated columns (including all 10 table-wide macros). Ideal for executive scorecards, city/customer rollups, and KPI summary tables.</td></tr>
+                <tr><td><strong>2. Distinct / Dimension</strong></td><td><code>distinct</code></td><td>Extracts unique combinations of selected columns (with optional pre-filters) to create clean star-schema dimension/lookup tables (e.g., <code>Dim_City</code>, <code>Dim_Customer</code>).</td></tr>
+                <tr><td><strong>3. Filter &amp; Select Columns</strong></td><td><code>filter_project</code></td><td>Creates a filtered subset of rows with chosen columns plus optional calculated columns (e.g., <code>High_Value_Orders</code> or <code>EU_Cities_Only</code>).</td></tr>
+                <tr><td><strong>4. Join / Merge</strong></td><td><code>join</code></td><td>Materializes a joined table from two model tables supporting <code>left</code>, <code>inner</code>, <code>full</code>/<code>outer</code>, <code>semi</code>, and <code>anti</code> joins on one or more key pairs.</td></tr>
+                <tr><td><strong>5. Union / Append</strong></td><td><code>union</code></td><td>Vertically stacks two or more model tables with schema alignment (<code>diagonal_relaxed</code>) and an optional source-table tag column.</td></tr>
+                <tr><td><strong>6. Calendar / Date Table</strong></td><td><code>calendar</code></td><td>Generates a contiguous daily date spine from manual start/end dates or auto-detected min/max bounds of an existing date column, automatically adding <code>Year</code>, <code>Quarter</code>, <code>Month</code>, <code>MonthName</code>, <code>Week</code>, <code>Day</code>, <code>Weekday</code>, <code>DayName</code>, and <code>IsWeekend</code>.</td></tr>
+                <tr><td><strong>7. SQL Query (DuckDB)</strong></td><td><code>sql</code></td><td>Runs a read-only DuckDB <code>SELECT</code> or <code>WITH</code> CTE query referencing any loaded model tables by name. All write/DDL statements (<code>INSERT</code>, <code>UPDATE</code>, <code>DELETE</code>, <code>DROP</code>, <code>ALTER</code>, <code>COPY</code>, <code>PRAGMA</code>, etc.) are strictly blocked.</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h3 id="dt-filters">5.2 Filter Operators &amp; Searchable Unique-Values Picker (<span class="kbd-chip">Pick&hellip;</span>)</h3>
+          <p>In <strong>Summarize</strong>, <strong>Distinct</strong>, and <strong>Filter &amp; Select</strong> modes, click <strong>+ Filter</strong> to add one or more row filters (combined with logical <code>AND</code>). Next to every filter's Value box, click <strong><code>Pick&hellip;</code></strong> to open a searchable multi-select checklist of unique values from that column (with <em>Select All</em>, <em>Clear</em>, and live match count). Choosing multiple values automatically populates a comma-separated list and upgrades <code>==</code> to <code>in</code> (or <code>!=</code> to <code>not_in</code>).</p>
+          <div class="table-wrap">
+            <table class="searchable-table">
+              <thead><tr><th>Operator</th><th>Meaning</th><th>Value Format Example</th></tr></thead>
+              <tbody>
+                <tr><td><code>==</code></td><td>Equals (case-sensitive for strings; numeric-aware)</td><td><code>Athens</code> or <code>2025</code></td></tr>
+                <tr><td><code>!=</code></td><td>Not equals</td><td><code>Cancelled</code></td></tr>
+                <tr><td><code>&gt;</code>, <code>&gt;=</code>, <code>&lt;</code>, <code>&lt;=</code></td><td>Numeric or date comparison</td><td><code>100</code> or <code>2024-01-01</code></td></tr>
+                <tr><td><code>in</code></td><td>Matches any value in comma-separated list</td><td><code>Athens, Berlin, London, Madrid</code></td></tr>
+                <tr><td><code>not_in</code></td><td>Excludes all values in comma-separated list (null-safe)</td><td><code>Test, Internal</code></td></tr>
+                <tr><td><code>contains</code></td><td>Substring match (text columns)</td><td><code>Solar</code></td></tr>
+                <tr><td><code>not_contains</code></td><td>Does not contain substring</td><td><code>Draft</code></td></tr>
+                <tr><td><code>is_null</code> / <code>is_not_null</code></td><td>Null / non-null check (leave Value box blank)</td><td><em>(no value needed)</em></td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h3 id="dt-aggs">5.3 Standard &amp; Conditional Aggregations (Summarize Mode)</h3>
+          <div class="table-wrap">
+            <table class="searchable-table">
+              <thead><tr><th>Aggregation</th><th>Category</th><th>Behavior &amp; Condition Syntax</th></tr></thead>
+              <tbody>
+                <tr><td><code>sum</code>, <code>avg</code> / <code>mean</code>, <code>median</code>, <code>min</code>, <code>max</code>, <code>stddev</code></td><td>Standard</td><td>Numeric aggregations per group (currency strings auto-coerced).</td></tr>
+                <tr><td><code>count</code>, <code>count_distinct</code></td><td>Standard</td><td>Non-null count or distinct value count per group.</td></tr>
+                <tr><td><code>first</code>, <code>last</code></td><td>Standard</td><td>First or last non-null value in each group.</td></tr>
+                <tr><td><code>count_if</code></td><td>Conditional</td><td>Count of rows in each group where the optional condition formula evaluates to <code>true</code> (e.g., <code>[solar_radiation_mj_m2] &gt; 15</code>).</td></tr>
+                <tr><td><code>pct_if</code></td><td>Conditional</td><td>Percentage (<code>0&ndash;100</code>) of rows in each group matching the condition formula (e.g., share of days with <code>wind_speed_kmh &lt; 10</code>).</td></tr>
+                <tr><td><code>sum_if</code></td><td>Conditional</td><td>Sum of the target column only for rows matching the condition formula.</td></tr>
+                <tr><td><code>avg_if</code></td><td>Conditional</td><td>Average of the target column only for rows matching the condition formula.</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h3 id="dt-macros">5.4 All 10 Table-Wide Macros (Post-Aggregation Calculated Columns)</h3>
+          <p>Inside <strong>Post-Aggregation Calculated Columns</strong> (in Summarize or Filter &amp; Select mode), you can combine any of the 42 formula functions with these <strong>10 table-wide macros</strong> that compute statistics across the entire resulting derived table:</p>
+          <div class="table-wrap">
+            <table class="searchable-table">
+              <thead><tr><th>Macro</th><th>Syntax</th><th>Returns</th><th>Example</th></tr></thead>
+              <tbody>
+                <tr><td><code>COL_MIN</code></td><td class="fn-sig">COL_MIN(col)</td><td>Minimum value of <code>col</code> across all rows of the derived table.</td><td><code>[Avg Solar] - COL_MIN([Avg Solar])</code></td></tr>
+                <tr><td><code>COL_MAX</code></td><td class="fn-sig">COL_MAX(col)</td><td>Maximum value of <code>col</code> across all rows of the derived table.</td><td><code>DIVIDE([Revenue], COL_MAX([Revenue]), 0)</code></td></tr>
+                <tr><td><code>COL_AVG</code></td><td class="fn-sig">COL_AVG(col)</td><td>Mean of <code>col</code> across all rows of the derived table.</td><td><code>[Score] - COL_AVG([Score])</code></td></tr>
+                <tr><td><code>COL_SUM</code></td><td class="fn-sig">COL_SUM(col)</td><td>Grand total of <code>col</code> across all rows of the derived table.</td><td><code>DIVIDE([Sales], COL_SUM([Sales]), 0)</code></td></tr>
+                <tr><td><code>COL_MEDIAN</code></td><td class="fn-sig">COL_MEDIAN(col)</td><td>Median of <code>col</code> across all rows of the derived table.</td><td><code>IF([Score] &gt;= COL_MEDIAN([Score]), "Top Half", "Bottom Half")</code></td></tr>
+                <tr><td><code>PCT_OF_TOTAL</code></td><td class="fn-sig">PCT_OF_TOTAL(col)</td><td>Share of grand total on a <code>0&ndash;100</code> scale (<code>100 * col / COL_SUM(col)</code>).</td><td><code>ROUND(PCT_OF_TOTAL([Revenue]), 1)</code></td></tr>
+                <tr><td><code>MIN_MAX_SCALE</code></td><td class="fn-sig">MIN_MAX_SCALE(col)</td><td>Normalizes <code>col</code> to <code>0&ndash;100</code> across rows: <code>100 * (col - min) / (max - min)</code> (returns <code>50.0</code> if all values are equal).</td><td><code>ROUND(0.6 * MIN_MAX_SCALE([Avg Solar]) + 0.4 * MIN_MAX_SCALE([Avg Wind]), 2)</code></td></tr>
+                <tr><td><code>RANK</code></td><td class="fn-sig">RANK(col)</td><td>1-based dense/competition rank in <strong>descending</strong> order (highest value = <code>1</code>).</td><td><code>RANK([Generation Capacity Score])</code></td></tr>
+                <tr><td><code>RANK_DESC</code></td><td class="fn-sig">RANK_DESC(col)</td><td>Explicit alias for <code>RANK(col)</code> (highest = <code>1</code>).</td><td><code>IF(RANK_DESC([Revenue]) &lt;= 3, "Top 3", "Other")</code></td></tr>
+                <tr><td><code>RANK_ASC</code></td><td class="fn-sig">RANK_ASC(col)</td><td>1-based rank in <strong>ascending</strong> order (lowest value = <code>1</code>).</td><td><code>RANK_ASC([Cost Per Unit])</code></td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h3>5.5 Auto-Linking &amp; Automatic Topological Refresh</h3>
+          <ul>
+            <li>Check <strong>Auto-link to source table</strong> when saving a Summarize or Distinct derived table to automatically create an active <code>N:1</code> relationship from the source table to the derived table on the shared key column. Slicers on Board Canvas will immediately cross-filter both tables together.</li>
+            <li>Derived tables can depend on other derived tables. Whenever upstream data refreshes (via <strong>Sync Now</strong> or <strong>Vault &amp; Sync &rarr; Update Session Dataset</strong>), Lytrize sorts all derived tables in topological order and rebuilds them automatically.</li>
+          </ul>
+
+          <h3 id="dt-walkthrough">5.6 Step-by-Step Walkthrough: EU Energy Insights Scorecard Table</h3>
+          <p>To build a city-level scorecard (City, Generation Capacity Score, Reliability Score, Investment Viability Score with emoji badges) from daily weather data (<code>historical_weather_data.csv</code>):</p>
+          <ol>
+            <li>Open <strong>Data Studio</strong> &rarr; click <strong>New Table</strong> &rarr; name it <code>EU_Energy_Scorecard</code> &rarr; Mode: <strong>Summarize / Group By</strong> &rarr; Source: <code>historical_weather_data</code>.</li>
+            <li>Click <strong>+ Filter</strong> &rarr; Column: <code>city</code> &rarr; click <strong><code>Pick&hellip;</code></strong> &rarr; select the 8 EU cities (<code>Athens, Berlin, London, Madrid, Oslo, Paris, Rome, Warsaw</code>) &rarr; OK.</li>
+            <li>Under <strong>Group By</strong>, check <code>city</code>.</li>
+            <li>Under <strong>Aggregations</strong>, add:
+              <ul>
+                <li><code>avg_solar</code> = <code>avg</code> of <code>solar_radiation_mj_m2</code></li>
+                <li><code>avg_wind</code> = <code>avg</code> of <code>wind_speed_kmh</code></li>
+                <li><code>doldrums_pct</code> = <code>pct_if</code> of <code>city</code> with condition <code>[wind_speed_kmh] &lt; 10 AND [solar_radiation_mj_m2] &lt; 10</code></li>
+              </ul>
+            </li>
+            <li>Under <strong>Post-Aggregation Calculated Columns</strong>, add:
+              <pre class="code-block"><code>// 1. Generation Capacity Score (0-100 blended solar + wind index)
+ROUND(50 + 0.35 * MIN_MAX_SCALE([avg_solar]) + 0.15 * MIN_MAX_SCALE([avg_wind]), 2)
+
+// 2. Reliability Score (100 minus Dunkelflaute / doldrums share)
+ROUND(100 - [doldrums_pct], 2)
+
+// 3. Investment Viability Score (text + emoji badge)
+IF([Generation Capacity Score] &gt;= 75 AND [Reliability Score] &gt;= 90, "🌟 High Viability", IF([Generation Capacity Score] &gt;= 55, "🙂 Moderate Viability", "⚠️ Low Viability"))</code></pre>
+            </li>
+            <li>Click <strong>Preview</strong>, verify the 8 rows, check <strong>Auto-link to source table</strong>, and click <strong>Create Table</strong>.</li>
+            <li>Switch to <strong>Visual Lab</strong> &rarr; select table <code>EU_Energy_Scorecard</code> &rarr; choose <strong>Data Table</strong> &rarr; pick the 4 display columns &rarr; click <strong>Generate</strong> &rarr; add to <strong>Board Canvas</strong>.</li>
+          </ol>
+        </section>
+
+        <!-- =============================================================== -->
+        <!-- SECTION 6: COMPLETE FORMULA & METRIC REFERENCE                  -->
+        <!-- =============================================================== -->
+        <section id="formula-reference">
+          <h2>6. Complete Formula &amp; Calculation Reference</h2>
+          <p>Every formula engine in Lytrize uses a <strong>safe AST compiler with zero <code>eval()</code></strong>. Use the search bar at the top of this page to filter any function instantly.</p>
+
+          <h3 id="fn-decision">6.1 When to Use Calculated Columns vs. Derived Tables vs. Semantic Metrics</h3>
+          <div class="table-wrap">
+            <table class="searchable-table">
+              <thead><tr><th>Feature</th><th>Where It Lives</th><th>Evaluated When</th><th>Best Used For</th></tr></thead>
+              <tbody>
+                <tr><td><strong>Calculated Column</strong></td><td>Data Studio &rarr; Column Manager &rarr; Add Column</td><td>Row-by-row at data prep time</td><td>Row-level profit, text parsing, date parts, bucketing/tiers, <code>RELATED()</code> lookups, slicer/axis categories.</td></tr>
+                <tr><td><strong>Derived / Calculated Table</strong></td><td>Data Studio &rarr; New Table / Edit Definition</td><td>Table-level at model build &amp; refresh</td><td>Scorecards, pre-aggregated rollups, dimension tables, Calendar spines, joins/unions, DuckDB SQL views, table-wide <code>MIN_MAX_SCALE</code> / <code>RANK</code>.</td></tr>
+                <tr><td><strong>Semantic Metric Measure</strong></td><td>Data Studio &rarr; Metrics Studio</td><td>Dynamically per chart/KPI &amp; active slicers</td><td>Ratios (<code>DIVIDE(SUM(Profit), SUM(Revenue))</code>), % of total (<code>ALL()</code>), YoY/YTD Time Intelligence, multi-table aggregations without fan-out.</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <h3 id="fn-syntax">6.2 Syntax Rules, Identifiers, Operators &amp; Currency Coercion</h3>
+          <ul>
+            <li><strong>Column References:</strong>
+              <ul>
+                <li>Simple names without spaces: <code>Revenue</code>, <code>solar_radiation_mj_m2</code></li>
+                <li>Names with spaces, symbols, or hyphens: wrap in square brackets <code>[Generation Capacity Score]</code> or backticks <code>`Unit Price ($)`</code>.</li>
+                <li>Cross-table lookup (Calculated Columns): <code>RELATED(Customers.Region)</code></li>
+                <li>Qualified column (Semantic Metrics): <code>Sales.Revenue</code> or <code>[Sales].[Net Revenue]</code></li>
+              </ul>
+            </li>
+            <li><strong>Operators:</strong> Arithmetic <code>+</code>, <code>-</code>, <code>*</code>, <code>/</code>, <code>%</code>, <code>**</code>; Comparison <code>==</code>, <code>!=</code>, <code>&lt;</code>, <code>&lt;=</code>, <code>&gt;</code>, <code>&gt;=</code>; Logical <code>AND</code>, <code>OR</code>, <code>NOT</code> (or function form <code>AND(a, b)</code>, <code>OR(a, b)</code>, <code>NOT(a)</code>).</li>
+            <li><strong>Literals:</strong> Strings in double or single quotes (<code>"High"</code>, <code>'EU'</code>), numbers (<code>42</code>, <code>3.14</code>), booleans (<code>TRUE</code>, <code>FALSE</code>), and null (<code>NULL</code> / <code>NONE</code>).</li>
+            <li><strong>Currency Auto-Coercion:</strong> Numeric operators and math functions automatically strip <code>$</code>, <code>&euro;</code>, <code>&pound;</code>, <code>&#8377;</code>, commas, and spaces from currency-formatted text columns.</li>
+            <li><strong>Safe Division:</strong> Prefer <code>DIVIDE(numerator, denominator, 0)</code> over <code>/</code> so divide-by-zero returns <code>0</code> (or <code>NULL</code> if omitted) instead of <code>inf</code>/<code>NaN</code>.</li>
+          </ul>
+
+          <!-- 6.3 MATH FUNCTIONS (13) -->
+          <h3 id="fn-math">6.3 Calculated Column Functions — Math &amp; Numeric (13)</h3>
+          <div class="table-wrap">
+            <table class="searchable-table">
+              <thead><tr><th>Function</th><th>Signature</th><th>Description &amp; Example</th></tr></thead>
+              <tbody>
+                <tr><td><code>ABS</code></td><td class="fn-sig">ABS(x)</td><td>Absolute value. <code>ABS(Actual - Forecast)</code></td></tr>
+                <tr><td><code>ROUND</code></td><td class="fn-sig">ROUND(x, decimals=0)</td><td>Round to <code>decimals</code> places. <code>ROUND(Margin * 100, 2)</code></td></tr>
+                <tr><td><code>CEIL</code></td><td class="fn-sig">CEIL(x)</td><td>Smallest integer &ge; <code>x</code>. <code>CEIL(Units / 12)</code></td></tr>
+                <tr><td><code>FLOOR</code></td><td class="fn-sig">FLOOR(x)</td><td>Largest integer &le; <code>x</code>. <code>FLOOR(Age / 10) * 10</code></td></tr>
+                <tr><td><code>MIN</code></td><td class="fn-sig">MIN(a, b, ...)</td><td>Row-wise minimum across 2+ values/columns. <code>MIN(Discount, 0.25)</code></td></tr>
+                <tr><td><code>MAX</code></td><td class="fn-sig">MAX(a, b, ...)</td><td>Row-wise maximum across 2+ values/columns. <code>MAX(0, 18 - mean_temp_c)</code></td></tr>
+                <tr><td><code>CLAMP</code></td><td class="fn-sig">CLAMP(x, low, high)</td><td>Constrain <code>x</code> within <code>[low, high]</code>. <code>CLAMP(Score, 0, 100)</code></td></tr>
+                <tr><td><code>POWER</code></td><td class="fn-sig">POWER(x, exp)</td><td>Raise <code>x</code> to <code>exp</code>. <code>POWER(1 + Rate, Years)</code></td></tr>
+                <tr><td><code>SQRT</code></td><td class="fn-sig">SQRT(x)</td><td>Square root of <code>x</code>. <code>SQRT(Variance)</code></td></tr>
+                <tr><td><code>LOG</code></td><td class="fn-sig">LOG(x, base=e)</td><td>Natural log (or log with optional <code>base</code>). <code>LOG(Revenue, 10)</code></td></tr>
+                <tr><td><code>EXP</code></td><td class="fn-sig">EXP(x)</td><td>Exponential <em>e</em><sup>x</sup>. <code>EXP(LogGrowth)</code></td></tr>
+                <tr><td><code>MOD</code></td><td class="fn-sig">MOD(a, b)</td><td>Remainder of <code>a / b</code>. <code>MOD(DayNum, 7)</code></td></tr>
+                <tr><td><code>DIVIDE</code></td><td class="fn-sig">DIVIDE(num, den, alt=NULL)</td><td>Zero-safe division returning <code>alt</code> when <code>den == 0</code> or null. <code>DIVIDE(Profit, Revenue, 0)</code></td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <!-- 6.4 LOGIC & LOOKUP (7) -->
+          <h3 id="fn-logic">6.4 Calculated Column Functions — Logic &amp; Cross-Table Lookup (7)</h3>
+          <div class="table-wrap">
+            <table class="searchable-table">
+              <thead><tr><th>Function</th><th>Signature</th><th>Description &amp; Example</th></tr></thead>
+              <tbody>
+                <tr><td><code>IF</code></td><td class="fn-sig">IF(cond, then_val, else_val)</td><td>Conditional branch (nestable). <code>IF(Revenue &gt;= 10000, "Enterprise", "SMB")</code></td></tr>
+                <tr><td><code>AND</code></td><td class="fn-sig">AND(a, b, ...)</td><td>Logical AND across 2+ conditions. <code>AND(Status == "Won", Amount &gt; 5000)</code></td></tr>
+                <tr><td><code>OR</code></td><td class="fn-sig">OR(a, b, ...)</td><td>Logical OR across 2+ conditions. <code>OR(Region == "EU", Region == "UK")</code></td></tr>
+                <tr><td><code>NOT</code></td><td class="fn-sig">NOT(cond)</td><td>Logical negation. <code>NOT(IsCancelled)</code></td></tr>
+                <tr><td><code>SWITCH</code></td><td class="fn-sig">SWITCH(expr, k1, v1, ..., default)</td><td>Multi-branch value mapping. <code>SWITCH(Tier, 1, "Gold", 2, "Silver", "Bronze")</code></td></tr>
+                <tr><td><code>COALESCE</code></td><td class="fn-sig">COALESCE(a, b, ...)</td><td>First non-null value left to right. <code>COALESCE(DiscountPrice, ListPrice, 0)</code></td></tr>
+                <tr><td><code>RELATED</code></td><td class="fn-sig">RELATED(Table.Column)</td><td>Fetches a column from a linked lookup/dimension table across active <code>N:1</code>/<code>1:1</code> relationships. <code>RELATED(Customers.Region)</code></td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <!-- 6.5 TEXT FUNCTIONS (12) -->
+          <h3 id="fn-text">6.5 Calculated Column Functions — Text / String (12)</h3>
+          <div class="table-wrap">
+            <table class="searchable-table">
+              <thead><tr><th>Function</th><th>Signature</th><th>Description &amp; Example</th></tr></thead>
+              <tbody>
+                <tr><td><code>CONCAT</code></td><td class="fn-sig">CONCAT(a, b, ...)</td><td>Concatenate 2+ values as text. <code>CONCAT(City, ", ", Country)</code></td></tr>
+                <tr><td><code>LOWER</code></td><td class="fn-sig">LOWER(text)</td><td>Convert text to lowercase. <code>LOWER(Email)</code></td></tr>
+                <tr><td><code>UPPER</code></td><td class="fn-sig">UPPER(text)</td><td>Convert text to UPPERCASE. <code>UPPER(CountryCode)</code></td></tr>
+                <tr><td><code>TRIM</code></td><td class="fn-sig">TRIM(text)</td><td>Strip leading and trailing whitespace. <code>TRIM(CustomerName)</code></td></tr>
+                <tr><td><code>LENGTH</code></td><td class="fn-sig">LENGTH(text)</td><td>Character length of string. <code>LENGTH(SKU)</code></td></tr>
+                <tr><td><code>LEFT</code></td><td class="fn-sig">LEFT(text, n)</td><td>First <code>n</code> characters. <code>LEFT(PostalCode, 3)</code></td></tr>
+                <tr><td><code>RIGHT</code></td><td class="fn-sig">RIGHT(text, n)</td><td>Last <code>n</code> characters. <code>RIGHT(OrderID, 4)</code></td></tr>
+                <tr><td><code>MID</code></td><td class="fn-sig">MID(text, start, length)</td><td>1-based substring extraction. <code>MID(SKU, 4, 3)</code></td></tr>
+                <tr><td><code>REPLACE</code></td><td class="fn-sig">REPLACE(text, old, new)</td><td>Replace literal occurrences of <code>old</code> with <code>new</code>. <code>REPLACE(Phone, "-", "")</code></td></tr>
+                <tr><td><code>CONTAINS</code></td><td class="fn-sig">CONTAINS(text, sub)</td><td>Boolean check if <code>text</code> contains <code>sub</code>. <code>CONTAINS(Product, "Solar")</code></td></tr>
+                <tr><td><code>STARTS_WITH</code></td><td class="fn-sig">STARTS_WITH(text, prefix)</td><td>Boolean check if <code>text</code> starts with <code>prefix</code>. <code>STARTS_WITH(Code, "EU-")</code></td></tr>
+                <tr><td><code>ENDS_WITH</code></td><td class="fn-sig">ENDS_WITH(text, suffix)</td><td>Boolean check if <code>text</code> ends with <code>suffix</code>. <code>ENDS_WITH(Email, ".org")</code></td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <!-- 6.6 DATE & TIME FUNCTIONS (10) -->
+          <h3 id="fn-date">6.6 Calculated Column Functions — Date &amp; Time (10)</h3>
+          <div class="table-wrap">
+            <table class="searchable-table">
+              <thead><tr><th>Function</th><th>Signature</th><th>Description &amp; Example</th></tr></thead>
+              <tbody>
+                <tr><td><code>YEAR</code></td><td class="fn-sig">YEAR(date)</td><td>4-digit year integer. <code>YEAR(OrderDate)</code></td></tr>
+                <tr><td><code>QUARTER</code></td><td class="fn-sig">QUARTER(date)</td><td>Calendar quarter (<code>1&ndash;4</code>). <code>CONCAT("Q", QUARTER(OrderDate))</code></td></tr>
+                <tr><td><code>MONTH</code></td><td class="fn-sig">MONTH(date)</td><td>Month number (<code>1&ndash;12</code>). <code>MONTH(OrderDate)</code></td></tr>
+                <tr><td><code>DAY</code></td><td class="fn-sig">DAY(date)</td><td>Day of month (<code>1&ndash;31</code>). <code>DAY(OrderDate)</code></td></tr>
+                <tr><td><code>WEEK</code></td><td class="fn-sig">WEEK(date)</td><td>ISO week number (<code>1&ndash;53</code>). <code>WEEK(OrderDate)</code></td></tr>
+                <tr><td><code>WEEKDAY</code></td><td class="fn-sig">WEEKDAY(date)</td><td>ISO weekday (<code>1</code> = Monday &hellip; <code>7</code> = Sunday). <code>IF(WEEKDAY(Date) &gt;= 6, "Weekend", "Weekday")</code></td></tr>
+                <tr><td><code>HOUR</code></td><td class="fn-sig">HOUR(datetime)</td><td>Hour of day (<code>0&ndash;23</code>). <code>HOUR(Timestamp)</code></td></tr>
+                <tr><td><code>DATE_DIFF</code></td><td class="fn-sig">DATE_DIFF(end, start, unit="day")</td><td>Elapsed time between two dates (<code>"day"</code>, <code>"hour"</code>, <code>"minute"</code>, <code>"second"</code>, <code>"week"</code>). <code>DATE_DIFF(ShipDate, OrderDate, "day")</code></td></tr>
+                <tr><td><code>DATE_ADD</code></td><td class="fn-sig">DATE_ADD(date, n, unit="day")</td><td>Shift date forward/backward by <code>n</code> units (<code>"day"</code>, <code>"week"</code>, <code>"month"</code>, <code>"year"</code>). <code>DATE_ADD(InvoiceDate, 30, "day")</code></td></tr>
+                <tr><td><code>DATE_TRUNC</code></td><td class="fn-sig">DATE_TRUNC(date, unit)</td><td>Truncate date/datetime to period start (<code>"day"</code>, <code>"week"</code>, <code>"month"</code>, <code>"quarter"</code>, <code>"year"</code>). <code>DATE_TRUNC(OrderDate, "month")</code></td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <!-- 6.7 SEMANTIC METRIC AGGREGATES & ITERATORS -->
+          <h3 id="fn-metric-agg">6.7 Semantic Metric Functions — Aggregates &amp; Row Iterators</h3>
+          <p>Used inside <strong>Data Studio &rarr; Metrics Studio</strong>. Measures can reference other saved measures using <code>[Saved Metric Name]</code> (with automatic cycle detection).</p>
+          <div class="table-wrap">
+            <table class="searchable-table">
+              <thead><tr><th>Function / Aliases</th><th>Signature</th><th>Description &amp; Example</th></tr></thead>
+              <tbody>
+                <tr><td><code>SUM</code></td><td class="fn-sig">SUM(Table.Col)</td><td>Sum of column in current filter context. <code>SUM(Sales.Revenue)</code></td></tr>
+                <tr><td><code>AVG</code> / <code>MEAN</code></td><td class="fn-sig">AVG(Table.Col)</td><td>Arithmetic mean. <code>AVG(Weather.temp_c)</code></td></tr>
+                <tr><td><code>MEDIAN</code></td><td class="fn-sig">MEDIAN(Table.Col)</td><td>Median value. <code>MEDIAN(Orders.Amount)</code></td></tr>
+                <tr><td><code>MIN</code> / <code>MAX</code></td><td class="fn-sig">MIN(Table.Col), MAX(Table.Col)</td><td>Minimum / maximum in active filter context.</td></tr>
+                <tr><td><code>COUNT</code></td><td class="fn-sig">COUNT(Table.Col)</td><td>Count of non-null values in column.</td></tr>
+                <tr><td><code>COUNT_ROWS</code> / <code>COUNTROWS</code></td><td class="fn-sig">COUNT_ROWS(Table)</td><td>Total row count of table in active filter context. <code>COUNT_ROWS(Orders)</code></td></tr>
+                <tr><td><code>COUNT_DISTINCT</code> / <code>DISTINCTCOUNT</code> / <code>NUNIQUE</code></td><td class="fn-sig">COUNT_DISTINCT(Table.Col)</td><td>Count of unique non-null values. <code>COUNT_DISTINCT(Sales.CustomerID)</code></td></tr>
+                <tr><td><code>SUM_IF</code></td><td class="fn-sig">SUM_IF(Table.Col, condition)</td><td>Conditional sum. <code>SUM_IF(Sales.Revenue, Sales.Status == "Paid")</code></td></tr>
+                <tr><td><code>AVG_IF</code> / <code>MEAN_IF</code></td><td class="fn-sig">AVG_IF(Table.Col, condition)</td><td>Conditional mean. <code>AVG_IF(Orders.Days, Orders.Priority == "High")</code></td></tr>
+                <tr><td><code>COUNT_IF</code></td><td class="fn-sig">COUNT_IF(condition)</td><td>Count of rows matching condition. <code>COUNT_IF(Weather.rain_mm &gt; 10)</code></td></tr>
+                <tr><td><code>SUMX</code></td><td class="fn-sig">SUMX(Table, row_expr)</td><td>Evaluates <code>row_expr</code> per row and sums results. <code>SUMX(Sales, Sales.Qty * Sales.UnitPrice)</code></td></tr>
+                <tr><td><code>AVERAGEX</code> / <code>AVGX</code></td><td class="fn-sig">AVERAGEX(Table, row_expr)</td><td>Evaluates <code>row_expr</code> per row and averages results.</td></tr>
+                <tr><td><code>MINX</code> / <code>MAXX</code></td><td class="fn-sig">MINX(Table, row_expr), MAXX(...)</td><td>Row-by-row minimum or maximum of an expression.</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <!-- 6.8 FILTER CONTEXT MODIFIERS -->
+          <h3 id="fn-metric-scope">6.8 Semantic Metric Functions — Filter Context Modifiers (6)</h3>
+          <div class="table-wrap">
+            <table class="searchable-table">
+              <thead><tr><th>Function</th><th>Signature</th><th>Description &amp; Example</th></tr></thead>
+              <tbody>
+                <tr><td><code>CALCULATE</code></td><td class="fn-sig">CALCULATE(expr, filter1, ...)</td><td>Evaluates <code>expr</code> under modified filter context (replaces existing filters on referenced columns). <code>CALCULATE(SUM(Sales.Revenue), Customers.Region == "North")</code></td></tr>
+                <tr><td><code>FILTER</code></td><td class="fn-sig">FILTER(expr, predicate)</td><td>Restricts evaluation to rows matching <code>predicate</code>. <code>FILTER(SUM(Sales.Revenue), Sales.Margin &gt; 0.2)</code></td></tr>
+                <tr><td><code>KEEPFILTERS</code></td><td class="fn-sig">KEEPFILTERS(predicate)</td><td>Used inside <code>CALCULATE</code> to <strong>intersect</strong> with active slicers rather than overriding them. <code>CALCULATE(SUM(Sales.Revenue), KEEPFILTERS(Products.Category == "Solar"))</code></td></tr>
+                <tr><td><code>ALL</code></td><td class="fn-sig">ALL(Table_or_Col)</td><td>Removes all filters from a table or column (essential for % of grand total). <code>DIVIDE(SUM(Sales.Revenue), CALCULATE(SUM(Sales.Revenue), ALL(Sales)))</code></td></tr>
+                <tr><td><code>ALLSELECTED</code></td><td class="fn-sig">ALLSELECTED(Table_or_Col)</td><td>Clears visual axis grouping while preserving outer Board Canvas slicers (% of visible total).</td></tr>
+                <tr><td><code>USERELATIONSHIP</code></td><td class="fn-sig">USERELATIONSHIP(From.Col, To.Col)</td><td>Temporarily activates an inactive relationship for this measure (e.g., Ship Date instead of Order Date). <em>Desktop Polars engine; offline HTML evaluates active links only.</em></td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <!-- 6.9 TIME INTELLIGENCE -->
+          <h3 id="fn-metric-time">6.9 Semantic Metric Functions — Time Intelligence (Requires Marked Date Table)</h3>
+          <div class="table-wrap">
+            <table class="searchable-table">
+              <thead><tr><th>Function / Alias</th><th>Signature</th><th>Description &amp; Example</th></tr></thead>
+              <tbody>
+                <tr><td><code>YTD</code> / <code>TOTALYTD</code></td><td class="fn-sig">YTD(expr, DateTable.Date)</td><td>Year-to-date cumulative value. <code>YTD(SUM(Sales.Revenue), Calendar.Date)</code></td></tr>
+                <tr><td><code>QTD</code> / <code>TOTALQTD</code></td><td class="fn-sig">QTD(expr, DateTable.Date)</td><td>Quarter-to-date cumulative value.</td></tr>
+                <tr><td><code>MTD</code> / <code>TOTALMTD</code></td><td class="fn-sig">MTD(expr, DateTable.Date)</td><td>Month-to-date cumulative value.</td></tr>
+                <tr><td><code>PREVIOUS_YEAR</code> / <code>SAMEPERIODLASTYEAR</code></td><td class="fn-sig">PREVIOUS_YEAR(expr, DateTable.Date)</td><td>Shifts active date range back by 1 year (ideal for YoY growth).</td></tr>
+                <tr><td><code>PREVIOUS_QUARTER</code> / <code>PREVIOUSQUARTER</code></td><td class="fn-sig">PREVIOUS_QUARTER(expr, DateTable.Date)</td><td>Shifts active date range back by 1 quarter (QoQ growth).</td></tr>
+                <tr><td><code>PREVIOUS_MONTH</code> / <code>PREVIOUSMONTH</code></td><td class="fn-sig">PREVIOUS_MONTH(expr, DateTable.Date)</td><td>Shifts active date range back by 1 month (MoM growth).</td></tr>
+                <tr><td><code>ROLLING_SUM</code></td><td class="fn-sig">ROLLING_SUM(expr, DateTable.Date, n, unit)</td><td>Trailing rolling sum over <code>n</code> periods (e.g., <code>"day"</code>, <code>"month"</code>). <code>ROLLING_SUM(SUM(Sales.Revenue), Calendar.Date, 3, "month")</code></td></tr>
+                <tr><td><code>ROLLING_AVG</code></td><td class="fn-sig">ROLLING_AVG(expr, DateTable.Date, n, unit)</td><td>Trailing rolling average over <code>n</code> periods. <code>ROLLING_AVG(AVG(Weather.temp_c), Calendar.Date, 7, "day")</code></td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <!-- 6.10 POST-AGG SCALAR FUNCTIONS -->
+          <h3 id="fn-metric-post">6.10 Semantic Metric Functions — Post-Aggregation Scalar Functions (14)</h3>
+          <p>Combine aggregated results cleanly inside any Semantic Metric using: <code>DIVIDE</code>, <code>IF</code>, <code>COALESCE</code>, <code>ABS</code>, <code>ROUND</code>, <code>CEIL</code>, <code>FLOOR</code>, <code>MIN</code>, <code>MAX</code>, <code>POWER</code>, <code>SQRT</code>, <code>AND</code>, <code>OR</code>, and <code>NOT</code>.</p>
+          <pre class="code-block"><code>// YoY Growth % (safe division + saved measure composition)
+DIVIDE(
+  SUM(Sales.Revenue) - PREVIOUS_YEAR(SUM(Sales.Revenue), Calendar.Date),
+  PREVIOUS_YEAR(SUM(Sales.Revenue), Calendar.Date),
+  0
+)
+
+// Profit Margin %
+DIVIDE(SUM(Sales.Profit), SUM(Sales.Revenue), 0)
+
+// Share of All-Regions Total
+DIVIDE(SUM(Sales.Revenue), CALCULATE(SUM(Sales.Revenue), ALL(Customers.Region)), 0)</code></pre>
+        </section>
+
+        <!-- =============================================================== -->
+        <!-- SECTION 7: VISUAL LAB (ALL 19 VISUALS)                          -->
+        <!-- =============================================================== -->
+        <section id="visual-lab">
+          <h2>7. Visual Lab — All 20 Analysis Types, 33 Palettes &amp; Dynamic Tooltips</h2>
+          <p>Select any table in your model (including Derived Tables), pick an analysis type on the left rail, configure fields under <strong>Chart Generate/Edit</strong>, customize colors and units under <strong>Layout Options</strong>, and rename tooltip labels under <strong>Typography Options</strong>.</p>
+
+          <div class="table-wrap">
+            <table class="searchable-table">
+              <thead><tr><th>#</th><th>Visual / Analysis Type</th><th>Best Used For &amp; Key Controls</th></tr></thead>
+              <tbody>
+                <tr><td>1</td><td><strong>Descriptive Summary</strong></td><td>Full statistical profile table (count, mean, std, min, quartiles, max) for numeric columns.</td></tr>
+                <tr><td>2</td><td><strong>Statistical Tests</strong></td><td>Hypothesis testing: t-test, ANOVA, Chi-Square, Mann-Whitney U, and Kruskal-Wallis with p-values.</td></tr>
+                <tr><td>3</td><td><strong>Distribution</strong></td><td>Histograms, KDE density curves, box plots, and violin plots to inspect spread and outliers.</td></tr>
+                <tr><td>4</td><td><strong>Correlation</strong></td><td>Correlation matrix heatmap and pairwise scatter inspection across numeric features.</td></tr>
+                <tr><td>5</td><td><strong>Categorical Bar</strong></td><td>Vertical/horizontal bars, grouped, stacked, dual-axis line overlay, and Top-N with automatic <code>Other</code> bucket.</td></tr>
+                <tr><td>6</td><td><strong>Pie &amp; Donut</strong></td><td>Part-to-whole shares with pixel-proportional donut rings and independent <strong>Donut total font &amp; style</strong> controls.</td></tr>
+                <tr><td>7</td><td><strong>Time Series</strong></td><td>Temporal rollups (day/week/month/quarter/year), rolling windows, and dual-axis overlays.</td></tr>
+                <tr><td>8</td><td><strong>Line &amp; Area Chart</strong></td><td>Multi-series trends, smooth splines, stacked area charts, and dual-axis metrics.</td></tr>
+                <tr><td>9</td><td><strong>Scatter Plot</strong></td><td>Relationship between two numeric measures with optional bubble size, color hue, and trendline.</td></tr>
+                <tr><td>10</td><td><strong>Matrix Heatmap</strong></td><td>2D intensity grid across two categorical/binned dimensions with diverging or sequential palettes.</td></tr>
+                <tr><td>11</td><td><strong>Pivot Table</strong></td><td>Interactive cross-tab aggregation (Rows &times; Columns &times; Values) with sorting, conditional formatting, and compact units.</td></tr>
+                <tr><td>12</td><td><strong>Data Table</strong></td><td><strong>Flat multi-column executive scorecard / detail table</strong> displaying columns directly from any source or Derived Table. Preserves text, numeric, and emoji/badge columns verbatim with sort-by column, row cap, Units &amp; Decimals formatting, and full Board Canvas &amp; HTML export parity.</td></tr>
+                <tr><td>13</td><td><strong>Map Plot</strong></td><td>Choropleth, GeoJSON boundary maps, Point/Bubble, Heatmap, Flow/Route, 3D Extruded, and 3D Globe via MapLibre GL / ECharts.</td></tr>
+                <tr><td>14</td><td><strong>Nightingale Rose</strong></td><td>Polar area chart comparing cyclic or categorical magnitudes.</td></tr>
+                <tr><td>15</td><td><strong>Sankey Diagram</strong></td><td>Multi-stage flow visualization (up to 4 stages) showing volume transfers.</td></tr>
+                <tr><td>16</td><td><strong>Sunburst Chart</strong></td><td>Hierarchical radial ring chart for multi-level category drilldowns.</td></tr>
+                <tr><td>17</td><td><strong>Treemap</strong></td><td>Nested rectangular hierarchy showing proportional area by category and subcategory.</td></tr>
+                <tr><td>18</td><td><strong>Waterfall Chart</strong></td><td>Cumulative bridge showing positive increases, negative decreases, and running totals.</td></tr>
+                <tr><td>19</td><td><strong>Funnel Chart</strong></td><td>Conversion stages and drop-off rates across sequential pipeline steps.</td></tr>
+                <tr><td>20</td><td><strong>Radial Gauge</strong></td><td>KPI progress &amp; target dial with <code>progress</code>, <code>zones</code> (Red/Amber/Green), and <code>speedometer</code> styles, configurable arc sweep (<code>180&deg;</code>&ndash;<code>300&deg;</code>), optional target column or manual goal marker, and full live-filter parity.</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <ul>
+            <li><strong>33 Curated Color Palettes:</strong> Includes Dual-Axis High-Contrast pairs (Navy &amp; Amber, Indigo &amp; Coral, Teal &amp; Magenta), Colorblind-Safe palettes (Okabe-Ito, Tol Bright, IBM Colorblind, Viridis), and Executive / Editorial themes.</li>
+            <li><strong>20/20 Units &amp; Decimals Parity:</strong> Every visual exposes consistent <strong>Units</strong> (<code>Auto</code>, <code>None</code>, <code>K</code>, <code>M</code>, <code>B</code>, <code>T</code>, <code>%</code>) and <strong>Decimals</strong> controls.</li>
+            <li><strong>Dynamic Per-Field Tooltip Labels:</strong> Under <strong>Typography Options &rarr; Tooltip text</strong>, Lytrize generates one input box per active field on the chart and automatically strips <code>TableName.</code> prefixes by default.</li>
+          </ul>
+        </section>
+
+        <!-- =============================================================== -->
+        <!-- SECTION 8: BOARD CANVAS & EXPORTS                               -->
+        <!-- =============================================================== -->
+        <section id="board-canvas">
+          <h2>8. Board Canvas — Dashboards, Slicers, Cross-Filtering &amp; Exports</h2>
+          <ul>
+            <li><strong>Multi-Page 6-Zone Resizable Tabs:</strong> Place page tabs at Top/Bottom Left, Center, or Right; customize width, height, alignment, typography, active fill, and Image/GIF backgrounds (contrast-aware text auto-adjusts). Blank-space page names enable icon-only tabs.</li>
+            <li><strong>KPI Cards &amp; Story Cards:</strong> Bind KPIs to column aggregations or Semantic Metrics with optional line/area/column sparklines and deltas; add formatted narrative Story Cards anywhere on the grid.</li>
+            <li><strong>6 Slicer Widgets &amp; 4 Scopes:</strong> Dropdown (single/multi), Checkbox List, Range Slider (numeric, currency, or datetime with editable end boxes), Date Range Picker, Search Box (plain text, <code>/regex/</code>, and <code>&gt;100</code> numeric filters), and Top-N filter. Scope any slicer to <em>Report-wide</em>, <em>Page-only</em>, <em>Selected Charts</em>, or <em>Column-scoped</em>.</li>
+            <li><strong>Click-to-Cross-Filter:</strong> Click any bar, slice, time point, waterfall step, funnel stage, rose wedge, Sankey node/edge, or map region to filter the rest of the page; click the pill badge (<code>&times; Filter: ...</code>) to clear.</li>
+            <li><strong>Responsive 3&ndash;4 Column Auto-Fitting:</strong> Narrow cards automatically tilt X-axis labels (<code>30&deg;</code>/<code>45&deg;</code>/<code>60&deg;</code>), compress bar gaps, prioritize Min/Max/First/Last labels, switch legends to compact arrow-pagers (<code>&lsaquo; 1/N &rsaquo;</code>), and collapse KPI sparklines or slicer bars cleanly via CSS container queries.</li>
+            <li><strong>Interactive Offline HTML Export:</strong> Bundles ECharts, chart payloads, and an embedded Web Worker (<code>lytrize_live_filter.js</code>) into one self-contained HTML file that runs 100% offline in any browser with live slicing, table sorting, cross-filtering, and Semantic Metrics.</li>
+            <li><strong>Multi-Column PDF &amp; PNG Export:</strong> Offscreen Chromium capture preserves print colors, waits for MapLibre/3D maps to settle, and synchronously reveals and resizes all pages <code>1..N</code> before printing.</li>
+          </ul>
+        </section>
+
+        <!-- =============================================================== -->
+        <!-- SECTION 9: VAULT & SYNC                                         -->
+        <!-- =============================================================== -->
+        <section id="vault-sync">
+          <h2>9. Sessions, Auto-Resume &amp; Vault &amp; Sync</h2>
+          <ul>
+            <li><strong>Saved Sessions:</strong> Up to 200 recent sessions stored locally in SQLite WAL mode. Renaming or deleting targets only the selected session ID.</li>
+            <li><strong>Session Packages (<code>.lybackup</code>):</strong> Export all sessions and Parquet snapshots into a SHA-256 verified archive; imports stage atomically before committing to SQLite and resolve conflicts using UTC-normalized timestamps.</li>
+            <li><strong>Dashboard Blueprints (<code>.lytrize-blueprint.json</code>):</strong> Share complete dashboards (Applied Steps, column classifications, relationships, derived table recipes, semantic metrics, chart specs, and Board Canvas layouts) with <strong>zero raw data rows</strong>, then apply them to any matching dataset in one click.</li>
+            <li><strong>Update Session Dataset:</strong> Point any saved session at a newer CSV, Parquet, Excel, or SQL source and automatically replay its Applied Steps pipeline and topological Derived Tables with schema-drift warnings.</li>
+          </ul>
+        </section>
+
+        <!-- =============================================================== -->
+        <!-- SECTION 10: VIDEO TUTORIALS                                     -->
+        <!-- =============================================================== -->
+        <section id="video-tutorials">
+          <h2>10. Video Tutorials</h2>
+          <p>Walkthrough videos will appear below once published (configured centrally via <code>assets/js/site-config.js</code>).</p>
+          <div id="video-tutorials-grid" class="grid-3"></div>
+        </section>
+
+        <!-- =============================================================== -->
+        <!-- SECTION 11: TROUBLESHOOTING & ERROR INDEX                       -->
+        <!-- =============================================================== -->
+        <section id="troubleshooting">
+          <h2>11. Troubleshooting &amp; Error Reference</h2>
+          <div class="table-wrap">
+            <table class="searchable-table">
+              <thead><tr><th>Symptom / Error Message</th><th>Cause &amp; Exact Fix</th></tr></thead>
+              <tbody>
+                <tr><td><code>Unsupported expression syntax 'List'</code> or column-not-found on column with spaces</td><td>Wrap column names containing spaces or symbols in square brackets <code>[Column Name]</code> (or backticks <code>`Column Name`</code>). Both standalone <code>[Column Name]</code> and table-wide macros like <code>MIN_MAX_SCALE([Avg Solar])</code> are supported.</td></tr>
+                <tr><td>Division returns <code>inf</code>, <code>NaN</code>, or <code>null</code></td><td>Replace <code>a / b</code> with <code>DIVIDE(a, b, 0)</code> so zero or null denominators safely return <code>0</code>.</td></tr>
+                <tr><td>Time Intelligence (<code>YTD</code>, <code>PREVIOUS_YEAR</code>) shows error or blank</td><td>Ensure your model has a <strong>Calendar / Date Table</strong> (create one via <em>New Table &rarr; Calendar / Date Table</em>), link it to your fact table's date column, and mark it as the Date Table in <em>Edit Relationships</em>.</td></tr>
+                <tr><td>Month names sort alphabetically (April, August, December&hellip;)</td><td>Open <em>Edit Relationships</em> and set a <strong>Sort-by-Column</strong> rule sorting <code>MonthName</code> by <code>MonthNum</code>.</td></tr>
+                <tr><td><code>USERELATIONSHIP(...)</code> works in desktop app but differs in exported HTML</td><td>Inactive relationship overrides run in the desktop Polars engine; offline HTML exports currently evaluate active relationships only.</td></tr>
+                <tr><td>Large CSV / Excel slowdowns or oversized HTML export (&gt;250k rows)</td><td>Convert source files &gt;100 MB to <strong>Parquet</strong>, use <strong>Fast Sample (20,000 rows)</strong> in Data Cleaner Profile, and pre-aggregate high-row fact tables into a <strong>Derived Table (Summarize)</strong> before exporting standalone HTML.</td></tr>
+                <tr><td>Database session refresh prompts for password</td><td>By design, SQL passwords are never stored in <code>lytrize.db</code> or <code>.lybackup</code> files; re-enter credentials when refreshing SQL-backed sessions after restart.</td></tr>
+                <tr><td>Cloud OAuth key error after Windows profile change</td><td>Lytrize backs up unreadable DPAPI keys to <code>.key.bak</code> and rotates cleanly &mdash; simply sign in again from the Cloud Import dialog.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- =============================================================== -->
+        <!-- SECTION 12: FAQ                                                 -->
+        <!-- =============================================================== -->
+        <section id="faq">
+          <h2>12. Beginner-to-Advanced FAQ</h2>
+          <div class="faq-list">
+            <div class="faq-item">
+              <button type="button" class="faq-trigger" aria-expanded="false" aria-controls="faq-1">
+                <span>Does Lytrize send my datasets to any cloud server?</span>
+                <span class="faq-plus" aria-hidden="true">+</span>
+              </button>
+              <div id="faq-1" class="faq-panel">No. All files, transformations, models, derived tables, and sessions stay locally on your device. Optional Google Drive and OneDrive/SharePoint connectors only fetch files you explicitly select.</div>
+            </div>
+            <div class="faq-item">
+              <button type="button" class="faq-trigger" aria-expanded="false" aria-controls="faq-2">
+                <span>When should I use Data Table vs. Pivot Table in Visual Lab?</span>
+                <span class="faq-plus" aria-hidden="true">+</span>
+              </button>
+              <div id="faq-2" class="faq-panel">Use <strong>Pivot Table</strong> when you want to cross-tabulate raw rows on the fly (Rows &times; Columns &times; Aggregated Values). Use <strong>Data Table</strong> when you already have a clean table or Derived Scorecard Table and want to display multiple columns (including text and emoji/status badges) directly without re-aggregating.</div>
+            </div>
+            <div class="faq-item">
+              <button type="button" class="faq-trigger" aria-expanded="false" aria-controls="faq-3">
+                <span>Will Lytrize run smoothly on an 8 GB RAM laptop?</span>
+                <span class="faq-plus" aria-hidden="true">+</span>
+              </button>
+              <div id="faq-3" class="faq-panel">Yes. Lytrize caps DuckDB memory at &le;1,024 MB on &le;8 GB systems, limits filter mask caches to 192 MiB, caps undo/redo checkpoints at 256 MiB, and prunes off-screen Chromium WebViews in Visual Lab.</div>
+            </div>
+            <div class="faq-item">
+              <button type="button" class="faq-trigger" aria-expanded="false" aria-controls="faq-4">
+                <span>Do exported HTML dashboards work without internet or Python installed?</span>
+                <span class="faq-plus" aria-hidden="true">+</span>
+              </button>
+              <div id="faq-4" class="faq-panel">Yes. Standalone HTML exports embed ECharts, chart payloads, and the live-filter Web Worker directly inside a single HTML file that runs offline in any modern browser.</div>
+            </div>
+          </div>
+        </section>
+      </div>
+    </div>
+  </main>
+
+  <div id="site-footer-mount"></div>
+  <script src="assets/js/site-config.js"></script>
+  <script src="assets/js/layout.js"></script>
+  <script src="assets/js/main.js"></script>
+  <script>
+    (function () {
+      var input = document.getElementById("guide-search-input");
+      var counter = document.getElementById("guide-search-count");
+      if (!input || !counter) return;
+      var tables = Array.prototype.slice.call(document.querySelectorAll("table.searchable-table"));
+      input.addEventListener("input", function () {
+        var q = (input.value || "").trim().toLowerCase();
+        if (!q) {
+          tables.forEach(function (tbl) {
+            Array.prototype.slice.call(tbl.querySelectorAll("tbody tr")).forEach(function (tr) {
+              tr.classList.remove("search-hidden");
+            });
+          });
+          counter.textContent = "Type to filter all reference tables";
+          return;
+        }
+        var shown = 0;
+        var total = 0;
+        tables.forEach(function (tbl) {
+          Array.prototype.slice.call(tbl.querySelectorAll("tbody tr")).forEach(function (tr) {
+            total += 1;
+            var match = tr.textContent.toLowerCase().indexOf(q) !== -1;
+            tr.classList.toggle("search-hidden", !match);
+            if (match) shown += 1;
+          });
+        });
+        counter.textContent = shown + " of " + total + " entries match";
+      });
+    })();
+  </script>
+</body>
+</html>

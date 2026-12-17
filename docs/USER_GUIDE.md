@@ -10,7 +10,7 @@ Lytrize is organized into five core workspaces accessible from the left navigati
 
 1. **Lytrize Hub** — Home dashboard showing saved sessions, workspace statistics, quick-resume drafts, and session rename/delete/open actions.
 2. **Data Studio** — Import local files, databases, or cloud files; combine tables into star-schema relationship models; create Power BI–style **Derived / Calculated Tables**; clean data; transform dtypes; create calculated columns and semantic metrics; and audit/replay Applied Steps.
-3. **Visual Lab** — Explore data across **19 chart, table, and statistical analysis types** (including **Data Table** and **Pivot Table**) with live preview, 33 curated color palettes, dynamic per-field tooltip labels, and typography/layout customization.
+3. **Visual Lab** — Explore data across **20 chart, table, and statistical analysis types** (including **Data Table** and **Pivot Table**) with live preview, 33 curated color palettes, dynamic per-field tooltip labels, and typography/layout customization.
 4. **Board Canvas** — Assemble multi-page interactive dashboards with charts, Data Tables, KPI cards, story cards, slicers, cross-filtering, resizable 6-zone page tabs, and one-click HTML, PDF, and PNG exports.
 5. **Vault & Sync** — Export and restore portable Session Packages (`.lybackup` / legacy `.json`), share zero-data **Dashboard Blueprints** (`.lytrize-blueprint.json`), refresh a saved session with a newer dataset while replaying Applied Steps, and inspect local SQLite database storage.
 
@@ -103,7 +103,7 @@ Every Data Cleaner operation previews its exact impact before applying, records 
 
 ## 4. Visual Lab (Charts & Styling)
 
-### 4.1 Available Analysis Types (19)
+### 4.1 Available Analysis Types (20)
 1. **Descriptive Summary** (statistical profile table)
 2. **Statistical Tests** (t-test, ANOVA, Chi-Square, Mann-Whitney, Kruskal-Wallis)
 3. **Distribution** (histogram / KDE / box / violin)
@@ -123,12 +123,13 @@ Every Data Cleaner operation previews its exact impact before applying, records 
 17. **Treemap**
 18. **Waterfall Chart** (increase/decrease/total steps)
 19. **Funnel Chart** (conversion stages)
+20. **Radial Gauge** (KPI progress & target dial with `progress`, `zones`, and `speedometer` styles, configurable arc sweep `180°`–`300°`, optional target column/value marker, needle pointer, and full Board Canvas / offline HTML live-filter parity)
 
 ### 4.2 Color Palettes (33 Curated Presets)
 - Choose from **33 color palettes** with live color-swatch previews across all chart panels, including **Dual-Axis High-Contrast pairs** (e.g., Navy & Amber, Indigo & Coral, Teal & Magenta), **Colorblind-Safe** palettes (Okabe-Ito, Tol Bright, IBM Colorblind, Viridis), and **Executive / Editorial** themes.
 
 ### 4.3 Number Formatting Parity, Donut Center Typography & Dynamic Tooltips
-- **Units & Decimals Parity (19/19 Visuals):** All 19 Visual Lab analysis types—including **Data Table**, **Pie & Donut**, and **Time Series**—expose consistent **Units** (`Auto`, `None`, `K`, `M`, `B`, `T`, `%`) and **Decimals** controls.
+- **Units & Decimals Parity (20/20 Visuals):** All 20 Visual Lab analysis types—including **Data Table**, **Pie & Donut**, and **Time Series**—expose consistent **Units** (`Auto`, `None`, `K`, `M`, `B`, `T`, `%`) and **Decimals** controls.
 - **Independent Donut Total Typography:** Pie & Donut exposes dedicated **Donut total font** and **Donut total style** controls so the center total label can be styled independently of the global chart font.
 - **Dynamic Per-Field Tooltip Labels:** Under **Typography Options**, the **Tooltip text** section dynamically generates one input box per field active in the current chart (e.g., `Dimension`, `Metric 1`, `Metric 2` on dual-axis charts; `X`, `Y`, `Value` on heatmaps; `Location`, `Value` on maps). Table prefixes (`TableName.Column`) are stripped cleanly by default, and edits debounce at 450 ms without losing cursor focus.
 

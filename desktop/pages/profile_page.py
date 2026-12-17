@@ -38,6 +38,27 @@ log = logging.getLogger(__name__)
 
 _BACKUP_FORMAT = "lytrize-session-package"
 _BACKUP_VERSION = 2
+
+
+def _migrate_backup_manifest(manifest: Any) -> dict:
+    """Validate and upgrade backup manifests (v1 -> v2) with a clear future-version prompt."""
+    if not isinstance(manifest, dict) or manifest.get("format") != _BACKUP_FORMAT:
+        raise ValueError("Unsupported Lytrize backup package format.")
+    ver = manifest.get("version")
+    if isinstance(ver, bool) or not isinstance(ver, int) or ver < 1:
+        raise ValueError("Unsupported Lytrize backup package version.")
+    if ver > _BACKUP_VERSION:
+        raise ValueError(
+            f"This backup was created by a newer version of Lytrize Analytics Desktop "
+            f"(backup format v{ver}, supported up to v{_BACKUP_VERSION}). "
+            f"Please update Lytrize to restore it."
+        )
+    out = dict(manifest)
+    if ver < 2:
+        out.setdefault("assets", [])
+        out.setdefault("sessions", [])
+    out["version"] = _BACKUP_VERSION
+    return out
 _MAX_BACKUP_UNPACKED = 8 * 1024 * 1024 * 1024
 
 
@@ -220,10 +241,7 @@ def _stage_backup(path: Path) -> tuple[list[dict], list[str], Optional[dict]]:
         if len(names) != len(set(names)) or "manifest.json" not in names:
             raise ValueError("Backup package has duplicate entries or no manifest.")
         manifest = json.loads(archive.read("manifest.json").decode("utf-8"))
-        if (not isinstance(manifest, dict)
-                or manifest.get("format") != _BACKUP_FORMAT
-                or manifest.get("version") != _BACKUP_VERSION):
-            raise ValueError("Unsupported Lytrize backup package version.")
+        manifest = _migrate_backup_manifest(manifest)
         sessions = manifest.get("sessions")
         assets = manifest.get("assets", [])
         if (not isinstance(sessions, list)

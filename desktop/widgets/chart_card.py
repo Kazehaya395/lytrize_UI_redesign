@@ -70,6 +70,7 @@ _TYPE_NAME = {
     "calendar_heatmap": "Calendar Heatmap",
     "waterfall": "Waterfall",
     "funnel": "Funnel",
+    "radial_gauge": "Radial Gauge",
 }
 
 

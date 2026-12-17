@@ -42,9 +42,9 @@ from typing import Optional
 
 from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtWidgets import (
-    QComboBox, QDialog, QDialogButtonBox, QFormLayout, QFrame, QGroupBox,
-    QHBoxLayout, QLabel, QLineEdit, QPlainTextEdit, QProgressBar, QPushButton,
-    QRadioButton, QSpinBox, QVBoxLayout, QWidget,
+    QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QFrame,
+    QGroupBox, QHBoxLayout, QLabel, QLineEdit, QPlainTextEdit, QProgressBar,
+    QPushButton, QRadioButton, QSizePolicy, QSpinBox, QVBoxLayout, QWidget,
 )
 
 log = logging.getLogger(__name__)
@@ -127,7 +127,7 @@ class DatabaseDialog(QDialog):
         """Initialize the instance and its state."""
         super().__init__(parent)
         self.setWindowTitle("Connect to database")
-        self.setMinimumWidth(560)
+        self.setMinimumWidth(580)
 
         self._load = load_connector_plugins()
         self._specs = sorted(filter_visible_specs(self._load.specs),
@@ -141,6 +141,7 @@ class DatabaseDialog(QDialog):
         # -- Driver availability (selected connector) ------------------------
         self.lbl_driver = QLabel("")
         self.lbl_driver.setWordWrap(True)
+        self.lbl_driver.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Maximum)
         self.lbl_driver.setStyleSheet(
             "font-size: 11px; padding: 6px 8px; border-radius: 4px;"
             " background: palette(alternate-base);")
@@ -152,6 +153,7 @@ class DatabaseDialog(QDialog):
                 f"⚠ {len(self._load.failures)} add-on(s) failed to load: "
                 f"{file_list} — see the application log for details.")
             self.lbl_plugin_failures.setWordWrap(True)
+            self.lbl_plugin_failures.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Maximum)
             self.lbl_plugin_failures.setStyleSheet(
                 "font-size: 11px; padding: 6px 8px; border-radius: 4px;"
                 " background: #7f1d1d; color: #fecaca;")
@@ -195,9 +197,20 @@ class DatabaseDialog(QDialog):
         form.setContentsMargins(0, 0, 0, 0)
         form.setSpacing(6)
         self._form = form
+        self._lbl_host = QLabel("Host")
+        self._host_row = QWidget()
+        host_lay = QHBoxLayout(self._host_row)
+        host_lay.setContentsMargins(0, 0, 0, 0)
+        host_lay.setSpacing(6)
         self.le_host = QLineEdit()
         self.le_host.setPlaceholderText("localhost")
-        form.addRow("Host", self.le_host)
+        host_lay.addWidget(self.le_host, 1)
+        self.btn_browse = QPushButton("Browse…")
+        self.btn_browse.setToolTip("Select a local database file")
+        self.btn_browse.clicked.connect(self._on_browse_file)
+        self.btn_browse.setVisible(False)
+        host_lay.addWidget(self.btn_browse)
+        form.addRow(self._lbl_host, self._host_row)
         self.sb_port = QSpinBox()
         self.sb_port.setRange(1, 65535)
         self.sb_port.setValue(5432)
@@ -215,7 +228,7 @@ class DatabaseDialog(QDialog):
         self.cb_sslmode = QComboBox()
         form.addRow("SSL mode", self.cb_sslmode)
         self.lbl_sql_note = QLabel(
-            "Fields mode builds sqlite:///<file path from Host>.\n"
+            "Fields mode builds sqlite:///<Database file>.\n"
             "For other engines, use Connection URI instead.")
         self.lbl_sql_note.setStyleSheet("font-size: 10px; opacity: 0.75;")
         self.lbl_sql_note.setVisible(False)
@@ -283,7 +296,7 @@ class DatabaseDialog(QDialog):
         # -- Test connection ---------------------------------------------------
         test_row = QHBoxLayout()
         self.btn_test = QPushButton("Test connection")
-        self.btn_test.setProperty("kind", "ghost")
+        self.btn_test.setProperty("kind", "secondary")
         self.btn_test.setToolTip("Run a 1-row probe through this exact setup.")
         self.btn_test.clicked.connect(self._on_test)
         test_row.addWidget(self.btn_test)
@@ -307,10 +320,18 @@ class DatabaseDialog(QDialog):
         self._on_connector_changed(0)
 
     # -- UI state --------------------------------------------------------------
+    def _fit_dialog_height(self) -> None:
+        """Shrink or expand dialog height to fit visible fields without dead space."""
+        lay = self.layout()
+        if lay is not None:
+            lay.activate()
+        self.adjustSize()
+
     def _on_mode_toggled(self, fields_on: bool) -> None:
         """Handle the mode toggled event."""
         self.fields_box.setVisible(bool(fields_on))
         self.uri_box.setVisible(not fields_on)
+        self._fit_dialog_height()
 
     def _on_source_toggled(self, table_on: bool) -> None:
         """Handle the source toggled event."""
@@ -321,20 +342,50 @@ class DatabaseDialog(QDialog):
         """Perform current spec."""
         return self._specs[self.cb_kind.currentIndex()]
 
+    def _on_browse_file(self) -> None:
+        """Open a file picker for local file-based database connectors."""
+        spec = self._current_spec()
+        if spec.kind == "duckdb":
+            title = "Select DuckDB database file"
+            file_filter = "DuckDB databases (*.duckdb *.ddb);;All files (*)"
+        else:
+            title = "Select SQLite database file"
+            file_filter = "SQLite databases (*.db *.sqlite *.sqlite3);;All files (*)"
+        start_dir = ""
+        current = self.le_host.text().strip()
+        if current:
+            p = Path(current).expanduser()
+            if p.parent.is_dir():
+                start_dir = str(p.parent)
+        chosen, _ = QFileDialog.getOpenFileName(self, title, start_dir, file_filter)
+        if chosen:
+            self.le_host.setText(chosen)
+
     def _on_connector_changed(self, index: int) -> None:
         """Handle the connector changed event."""
+        if index < 0 or index >= len(self._specs):
+            return
         spec = self._current_spec()
         is_sql = spec.kind == "sql"
+        is_duckdb = spec.kind == "duckdb"
+        is_file_db = is_sql or is_duckdb
 
         # port + SSL fields follow the connector's own capabilities
-        self._form.setRowVisible(self.sb_port, not is_sql and bool(spec.default_port))
-        self._form.setRowVisible(self.le_database, True)
-        self._form.setRowVisible(self.le_user, not is_sql)
-        self._form.setRowVisible(self.le_password, not is_sql)
-        has_ssl = bool(spec.ssl_modes)
+        self._form.setRowVisible(self.sb_port, not is_file_db and bool(spec.default_port))
+        self._form.setRowVisible(self.le_database, not is_file_db)
+        self._form.setRowVisible(self.le_user, not is_file_db)
+        self._form.setRowVisible(self.le_password, not is_file_db)
+        has_ssl = (not is_file_db) and bool(spec.ssl_modes)
         self._form.setRowVisible(self.cb_sslmode, has_ssl)
+        self.btn_browse.setVisible(is_file_db)
+        self._lbl_host.setText("Database file" if is_file_db else "Host")
         self.lbl_sql_note.setVisible(is_sql)
-        self.le_host.setPlaceholderText("/path/to/file.db" if is_sql else "localhost")
+        if is_duckdb:
+            self.le_host.setPlaceholderText("/path/to/analytics.duckdb")
+        elif is_sql:
+            self.le_host.setPlaceholderText("/path/to/file.db")
+        else:
+            self.le_host.setPlaceholderText("localhost")
 
         if spec.default_port:
             self.sb_port.setValue(int(spec.default_port))
@@ -359,6 +410,7 @@ class DatabaseDialog(QDialog):
                             database="db", user="user", password="pass",
                             sslmode=self.cb_sslmode.currentText()))
         self.lbl_driver.setText(driver_status(spec))
+        self._fit_dialog_height()
 
     # -- Building the load spec -------------------------------------------------
 
@@ -367,15 +419,16 @@ class DatabaseDialog(QDialog):
         if self.rb_uri.isChecked():
             return self.le_uri.text().strip()
         spec = self._current_spec()
+        is_file_db = spec.kind in ("sql", "duckdb")
         return compose_uri(
             spec,
             host=self.le_host.text().strip(),
             port=int(self.sb_port.value()),
-            database=self.le_database.text().strip(),
-            user=self.le_user.text().strip(),
-            password=self.le_password.text(),
+            database="" if is_file_db else self.le_database.text().strip(),
+            user="" if is_file_db else self.le_user.text().strip(),
+            password="" if is_file_db else self.le_password.text(),
             sslmode=(self.cb_sslmode.currentText()
-                     if spec.ssl_modes else spec.default_ssl),
+                     if (not is_file_db and spec.ssl_modes) else spec.default_ssl),
         )
 
     def _load_spec(self) -> Optional[dict]:

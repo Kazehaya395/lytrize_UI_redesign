@@ -78,12 +78,34 @@ class PipelineStep:
         )
 
 
+KNOWN_STEP_TYPES = frozenset({
+    "add_column_manual",
+    "column_classification",
+    "deduplicate",
+    "drop_missing_rows",
+    "dtype_convert",
+    "excel_merge",
+    "excel_sheet",
+    "find_replace",
+    "numeric_clean",
+    "remove_columns",
+    "rename_column",
+    "standardize_missing",
+    "string_op",
+    "string_split_all",
+    "text_clean",
+    "transformation_spec",
+    "validate",
+})
+
+
 def execute_pipeline_step(
     df: pl.DataFrame,
     step: PipelineStep,
     *,
     data_model: Any = None,
     active_table: str = "",
+    skip_unknown: bool = False,
 ) -> pl.DataFrame:
     """Execute one ``PipelineStep`` cleanly against a Polars DataFrame.
 
@@ -288,6 +310,10 @@ def execute_pipeline_step(
     if st in ("column_classification", "excel_sheet", "excel_merge", "add_column_manual"):
         return df
 
+    if skip_unknown:
+        import logging as _logging
+        _logging.getLogger(__name__).warning("Skipping unknown future pipeline step type: %s", st)
+        return df
     raise ValueError(f"Unknown pipeline step type: {st}")
 
 
@@ -301,6 +327,7 @@ class TransformationPipeline:
         self.base_dfs: Dict[str, pl.DataFrame] = {}
         self.base_classifications: Dict[str, Dict[str, List[str]]] = {}
         self.steps: List[PipelineStep] = []
+        self.last_import_warnings: List[str] = []
         # Each checkpoint stores (steps_copy, current_df)
         self._undo_stack: List[Tuple[List[PipelineStep], Optional[pl.DataFrame]]] = []
         self._redo_stack: List[Tuple[List[PipelineStep], Optional[pl.DataFrame]]] = []
@@ -436,6 +463,7 @@ class TransformationPipeline:
         data_model: Any = None,
         active_table: str = "",
         target_table: str = "",
+        skip_unknown: bool = False,
     ) -> Tuple[Optional[pl.DataFrame], List[Dict[str, str]]]:
         """Replay enabled steps (optionally filtered to *target_table*) from base_df."""
         tgt = str(target_table or "")
@@ -456,7 +484,7 @@ class TransformationPipeline:
                 continue
             try:
                 cur = execute_pipeline_step(
-                    cur, s, data_model=data_model, active_table=active_table
+                    cur, s, data_model=data_model, active_table=active_table, skip_unknown=skip_unknown
                 )
             except Exception as exc:
                 msg = str(exc)
@@ -629,8 +657,21 @@ class TransformationPipeline:
         }
         return json.dumps(payload, indent=2, ensure_ascii=False)
 
-    def load_json(self, raw_json: Optional[str], *, replace: bool = True) -> List[PipelineStep]:
-        """Load steps from either a versioned recipe envelope or a legacy JSON list."""
+    def load_json(
+        self,
+        raw_json: Optional[str],
+        *,
+        replace: bool = True,
+        skip_unknown: bool = False,
+    ) -> List[PipelineStep]:
+        """Load steps from either a versioned recipe envelope or a legacy JSON list.
+
+        Records non-fatal warnings in ``self.last_import_warnings`` when a recipe
+        comes from a newer schema version or contains unknown step types; when
+        ``skip_unknown=True``, unknown future step types are skipped instead of
+        stored.
+        """
+        self.last_import_warnings = []
         if not raw_json:
             if replace:
                 self.steps = []
@@ -639,13 +680,30 @@ class TransformationPipeline:
             raise ValueError("Pipeline JSON exceeds 25 MB safety limit.")
         data = json.loads(raw_json)
         if isinstance(data, dict):
+            schema_ver = data.get("schema_version", 1)
+            if isinstance(schema_ver, int) and not isinstance(schema_ver, bool) and schema_ver > self.RECIPE_SCHEMA_VERSION:
+                self.last_import_warnings.append(
+                    f"Recipe was created by a newer Lytrize version (schema v{schema_ver}, "
+                    f"supported up to v{self.RECIPE_SCHEMA_VERSION}); unknown steps may be skipped."
+                )
             steps_raw = data.get("steps")
             if not isinstance(steps_raw, list):
                 raise ValueError("Versioned recipe JSON must contain a 'steps' list.")
             data = steps_raw
         if not isinstance(data, list):
             raise ValueError("Pipeline JSON must be a list of step objects.")
-        parsed = [PipelineStep.from_dict(item) for item in data if isinstance(item, dict)]
+        parsed: List[PipelineStep] = []
+        for item in data:
+            if not isinstance(item, dict):
+                continue
+            step = PipelineStep.from_dict(item)
+            if step.step_type not in KNOWN_STEP_TYPES:
+                self.last_import_warnings.append(
+                    f"Unknown pipeline step type '{step.step_type}' (from a newer Lytrize version)."
+                )
+                if skip_unknown:
+                    continue
+            parsed.append(step)
         if replace:
             self.steps = parsed
             self._undo_stack.clear()
