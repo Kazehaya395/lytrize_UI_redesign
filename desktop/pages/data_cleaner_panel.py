@@ -15,7 +15,7 @@ import re
 from typing import Optional
 
 import polars as pl
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QListWidget, QListWidgetItem, QComboBox, QLineEdit, QMessageBox,
@@ -33,7 +33,7 @@ from services.transform_service import (
     SEMANTIC_VALIDATION_RULES, validate_semantic_column,
     VALIDATION_PATTERNS,
 )
-from services.data_profiler import profile_column, profile_dataset_overview
+from services.data_profiler import profile_column
 from services.transformation_models import (
     frame_revision_token,
     sample_frame_deterministic,
@@ -41,6 +41,7 @@ from services.transformation_models import (
     validate_output_column_name,
 )
 from desktop.workers import TransformWorker
+from desktop.widgets.icon_registry import get_icon, make_icon_title
 from desktop.widgets.table_index_header import auto_fit_index_header
 from desktop.widgets.resizable_table import apply_table_defaults, fit_columns_to_content
 
@@ -246,41 +247,47 @@ class DataCleanerPanel(QWidget):
         root.setSpacing(8)
 
         # -- Header --
-        header = QLabel("🧹 Data Cleaning & Validation")
-        header.setProperty("class", "sectionTitle")
-        root.addWidget(header)
+        header_wrap, _header_lbl = make_icon_title(
+            "studio.data_cleaner",
+            "Data Cleaning & Validation",
+            icon_size=20,
+            title_class="sectionTitle",
+            spacing=8,
+        )
+        root.addWidget(header_wrap)
 
         # -- Tabs --
         self.tabs = QTabWidget()
+        self.tabs.setIconSize(QSize(18, 18))
         # Tab styling handled by global _tabs_qss
 
         self.tab_text = QWidget()
         self._build_text_tab()
-        self.tabs.addTab(self.tab_text, "🔤 Text Clean")
+        self.tabs.addTab(self.tab_text, get_icon("cleaner.text_clean"), "Text Clean")
 
         self.tab_find = QWidget()
         self._build_find_tab()
-        self.tabs.addTab(self.tab_find, "🔄 Find && Replace")
+        self.tabs.addTab(self.tab_find, get_icon("cleaner.find_replace"), "Find && Replace")
 
         self.tab_validate = QWidget()
         self._build_validate_tab()
-        self.tabs.addTab(self.tab_validate, "✅ Validate")
+        self.tabs.addTab(self.tab_validate, get_icon("cleaner.validate"), "Validate")
 
         self.tab_string = QWidget()
         self._build_string_tab()
-        self.tabs.addTab(self.tab_string, "✂️ String Ops")
+        self.tabs.addTab(self.tab_string, get_icon("cleaner.string_ops"), "String Ops")
 
         self.tab_numeric = QWidget()
         self._build_numeric_tab()
-        self.tabs.addTab(self.tab_numeric, "🔢 Numeric Clean")
+        self.tabs.addTab(self.tab_numeric, get_icon("cleaner.numeric_clean"), "Numeric Clean")
 
         self.tab_profile = QWidget()
         self._build_profile_tab()
-        self.tabs.addTab(self.tab_profile, "📊 Profile")
+        self.tabs.addTab(self.tab_profile, get_icon("cleaner.profile"), "Profile")
 
         self.tab_dups = QWidget()
         self._build_duplicates_tab()
-        self.tabs.addTab(self.tab_dups, "🔁 Duplicates && Rows")
+        self.tabs.addTab(self.tab_dups, get_icon("cleaner.duplicates_rows"), "Duplicates && Rows")
 
         root.addWidget(self.tabs, stretch=1)
 
@@ -470,10 +477,15 @@ class DataCleanerPanel(QWidget):
         self.btn_val_apply.clicked.connect(self._on_val_apply)
         self.cmb_val_col.currentTextChanged.connect(self._on_validate_col_changed)
         self.cmb_val_pattern.currentTextChanged.connect(self._on_validate_pattern_changed)
-        self.txt_val_custom.textChanged.connect(lambda _t: self._run_validation())
-        self.txt_val_min.textChanged.connect(lambda _t: self._run_validation())
-        self.txt_val_max.textChanged.connect(lambda _t: self._run_validation())
-        self.txt_val_allowed.textChanged.connect(lambda _t: self._run_validation())
+        from PySide6.QtCore import QTimer as _QTimer
+        self._val_debounce_timer = _QTimer(self)
+        self._val_debounce_timer.setSingleShot(True)
+        self._val_debounce_timer.setInterval(250)
+        self._val_debounce_timer.timeout.connect(self._run_validation)
+        self.txt_val_custom.textChanged.connect(lambda _t: self._val_debounce_timer.start())
+        self.txt_val_min.textChanged.connect(lambda _t: self._val_debounce_timer.start())
+        self.txt_val_max.textChanged.connect(lambda _t: self._val_debounce_timer.start())
+        self.txt_val_allowed.textChanged.connect(lambda _t: self._val_debounce_timer.start())
 
     def _build_string_tab(self) -> None:
         """Build string tab."""
@@ -785,17 +797,20 @@ class DataCleanerPanel(QWidget):
             "collapse_spaces": self.chk_rmspaces.isChecked(),
             "empty_to_na": self.chk_emptyna.isChecked(),
         }
+        self._retire_active_worker()
         self._set_processing(True, "text")
-        self._worker = TransformWorker(self._compute_text_clean, col, ops)
+        df_snap = self._df
+        self._worker = TransformWorker(self._compute_text_clean, df_snap, col, ops)
         self._worker.finished_ok.connect(self._on_text_clean_finished)
         self._worker.failed.connect(self._on_worker_failed)
+        self._worker.finished.connect(self._worker.deleteLater)
         self._worker.start()
 
-    def _compute_text_clean(self, col: str, ops: dict):
-        """Compute text clean (runs in worker thread)."""
-        src_series = self._df[col].cast(pl.String)
+    def _compute_text_clean(self, df_snap: pl.DataFrame, col: str, ops: dict):
+        """Compute text clean (runs in worker thread on immutable snapshot)."""
+        src_series = df_snap[col].cast(pl.String)
         result = text_clean_preview(src_series, ops)
-        return apply_column_update(self._df, col, result)
+        return apply_column_update(df_snap, col, result)
 
     def _on_text_clean_finished(self, new_df: pl.DataFrame) -> None:
         """Handle successful text clean."""
@@ -975,17 +990,21 @@ class DataCleanerPanel(QWidget):
             "max_val": max_v,
             "allowed": allowed,
         }
+        self._retire_active_worker()
         self._set_processing(True, "validate")
+        df_snap = self._df
         self._worker = TransformWorker(
-            self._compute_validate, col, pattern_name if is_semantic else pattern, action,
+            self._compute_validate, df_snap, col, pattern_name if is_semantic else pattern, action,
             is_semantic, min_v, max_v, allowed,
         )
         self._worker.finished_ok.connect(self._on_validate_finished)
         self._worker.failed.connect(self._on_worker_failed)
+        self._worker.finished.connect(self._worker.deleteLater)
         self._worker.start()
 
     def _compute_validate(
         self,
+        df_snap: pl.DataFrame,
         col: str,
         pattern: str,
         action: str,
@@ -994,23 +1013,23 @@ class DataCleanerPanel(QWidget):
         max_val: Optional[float] = None,
         allowed: Optional[list[str]] = None,
     ):
-        """Compute validation action (runs in worker thread)."""
+        """Compute validation action (runs in worker thread on immutable snapshot)."""
         if is_semantic:
             result = validate_semantic_column(
-                self._df, col, pattern, min_val=min_val, max_val=max_val, allowed=allowed
+                df_snap, col, pattern, min_val=min_val, max_val=max_val, allowed=allowed
             )
             if action == "nan":
-                return validate_replace_failures_with_nan(self._df, col, result["fail_index"])
+                return validate_replace_failures_with_nan(df_snap, col, result["fail_index"])
             if action == "flag":
                 flag_target = f"_valid_{col}"
                 fail_set = set(result.get("fail_index") or [])
                 mask = [
-                    (False if i in fail_set else (self._df[col][i] is not None))
-                    for i in range(self._df.height)
+                    (False if i in fail_set else (df_snap[col][i] is not None))
+                    for i in range(df_snap.height)
                 ]
                 flag_series = pl.Series(flag_target, mask).cast(pl.Boolean)
-                return self._df.with_columns(flag_series)
-            return self._df
+                return df_snap.with_columns(flag_series)
+            return df_snap
 
         result = validate_column(self._df, col, pattern)
         if action == "nan":
@@ -1083,7 +1102,12 @@ class DataCleanerPanel(QWidget):
                     item.setTextAlignment(Qt.AlignCenter)
                     self.table_failures.setItem(i, 0, item)
             auto_fit_index_header(self.table_failures)
-        except (re.error, KeyError, ValueError):
+        except re.error as exc:
+            self.table_failures.setRowCount(1)
+            err_item = QTableWidgetItem(f"Invalid regex: {exc}")
+            err_item.setTextAlignment(Qt.AlignCenter)
+            self.table_failures.setItem(0, 0, err_item)
+        except (KeyError, ValueError):
             pass
 
     # -- Slots: String Ops --------------------------------------------------
@@ -1503,7 +1527,10 @@ class DataCleanerPanel(QWidget):
             new_col_name = spec["new_col_name"]
         elif op == OP_REGEX_EXTRACT:
             pattern = spec["pattern"]
-            group_idx = 1 if "(" in pattern and ")" in pattern else 0
+            try:
+                group_idx = 1 if re.compile(pattern).groups > 0 else 0
+            except re.error:
+                group_idx = 0
             new_series = series.str.extract(pattern, group_idx)
             new_col_name = spec["new_col_name"]
 
@@ -1786,16 +1813,14 @@ class DataCleanerPanel(QWidget):
         entire = self.cmb_prof_scope.currentIndex() == 1
         sample_max = None if entire else 20_000
         try:
-            ov = profile_dataset_overview(self._df, sample_max=sample_max)
             p = profile_column(self._df, col, sample_max=sample_max)
         except Exception as exc:
             self.lbl_prof_overview.setText(f"Profile error: {exc}")
             return
 
         scope_lbl = "Entire dataset" if not p.get("is_sampled") else f"Sample {p['analyzed_rows']:,} / {p['total_rows']:,} rows"
-        dup_txt = f"{ov['duplicate_rows']:,}" if ov.get("duplicate_rows") is not None else "use Duplicates tab"
         self.lbl_prof_overview.setText(
-            f"Dataset: {ov['rows']:,} rows × {ov['cols']} cols · Exact dups: {dup_txt} · Scope: {scope_lbl}"
+            f"Dataset: {self._df.height:,} rows × {self._df.width} cols · Scope: {scope_lbl}"
         )
         q = p["quality"]
         self.lbl_prof_quality.setText(
@@ -1849,9 +1874,19 @@ class DataCleanerPanel(QWidget):
         col = self.cmb_prof_col.currentText()
         if not col or col not in self._df.columns:
             return
-        before_nulls = int(self._df[col].null_count())
-        new_df = standardize_missing_tokens(self._df, col)
-        n_converted = max(0, int(new_df[col].null_count()) - before_nulls)
+        dt = self._df[col].dtype
+        if dt in (pl.String, pl.Utf8):
+            norm_tokens = ("", "na", "n/a", "null", "none", "nan", "-")
+            cleaned = pl.col(col).str.strip_chars().str.to_lowercase()
+            n_converted = int(
+                self._df.select((pl.col(col).is_not_null() & cleaned.is_in(norm_tokens)).sum()).item() or 0
+            )
+        elif dt in (pl.Float32, pl.Float64):
+            n_converted = int(
+                self._df.select(pl.col(col).is_nan().fill_null(False).sum()).item() or 0
+            )
+        else:
+            n_converted = 0
         if n_converted == 0:
             QMessageBox.information(self, "No Missing Tokens", f"No missing-value tokens found in '{col}'.")
             return
@@ -1864,6 +1899,7 @@ class DataCleanerPanel(QWidget):
         )
         if reply != QMessageBox.Yes:
             return
+        new_df = standardize_missing_tokens(self._df, col)
         self._commit_df(new_df, "standardize_missing", f"Standardize Nulls: {col}", {"col": col})
         self.operation_applied.emit(f"✅ Standardized {n_converted:,} missing token(s) in '{col}'")
 
@@ -1927,20 +1963,22 @@ class DataCleanerPanel(QWidget):
             return
 
         keep_mode = "last" if self.rb_dup_last.isChecked() else ("none" if self.rb_dup_drop_all.isChecked() else "first")
-        new_df, _info = deduplicate_frame(self._df, subset=subset, keep=keep_mode, action="remove")
-        n_rm = max(0, self._df.height - new_df.height)
+        stats = detect_duplicates(self._df, subset=subset)
+        n_rm = int(stats["flagged_rows"]) if keep_mode == "none" else int(stats["extra_rows"])
+        n_remaining = max(0, self._df.height - n_rm)
         if n_rm == 0:
             QMessageBox.information(self, "No Duplicates", "No duplicate rows found to remove.")
             return
         reply = QMessageBox.question(
             self,
             "Confirm Row Removal",
-            f"This will permanently remove {n_rm:,} duplicate row(s) (keeping {new_df.height:,} rows).\n\nProceed?",
+            f"This will permanently remove {n_rm:,} duplicate row(s) (keeping {n_remaining:,} rows).\n\nProceed?",
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.No,
         )
         if reply != QMessageBox.Yes:
             return
+        new_df, _info = deduplicate_frame(self._df, subset=subset, keep=keep_mode, action="remove")
         self._commit_df(
             new_df, "deduplicate", f"Remove duplicates ({keep_mode}, -{n_rm:,})",
             {"subset": subset, "keep": keep_mode, "action": "remove"},
@@ -1954,7 +1992,21 @@ class DataCleanerPanel(QWidget):
             return
         subset = self._selected_dup_subset()
         how = "all" if self.cmb_miss_how.currentIndex() == 1 else "any"
-        new_df, n_dropped = drop_rows_with_missing(self._df, cols=subset, how=how)
+        target_cols = [c for c in (subset or self._df.columns) if c in self._df.columns]
+        if not target_cols:
+            n_dropped = 0
+        else:
+            checks = [
+                (pl.col(c).is_null() | pl.col(c).is_nan().fill_null(False))
+                if self._df[c].dtype in (pl.Float32, pl.Float64)
+                else pl.col(c).is_null()
+                for c in target_cols
+            ]
+            bad = checks[0]
+            for chk in checks[1:]:
+                bad = (bad & chk) if how == "all" else (bad | chk)
+            n_dropped = int(self._df.select(bad.sum()).item() or 0)
+        n_remaining = max(0, self._df.height - n_dropped)
         if n_dropped == 0:
             QMessageBox.information(self, "No Missing Rows", "No matching rows with missing values found.")
             return
@@ -1962,12 +2014,13 @@ class DataCleanerPanel(QWidget):
             self,
             "Confirm Drop Missing Rows",
             f"This will permanently drop {n_dropped:,} row(s) where {how} selected column(s) are Null "
-            f"(leaving {new_df.height:,} rows).\n\nProceed?",
+            f"(leaving {n_remaining:,} rows).\n\nProceed?",
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.No,
         )
         if reply != QMessageBox.Yes:
             return
+        new_df, n_dropped = drop_rows_with_missing(self._df, cols=subset, how=how)
         self._commit_df(
             new_df, "drop_missing_rows", f"Drop missing rows ({how}, -{n_dropped:,})",
             {"cols": subset, "how": how},
@@ -2039,6 +2092,29 @@ class DataCleanerPanel(QWidget):
         self.btn_str_apply.setEnabled(self._apply_states["string"])
         self.btn_num_apply.setEnabled(self._apply_states["numeric"])
         self.tabs.setEnabled(True)
+
+    def _retire_active_worker(self) -> None:
+        """Detach and stop any previous worker cleanly before launching a new one."""
+        prev = getattr(self, "_worker", None)
+        if prev is None:
+            return
+        try:
+            prev.finished_ok.disconnect()
+            prev.failed.disconnect()
+        except Exception:
+            pass
+        if prev.isRunning():
+            try:
+                prev.requestInterruption()
+                prev.quit()
+                prev.wait(1000)
+            except Exception:
+                pass
+        self._worker = None
+
+    def cancel_workers(self) -> None:
+        """Cancel any active data cleaner background worker (called on shutdown)."""
+        self._retire_active_worker()
 
     def _on_worker_failed(self, error: str) -> None:
         """Handle worker failure."""

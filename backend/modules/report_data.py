@@ -239,10 +239,10 @@ def build_report_payload(df, recipes: dict, slicers: Optional[list],
                         dtypes[col] = "string"
             except Exception:
                 dtypes[col] = "string"
-        return _payload_cache_put(
-            source_id, schema_sig, cols,
+        payload_obj = _dict_encode_table_payload(
             {"columns": cols, "rows": rows, "dtypes": dtypes,
              "truncated": False, "total_rows": total})
+        return _payload_cache_put(source_id, schema_sig, cols, payload_obj)
     except Exception:
         log.warning("build_report_payload failed; static export", exc_info=True)
         return empty
@@ -288,11 +288,21 @@ def _payload_cache_put(source_id, schema_sig, cols, payload):
     # the id() in the key can never be recycled by a different frame while
     # this entry lives. Payloads are the biggest thing in the cache; 3 slots
     # is a deliberate ceiling.
+    total_rows = int((payload or {}).get("total_rows") or 0)
+    max_slots = 1 if total_rows >= 100_000 else _PAYLOAD_CACHE_MAX
     with _PAYLOAD_CACHE_LOCK:
+        if max_slots == 1:
+            _PAYLOAD_CACHE.clear()
         _PAYLOAD_CACHE[key] = (frame, payload)
-        while len(_PAYLOAD_CACHE) > _PAYLOAD_CACHE_MAX:
+        while len(_PAYLOAD_CACHE) > max_slots:
             _PAYLOAD_CACHE.popitem(last=False)
     return payload
+
+
+def clear_payload_caches() -> None:
+    """Release cached report payloads to reclaim RAM on dataset switch."""
+    with _PAYLOAD_CACHE_LOCK:
+        _PAYLOAD_CACHE.clear()
 
 
 _PAYLOAD_CACHE: "OrderedDict[tuple, tuple]" = OrderedDict()
@@ -516,10 +526,10 @@ def build_report_payload_polars(dataset, recipes: dict,
                     dtypes[col] = "string"
             except Exception:
                 dtypes[col] = "string"
-        return _payload_cache_put(
-            source_id, schema_sig, cols,
+        payload_obj = _dict_encode_table_payload(
             {"columns": cols, "rows": rows, "dtypes": dtypes,
              "truncated": False, "total_rows": total})
+        return _payload_cache_put(source_id, schema_sig, cols, payload_obj)
     except Exception:
         log.warning("build_report_payload_polars failed; static export",
                     exc_info=True)
@@ -612,8 +622,39 @@ def payload_json_size(payload: dict) -> int:
         return 0
 
 
+def _dict_encode_column_polars(arr: Any, max_vocab: int) -> Optional[tuple[list[str], list[int]]]:
+    """Vectorized Polars Categorical/Enum -> to_physical() dictionary encoder."""
+    try:
+        import polars as pl
+    except ImportError:
+        return None
+    try:
+        if isinstance(arr, pl.Series):
+            s = arr if arr.dtype in (pl.Utf8, pl.String) else arr.cast(pl.String, strict=True)
+        else:
+            s = pl.Series("_v", arr, dtype=pl.String, strict=True)
+        cats_series = s.drop_nulls().unique(maintain_order=True)
+        n_cats = len(cats_series)
+        if n_cats == 0 or n_cats > max_vocab:
+            return None
+        vocab = cats_series.to_list()
+        if hasattr(pl, "Enum"):
+            codes = s.cast(pl.Enum(vocab)).to_physical().cast(pl.Int32).fill_null(-1).to_list()
+            return vocab, codes
+        cat_s = s.cast(pl.Categorical)
+        cat_vocab = cat_s.cat.get_categories().to_list()
+        if len(cat_vocab) > max_vocab:
+            return None
+        codes = cat_s.to_physical().cast(pl.Int32).fill_null(-1).to_list()
+        return cat_vocab, codes
+    except Exception:
+        return None
+
+
 def _dict_encode_table_payload(entry: dict) -> dict:
     """Dictionary-encode repeated string columns to shrink HTML JSON and speed V8 parse."""
+    if entry.get("dicts"):
+        return entry
     cols = entry.get("columns") or []
     rows = entry.get("rows") or []
     dtypes = entry.get("dtypes") or {}
@@ -623,17 +664,23 @@ def _dict_encode_table_payload(entry: dict) -> dict:
 
     dicts: dict[str, list[str]] = {}
     new_rows = list(rows)
+    max_vocab = max(64, total // 2)
     for idx, col in enumerate(cols):
         if dtypes.get(col) not in ("string", "datetime"):
             continue
         arr = rows[idx]
         if not isinstance(arr, list) or not arr:
             continue
-        # Only encode when cardinality is <= 50% of rows
+        # Fast vectorized Polars path (handles pure str/None columns in Rust)
+        if all(v is None or isinstance(v, str) for v in arr[:32]):
+            vec = _dict_encode_column_polars(arr, max_vocab)
+            if vec is not None:
+                dicts[col], new_rows[idx] = vec
+                continue
+        # Fast Python fallback for plain lists (or when Polars is unavailable)
         vocab: list[str] = []
         lookup: dict[str, int] = {}
         encoded: list[Any] = []
-        max_vocab = max(64, total // 2)
         abort = False
         for v in arr:
             if v is None:
@@ -661,6 +708,77 @@ def _dict_encode_table_payload(entry: dict) -> dict:
     out["rows"] = new_rows
     out["dicts"] = dicts
     return out
+
+
+def _extract_model_sort_orders(
+    data_model: Any,
+    frames: dict[str, Any],
+    *,
+    default_table: str = "",
+) -> dict[str, list[str]]:
+    """Compute ordered distinct label lists for model ``sort_by`` rules (e.g. Calendar.Month)."""
+    tables = getattr(data_model, "tables", None) or {}
+    if not tables:
+        return {}
+    sort_orders: dict[str, list[str]] = {}
+
+    # Process default_table first so unqualified column names prefer it on collision.
+    ordered_names = list(tables.keys())
+    if default_table and default_table in tables:
+        ordered_names = [default_table] + [n for n in ordered_names if n != default_table]
+
+    for tbl_name in ordered_names:
+        meta = tables.get(tbl_name)
+        sb_map = getattr(meta, "sort_by", None) or {}
+        if not sb_map:
+            continue
+        tbl_frame = None
+        if hasattr(data_model, "get_frame"):
+            try:
+                tbl_frame = data_model.get_frame(tbl_name)
+            except Exception:
+                tbl_frame = None
+        if tbl_frame is None:
+            tbl_frame = (frames or {}).get(tbl_name)
+        if tbl_frame is None:
+            continue
+        frame_cols = set(getattr(tbl_frame, "columns", []) or [])
+        for col, sort_col in sb_map.items():
+            if not col or not sort_col or col not in frame_cols or sort_col not in frame_cols:
+                continue
+            try:
+                if hasattr(tbl_frame, "group_by"):
+                    import polars as pl
+                    ordered_vals = (
+                        tbl_frame.select([pl.col(col), pl.col(sort_col)])
+                        .drop_nulls(subset=[col])
+                        .group_by(col)
+                        .agg(pl.col(sort_col).min().alias("__sort_key"))
+                        .sort(["__sort_key", col], nulls_last=True)
+                        .get_column(col)
+                        .to_list()
+                    )
+                else:
+                    sub = tbl_frame[[col, sort_col]].dropna(subset=[col])
+                    grouped = sub.groupby(col, sort=False)[sort_col].min().reset_index()
+                    grouped = grouped.sort_values(by=[sort_col, col], na_position="last")
+                    ordered_vals = grouped[col].tolist()
+                labels: list[str] = []
+                seen: set[str] = set()
+                for val in ordered_vals:
+                    if val is None:
+                        continue
+                    s_val = str(val)
+                    if s_val not in seen:
+                        seen.add(s_val)
+                        labels.append(s_val)
+                if labels:
+                    sort_orders[f"{tbl_name}.{col}"] = labels
+                    if col not in sort_orders:
+                        sort_orders[col] = labels
+            except Exception as exc:
+                log.debug("_extract_model_sort_orders skipped %s.%s: %s", tbl_name, col, exc)
+    return sort_orders
 
 
 
@@ -768,7 +886,6 @@ def build_model_report_payload(
             entry = build_report_payload(
                 frame, tbl_recipes, slicers, tbl_kpis, extra_columns=extra_cols
             )
-            entry = _dict_encode_table_payload(entry)
             tables_payload[tbl_name] = entry
 
         def_entry = tables_payload.get(default_tbl) or next(iter(tables_payload.values()))
@@ -797,6 +914,9 @@ def build_model_report_payload(
         }
         if _sem_metrics:
             _payload_out["semantic_metrics"] = _sem_metrics
+        _sort_orders = _extract_model_sort_orders(data_model, frames, default_table=default_tbl)
+        if _sort_orders:
+            _payload_out["sort_orders"] = _sort_orders
         return _payload_out
     except Exception:
         log.warning("build_model_report_payload failed; static export", exc_info=True)

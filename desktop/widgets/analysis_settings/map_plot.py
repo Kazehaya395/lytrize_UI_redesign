@@ -71,7 +71,7 @@ ROUTE_ONLY_SECTIONS = ("Route ID", "Time / Seq")
 GEOM_ONLY_SECTIONS = ("Geometry Col", "GeoJSON File")
 ADVANCED_ONLY_SECTIONS = (
     "Classification", "Normalization", "Denominator",
-    "Radius / Grid", "Opacity", "Options",
+    "Radius / Grid", "Options",
 )
 
 
@@ -380,15 +380,6 @@ class MapPlotSettings(CorrelationSettings):
             setattr(self, attr, cb)
             add(title, box)
 
-        opac = slider_with_readout(0.1, 1.0, float(self._pending.get('marker_opacity', 0.82)),
-                                   is_int=False, step=0.02)
-        self._gen_opacity = opac._as_spin
-        try:
-            self._gen_opacity.valueChanged.connect(lambda v: self._set_pending(marker_opacity=float(v)))
-        except Exception:
-            pass
-        add('Opacity', section_box('Opacity', opac, 'Marker transparency'))
-
         self._chk_invert, self._chk_borders, self._chk_swap = None, None, None
         toggles = QWidget()
         tl = QHBoxLayout(toggles)
@@ -630,96 +621,101 @@ class MapPlotSettings(CorrelationSettings):
 
     def prefill(self, values):
         """Perform prefill."""
-        v = dict(values or {})
-        if 'map_style' in v:
-            v['map_style'] = _normalize_style_name(v['map_style'])
-        p = self._pending
-        for key in self.collect_values().keys():
-            if key in v:
-                p[key] = v[key]
-        _agg_ui = {
-            "mean": "Avg", "avg": "Avg", "average": "Avg",
-            "sum": "Sum", "median": "Median", "count": "Count",
-            "min": "Min", "max": "Max",
-        }
-        for attr, key, dflt in (
-            ('_combo_mode', 'map_mode', MAP_MODES[0]),
-            ('_combo_lat', 'lat_col', ''),
-            ('_combo_lon', 'lon_col', ''),
-            ('_combo_loc', 'location_col', ''),
-            ('_combo_color', 'color_col', ''),
-            ('_combo_value', 'value_col', ''),
-            ('_combo_size', 'size_col', ''),
-            ('_combo_denom', 'denominator_col', ''),
-            ('_combo_norm', 'normalization', NORMALIZATIONS[0]),
-            ('_combo_classif', 'classification', CLASSIFICATIONS[0]),
-            ('_combo_origin', 'origin_col', ''),
-            ('_combo_dest', 'dest_col', ''),
-            ('_combo_olat', 'origin_lat_col', ''),
-            ('_combo_olon', 'origin_lon_col', ''),
-            ('_combo_dlat', 'dest_lat_col', ''),
-            ('_combo_dlon', 'dest_lon_col', ''),
-            ('_combo_route_id', 'route_id_col', ''),
-            ('_combo_time', 'time_col', ''),
-            ('_combo_geom', 'geometry_col', ''),
-            ('_combo_agg', 'agg_func', AGGS[0]),
-            ('_combo_style', 'map_style', MAP_STYLES[0]),
-            ('_combo_render', 'render_mode', RENDER_MODES[0]),
-            ('_combo_projection', 'choropleth_projection', PROJECTIONS[0]),
-            ('_combo_scope', 'choropleth_scope', SCOPES[0]),
-            ('_combo_hdim1', 'hover_dim1', ''),
-            ('_combo_hdim2', 'hover_dim2', ''),
-            ('_combo_hval1', 'hover_val1', ''),
-            ('_combo_hagg1', 'hover_val1_agg', AGGS[0]),
-            ('_combo_hval2', 'hover_val2', ''),
-            ('_combo_hagg2', 'hover_val2_agg', AGGS[0]),
-        ):
-            w = getattr(self, attr, None)
-            if w is None:
-                continue
-            try:
-                w.blockSignals(True)
-                want = str(p.get(key) or dflt)
-                if key in ('agg_func', 'hover_val1_agg', 'hover_val2_agg'):
-                    want = _agg_ui.get(want.strip().lower(), want)
-                if want and want in [w.itemText(i) for i in range(w.count())]:
-                    w.setCurrentText(want)
-                w.blockSignals(False)
-            except Exception:
-                pass
-        for spin_attr, key, dflt in (
-            ('_gen_opacity', 'marker_opacity', 0.82),
-            ('_gen_radius', 'hex_radius', 1.5),
-        ):
-            w = getattr(self, spin_attr, None)
-            if w is not None:
+        _prev_suppress = getattr(self, '_suppress', False)
+        self._suppress = True
+        try:
+            v = dict(values or {})
+            if 'map_style' in v:
+                v['map_style'] = _normalize_style_name(v['map_style'])
+            p = self._pending
+            for key in self.collect_values().keys():
+                if key in v:
+                    p[key] = v[key]
+            _agg_ui = {
+                "mean": "Avg", "avg": "Avg", "average": "Avg",
+                "sum": "Sum", "median": "Median", "count": "Count",
+                "min": "Min", "max": "Max",
+            }
+            for attr, key, dflt in (
+                ('_combo_mode', 'map_mode', MAP_MODES[0]),
+                ('_combo_lat', 'lat_col', ''),
+                ('_combo_lon', 'lon_col', ''),
+                ('_combo_loc', 'location_col', ''),
+                ('_combo_color', 'color_col', ''),
+                ('_combo_value', 'value_col', ''),
+                ('_combo_size', 'size_col', ''),
+                ('_combo_denom', 'denominator_col', ''),
+                ('_combo_norm', 'normalization', NORMALIZATIONS[0]),
+                ('_combo_classif', 'classification', CLASSIFICATIONS[0]),
+                ('_combo_origin', 'origin_col', ''),
+                ('_combo_dest', 'dest_col', ''),
+                ('_combo_olat', 'origin_lat_col', ''),
+                ('_combo_olon', 'origin_lon_col', ''),
+                ('_combo_dlat', 'dest_lat_col', ''),
+                ('_combo_dlon', 'dest_lon_col', ''),
+                ('_combo_route_id', 'route_id_col', ''),
+                ('_combo_time', 'time_col', ''),
+                ('_combo_geom', 'geometry_col', ''),
+                ('_combo_agg', 'agg_func', AGGS[0]),
+                ('_combo_style', 'map_style', MAP_STYLES[0]),
+                ('_combo_render', 'render_mode', RENDER_MODES[0]),
+                ('_combo_projection', 'choropleth_projection', PROJECTIONS[0]),
+                ('_combo_scope', 'choropleth_scope', SCOPES[0]),
+                ('_combo_hdim1', 'hover_dim1', ''),
+                ('_combo_hdim2', 'hover_dim2', ''),
+                ('_combo_hval1', 'hover_val1', ''),
+                ('_combo_hagg1', 'hover_val1_agg', AGGS[0]),
+                ('_combo_hval2', 'hover_val2', ''),
+                ('_combo_hagg2', 'hover_val2_agg', AGGS[0]),
+            ):
+                w = getattr(self, attr, None)
+                if w is None:
+                    continue
                 try:
                     w.blockSignals(True)
-                    w.setValue(float(p.get(key, dflt) or dflt))
+                    want = str(p.get(key) or dflt)
+                    if key in ('agg_func', 'hover_val1_agg', 'hover_val2_agg'):
+                        want = _agg_ui.get(want.strip().lower(), want)
+                    if want and want in [w.itemText(i) for i in range(w.count())]:
+                        w.setCurrentText(want)
                     w.blockSignals(False)
                 except Exception:
                     pass
-        if self._le_geojson_path is not None:
-            try:
-                self._le_geojson_path.blockSignals(True)
-                self._le_geojson_path.setText(str(p.get('custom_geojson_path') or ''))
-                self._le_geojson_path.blockSignals(False)
-            except Exception:
-                pass
-        for attr, key, dflt in (
-            ('_chk_invert', 'invert_colorscale', False),
-            ('_chk_borders', 'show_borders', True),
-            ('_chk_swap', 'swap_lat_lon', False),
-        ):
-            cb = getattr(self, attr, None)
-            if cb is not None:
+            for spin_attr, key, dflt in (
+                ('_gen_opacity', 'marker_opacity', 0.82),
+                ('_gen_radius', 'hex_radius', 1.5),
+            ):
+                w = getattr(self, spin_attr, None)
+                if w is not None:
+                    try:
+                        w.blockSignals(True)
+                        w.setValue(float(p.get(key, dflt) or dflt))
+                        w.blockSignals(False)
+                    except Exception:
+                        pass
+            if self._le_geojson_path is not None:
                 try:
-                    cb.blockSignals(True)
-                    cb.setChecked(bool(p.get(key, dflt)))
-                    cb.blockSignals(False)
+                    self._le_geojson_path.blockSignals(True)
+                    self._le_geojson_path.setText(str(p.get('custom_geojson_path') or ''))
+                    self._le_geojson_path.blockSignals(False)
                 except Exception:
                     pass
-        self._sync_mode_sections()
+            for attr, key, dflt in (
+                ('_chk_invert', 'invert_colorscale', False),
+                ('_chk_borders', 'show_borders', True),
+                ('_chk_swap', 'swap_lat_lon', False),
+            ):
+                cb = getattr(self, attr, None)
+                if cb is not None:
+                    try:
+                        cb.blockSignals(True)
+                        cb.setChecked(bool(p.get(key, dflt)))
+                        cb.blockSignals(False)
+                    except Exception:
+                        pass
+            self._sync_mode_sections()
+        finally:
+            self._suppress = _prev_suppress
 
     def _add_map_rows(self, root):
         """Add map rows."""
@@ -738,7 +734,7 @@ class MapPlotSettings(CorrelationSettings):
         if not leg_opts.get("legend_position"):
             leg_opts["legend_position"] = "Bottom Left"
         _leg_row, self._cb_legpos = legend_position_row(
-            leg_opts, self._set_layout, label='Legend pos')
+            leg_opts, self._set_layout, label='Legend position')
         self._add_option_row(root, _leg_row)
 
         self._ck_sizeby = QCheckBox('Size by value')
@@ -752,7 +748,7 @@ class MapPlotSettings(CorrelationSettings):
             self._ms_spin.valueChanged.connect(lambda v: self._set_layout(marker_size=int(v)))
         except Exception:
             pass
-        self._add_option_row(root, grid_row('M. size', ms))
+        self._add_option_row(root, grid_row('Marker size', ms))
 
         mo = slider_with_readout(0.1, 1.0,
                                  float(self._layout_opts.get("marker_opacity", 0.8)),
@@ -762,13 +758,12 @@ class MapPlotSettings(CorrelationSettings):
             self._mo_spin.valueChanged.connect(lambda v: self._set_layout(marker_opacity=float(v)))
         except Exception:
             pass
-        self._add_option_row(root, grid_row('M. opacity', mo))
+        self._add_option_row(root, grid_row('Marker opacity', mo))
 
     def build_layout(self):
         """Build layout."""
         root = super().build_layout()
-        self._mask_rows(root, ("X-axis", "Y-axis", "Label pos", "Annotations",
-                               "Ann size", "Ann color", "Precision"))
+        self._mask_rows(root, ("X-axis", "Y-axis"))
         if getattr(self, '_le_title', None) is not None:
             self._le_title.setPlaceholderText('Map Title')
         if getattr(self, '_le_cb', None) is not None:
@@ -779,6 +774,18 @@ class MapPlotSettings(CorrelationSettings):
     def prefill_layout(self, values):
         """Perform prefill layout."""
         super().prefill_layout(values)
+        for attr, key, dflt in (
+            ('_ck_cbar', 'show_colorbar', True),
+            ('_ck_sizeby', 'size_by_value', False),
+        ):
+            ck = getattr(self, attr, None)
+            if ck is not None:
+                try:
+                    ck.blockSignals(True)
+                    ck.setChecked(bool(self._layout_opts.get(key, dflt)))
+                    ck.blockSignals(False)
+                except Exception:
+                    pass
         ck_leg = getattr(self, '_ck_legend', None)
         if ck_leg is not None:
             try:
@@ -797,3 +804,16 @@ class MapPlotSettings(CorrelationSettings):
                 cb_pos.blockSignals(False)
             except Exception:
                 pass
+        for attr, key, dflt in (('_ms_spin', 'marker_size', 6), ('_mo_spin', 'marker_opacity', 0.8)):
+            sp_w = getattr(self, attr, None)
+            if sp_w is not None:
+                try:
+                    sp_w.blockSignals(True)
+                    val = self._layout_opts.get(key, dflt)
+                    coerced = float(val if val is not None else dflt) if isinstance(dflt, float) else int(val if val is not None else dflt)
+                    sp_w.setValue(coerced)
+                    if hasattr(sp_w, '_sync_slider'):
+                        sp_w._sync_slider(coerced)
+                    sp_w.blockSignals(False)
+                except Exception:
+                    pass

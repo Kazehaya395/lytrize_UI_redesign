@@ -320,7 +320,7 @@
     }
     var display = model.display || {};
     var recipe = model.recipe || {};
-    var typography = recipe.typography || {};
+    var typography = Object.assign({}, display.typography || {}, recipe.typography || {});
     var layout = recipe.layout || {};
     var legend = display.legend || {};
     var labels = display.labels || {};
@@ -344,7 +344,7 @@
     // A lone single-series categorical bar chart has category names on its axis;
     // ECharts only renders legend entries matching series[].name, so reserving a
     // top/side legend band creates a phantom empty gap when no overlay series exists.
-    var isPhantomBarLegend = _isCatChart && _rawSeries.length === 1 && (_rawSeries[0].type !== "line");
+    var isPhantomBarLegend = _isCatChart && _rawSeries.length === 1 && (_rawSeries[0].type !== "line") && !display.category_colors && legend.force_show !== true;
     // Progressive hiding step 1: drop legend on ultra-compact cards to preserve plot area.
     var hasLegend = legend.show !== false && !isUltraCompact && !isPhantomBarLegend;
     var atTop = legendPos.indexOf("top") === 0;
@@ -491,7 +491,7 @@
     var option = {
       backgroundColor: isMap ? cardBgChoice : (display.chart_background || "transparent"),
       animation: animEnabled,
-      animationThreshold: Number(display.animation_threshold || 2500),
+      animationThreshold: Number(display.animation_threshold || 1500),
       animationDuration: animEnabled ? Number(display.animation_duration || 420) : 0,
       animationEasing: display.animation_easing || "cubicOut",
       animationDurationUpdate: animEnabled ? Number(display.animation_duration_update || 380) : 0,
@@ -534,8 +534,10 @@
         textStyle: fontStyle(typography, "body",
           typography.legend_item_size || legend.font_size,
           legendItemColor),
-        selectedMode: (legend.click === false || layout.legend_itemclick === "false" || layout.legend_itemclick === "none") ? false : true,
-        borderColor: layout.show_border ? (display.text_color || "#64748b") : "transparent",
+        selectedMode: (legend.click === false || layout.legend_itemclick === "false" || layout.legend_itemclick === "none")
+          ? false
+          : ((legend.click === "single" || layout.legend_itemclick === "toggleothers") ? "single" : true),
+        borderColor: layout.show_border ? configuredColor(display.text_color, axisInk) : "transparent",
         borderWidth: layout.show_border ? 1 : 0,
         padding: layout.show_border ? 6 : 2
       } : {show: false},
@@ -548,8 +550,8 @@
           var first = list[0] || {};
           if (isHeatmap) {
             var hv = Array.isArray(first.value) ? first.value : [];
-            var xCats = (model.data && (model.data.x_categories || model.data.categories)) || [];
-            var yCats = (model.data && model.data.y_categories) || [];
+            var xCats = (model.data && (model.data.x_categories || model.data.categories)) || display.heatmap_columns || [];
+            var yCats = (model.data && model.data.y_categories) || display.heatmap_rows || [];
             var xVal = (hv.length >= 1 && xCats[hv[0]] != null) ? xCats[hv[0]] : (first.name || hv[0]);
             var yVal = (hv.length >= 2 && yCats[hv[1]] != null) ? yCats[hv[1]] : hv[1];
             var zVal = hv.length >= 3 ? hv[2] : first.value;
@@ -572,6 +574,10 @@
               var syLbl = resolveTooltipLabel("__y__", display.y_title || "Y");
               sLines.push(escapeHtml(sxLbl) + ": <strong>" + escapeHtml(tooltipValueFormatter(sv[0])) + "</strong>");
               sLines.push(escapeHtml(syLbl) + ": <strong>" + escapeHtml(tooltipValueFormatter(sv[1])) + "</strong>");
+              if (sv.length >= 3 && sv[2] != null && sv[2] !== "") {
+                var szLbl = resolveTooltipLabel("__size__", display.size_title || "Size");
+                sLines.push(escapeHtml(szLbl) + ": <strong>" + escapeHtml(tooltipValueFormatter(sv[2])) + "</strong>");
+              }
             }
             return sLines.join("<br/>");
           }
@@ -591,6 +597,10 @@
             var rawKey = isPie ? (item.seriesName || "__value__") : (item.seriesName || item.name || "");
             var label = resolveTooltipLabel(rawKey, rawKey || "Value", sIdx);
             var rawVal = Array.isArray(item.value) ? item.value[item.value.length - 1] : item.value;
+            if (!isPie && !isMap) {
+              if (rawVal === null || rawVal === undefined || rawVal === "") continue;
+              if (typeof rawVal === "number" && !isFinite(rawVal)) continue;
+            }
             var formatted = tooltipValueFormatter(rawVal);
             var marker = item.marker || "";
             lines.push(marker + escapeHtml(label) + (formatted !== "" ? ": <strong>" + escapeHtml(formatted) + "</strong>" : ""));
@@ -633,14 +643,28 @@
         option.legend.height = Math.max(36, height - option.legend.top - 10);
       }
     }
-    if (option.legend && layout.legend_labels && typeof layout.legend_labels === "object") {
-      option.legend.formatter = function (name) {
-        return String(layout.legend_labels[name] || name);
-      };
+    if (option.legend && option.legend.show !== false) {
+      var explicitLegendMap = (layout.legend_labels && typeof layout.legend_labels === "object")
+        ? layout.legend_labels : null;
+      var hasCustomLegend = !!(
+        (explicitLegendMap && Object.keys(explicitLegendMap).length)
+        || Object.keys(customTooltipMap).length
+        || customLegacyParts.length
+      );
+      if (hasCustomLegend) {
+        option.legend.formatter = function (name) {
+          var key = String(name == null ? "" : name);
+          if (explicitLegendMap) {
+            var direct = explicitLegendMap[key] || explicitLegendMap[stripTablePrefix(key)];
+            if (direct && String(direct).trim()) return String(direct).trim();
+          }
+          return resolveTooltipLabel(key, key);
+        };
+      }
     }
     var series = (model.data && model.data.series) || [];
 
-    if ((isSunburst || isSankey || isCalendar || isWaterfall || isFunnel) &&
+    if ((isSunburst || isSankey || isCalendar || isWaterfall || isFunnel || model.chart_type === "line_area") &&
         display.adv_notice && width >= 360 && height >= 180) {
       pushGraphic(option, {type: "text", id: "lytrize-adv-notice", silent: true,
         style: {text: String(display.adv_notice).slice(0, 88),
@@ -692,11 +716,11 @@
         nodeClick: display.sunburst_node_click || "rootToNode",
         emphasis: {focus: "ancestor"},
         label: Object.assign(fontStyle(typography, "body",
-          typography.axis_tick_size || 11, valueLabelColor),
+          Number(typography.value_label_size || typography.axis_tick_size || 11), valueLabelColor),
           {rotate: display.sunburst_label_rotate || "radial", minAngle: 4}),
-        levels: [{}, {itemStyle: {borderWidth: 2, borderColor: option.backgroundColor || "#fff"},
+        levels: [{}, {itemStyle: {borderWidth: 2, borderColor: (option.backgroundColor && option.backgroundColor !== "transparent") ? option.backgroundColor : (autoValueColor === "#111827" ? "#ffffff" : "#1e293b")},
           label: {rotate: "tangential"}}, {itemStyle: {borderWidth: 1,
-          borderColor: option.backgroundColor || "#fff"}}]}];
+          borderColor: (option.backgroundColor && option.backgroundColor !== "transparent") ? option.backgroundColor : (autoValueColor === "#111827" ? "#ffffff" : "#1e293b")}}]}];
     } else if (isSankey) {
       var flow = model.data && model.data.sankey || {};
       var totalFlow = Number(flow.total_flow || 0);
@@ -708,10 +732,11 @@
         var val = cleanNumber(params.value);
         var valTxt = val !== null ? escHtml(tooltipValueFormatter(val)) : "0";
         var pctTxt = (val !== null && totalFlow > 0) ? (" (" + (val * 100 / totalFlow).toFixed(1) + "% of visible flow)") : "";
+        var skValLbl = resolveTooltipLabel("__value__", display.value_title || (params.dataType === "edge" ? "Flow" : "Total"), 0);
         if (params.dataType === "edge" && params.data) {
-          return "<b>" + escHtml(params.data.source) + " &rarr; " + escHtml(params.data.target) + "</b><br/>Flow: " + valTxt + pctTxt;
+          return "<b>" + escHtml(params.data.source) + " &rarr; " + escHtml(params.data.target) + "</b><br/>" + escHtml(skValLbl) + ": " + valTxt + pctTxt;
         }
-        return "<b>" + escHtml(params.name) + "</b><br/>Total: " + valTxt + pctTxt;
+        return "<b>" + escHtml(params.name) + "</b><br/>" + escHtml(skValLbl) + ": " + valTxt + pctTxt;
       };
       var skPal = Array.isArray(color) && color.length ? color : null;
       var skNodes = (flow.nodes || []).map(function (node, idx) {
@@ -726,7 +751,7 @@
         layoutIterations: Math.max(0, Math.min(64, Number(display.sankey_iterations || 32))),
         draggable: display.sankey_draggable !== false,
         label: Object.assign(fontStyle(typography, "body",
-          typography.axis_tick_size || 11, valueLabelColor), {position: skOrient === "vertical" ? "top" : "right"}),
+          Number(typography.value_label_size || typography.axis_tick_size || 11), valueLabelColor), {position: skOrient === "vertical" ? "top" : "right"}),
         lineStyle: {color: display.sankey_link_color || "gradient", curveness: 0.5, opacity: 0.48},
         emphasis: {focus: "adjacency"}}];
     } else if (isCalendar) {
@@ -750,22 +775,23 @@
         if (!Array.isArray(pair)) return "";
         return "<b>" + escHtml(customHeaderPrefix() + pair[0]) + "</b><br/>" + escHtml(resolveTooltipLabel("__value__", display.value_title || "Value", 0)) + ": " + escHtml(tooltipValueFormatter(pair[1]));
       };
+      var calLabelSize = Number(typography.value_label_size || typography.axis_tick_size || 11);
+      var calLabelColor = configuredColor(typography.value_label_color, axisInk);
       option.calendar = {top: (topTitle ? titleBand : 12) + 8,
         left: 48, right: 24, bottom: showBar ? 38 : 20, range: calendar.range || [],
         cellSize: display.calendar_cell_size || ["auto", 18],
         orient: display.calendar_orient || "horizontal",
-        yearLabel: {show: display.calendar_year_label !== false,
-          color: axisInk},
-        monthLabel: {color: axisInk,
-          fontSize: Number(typography.axis_tick_size || 11)},
-        dayLabel: {firstDay: firstDay, color: axisInk,
-          fontSize: Number(typography.axis_tick_size || 10)}};
+        yearLabel: Object.assign(fontStyle(typography, "body", Math.max(calLabelSize + 3, 14), calLabelColor),
+          {show: display.calendar_year_label !== false}),
+        monthLabel: fontStyle(typography, "body", calLabelSize, calLabelColor),
+        dayLabel: Object.assign(fontStyle(typography, "body", Math.max(8, calLabelSize - 1), calLabelColor),
+          {firstDay: firstDay})};
       option.visualMap = {min: dateMin, max: dateMax, calculable: false,
         orient: "horizontal", left: "center", bottom: 4,
         text: [formatLyValue(dateMax, axisNumberFormat), formatLyValue(dateMin, axisNumberFormat)],
         inRange: {color: display.heatmap_colors || ["#e2e8f0", "#2563eb"]},
         show: showBar,
-        textStyle: fontStyle(typography, "body", typography.axis_tick_size || 10, valueLabelColor)};
+        textStyle: fontStyle(typography, "body", calLabelSize, valueLabelColor)};
       option.series = [{type: "heatmap", coordinateSystem: "calendar",
         data: values.map(function (point) { return [point[0], cleanNumber(point[1])]; })
           .filter(function (point) { return point[1] !== null; })}];
@@ -839,9 +865,10 @@
         var prefix = (!meta.is_total && meta.value > 0) ? "+" : "";
         return prefix + formatLyValue(meta.value, labelNumberFormat);
       };
-      option.legend = {show: display.legend && display.legend.show !== false,
-        data: ["Increase", "Decrease", "Total"], left: "center", bottom: 2,
-        textStyle: fontStyle(typography, "body", typography.legend_item_size || 11, legendItemColor)};
+      option.legend = Object.assign({}, option.legend, {
+        show: display.legend && display.legend.show !== false,
+        data: ["Increase", "Decrease", "Total"]
+      });
       option.tooltip.trigger = "axis";
       option.tooltip.axisPointer = {type: "shadow"};
       option.tooltip.formatter = function (paramsList) {
@@ -878,15 +905,17 @@
       option.xAxis = {type: "category", data: wfNames,
         name: display.x_title || "", nameLocation: "middle", nameGap: 26,
         nameTextStyle: fontStyle(typography, "body", typography.axis_title_size, axisTitleInk),
-        axisLabel: Object.assign(fontStyle(typography, "body", typography.axis_tick_size || 11, valueLabelColor), {hideOverlap: true})};
+        axisLabel: Object.assign(fontStyle(typography, "body", typography.axis_tick_size || 11, axisInk), {hideOverlap: true})};
       option.yAxis = {type: "value",
         name: display.y_title || "",
         nameTextStyle: fontStyle(typography, "body", typography.axis_title_size, axisTitleInk),
-        axisLabel: Object.assign(fontStyle(typography, "body", typography.axis_tick_size || 11, valueLabelColor),
+        axisLabel: Object.assign(fontStyle(typography, "body", typography.axis_tick_size || 11, axisInk),
           {formatter: function (v) { return formatLyValue(v, axisNumberFormat); }}),
         splitLine: {show: display.show_grid !== false, lineStyle: {opacity: 0.18, color: axisInk}}};
-      var wfBarLbl = {show: wfShowLabels, position: "top", formatter: wfLblFmt,
-        fontSize: Number(typography.value_label_size || typography.axis_tick_size || 10), color: valueLabelColor};
+      var wfBarLbl = Object.assign(
+        fontStyle(typography, "body", Number(typography.value_label_size || typography.axis_tick_size || 11), valueLabelColor),
+        {show: wfShowLabels, position: "top", formatter: wfLblFmt}
+      );
       var wfSeriesList = [
         {id: "wf-base", name: "Base", type: "bar", stack: "waterfall", silent: true, tooltip: {show: false},
           universalTransition: animEnabled, itemStyle: {color: "transparent", borderColor: "transparent"},
@@ -973,7 +1002,7 @@
         minSize: String(display.funnel_min_size || 0) + "%",
         maxSize: String(display.funnel_max_size || 100) + "%",
         gap: Math.max(0, Number(display.funnel_gap || 2)),
-        label: Object.assign(fontStyle(typography, "body", typography.axis_tick_size || 11, valueLabelColor),
+        label: Object.assign(fontStyle(typography, "body", Number(typography.value_label_size || typography.axis_tick_size || 11), valueLabelColor),
           {show: labels.show !== false, position: display.funnel_label_position || "inside",
            formatter: function (params) {
              var st = params && params.data && params.data.funnelStage;
@@ -987,7 +1016,7 @@
              return st.name + ": " + vTxt + (st.overall_conversion != null ? " (" + Number(st.overall_conversion).toFixed(1) + "%)" : "");
            }}),
         labelLine: {show: display.funnel_label_position === "outside"},
-        itemStyle: {borderColor: display.funnel_border_color || "#fff", borderWidth: Number(display.funnel_border_width || 1)},
+        itemStyle: {borderColor: (display.funnel_border_color && String(display.funnel_border_color).toLowerCase() !== "auto") ? display.funnel_border_color : (autoValueColor === "#111827" ? "#ffffff" : "#1e293b"), borderWidth: Number(display.funnel_border_width || 1)},
         emphasis: {label: {fontWeight: "bold"}}}];
     } else if (isGauge) {
       var gMeta = (model.data && model.data.gauge) || {};
@@ -1053,8 +1082,11 @@
       var gLineWidth = Math.max(7, Math.min(18, Math.round(gRadiusPx * 0.14)));
       var gCenterY = gCenterYPx;
       var gRadius = gRadiusPx;
-      var gDetailSize = Math.max(12, Math.min(34, Math.round(gRadiusPx * 0.28)));
-      var gTitleSize = Math.max(10, Math.min(14, Math.round(gRadiusPx * 0.11)));
+      var gAutoDetailSize = Math.max(12, Math.min(34, Math.round(gRadiusPx * 0.28)));
+      var gCfgValSize = Number(typography.value_label_size || 0);
+      var gUseExplicitValSize = gCfgValSize > 0 && (Boolean(typography.value_label_size_explicit) || gCfgValSize !== 11);
+      var gDetailSize = gUseExplicitValSize ? Math.max(8, Math.min(48, gCfgValSize)) : gAutoDetailSize;
+      var gTitleSize = Math.max(10, Math.min(18, gUseExplicitValSize ? Math.round(gDetailSize * 0.5) : Math.round(gRadiusPx * 0.11)));
       var gSpan = Math.max(gMax - gMin, 1e-9);
       var gPctMax = ((gVal - gMin) / gSpan) * 100;
       var gPctTgt = (gTarget !== null && Math.abs(gTarget) > 1e-12) ? (gVal / gTarget) * 100 : null;
@@ -1372,7 +1404,7 @@
             borderWidth: mapDisplay.map_borders ? 1.2 : 0},
           emphasis: {
             label: {show: true, fontSize: 11, fontWeight: "600", formatter: choroHoverFmt,
-              color: isDarkMap ? "#ffffff" : (mapDisplay.text_color || "#0f172a")},
+              color: isDarkMap ? "#ffffff" : configuredColor(mapDisplay.text_color, "#0f172a")},
             itemStyle: {areaColor: satellite ? "rgba(129,140,248,0.32)" : "#818cf8"}
           },
           select: {disabled: true},
@@ -1394,7 +1426,7 @@
           label: {show: isChoroplethMode && mapDisplay.map_show_labels !== false,
             fontSize: 9, color: configuredColor(mapDisplay.map_label_color, isDarkMap ? "#e2e8f0" : "rgba(71,85,105,0.75)")},
           emphasis: isChoroplethMode
-            ? {label: {show: true, fontSize: 10, color: isDarkMap ? "#ffffff" : (mapDisplay.text_color || "#0f172a")},
+            ? {label: {show: true, fontSize: 10, color: isDarkMap ? "#ffffff" : configuredColor(mapDisplay.text_color, "#0f172a")},
                itemStyle: {areaColor: satellite ? "rgba(129,140,248,0.28)" : (mapDisplay.map_emphasis_color || "#cbd5e1")}}
             : {disabled: true},
           itemStyle: {areaColor: satellite ? "rgba(0,0,0,0)" : (mapDisplay.map_land_color || "#e8edf4"),
@@ -1747,7 +1779,8 @@
       var pieLabelPosition = (compactPie && outerRadius < 56 && labels.position !== "inside") ? "inside" :
         (labels.position || "outside");
       var pieMinAngle = compactPie ? Math.max(Number(labels.min_angle || 3), 16) : Number(labels.min_angle || 3);
-      var pieLabelSize = Number(labels.font_size || typography.value_label_size || typography.axis_tick_size || 11);
+      var pieLabelSize = Number(typography.slice_value_size || labels.font_size || typography.value_label_size || typography.axis_tick_size || 11);
+      var pieLabelColor = configuredColor(typography.slice_value_color, valueLabelColor);
       if (compactPie) pieLabelSize = Math.max(9, pieLabelSize - 1);
       option.series = [{
         id: source.id || "series-0", name: source.name || model.title,
@@ -1764,7 +1797,7 @@
         avoidLabelOverlap: true,
         minShowLabelAngle: pieMinAngle,
         labelLayout: {hideOverlap: true, moveOverlap: "shiftY"},
-        label: Object.assign(fontStyle(typography, "body", pieLabelSize, valueLabelColor), {
+        label: Object.assign(fontStyle(typography, "body", pieLabelSize, pieLabelColor), {
           show: labels.show !== false && !isUltraCompact, position: pieLabelPosition,
           formatter: function (params) {
             var nm = String(params && params.name != null ? params.name : "");
@@ -1782,10 +1815,67 @@
           length: compactPie ? 5 : 10, length2: compactPie ? 4 : 8, smooth: 0.15}
       }];
       if (!isRose && display.donut && display.donut_center_total && innerRadius >= 22) {
-        var centerTotal = pieData.reduce(function (sum, point) {
-          return sum + (Number.isFinite(point.value) ? point.value : 0);
-        }, 0);
-        var totalText = formatLyValue(centerTotal, labelNumberFormat);
+        var finiteVals = [];
+        for (var vi = 0; vi < pieData.length; vi++) {
+          var pv = Number(pieData[vi] && pieData[vi].value);
+          if (Number.isFinite(pv)) finiteVals.push(pv);
+        }
+        var rawCenterAgg = display.center_total_agg || display.agg || "";
+        if (!rawCenterAgg && model.recipe && model.recipe.config) {
+          var rcfg = model.recipe.config;
+          var rMet = rcfg.y;
+          if (Array.isArray(rMet)) rMet = rMet.length ? rMet[0] : null;
+          if (rMet == null || rMet === "" || rMet === "None") {
+            rawCenterAgg = "count";
+          } else {
+            rawCenterAgg = rcfg.agg || "mean";
+          }
+        }
+        var normAgg = String(rawCenterAgg || "sum").trim().toLowerCase();
+        if (normAgg === "avg" || normAgg === "average") normAgg = "mean";
+        var centerVal = 0;
+        var centerLabel = "Total";
+        if (finiteVals.length > 0) {
+          var sumVal = 0;
+          for (var si = 0; si < finiteVals.length; si++) sumVal += finiteVals[si];
+          if (normAgg === "mean") {
+            centerVal = sumVal / finiteVals.length;
+            centerLabel = "Average";
+          } else if (normAgg === "median") {
+            var sortedVals = finiteVals.slice().sort(function (a, b) { return a - b; });
+            var midIdx = Math.floor(sortedVals.length / 2);
+            centerVal = (sortedVals.length % 2 === 1)
+              ? sortedVals[midIdx]
+              : (sortedVals[midIdx - 1] + sortedVals[midIdx]) / 2;
+            centerLabel = "Median";
+          } else if (normAgg === "min") {
+            centerVal = finiteVals[0];
+            for (var mi = 1; mi < finiteVals.length; mi++) {
+              if (finiteVals[mi] < centerVal) centerVal = finiteVals[mi];
+            }
+            centerLabel = "Min";
+          } else if (normAgg === "max") {
+            centerVal = finiteVals[0];
+            for (var xi = 1; xi < finiteVals.length; xi++) {
+              if (finiteVals[xi] > centerVal) centerVal = finiteVals[xi];
+            }
+            centerLabel = "Max";
+          } else if (normAgg === "count") {
+            centerVal = sumVal;
+            centerLabel = "Count";
+          } else {
+            centerVal = sumVal;
+            centerLabel = "Total";
+          }
+        } else {
+          centerLabel = (normAgg === "mean") ? "Average"
+            : (normAgg === "median") ? "Median"
+            : (normAgg === "min") ? "Min"
+            : (normAgg === "max") ? "Max"
+            : (normAgg === "count") ? "Count"
+            : "Total";
+        }
+        var totalText = formatLyValue(centerVal, labelNumberFormat);
         var baseCenterSz = Math.max(8, Math.min(28, Number(display.center_total_size || typography.pie_center_total_size || 12)));
         var maxFitCenterSz = Math.max(9, Math.floor(innerRadius * 0.36));
         var centerSz = Math.min(baseCenterSz, maxFitCenterSz);
@@ -1795,8 +1885,9 @@
         // style.x/style.y on the pie centre pins it to the absolute centre
         // no matter where a side legend moved the pie.
         option.graphic = (option.graphic || []).concat([{
+          id: "ly-donut-center-total",
           type: "text", z: 20, silent: true,
-          style: {text: "Total\n" + totalText,
+          style: {text: centerLabel + "\n" + totalText,
             x: cx, y: cy,
             textAlign: "center", textVerticalAlign: "middle",
             lineHeight: Math.round(centerSz * 1.28),
@@ -1809,6 +1900,11 @@
               return italic + weight + centerSz + "px \"" + fam.replace(/"/g, "") + "\"";
             }())}
         }]);
+      } else {
+        // Keep option.graphic as an explicit array so replaceMerge:['graphic']
+        // clears any prior center graphic without emitting $action:"remove"
+        // (which crashes ECharts 6 when the element does not exist yet).
+        option.graphic = option.graphic || [];
       }
     } else if (isScatter) {
       var scatterTop = (topTitle ? titleBand : 12) + (atTop && hasLegend ? legendBand + legendTitleBand : 4);
@@ -1991,14 +2087,20 @@
         cbTitleItem.id = "lytrize-cb-title";
         pushGraphic(option, cbTitleItem);
       }
+      var colIdxMap = Object.create(null);
+      for (var cmi = 0; cmi < columns.length; cmi++) colIdxMap[columns[cmi]] = cmi;
+      var rowIdxMap = Object.create(null);
+      for (var rmi = 0; rmi < rows.length; rmi++) rowIdxMap[rows[rmi]] = rmi;
       option.series = [{id: (series[0] && series[0].id) || "heatmap",
         name: (series[0] && series[0].name) || "Value", type: "heatmap",
         data: heatValues.map(function (point) {
-          return [columns.indexOf(point[0]), rows.indexOf(point[1]), cleanNumber(point[2])];
+          var ci = colIdxMap[point[0]];
+          var ri = rowIdxMap[point[1]];
+          return [ci !== undefined ? ci : -1, ri !== undefined ? ri : -1, cleanNumber(point[2])];
         }).filter(function (point) { return point[0] >= 0 && point[1] >= 0 && point[2] !== null; }),
         label: Object.assign(fontStyle(typography, "body", labels.font_size || typography.value_label_size || 10,
           configuredColor(labels.color, autoValueColor)), {
-          show: labels.show !== false && width > 420 && height > 300,
+          show: labels.show === undefined ? (width > 420 && height > 300) : labels.show !== false,
           formatter: function (params) {
             var value = params.value && params.value[2];
             if (value == null) return "";
@@ -2114,7 +2216,7 @@
         name: effYTitle, axisLabel: catYLabelStyle} :
         {type: "value", name: effYTitle, scale: true, axisLabel: Object.assign({}, axisLabelStyle)};
       var secondaryYAxis = {type: "value", name: effY2Title,
-        position: "right", scale: true, axisLabel: Object.assign({}, axisLabelStyle),
+        position: "right", scale: true, alignTicks: true, axisLabel: Object.assign({}, axisLabelStyle),
         splitLine: {show: false}};
       option.yAxis = dualYAxis ? [primaryYAxis, secondaryYAxis] : primaryYAxis;
       if (dualXAxis) option.grid.top = gridTop + 22;
@@ -2294,8 +2396,8 @@
             "-100%" : undefined,
           itemStyle: isLine ? (lineColor ? {color: lineColor} : undefined) :
             (display.histogram_opacity !== undefined ? {opacity: Number(display.histogram_opacity)} : undefined),
-          barMaxWidth: isCategorical ? 48 : undefined,
-          labelLayout: {hideOverlap: true, moveOverlap: "shiftY"},
+          barMaxWidth: (isCategorical || !isLine) ? 48 : undefined,
+          labelLayout: series.length >= 3 ? {hideOverlap: true} : {hideOverlap: true, moveOverlap: "shiftY"},
           label: (function () {
             // Collision Detection & Min/Max/First/Last Priority: on crowded or
             // narrow charts, prioritize Min, Max, First, and Last values so
@@ -2342,7 +2444,9 @@
                 if (priorityIdx && typeof params.dataIndex === "number" && !priorityIdx[params.dataIndex]) {
                   return "";
                 }
-                var value = params.value && typeof params.value === "object" ? params.value.value : params.value;
+                var value = Array.isArray(params.value)
+                  ? (horizontal ? params.value[0] : params.value[1])
+                  : (params.value && typeof params.value === "object" ? params.value.value : params.value);
                 if (value == null) return "";
                 var n = Number(value);
                 if (isFinite(n) && n === 0) return "";
@@ -2420,8 +2524,13 @@
       if (axis && axis.name && !axis.nameLocation) {
         axis.nameLocation = "middle";
         axis.nameGap = Number(axis.nameGap || 24);
-        if (option.grid && typeof option.grid.bottom === "number") {
-          option.grid.bottom += Math.min(28, xAxisTitleSize + 10);
+        var xPad = Math.min(28, xAxisTitleSize + 10);
+        if (option.grid && typeof option.grid === "object") {
+          if (axis.position === "top") {
+            if (typeof option.grid.top === "number") option.grid.top += xPad;
+          } else if (typeof option.grid.bottom === "number") {
+            option.grid.bottom += xPad;
+          }
         }
       }
     });
@@ -2447,6 +2556,12 @@
       option.series = [];
       option.xAxis = undefined;
       option.yAxis = undefined;
+      option.legend = undefined;
+      option.visualMap = undefined;
+      option.calendar = undefined;
+      option.geo = undefined;
+      option.graphic = undefined;
+      option.grid = undefined;
     }
     Object.keys(option).forEach(function (key) { if (option[key] === undefined) delete option[key]; });
     return option;

@@ -39,10 +39,13 @@ def get_lytrize_system_dir() -> pathlib.Path:
         base = pathlib.Path.home() / ".local" / "share" / "lytrize"
     try:
         base.mkdir(parents=True, exist_ok=True)
+        _chmod_owner_only(base, is_dir=True)
         return base
     except OSError:
-        fallback = pathlib.Path(tempfile.gettempdir()) / "lytrize"
+        uid_tag = f"_{os.getuid()}" if hasattr(os, "getuid") else ""
+        fallback = pathlib.Path(tempfile.gettempdir()) / f"lytrize{uid_tag}"
         fallback.mkdir(parents=True, exist_ok=True)
+        _chmod_owner_only(fallback, is_dir=True)
         return fallback
 
 
@@ -93,6 +96,18 @@ def _dpapi_protect(data: bytes) -> Optional[bytes]:
 
         crypt32 = ctypes.windll.crypt32
         kernel32 = ctypes.windll.kernel32
+        crypt32.CryptProtectData.argtypes = [
+            ctypes.POINTER(DATA_BLOB),
+            wintypes.LPCWSTR,
+            ctypes.POINTER(DATA_BLOB),
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            ctypes.POINTER(DATA_BLOB),
+        ]
+        crypt32.CryptProtectData.restype = wintypes.BOOL
+        kernel32.LocalFree.argtypes = [wintypes.HLOCAL]
+        kernel32.LocalFree.restype = wintypes.HLOCAL
         in_buf = ctypes.create_string_buffer(data, len(data))
         in_blob = DATA_BLOB(len(data), in_buf)
         ent_buf = ctypes.create_string_buffer(_DPAPI_ENTROPY, len(_DPAPI_ENTROPY))
@@ -112,7 +127,7 @@ def _dpapi_protect(data: bytes) -> Optional[bytes]:
         try:
             return ctypes.string_at(out_blob.pbData, out_blob.cbData)
         finally:
-            kernel32.LocalFree(out_blob.pbData)
+            kernel32.LocalFree(ctypes.cast(out_blob.pbData, wintypes.HLOCAL))
     except Exception as exc:
         log.debug("Windows DPAPI protect unavailable (%s); falling back to raw key file.", exc)
         return None
@@ -131,6 +146,18 @@ def _dpapi_unprotect(data: bytes) -> Optional[bytes]:
 
         crypt32 = ctypes.windll.crypt32
         kernel32 = ctypes.windll.kernel32
+        crypt32.CryptUnprotectData.argtypes = [
+            ctypes.POINTER(DATA_BLOB),
+            ctypes.POINTER(wintypes.LPWSTR),
+            ctypes.POINTER(DATA_BLOB),
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            ctypes.POINTER(DATA_BLOB),
+        ]
+        crypt32.CryptUnprotectData.restype = wintypes.BOOL
+        kernel32.LocalFree.argtypes = [wintypes.HLOCAL]
+        kernel32.LocalFree.restype = wintypes.HLOCAL
         in_buf = ctypes.create_string_buffer(data, len(data))
         in_blob = DATA_BLOB(len(data), in_buf)
         ent_buf = ctypes.create_string_buffer(_DPAPI_ENTROPY, len(_DPAPI_ENTROPY))
@@ -150,7 +177,7 @@ def _dpapi_unprotect(data: bytes) -> Optional[bytes]:
         try:
             return ctypes.string_at(out_blob.pbData, out_blob.cbData)
         finally:
-            kernel32.LocalFree(out_blob.pbData)
+            kernel32.LocalFree(ctypes.cast(out_blob.pbData, wintypes.HLOCAL))
     except Exception as exc:
         log.warning("Windows DPAPI unprotect failed (%s).", exc)
         return None

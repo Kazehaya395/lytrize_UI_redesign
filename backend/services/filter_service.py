@@ -434,19 +434,25 @@ def _mask_range(df: pl.DataFrame, spec: dict) -> pl.DataFrame:
             expr = expr.cast(pl.Float64, strict=False)
         except Exception:
             return df
+    conds = []
     if low not in (None, ""):
         try:
             lo = float(low)
         except (TypeError, ValueError):
             return df
-        df = df.filter(expr.is_not_null() & (expr >= pl.lit(lo)))
+        conds.append(expr >= pl.lit(lo))
     if high not in (None, ""):
         try:
             hi = float(high)
         except (TypeError, ValueError):
             return df
-        df = df.filter(expr.is_not_null() & (expr <= pl.lit(hi)))
-    return df
+        conds.append(expr <= pl.lit(hi))
+    if not conds:
+        return df
+    mask = expr.is_not_null()
+    for c in conds:
+        mask = mask & c
+    return df.filter(mask)
 
 
 def _mask_search(df: pl.DataFrame, spec: dict) -> pl.DataFrame:
@@ -646,7 +652,7 @@ import threading
 from collections import OrderedDict
 
 _MASK_CACHE_LOCK = threading.RLock()
-_MASK_CACHE: Dict[tuple, tuple] = {}   # key -> (df, filtered)
+_MASK_CACHE: OrderedDict = OrderedDict()   # key -> (df, filtered)
 
 
 def _mask_cache_key(df: pl.DataFrame, sig: str) -> Optional[tuple]:
@@ -661,13 +667,14 @@ def _mask_cache_key(df: pl.DataFrame, sig: str) -> Optional[tuple]:
 
 
 def _mask_cache_get(df: pl.DataFrame, sig: str) -> Optional[pl.DataFrame]:
-    """Hide cache get."""
+    """Hide cache get with true LRU promotion."""
     key = _mask_cache_key(df, sig)
     if key is None:
         return None
     with _MASK_CACHE_LOCK:
         hit = _MASK_CACHE.get(key)
         if hit is not None and hit[0] is df:
+            _MASK_CACHE.move_to_end(key)
             return hit[1]
     return None
 
@@ -684,7 +691,7 @@ def _df_est_bytes(frame: pl.DataFrame) -> int:
 
 
 def _mask_cache_put(df: pl.DataFrame, sig: str, out: pl.DataFrame) -> None:
-    """Hide cache put (bounded by entry count and memory budget for 8 GB RAM)."""
+    """Hide cache put (bounded by entry count and memory budget for 8 GB RAM, true LRU)."""
     key = _mask_cache_key(df, sig)
     if key is None:
         return
@@ -692,12 +699,14 @@ def _mask_cache_put(df: pl.DataFrame, sig: str, out: pl.DataFrame) -> None:
     if est_out > _MASK_CACHE_MAX_BYTES:
         return
     with _MASK_CACHE_LOCK:
+        if key in _MASK_CACHE:
+            _MASK_CACHE.pop(key, None)
         total = sum(_df_est_bytes(v[1]) for v in _MASK_CACHE.values())
         while _MASK_CACHE and (len(_MASK_CACHE) >= _MASK_CACHE_MAX_ENTRIES or total + est_out > _MASK_CACHE_MAX_BYTES):
-            oldest_key = next(iter(_MASK_CACHE))
-            _, old_out = _MASK_CACHE.pop(oldest_key)
+            _, (_, old_out) = _MASK_CACHE.popitem(last=False)
             total -= _df_est_bytes(old_out)
         _MASK_CACHE[key] = (df, out)
+        _MASK_CACHE.move_to_end(key)
 
 
 def filterable_columns(df: pl.DataFrame,
@@ -932,10 +941,36 @@ def distinct_values(df: pl.DataFrame, column: str, *,
     if lf is not None and schema is not None:
         if column not in schema:
             return []
+        dt = schema[column]
         try:
-            s = lf.select(pl.col(column)).collect().get_column(column)
+            if dt == pl.Boolean:
+                values = [True, False]
+            elif dt.is_numeric() or dt in (pl.Date, pl.Datetime) or isinstance(dt, pl.Datetime):
+                q = lf.select(pl.col(column)).drop_nulls().unique().sort(column)
+                if limit:
+                    q = q.head(limit)
+                values = q.collect().get_column(column).to_list()
+            elif dt in (pl.Utf8, pl.String):
+                q = (
+                    lf.select(pl.col(column))
+                    .drop_nulls()
+                    .group_by(column)
+                    .agg(pl.len().alias("__ly_cnt__"))
+                    .sort("__ly_cnt__", descending=True)
+                    .select(column)
+                )
+                if limit:
+                    q = q.head(limit)
+                values = q.collect().get_column(column).to_list()
+            else:
+                q = lf.select(pl.col(column)).drop_nulls().unique()
+                if limit:
+                    q = q.head(limit)
+                values = q.collect().get_column(column).to_list()
+            _distinct_cache_put(df, column, limit, values)
+            return list(values)
         except Exception as exc:
-            log.debug("lazy distinct_values projection failed on %r: %s", column, exc)
+            log.debug("lazy distinct_values pushdown failed on %r: %s", column, exc)
             return []
     else:
         s = _as_series(df, column)

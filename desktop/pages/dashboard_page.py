@@ -16,6 +16,7 @@ import math
 import time
 import uuid
 from pathlib import Path
+from services.board_history import BoardHistory, capture_board_snapshot, is_geometry_only_delta
 from typing import Any, Optional
 
 from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QRectF, QSize, Qt, QThread, QTimer, Signal
@@ -418,6 +419,96 @@ def _is_user_override(bridge, key: str, stored) -> bool:
 
 from desktop.widgets.page_tab_bar import _ResizableTabButton, _PageTabBar  # noqa: E402,F401
 
+def is_cloud_source(source_spec: Optional[dict] = None, data_model: Any = None) -> bool:
+    """Return True when *source_spec* or *data_model* references a connected cloud source."""
+    if isinstance(source_spec, dict):
+        if str(source_spec.get("kind") or "").strip().lower() == "cloud":
+            return True
+        cref = source_spec.get("cloud_ref")
+        if isinstance(cref, dict) and cref.get("file_id"):
+            return True
+        if isinstance(source_spec.get("cloud_sources"), dict) and source_spec["cloud_sources"]:
+            return True
+        cspec = source_spec.get("compose_spec")
+        if isinstance(cspec, dict) and isinstance(cspec.get("cloud_sources"), dict) and cspec["cloud_sources"]:
+            return True
+    if data_model is not None and getattr(data_model, "tables", None):
+        for tmeta in data_model.tables.values():
+            tcref = getattr(tmeta, "cloud_ref", None)
+            if isinstance(tcref, dict) and tcref.get("file_id"):
+                return True
+    return False
+
+
+class _DashboardCloudReadWorker(QThread):
+    """Load a downloaded cloud file off the Qt main thread while preserving sheet_name."""
+
+    loaded = Signal(object, object, object)  # (pl.DataFrame, PolarsDataset, source_spec)
+    failed = Signal(str)
+
+    def __init__(self, file_path: str, *, sheet_name=None, parent=None) -> None:
+        super().__init__(parent)
+        self._file_path = str(file_path or "")
+        self._sheet_name = sheet_name
+
+    def run(self) -> None:
+        try:
+            from services.session_refresh_service import load_replacement_file
+            df, polars_ds, new_spec = load_replacement_file(
+                self._file_path, sheet_name=self._sheet_name
+            )
+            self.loaded.emit(df, polars_ds, new_spec)
+        except Exception as exc:
+            log.error("Dashboard cloud file read failed: %s", exc)
+            self.failed.emit(str(exc))
+
+
+class _SessionAutoLoadWorker(QThread):
+    """Background worker that reloads a saved session's dataset via auto_load_session_dataset."""
+
+    finished_result = Signal(int, dict)
+
+    def __init__(
+        self,
+        token: int,
+        source_spec: Optional[dict],
+        *,
+        pipeline_json: str = "[]",
+        session_meta: Optional[dict] = None,
+        session_charts: Optional[list] = None,
+        override_path: Optional[str] = None,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self._token = int(token)
+        self._source_spec = dict(source_spec) if isinstance(source_spec, dict) else {}
+        self._pipeline_json = str(pipeline_json or "[]")
+        self._session_meta = dict(session_meta) if isinstance(session_meta, dict) else {}
+        self._session_charts = list(session_charts or [])
+        self._override_path = override_path
+
+    def run(self) -> None:
+        try:
+            from services.session_refresh_service import auto_load_session_dataset
+            result = auto_load_session_dataset(
+                self._source_spec,
+                pipeline_json=self._pipeline_json,
+                session_meta=self._session_meta,
+                session_charts=self._session_charts,
+                override_path=self._override_path,
+                save_bundle=True,
+            )
+            if not isinstance(result, dict):
+                result = {"ok": False, "reason": "error", "error": "Unexpected autoload result."}
+        except Exception as exc:
+            log.error("Session dataset auto-load failed: %s", exc, exc_info=True)
+            result = {"ok": False, "reason": "error", "error": str(exc)}
+        try:
+            self.finished_result.emit(self._token, result)
+        except RuntimeError:
+            pass
+
+
 class DashboardPage(QWidget):
     """Dashboard page: chart grid, KPIs, and export."""
 
@@ -566,6 +657,19 @@ class DashboardPage(QWidget):
         self.btn_update_data.clicked.connect(self._on_open_dataset_refresh)
         header.addWidget(self.btn_update_data)
 
+        self.btn_sync_cloud = QPushButton("Sync Cloud")
+        if not _ico_upd.isNull():
+            self.btn_sync_cloud.setIcon(_ico_upd)
+            self.btn_sync_cloud.setIconSize(QSize(20, 20))
+        self.btn_sync_cloud.setProperty("kind", "secondary")
+        self.btn_sync_cloud.setToolTip(
+            "Sync the latest data from Google Drive, OneDrive, or SharePoint "
+            "and refresh all charts, KPIs, and slicers without blocking."
+        )
+        self.btn_sync_cloud.setVisible(False)
+        self.btn_sync_cloud.clicked.connect(self._on_sync_cloud)
+        header.addWidget(self.btn_sync_cloud)
+
         self.btn_save = QPushButton("Save Session")
         _ico_sv = get_icon("vault.save")
         if not _ico_sv.isNull():
@@ -585,9 +689,7 @@ class DashboardPage(QWidget):
         _notice_row.setSpacing(8)
         self.data_notice = QLabel(parent=self)
         self.data_notice.setWordWrap(True)
-        self.data_notice.setStyleSheet(
-            "background:#3a2b12;border:1px solid #a97b1f;border-radius:6px;"
-            "padding:8px 12px;font-size:12px;")
+        self.data_notice.setProperty("class", "warning")
         self.data_notice.setVisible(False)
         self.btn_reupload = QPushButton("📂 Locate / Re-upload Dataset")
         self.btn_reupload.setProperty("kind", "ghost")
@@ -641,7 +743,10 @@ class DashboardPage(QWidget):
         right_layout.addWidget(self.report_canvas, stretch=1)
         self._sync_tab_bar_placement(preview=False)
 
+        self._board_history = BoardHistory(max_steps=50, coalesce_ms=300.0)
         self.report_canvas.geometry_changed.connect(self._on_canvas_geometry)
+        if hasattr(self.report_canvas, "history_requested"):
+            self.report_canvas.history_requested.connect(self._on_history_requested)
         self.report_canvas.notes_changed.connect(self._on_canvas_notes)
         self.report_canvas.action_requested.connect(self._on_canvas_action)
         # Without this a slicer click crosses the bridge (Python receives it)
@@ -769,7 +874,8 @@ class DashboardPage(QWidget):
             "Hover any KPI card on the canvas to edit its metric, sparkline "
             "trend, or appearance.")
         kpi_hint.setWordWrap(True)
-        kpi_hint.setStyleSheet("font-size: 11px; opacity: 0.75;")
+        kpi_hint.setProperty("class", "faint")
+        kpi_hint.setStyleSheet("font-size: 11px;")
         kpi_group.add(kpi_hint)
         layout.addWidget(kpi_group)
 
@@ -792,7 +898,8 @@ class DashboardPage(QWidget):
             "Hover any slicer card on the canvas to edit its filter, scope, "
             "appearance, or clear/remove it.")
         slicer_hint.setWordWrap(True)
-        slicer_hint.setStyleSheet("font-size: 11px; opacity: 0.75;")
+        slicer_hint.setProperty("class", "faint")
+        slicer_hint.setStyleSheet("font-size: 11px;")
         slicer_group.add(slicer_hint)
         layout.addWidget(slicer_group)
 
@@ -845,7 +952,8 @@ class DashboardPage(QWidget):
             "outside charts and KPIs. Drag/resize freely on canvas."
         )
         story_hint.setWordWrap(True)
-        story_hint.setStyleSheet("font-size: 11px; opacity: 0.75;")
+        story_hint.setProperty("class", "faint")
+        story_hint.setStyleSheet("font-size: 11px;")
         story_group.add(story_hint)
         layout.addWidget(story_group)
 
@@ -930,7 +1038,7 @@ class DashboardPage(QWidget):
         outer.addWidget(toolbar)
         self.sidebar_filter_status = QLabel("")
         self.sidebar_filter_status.setStyleSheet(
-            "font-size: 11px; opacity: 0.75; padding: 0 8px;")
+            "font-size: 11px; color: palette(dark); padding: 0 8px;")
         self.sidebar_filter_status.setVisible(False)
         outer.addWidget(self.sidebar_filter_status)
         outer.addWidget(scroll, 1)
@@ -2297,6 +2405,9 @@ class DashboardPage(QWidget):
         df_sig = getattr(self.bridge, "df_changed", None)
         if df_sig is not None:
             df_sig.connect(self._on_df_changed)
+        dm_sig = getattr(self.bridge, "data_model_changed", None)
+        if dm_sig is not None:
+            dm_sig.connect(self._on_data_model_changed)
         self.bridge.theme_changed.connect(self._on_theme_changed)
         # Slicers can be added from the ANALYSIS page (the per-chart ⊞ button
         # writes through the bridge), and this board is a different page:
@@ -2383,6 +2494,19 @@ class DashboardPage(QWidget):
         self._rendered_fig_sigs = {}
         self._rendered_payload_cols = frozenset()
         self._inflight_payload_cols = set()
+        self._update_cloud_sync_button()
+        if self.isVisible():
+            self._schedule_regen()
+        else:
+            self._needs_refresh = True
+
+    def _on_data_model_changed(self, _model=None) -> None:
+        """Refresh dashboard visuals when the RelationshipModel or derived tables change."""
+        self._last_inputs_payload = None
+        self._rendered_uids = None
+        self._rendered_fig_sigs = {}
+        self._rendered_payload_cols = frozenset()
+        self._update_cloud_sync_button()
         if self.isVisible():
             self._schedule_regen()
         else:
@@ -2622,6 +2746,23 @@ class DashboardPage(QWidget):
         out: list = []
         dataset = self.bridge.polars_dataset(create_if_missing=False)
         df_fallback = self.bridge.df
+        data_model = getattr(self.bridge, "data_model", None)
+
+        def _find_model_frame_for_col(col_name: str):
+            if data_model is None or not getattr(data_model, "tables", None) or not col_name:
+                return None, col_name
+            # Support qualified 'Table.Col' as well as bare 'Col' across all model tables
+            if "." in col_name:
+                t_cand, c_cand = col_name.split(".", 1)
+                if t_cand in data_model.tables:
+                    fr = data_model.get_frame(t_cand)
+                    if fr is not None and c_cand in getattr(fr, "columns", ()):
+                        return fr, c_cand
+            for tname in data_model.tables:
+                fr = data_model.get_frame(tname)
+                if fr is not None and col_name in getattr(fr, "columns", ()):
+                    return fr, col_name
+            return None, col_name
 
         def _set_dt_bounds(target_spec: dict, lo_val, hi_val) -> None:
             lo_ms = _to_epoch_ms(lo_val)
@@ -2687,6 +2828,33 @@ class DashboardPage(QWidget):
                         elif b.get("kind") == "numeric":
                             spec.update({"min": b.get("min"), "max": b.get("max"),
                                          "step": 1, "bounds_kind": "numeric"})
+                    else:
+                        m_fr, m_col = _find_model_frame_for_col(str(col or ""))
+                        if m_fr is not None:
+                            m_schema = getattr(m_fr, "schema", {}) or {}
+                            dtype = m_schema.get(m_col)
+                            if dtype is not None and (dtype.is_temporal() if hasattr(dtype, "is_temporal") else dtype in (pl.Date, pl.Datetime)):
+                                low, high = m_fr.select(
+                                    pl.col(m_col).min().alias("__ly_lo"),
+                                    pl.col(m_col).max().alias("__ly_hi"),
+                                ).row(0)
+                                _set_dt_bounds(spec, low, high)
+                            elif dtype is not None and dtype.is_numeric():
+                                low, high = m_fr.select(
+                                    pl.col(m_col).min().alias("__ly_lo"),
+                                    pl.col(m_col).max().alias("__ly_hi"),
+                                ).row(0)
+                                spec.update({"min": low, "max": high,
+                                             "step": 1 if dtype.is_integer() else 0.01,
+                                             "bounds_kind": "numeric"})
+                            else:
+                                from services.filter_service import numeric_bounds
+                                b = numeric_bounds(m_fr, m_col)
+                                if b.get("kind") == "datetime":
+                                    _set_dt_bounds(spec, b.get("min"), b.get("max"))
+                                elif b.get("kind") == "numeric":
+                                    spec.update({"min": b.get("min"), "max": b.get("max"),
+                                                 "step": 1, "bounds_kind": "numeric"})
                 except Exception:
                     # NOT debug: a silent failure here leaves the slider with no
                     # bounds at all, which is exactly the bug that made a
@@ -4015,7 +4183,7 @@ class DashboardPage(QWidget):
             if bridge is None or not hasattr(bridge, "save_draft"):
                 return
             user_id = bridge.get("user_id")
-            if user_id and (bridge.df is not None or bridge.get("charts")):
+            if user_id and getattr(bridge, "is_dirty", False):
                 bridge.save_draft()
         except Exception:
             log.debug("Debounced draft save skipped", exc_info=True)
@@ -4168,6 +4336,96 @@ class DashboardPage(QWidget):
         if index is not None:
             self._on_edit_kpi(int(index))
 
+    # -- Board canvas Undo / Redo (r77) ------------------------------------
+
+    def _record_board_undo(self, label: str = "Board edit", *, coalesce_key: Optional[str] = None) -> None:
+        hist = getattr(self, "_board_history", None)
+        if hist is None or hist.is_applying:
+            return
+        try:
+            snap = capture_board_snapshot(self.bridge)
+            hist.record(snap, label=label, coalesce_key=coalesce_key)
+        except Exception as exc:
+            log.debug("board_history record skipped: %s", exc)
+
+    def _apply_board_snapshot(self, snap: dict, prev_snap: dict) -> None:
+        from services import page_state
+
+        def _restore() -> None:
+            geom = copy.deepcopy(snap.get("tile_geometry") or {})
+            self.bridge.set("tile_geometry", geom)
+            pages_obj = snap.get("pages")
+            if isinstance(pages_obj, dict):
+                page_state.write_to_bridge(self.bridge.set, pages_obj)
+            self.bridge.set("kpis", copy.deepcopy(snap.get("kpis") or []))
+            self.bridge.set("slicers", copy.deepcopy(snap.get("slicers") or []))
+            self.bridge.set("chart_notes", copy.deepcopy(snap.get("chart_notes") or {}))
+            charts_snap = snap.get("charts")
+            if isinstance(charts_snap, list):
+                rebuilt = []
+                for item in charts_snap:
+                    uid = item.get("uid")
+                    if not uid:
+                        continue
+                    rebuilt.append((uid, item.get("title", ""), copy.deepcopy(item.get("model"))))
+                    self.bridge.set(f"chart_type_{uid}", item.get("chart_type", ""))
+                    self.bridge.set(f"chart_meta_{uid}", copy.deepcopy(item.get("chart_meta") or {}))
+                self.bridge.set("charts", rebuilt)
+            # Sync local slicer geometry mirror if present
+            if hasattr(self, "_slicer_geom") and isinstance(self._slicer_geom, dict):
+                self._slicer_geom.clear()
+                for k, v in geom.items():
+                    if str(k).startswith("slicer:") and isinstance(v, dict):
+                        self._slicer_geom[str(k)[len("slicer:"):]] = dict(v)
+
+        self._board_history.run_applying(_restore)
+        if is_geometry_only_delta(prev_snap, snap) and hasattr(self.report_canvas, "run_js"):
+            geom_json = json.dumps(snap.get("tile_geometry") or {})
+            self.report_canvas.run_js(
+                f"window.__lytrizeApplyGeometryMap && window.__lytrizeApplyGeometryMap({geom_json});"
+            )
+        else:
+            if hasattr(self, "_refresh_page_tabs"):
+                self._refresh_page_tabs()
+            self._refresh_charts()
+
+    def undo_board_step(self) -> Optional[str]:
+        """Undo the latest board canvas layout or card edit. Returns step label or None."""
+        hist = getattr(self, "_board_history", None)
+        if hist is None or not hist.can_undo:
+            return None
+        current = capture_board_snapshot(self.bridge)
+        target = hist.undo(current)
+        if target is None:
+            return None
+        self._apply_board_snapshot(target, current)
+        return str(target.get("_label") or "Board edit")
+
+    def redo_board_step(self) -> Optional[str]:
+        """Redo the most recently undone board canvas edit. Returns step label or None."""
+        hist = getattr(self, "_board_history", None)
+        if hist is None or not hist.can_redo:
+            return None
+        current = capture_board_snapshot(self.bridge)
+        target = hist.redo(current)
+        if target is None:
+            return None
+        self._apply_board_snapshot(target, current)
+        return str(target.get("_label") or "Board edit")
+
+    def _on_history_requested(self, direction: str) -> None:
+        d = str(direction or "").strip().lower()
+        if d == "undo":
+            label = self.undo_board_step()
+            msg = f"↩️ Undid {label}" if label else "Nothing to undo on board"
+        elif d == "redo":
+            label = self.redo_board_step()
+            msg = f"↪️ Redid {label}" if label else "Nothing to redo on board"
+        else:
+            return
+        if hasattr(self, "status_message"):
+            self.status_message.emit(msg)
+
     # -- Canvas bridge: geometry -------------------------------------------
 
     def _on_canvas_geometry(self, uid: str, geom: dict) -> None:
@@ -4177,6 +4435,7 @@ class DashboardPage(QWidget):
         minimum height (SLICER_MIN_H for slicers, TITLE_MIN_H for title, MIN_H
         for KPIs/charts).
         """
+        self._record_board_undo("Move / resize card", coalesce_key=f"geom:{uid}")
         stored = dict(self.bridge.get("tile_geometry", {}) or {})
         slicer_key = _slicer_key(uid)
         kpi_uid = _kpi_key(uid)
@@ -4386,6 +4645,9 @@ class DashboardPage(QWidget):
 
         The buttons live inside the report now, so the page owns what they mean.
         """
+        if uid == "__history__":
+            self._on_history_requested(action)
+            return
         if uid == "__injection__":
             # The in-place chart injection failed and cleaned itself up;
             # rebuild the document so the board shows the stored state.
@@ -4427,6 +4689,7 @@ class DashboardPage(QWidget):
         if kpi_uid is not None:
             index = int(kpi_uid)
             if action == "kpi-delete":
+                self._record_board_undo("Remove KPI")
                 self._on_remove_kpi(index)
             elif action == "kpi-up":
                 self._on_move_kpi_up(index)
@@ -4439,6 +4702,7 @@ class DashboardPage(QWidget):
             if action == "story-edit":
                 self._on_edit_story_card(str(uid))
             elif action == "story-delete":
+                self._record_board_undo("Remove story card")
                 self._on_remove_story_card(str(uid))
             return
         if action == "delete":
@@ -4536,11 +4800,19 @@ class DashboardPage(QWidget):
             typography = dict(meta.get("typography") or {})
             for sk, lk in (("title", "title"), ("x_label", "x_label"), ("y_label", "y_label"),
                            ("show_legend", "show_legend"), ("legend_position", "legend_position"),
-                           ("show_grid", "show_grid"), ("bar_mode", "bar_mode"), ("donut_hole", "donut_hole")):
+                           ("show_grid", "show_grid"), ("show_gridlines", "show_grid"),
+                           ("bar_mode", "bar_mode"), ("bar_gap", "bar_gap"),
+                           ("donut_hole", "donut_hole"), ("palette", "palette"),
+                           ("show_value_labels", "show_value_labels"),
+                           ("marker_size", "marker_size"), ("marker_opacity", "marker_opacity")):
                 if sk in style and style[sk] is not None:
                     layout[lk] = style[sk]
+            if "show_value_labels" in style and style["show_value_labels"] is not None:
+                layout["primary_show_value_labels"] = style["show_value_labels"]
             for sk, tk in (("font_family", "family"), ("title_size", "header_size"),
-                           ("axis_size", "axis_tick_size")):
+                           ("title_font_size", "header_size"), ("axis_size", "axis_tick_size"),
+                           ("font_size", "axis_tick_size"),
+                           ("value_label_color", "value_label_color")):
                 if sk in style and style[sk] is not None:
                     typography[tk] = style[sk]
             self.bridge.set_chart_meta(uid, layout=layout, typography=typography)
@@ -5202,10 +5474,16 @@ class DashboardPage(QWidget):
         slicer_df = df
         if data_model is not None and getattr(data_model, "tables", None):
             try:
+                target_chart_tbl = ""
+                if str(existing.get("scope") or "").lower() == "chart" and existing.get("target"):
+                    target_chart_tbl = str(
+                        (recipes.get(str(existing.get("target"))) or {}).get("base_table") or ""
+                    )
                 hub_tbl = str(
-                    data_model.default_table
-                    or self.bridge.get("active_model_table")
+                    target_chart_tbl
                     or existing.get("table")
+                    or data_model.default_table
+                    or self.bridge.get("active_model_table")
                     or ""
                 )
                 if hub_tbl not in data_model.tables:
@@ -5254,6 +5532,7 @@ class DashboardPage(QWidget):
 
     def _on_remove_slicer(self, index: int) -> None:
         """Delete a slicer and shift remaining slicer geometry slots."""
+        self._record_board_undo("Remove slicer")
         slicers = list(self.bridge.get("slicers", []) or [])
         if 0 <= index < len(slicers):
             slicers.pop(index)
@@ -5594,9 +5873,9 @@ class DashboardPage(QWidget):
         """Snapshot cheap state, then assemble heavy inputs off-thread."""
         for btn in (self.btn_export, self.btn_export_png, self.btn_export_pdf):
             btn.setEnabled(False)
-        self.btn_export.setText("⏳ Working…")
-        self.btn_export_png.setText("⏳ Rendering…")
-        self.btn_export_pdf.setText("⏳ Printing…")
+        self.btn_export.setText("Working…")
+        self.btn_export_png.setText("Rendering…")
+        self.btn_export_pdf.setText("Printing…")
         snap = self._snapshot_inputs()
         # Self-contained HTML exports always include embedded pruned payload data
         # (including per-grain flattened tables for Relationship Models); PNG
@@ -5651,9 +5930,9 @@ class DashboardPage(QWidget):
         """
         for btn in (self.btn_export, self.btn_export_png, self.btn_export_pdf):
             btn.setEnabled(False)
-        self.btn_export.setText("⏳ Working…")
-        self.btn_export_png.setText("⏳ Rendering…")
-        self.btn_export_pdf.setText("⏳ Printing…")
+        self.btn_export.setText("Working…")
+        self.btn_export_png.setText("Rendering…")
+        self.btn_export_pdf.setText("Printing…")
         self._export_format = fmt
         # Task 1: stash the payload summary for the save dialog's
         # data-inclusion note (the finish handler only gets html + name).
@@ -5835,7 +6114,7 @@ class DashboardPage(QWidget):
         try:
             cat = getattr(self.bridge, "semantic_catalog", None)
             metrics = list(cat.list_metrics()) if cat is not None and hasattr(cat, "list_metrics") else []
-            if any("USERELATIONSHIP(" in str(getattr(m, "expression", "") or "").upper() for m in metrics):
+            if any("USERELATIONSHIP(" in str(getattr(m, "formula", "") or "").upper() for m in metrics):
                 notes.append(
                     "Note: Semantic metrics using USERELATIONSHIP() display their "
                     "pre-computed snapshot values in standalone HTML."
@@ -6262,7 +6541,7 @@ class DashboardPage(QWidget):
                     "label": _fn,
                 }
             _redacted_spec = redact_source_spec(_raw_spec, df=df)
-            _sc = self.bridge.get("semantic_catalog")
+            _sc = self.bridge.semantic_catalog
             if _sc is not None and hasattr(_sc, "to_dict"):
                 try:
                     _sc_dict = _sc.to_dict()
@@ -6297,11 +6576,16 @@ class DashboardPage(QWidget):
                     source_spec_json=source_spec_json,
                     model_json=self.bridge.model_json(),
                 )
-                clear_draft(user_id)
-                invalidate_sessions_cache()
+                if getattr(self, "_draft_save_timer", None) is not None:
+                    self._draft_save_timer.stop()
                 if new_sid:
                     self.bridge.set("editing_session_id", new_sid)
                     self.bridge.set("editing_session_name", session_name)
+                if hasattr(self.bridge, "mark_saved"):
+                    self.bridge.mark_saved(new_sid, clear_draft_row=True)
+                else:
+                    clear_draft(user_id)
+                invalidate_sessions_cache()
                 return new_sid
 
             if editing_sid:
@@ -6332,12 +6616,17 @@ class DashboardPage(QWidget):
                     model_json=self.bridge.model_json(),
                 )
                 if updated:
-                    clear_draft(user_id)
+                    if getattr(self, "_draft_save_timer", None) is not None:
+                        self._draft_save_timer.stop()
+                    self.bridge.set("editing_session_id", editing_sid)
+                    self.bridge.set("editing_session_name", session_name)
+                    if hasattr(self.bridge, "mark_saved"):
+                        self.bridge.mark_saved(editing_sid, clear_draft_row=True)
+                    else:
+                        clear_draft(user_id)
                     invalidate_sessions_cache()
                     QMessageBox.information(self, "Updated",
                                             f"Session '{session_name}' updated successfully.")
-                    self.bridge.set("editing_session_id", editing_sid)
-                    self.bridge.set("editing_session_name", session_name)
                 else:
                     # The target row no longer exists (for example, the session was
                     # deleted from Home while still loaded). Preserve the user's work
@@ -6387,6 +6676,19 @@ class DashboardPage(QWidget):
         the worker and must never trigger a report rebuild.
         """
         if getattr(self, "_switching_page", False):
+            return
+        if str(key) == "model_table_updated":
+            self._last_inputs_payload = None
+            self._rendered_uids = None
+            self._rendered_fig_sigs = {}
+            self._rendered_payload_cols = frozenset()
+            if self.isVisible():
+                self._schedule_regen()
+            else:
+                self._needs_refresh = True
+            return
+        if str(key) == "source_spec":
+            self._update_cloud_sync_button()
             return
         if str(key) != "slicers":
             return
@@ -6493,6 +6795,7 @@ class DashboardPage(QWidget):
         Story Cards packed below — preserving every card's size and leaving
         other pages' geometries completely untouched.
         """
+        self._record_board_undo("Tidy layout")
         charts = self._active_page_charts()
         kpis = self.bridge.get("kpis", [])
         cols = int(self.bridge.get("grid_cols_n", 2))
@@ -6584,6 +6887,7 @@ class DashboardPage(QWidget):
 
     def _on_delete_chart(self, uid: str) -> None:
         """Delete a chart from the dashboard."""
+        self._record_board_undo("Remove chart")
         self.bridge.remove_chart(uid)
         self._refresh_charts()
 
@@ -6679,8 +6983,19 @@ class DashboardPage(QWidget):
         expected = str((sm or {}).get("file_name") or (source_spec or {}).get("file_name") or "the original dataset")
         expected_path = str((source_spec or {}).get("source_path") or "").strip()
         is_db = is_database_source(source_spec)
+        is_cloud = is_cloud_source(source_spec, getattr(self.bridge, "data_model", None))
 
-        if is_db:
+        if is_cloud:
+            detail = f" ({error})" if error else ""
+            self.data_notice.setText(
+                f"⚠️ Cloud dataset '{expected}' could not be loaded automatically{detail}. "
+                "Charts and settings were restored — click Re-sync / Re-link Cloud to download or reconnect it."
+            )
+            self.btn_reupload.setText("☁️ Re-sync / Re-link Cloud")
+            self.btn_reupload.setToolTip(
+                "Re-sync this session from its connected cloud source or pick a cloud file to re-link."
+            )
+        elif is_db:
             self.data_notice.setText(
                 f"⚠️ Database dataset '{expected}' is not cached locally for this session. "
                 "Charts and settings were restored in view-only mode — click Refresh Database to reconnect."
@@ -6725,7 +7040,7 @@ class DashboardPage(QWidget):
             or (source_spec or {}).get("file_name")
             or "dataset"
         )
-        self.data_notice.setText(f"⏳ Loading dataset '{expected}' in the background…")
+        self.data_notice.setText(f"Loading dataset '{expected}' in the background…")
         self.data_notice.setVisible(True)
         self.btn_reupload.setVisible(False)
 
@@ -6765,11 +7080,14 @@ class DashboardPage(QWidget):
         df = result.get("df")
         base_df = result.get("base_df")
         polars_ds = result.get("polars_dataset")
+        restored_model = result.get("data_model")
         new_spec = result.get("source_spec") or orig_spec
         new_hash = str(result.get("dataset_hash") or "")
         new_uri = str(result.get("dataset_uri") or "")
         warnings = list(result.get("warnings") or [])
 
+        if restored_model is not None and hasattr(self.bridge, "set_data_model"):
+            self.bridge.set_data_model(restored_model)
         if df is not None:
             self.bridge.set_df(df, reset_pipeline=False)
             if base_df is not None:
@@ -6809,6 +7127,7 @@ class DashboardPage(QWidget):
             self.data_notice.setVisible(False)
             self.btn_reupload.setVisible(False)
 
+        self._update_cloud_sync_button()
         self._rendered_uids = None
         self._rendered_fig_sigs = {}
         self._refresh_charts()
@@ -6824,6 +7143,30 @@ class DashboardPage(QWidget):
         spec = dict(self.bridge.get("source_spec") or ctx.get("source_spec") or {})
         if is_database_source(spec):
             self._on_open_dataset_refresh()
+            return
+        if is_cloud_source(spec, getattr(self.bridge, "data_model", None)):
+            from desktop.widgets.cloud_import_dialog import ImportSourceDialog
+            dlg = ImportSourceDialog(self, cloud_only=True)
+            if dlg.exec() == QDialog.Accepted and getattr(dlg, "local_cache_path", None):
+                new_ref = getattr(dlg, "cloud_ref", None)
+                if new_ref is not None:
+                    spec["kind"] = "cloud"
+                    spec["cloud_ref"] = new_ref.to_dict()
+                    spec["file_name"] = new_ref.effective_filename()
+                    spec["label"] = new_ref.effective_filename()
+                    spec["source_path"] = str(dlg.local_cache_path)
+                sid = ctx.get("sid") or self.bridge.get("editing_session_id")
+                user_id = ctx.get("user_id") or self.bridge.get("user_id")
+                sm = ctx.get("sm") or (get_session_meta(sid, user_id) if sid else {}) or {}
+                loaded_charts = ctx.get("loaded_charts") or (get_session_charts(sid, user_id) if sid else []) or []
+                self._start_session_autoload(
+                    sid=sid,
+                    user_id=user_id,
+                    sm=sm,
+                    source_spec=spec,
+                    loaded_charts=loaded_charts,
+                    override_path=str(dlg.local_cache_path),
+                )
             return
 
         start_dir = ""
@@ -6857,6 +7200,411 @@ class DashboardPage(QWidget):
             loaded_charts=loaded_charts,
             override_path=file_path,
         )
+
+    # -- Dashboard Cloud Sync ------------------------------------------------
+
+    def _update_cloud_sync_button(self) -> None:
+        """Show the header Sync Cloud button whenever the active session is cloud-backed."""
+        if not hasattr(self, "btn_sync_cloud"):
+            return
+        spec = self.bridge.get("source_spec")
+        model = getattr(self.bridge, "data_model", None)
+        has_cloud = is_cloud_source(spec, model)
+        self.btn_sync_cloud.setVisible(has_cloud)
+        if has_cloud and not getattr(self, "_cloud_sync_busy", False):
+            self.btn_sync_cloud.setEnabled(True)
+            self.btn_sync_cloud.setText("Sync Cloud")
+
+    def _resolve_dashboard_cloud_target(self) -> tuple[Optional[dict], Optional[dict]]:
+        """Return (single_cloud_ref_dict, compose_spec_dict) from active source_spec or model."""
+        spec = self.bridge.get("source_spec")
+        if isinstance(spec, dict):
+            cref = spec.get("cloud_ref")
+            if isinstance(cref, dict) and cref.get("file_id"):
+                return dict(cref), None
+            cspec = spec.get("compose_spec")
+            if isinstance(cspec, dict) and cspec.get("cloud_sources"):
+                return None, copy.deepcopy(cspec)
+        model = getattr(self.bridge, "data_model", None)
+        if model is not None and getattr(model, "tables", None):
+            cloud_map = {}
+            sources_list = []
+            for tname, tmeta in model.tables.items():
+                if getattr(tmeta, "is_derived", False):
+                    continue
+                tcref = getattr(tmeta, "cloud_ref", None)
+                src_entry = {
+                    "name": tname,
+                    "path": str(getattr(tmeta, "source_path", "") or ""),
+                    "sheet_name": getattr(tmeta, "sheet_name", None),
+                    "separator": getattr(tmeta, "separator", None),
+                }
+                if isinstance(tcref, dict) and tcref.get("file_id"):
+                    cloud_map[tname] = dict(tcref)
+                    src_entry["cloud_ref"] = dict(tcref)
+                sources_list.append(src_entry)
+            if len(cloud_map) == 1 and len(model.tables) == 1:
+                return dict(next(iter(cloud_map.values()))), None
+            if cloud_map:
+                return None, {
+                    "mode": "model",
+                    "sources": sources_list,
+                    "cloud_sources": cloud_map,
+                    "default_table": model.default_table,
+                }
+        return None, None
+
+    def _finish_dashboard_cloud_worker(self) -> None:
+        """Cleanly release any active Dashboard cloud sync worker."""
+        self._cloud_sync_busy = False
+        w = getattr(self, "_dash_cloud_worker", None)
+        self._dash_cloud_worker = None
+        if w is not None:
+            try:
+                if w.isRunning():
+                    w.wait(2000)
+                w.deleteLater()
+            except RuntimeError:
+                pass
+        self._update_cloud_sync_button()
+
+    def _on_sync_cloud(self) -> None:
+        """Non-blocking one-click cloud sync directly from the Dashboard header."""
+        if getattr(self, "_cloud_sync_busy", False):
+            return
+        cref_dict, cspec = self._resolve_dashboard_cloud_target()
+        if cref_dict is None and cspec is None:
+            self._update_cloud_sync_button()
+            return
+
+        self._cloud_sync_busy = True
+        self.btn_sync_cloud.setEnabled(False)
+        self.btn_sync_cloud.setText("Syncing…")
+        self.data_notice.setText("☁️ Checking cloud source for updates…")
+        self.data_notice.setVisible(True)
+
+        if cref_dict is not None:
+            from services.cloud_connectors import CloudFileRef
+            from desktop.widgets.cloud_import_dialog import CloudSyncWorker
+
+            ref = CloudFileRef.from_dict(cref_dict)
+            worker = CloudSyncWorker(ref, force=True, parent=None)
+            worker.status_changed.connect(lambda msg: self.data_notice.setText(f"☁️ {msg}"))
+            worker.up_to_date.connect(self._on_dash_cloud_up_to_date)
+            worker.downloaded.connect(self._on_dash_cloud_downloaded)
+            worker.failed.connect(self._on_dash_cloud_failed)
+            self._dash_cloud_worker = worker
+            worker.start()
+        else:
+            from desktop.widgets.cloud_import_dialog import MultiCloudSyncWorker
+
+            worker = MultiCloudSyncWorker(cspec, force=True, parent=None)
+            worker.status_changed.connect(lambda msg: self.data_notice.setText(f"☁️ {msg}"))
+            worker.up_to_date.connect(self._on_dash_cloud_up_to_date)
+            worker.synced.connect(self._on_dash_multi_cloud_synced)
+            worker.partial_failed.connect(self._on_dash_multi_cloud_partial_failed)
+            worker.failed.connect(self._on_dash_cloud_failed)
+            self._dash_cloud_worker = worker
+            worker.start()
+
+    def _on_dash_cloud_up_to_date(self, _ref_or_spec) -> None:
+        """Handle cloud source already up to date."""
+        self._finish_dashboard_cloud_worker()
+        self.data_notice.setText("☁️ Cloud source is already up to date.")
+        self.data_notice.setVisible(True)
+        QTimer.singleShot(3500, lambda: self.data_notice.setVisible(False) if "up to date" in self.data_notice.text() else None)
+
+    def _on_dash_cloud_failed(self, error: str) -> None:
+        """Handle Dashboard cloud sync failure without blocking."""
+        self._finish_dashboard_cloud_worker()
+        self.data_notice.setText(f"⚠️ Cloud sync failed: {error}")
+        self.data_notice.setVisible(True)
+        QMessageBox.warning(self, "Cloud Sync Error", str(error))
+
+    def _on_dash_cloud_downloaded(self, cloud_ref, local_path: str) -> None:
+        """Read newly downloaded cloud file off-thread and apply in place."""
+        w = getattr(self, "_dash_cloud_worker", None)
+        self._dash_cloud_worker = None
+        if w is not None:
+            try:
+                w.deleteLater()
+            except RuntimeError:
+                pass
+        existing_spec = dict(self.bridge.get("source_spec") or {}) if isinstance(self.bridge.get("source_spec"), dict) else {}
+        self._pending_dash_cloud_ref = cloud_ref
+        self._pending_dash_cloud_path = local_path
+        _sheet_name = existing_spec.get("sheet_name")
+        _dm_chk = getattr(self.bridge, "data_model", None)
+        _ref_fid = str(getattr(cloud_ref, "file_id", "") or "")
+        if _sheet_name is None and _dm_chk is not None and _ref_fid:
+            for _tm in getattr(_dm_chk, "tables", {}).values():
+                _tc = getattr(_tm, "cloud_ref", None)
+                if isinstance(_tc, dict) and str(_tc.get("file_id") or "") == _ref_fid and getattr(_tm, "sheet_name", None) is not None:
+                    _sheet_name = _tm.sheet_name
+                    break
+        self._pending_dash_sheet_name = _sheet_name
+        self.data_notice.setText("☁️ Applying synced cloud dataset…")
+
+        reader = _DashboardCloudReadWorker(local_path, sheet_name=self._pending_dash_sheet_name, parent=self)
+        reader.loaded.connect(self._on_dash_cloud_frame_loaded)
+        reader.failed.connect(self._on_dash_cloud_failed)
+        reader.finished.connect(reader.deleteLater)
+        self._dash_cloud_read_worker = reader
+        reader.start()
+
+    def _on_dash_cloud_frame_loaded(self, df, polars_ds, new_spec: dict) -> None:
+        """Apply synced single-file cloud DataFrame in place and refresh Dashboard."""
+        from services.session_refresh_service import infer_format_from_name, redact_source_spec
+
+        cloud_ref = getattr(self, "_pending_dash_cloud_ref", None)
+        local_path = str(getattr(self, "_pending_dash_cloud_path", "") or "")
+        sheet_name = getattr(self, "_pending_dash_sheet_name", None)
+        existing_spec = dict(self.bridge.get("source_spec") or {}) if isinstance(self.bridge.get("source_spec"), dict) else {}
+        saved_sem = existing_spec.get("_semantic_catalog")
+
+        display_name = (
+            cloud_ref.effective_filename()
+            if cloud_ref is not None
+            else str(existing_spec.get("file_name") or Path(local_path).name or "dataset")
+        )
+        raw_spec = {
+            **existing_spec,
+            **(new_spec if isinstance(new_spec, dict) else {}),
+            "kind": "cloud",
+            "format": infer_format_from_name(display_name),
+            "file_name": display_name,
+            "label": display_name,
+            "source_path": local_path or existing_spec.get("source_path", ""),
+        }
+        if sheet_name is not None:
+            raw_spec["sheet_name"] = sheet_name
+        if cloud_ref is not None:
+            raw_spec["cloud_ref"] = cloud_ref.to_dict()
+        updated_spec = redact_source_spec(raw_spec, df=df)
+        if saved_sem is not None:
+            updated_spec["_semantic_catalog"] = saved_sem
+        self.bridge.set("source_spec", updated_spec)
+
+        model = getattr(self.bridge, "data_model", None)
+        out_df = df
+        if model is not None and getattr(model, "tables", None):
+            ref_fid = str(getattr(cloud_ref, "file_id", "") or "")
+            target_tbl = ""
+            if ref_fid:
+                for tname, tmeta in model.tables.items():
+                    tcref = getattr(tmeta, "cloud_ref", None)
+                    if isinstance(tcref, dict) and str(tcref.get("file_id") or "") == ref_fid:
+                        target_tbl = tname
+                        break
+            if not target_tbl:
+                target_tbl = str(self.bridge.get("active_model_table") or model.default_table or "")
+            if target_tbl and target_tbl in model.tables:
+                self.bridge.pipeline.base_dfs[target_tbl] = df
+                if target_tbl == model.default_table:
+                    self.bridge.pipeline.base_df = df
+                if self.bridge.pipeline.steps:
+                    replayed, _errs = self.bridge.pipeline.replay(
+                        df, data_model=model, active_table=target_tbl, target_table=target_tbl
+                    )
+                    if replayed is not None:
+                        out_df = replayed
+                model.set_frame(target_tbl, out_df)
+                if cloud_ref is not None:
+                    model.tables[target_tbl].cloud_ref = cloud_ref.to_dict()
+                if local_path:
+                    model.tables[target_tbl].source_path = local_path
+                try:
+                    from services.derived_table_service import recompute_derived_tables
+                    recompute_derived_tables(model)
+                except Exception:
+                    log.debug("recompute_derived_tables failed after dashboard cloud sync", exc_info=True)
+                active_tbl = str(self.bridge.get("active_model_table") or model.default_table or "")
+                active_df = model.get_frame(active_tbl) if active_tbl in model.tables else out_df
+                self.bridge.set_df(active_df if active_df is not None else out_df, reset_pipeline=False)
+                self.bridge.data_model_changed.emit(model)
+                self.bridge.state_changed.emit("model_table_updated", target_tbl)
+            else:
+                self.bridge.set_df(out_df, reset_pipeline=False)
+        else:
+            self.bridge.pipeline.base_df = df
+            if self.bridge.pipeline.steps:
+                replayed, _errs = self.bridge.pipeline.replay(df)
+                if replayed is not None:
+                    out_df = replayed
+            if polars_ds is not None and not self.bridge.pipeline.steps:
+                self.bridge.set_polars_dataset(polars_ds)
+            self.bridge.set_df(out_df, reset_pipeline=False)
+
+        self._finish_dashboard_cloud_worker()
+        self.data_notice.setVisible(False)
+        self.btn_reupload.setVisible(False)
+        self._rendered_uids = None
+        self._rendered_fig_sigs = {}
+        self._refresh_charts()
+        self._refresh_kpis()
+        self._refresh_slicer_count()
+        self._schedule_regen()
+
+    def _on_dash_multi_cloud_partial_failed(self, updated_spec: dict, changed_names: list, table_errors: dict) -> None:
+        """Apply updated cloud tables on Dashboard while warning about failed ones."""
+        err_summary = "; ".join(f"{k}: {v}" for k, v in list((table_errors or {}).items())[:3])
+        if changed_names:
+            self.data_notice.setText(f"⚠️ Partial sync ({len(table_errors)} error(s)) — updating synced tables…")
+            self._on_dash_multi_cloud_synced(updated_spec, changed_names)
+            QMessageBox.warning(
+                self,
+                "Partial Cloud Sync",
+                f"Updated {', '.join(changed_names)}, but some cloud tables could not sync:\n{err_summary}",
+            )
+        else:
+            self._on_dash_cloud_failed(err_summary or "One or more cloud tables failed to sync.")
+
+    def _on_dash_multi_cloud_synced(self, updated_spec: dict, changed_names: list) -> None:
+        """Re-compose multi-source cloud model off-thread and apply in place."""
+        from services.dataset_composer import ComposeSource
+        from desktop.workers import DatasetComposeWorker
+
+        w = getattr(self, "_dash_cloud_worker", None)
+        self._dash_cloud_worker = None
+        if w is not None:
+            try:
+                w.deleteLater()
+            except RuntimeError:
+                pass
+
+        def _to_cs(item):
+            if isinstance(item, ComposeSource):
+                return item
+            if isinstance(item, dict):
+                return ComposeSource(
+                    name=str(item.get("name") or ""),
+                    path=Path(str(item.get("path") or "")),
+                    sheet_name=item.get("sheet_name"),
+                    separator=item.get("separator"),
+                )
+            return item
+
+        rebuilt = dict(updated_spec)
+        mode = str(rebuilt.get("mode") or "union").lower()
+        if mode in ("union", "model") and isinstance(rebuilt.get("sources"), list):
+            rebuilt["sources"] = [_to_cs(s) for s in rebuilt["sources"]]
+        elif mode == "join":
+            if rebuilt.get("fact_source") is not None:
+                rebuilt["fact_source"] = _to_cs(rebuilt["fact_source"])
+            if isinstance(rebuilt.get("join_configs"), list):
+                rebuilt["join_configs"] = [
+                    {**jc, "dim_source": _to_cs(jc["dim_source"])} if isinstance(jc, dict) and jc.get("dim_source") is not None else jc
+                    for jc in rebuilt["join_configs"]
+                ]
+
+        existing_model = getattr(self.bridge, "data_model", None)
+        if mode == "model" and existing_model is not None and getattr(existing_model, "tables", None):
+            changed_set = {str(x) for x in (changed_names or [])}
+            preloaded = {}
+            for _tn, _tm in existing_model.tables.items():
+                if getattr(_tm, "is_derived", False) or _tn in changed_set:
+                    continue
+                _f = existing_model.get_frame(_tn)
+                if _f is not None:
+                    preloaded[_tn] = _f
+            if preloaded:
+                rebuilt["preloaded_frames"] = preloaded
+
+        self._pending_dash_compose_spec = updated_spec
+        self._pending_dash_compose_model = None
+        self._pending_dash_compose_polars = None
+        self.data_notice.setText(f"☁️ Re-composing updated cloud sources ({', '.join(changed_names[:3])})…")
+
+        worker = DatasetComposeWorker(rebuilt, self)
+        worker.model_ready.connect(lambda m: setattr(self, "_pending_dash_compose_model", m))
+        worker.polars_ready.connect(lambda ds: setattr(self, "_pending_dash_compose_polars", ds))
+        worker.finished_ok.connect(self._on_dash_multi_cloud_recompose_done)
+        worker.failed.connect(self._on_dash_cloud_failed)
+        worker.finished.connect(worker.deleteLater)
+        self._dash_compose_worker = worker
+        worker.start()
+
+    def _on_dash_multi_cloud_recompose_done(self, df, _summary: str, label: str) -> None:
+        """Apply multi-source cloud re-composition in place and refresh Dashboard."""
+        from services.session_refresh_service import redact_source_spec
+
+        existing_spec = dict(self.bridge.get("source_spec") or {}) if isinstance(self.bridge.get("source_spec"), dict) else {}
+        saved_sem = existing_spec.get("_semantic_catalog")
+        raw_cspec = getattr(self, "_pending_dash_compose_spec", None) or {}
+        new_model = getattr(self, "_pending_dash_compose_model", None)
+        new_polars = getattr(self, "_pending_dash_compose_polars", None)
+        self._pending_dash_compose_model = None
+        self._pending_dash_compose_polars = None
+
+        updated_spec = redact_source_spec({
+            **existing_spec,
+            "kind": "compose",
+            "compose_spec": raw_cspec,
+        }, df=df)
+        if saved_sem is not None:
+            updated_spec["_semantic_catalog"] = saved_sem
+        self.bridge.set("source_spec", updated_spec)
+
+        existing_model = getattr(self.bridge, "data_model", None)
+        out_df = df
+        if existing_model is not None and getattr(existing_model, "tables", None) and new_model is not None:
+            for tname, tmeta in list(existing_model.tables.items()):
+                if getattr(tmeta, "is_derived", False):
+                    continue
+                if tname in getattr(new_model, "tables", {}):
+                    fresh_df = new_model.get_frame(tname)
+                    if fresh_df is None:
+                        continue
+                    self.bridge.pipeline.base_dfs[tname] = fresh_df
+                    if tname == existing_model.default_table:
+                        self.bridge.pipeline.base_df = fresh_df
+                    replayed = fresh_df
+                    if self.bridge.pipeline.steps:
+                        r_df, _errs = self.bridge.pipeline.replay(
+                            fresh_df, data_model=existing_model, active_table=tname, target_table=tname
+                        )
+                        if r_df is not None:
+                            replayed = r_df
+                    existing_model.set_frame(tname, replayed)
+                    _ntm = new_model.tables.get(tname)
+                    if _ntm is not None and getattr(_ntm, "source_path", ""):
+                        tmeta.source_path = _ntm.source_path
+                    _cmap = (raw_cspec.get("cloud_sources") if isinstance(raw_cspec, dict) else None) or {}
+                    if isinstance(_cmap.get(tname), dict):
+                        tmeta.cloud_ref = dict(_cmap[tname])
+            try:
+                from services.derived_table_service import recompute_derived_tables
+                recompute_derived_tables(existing_model)
+            except Exception:
+                log.debug("recompute_derived_tables failed after dashboard multi-cloud sync", exc_info=True)
+            active_tbl = str(self.bridge.get("active_model_table") or existing_model.default_table or "")
+            active_df = existing_model.get_frame(active_tbl) if active_tbl in existing_model.tables else existing_model.default_frame()
+            if active_df is not None:
+                out_df = active_df
+            self.bridge.set_df(out_df, reset_pipeline=False)
+            self.bridge.data_model_changed.emit(existing_model)
+            self.bridge.state_changed.emit("model_table_updated", active_tbl)
+        else:
+            if new_model is not None:
+                self.bridge.set_data_model(new_model)
+            self.bridge.pipeline.base_df = df
+            if self.bridge.pipeline.steps:
+                replayed, _errs = self.bridge.pipeline.replay(df)
+                if replayed is not None:
+                    out_df = replayed
+            if new_polars is not None and not self.bridge.pipeline.steps:
+                self.bridge.set_polars_dataset(new_polars)
+            self.bridge.set_df(out_df, reset_pipeline=False)
+
+        self._finish_dashboard_cloud_worker()
+        self.data_notice.setVisible(False)
+        self.btn_reupload.setVisible(False)
+        self._rendered_uids = None
+        self._rendered_fig_sigs = {}
+        self._refresh_charts()
+        self._refresh_kpis()
+        self._refresh_slicer_count()
+        self._schedule_regen()
 
     # -- Public API ----------------------------------------------------------
 
@@ -6943,7 +7691,7 @@ class DashboardPage(QWidget):
                     if isinstance(_loaded_spec, dict) and isinstance(_loaded_spec.get("_semantic_catalog"), dict):
                         try:
                             from services.semantic_model import SemanticCatalog
-                            self.bridge.set("semantic_catalog", SemanticCatalog.from_dict(_loaded_spec["_semantic_catalog"]))
+                            self.bridge.set_semantic_catalog(SemanticCatalog.from_dict(_loaded_spec["_semantic_catalog"]))
                         except Exception:
                             pass
                 except Exception:
@@ -7115,6 +7863,14 @@ class DashboardPage(QWidget):
                 except Exception:
                     log.debug("session pages restore failed",
                               exc_info=True)
+                # Saved session just hydrated with zero user edits: mark clean
+                # so closing or autosave does not create a spurious draft row.
+                if getattr(self, "_draft_save_timer", None) is not None:
+                    self._draft_save_timer.stop()
+                if hasattr(self, "_board_history"):
+                    self._board_history.clear()
+                if hasattr(self.bridge, "mark_saved"):
+                    self.bridge.mark_saved(view_sid, clear_draft_row=True)
         else:
             # Not viewing saved — use current session state (including draft restore)
             editing_name = self.bridge.get("editing_session_name")
@@ -7184,3 +7940,4 @@ class DashboardPage(QWidget):
         self._refresh_slicer_count()
         self._refresh_story_ui()
         self._refresh_page_tabs()
+        self._update_cloud_sync_button()

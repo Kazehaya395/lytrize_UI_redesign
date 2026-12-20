@@ -24,6 +24,11 @@ import logging
 from typing import Callable, Optional
 
 from PySide6.QtCore import Qt, Signal
+try:
+    from shiboken6 import isValid as _qt_is_valid
+except Exception:  # pragma: no cover - headless fallback
+    def _qt_is_valid(obj) -> bool:
+        return obj is not None
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QFrame, QPushButton,
     QTabBar, QStackedWidget, QScrollArea, QSizePolicy,
@@ -180,6 +185,8 @@ class AnalysisConfigPanel(QFrame):
         """Tear down any mounted settings builder and clear column context."""
         for _page in (self.body_generate, self.body_layout, self.body_typo):
             self._clear_page(_page)
+        self.btn_generate = None
+        self.btn_regenerate = None
         self._builder = None
         self._ctx = {}
         self._editing = False
@@ -295,46 +302,71 @@ class AnalysisConfigPanel(QFrame):
 
     # -- Action row (Generate / Re-Generate) --------------------------------
 
+    @staticmethod
+    def _alive_button(btn: Optional[QPushButton]) -> Optional[QPushButton]:
+        """Return *btn* only if its underlying C++ QPushButton is still valid."""
+        if btn is None:
+            return None
+        try:
+            return btn if _qt_is_valid(btn) else None
+        except Exception:
+            return None
+
     def action_button(self) -> Optional[QPushButton]:
         """Perform action button."""
-        return getattr(self, "btn_generate", None)
+        btn = self._alive_button(getattr(self, "btn_generate", None))
+        if btn is None:
+            self.btn_generate = None
+        return btn
 
     def regenerate_button(self) -> Optional[QPushButton]:
         """Perform regenerate button."""
-        return getattr(self, "btn_regenerate", None)
+        btn = self._alive_button(getattr(self, "btn_regenerate", None))
+        if btn is None:
+            self.btn_regenerate = None
+        return btn
 
     def set_regenerate_enabled(self, enabled: bool) -> None:
         """Set regenerate enabled."""
-        btn = getattr(self, "btn_regenerate", None)
+        btn = self.regenerate_button()
         if btn is None or self._actions_busy:
             return
-        btn.setEnabled(bool(enabled))
-        # Re-apply the QSS after every enable/disable flip: Qt re-polishes
-        # on setEnabled() and the inline sheet can lose to the stock
-        # disabled look, leaving Re-Generate flat grey while Generate
-        # (theme-styled) highlights normally (Image 3 report).
-        btn.setStyleSheet(_REGENERATE_QSS)
+        try:
+            btn.setEnabled(bool(enabled))
+            # Re-apply the QSS after every enable/disable flip: Qt re-polishes
+            # on setEnabled() and the inline sheet can lose to the stock
+            # disabled look, leaving Re-Generate flat grey while Generate
+            # (theme-styled) highlights normally (Image 3 report).
+            btn.setStyleSheet(_REGENERATE_QSS)
+        except RuntimeError:
+            self.btn_regenerate = None
 
     def set_actions_busy(self, busy: bool, text: Optional[str] = None) -> None:
         """Disable both action buttons while a generation worker runs.
         On finish (busy=False) the caller re-applies the dirty-gate with
         set_regenerate_enabled()."""
-        gen = getattr(self, "btn_generate", None)
-        regen = getattr(self, "btn_regenerate", None)
+        gen = self.action_button()
+        regen = self.regenerate_button()
         self._actions_busy = bool(busy)
         if gen is not None:
-            if busy:
-                self._generate_label = gen.text()
-                gen.setEnabled(False)
-                gen.setText(text or "⏳ Working…")
-            else:
-                gen.setEnabled(True)
-                gen.setText(self._generate_label or "Generate")
+            try:
+                if busy:
+                    self._generate_label = gen.text()
+                    gen.setEnabled(False)
+                    gen.setText(text or "⏳ Working…")
+                else:
+                    gen.setEnabled(True)
+                    gen.setText(self._generate_label or "Generate")
+            except RuntimeError:
+                self.btn_generate = None
         if regen is not None:
-            if busy:
-                regen.setEnabled(False)
-            # Keep the dashed-accent look in sync (see set_regenerate_enabled).
-            regen.setStyleSheet(_REGENERATE_QSS)
+            try:
+                if busy:
+                    regen.setEnabled(False)
+                # Keep the dashed-accent look in sync (see set_regenerate_enabled).
+                regen.setStyleSheet(_REGENERATE_QSS)
+            except RuntimeError:
+                self.btn_regenerate = None
 
     def _build_action_row(self) -> QWidget:
         """Build action row."""
@@ -415,6 +447,9 @@ class AnalysisConfigPanel(QFrame):
 
     def _clear_page(self, page: QWidget) -> None:
         """Clear page."""
+        if page is getattr(self, "body_generate", None):
+            self.btn_generate = None
+            self.btn_regenerate = None
         lay = page.layout()
         if lay is None:
             return

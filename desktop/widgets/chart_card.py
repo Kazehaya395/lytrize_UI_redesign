@@ -71,6 +71,8 @@ _TYPE_NAME = {
     "waterfall": "Waterfall",
     "funnel": "Funnel",
     "radial_gauge": "Radial Gauge",
+    "data_table": "Data Table",
+    "outlier": "Outliers",
 }
 
 
@@ -213,7 +215,16 @@ class ChartCard(QFrame):
         self.btn_down.clicked.connect(lambda: self.move_down_requested.emit(self.uid))
         header.addWidget(self.btn_down)
 
-        self.btn_edit = QPushButton("✏️")
+        self.btn_edit = QPushButton()
+        try:
+            from desktop.widgets.icon_registry import get_icon as _get_icon
+            _ic_ed = _get_icon("hub.session_rename")
+            if not _ic_ed.isNull():
+                self.btn_edit.setIcon(_ic_ed)
+            else:
+                self.btn_edit.setText("Edit")
+        except Exception:
+            self.btn_edit.setText("Edit")
         self.btn_edit.setFixedSize(28, 28)
         self.btn_edit.setToolTip("Edit chart")
         self.btn_edit.setProperty("kind", "icon")
@@ -232,7 +243,16 @@ class ChartCard(QFrame):
             lambda: self.slicer_requested.emit(self.uid))
         self.btn_slicer.setVisible(False)
 
-        self.btn_style = QPushButton("🎨")
+        self.btn_style = QPushButton()
+        try:
+            from desktop.widgets.icon_registry import get_icon as _get_icon
+            _ic_st = _get_icon("canvas.canvas_colours")
+            if not _ic_st.isNull():
+                self.btn_style.setIcon(_ic_st)
+            else:
+                self.btn_style.setText("Style")
+        except Exception:
+            self.btn_style.setText("Style")
         self.btn_style.setFixedSize(28, 28)
         self.btn_style.setToolTip("Chart style")
         self.btn_style.setProperty("kind", "icon")

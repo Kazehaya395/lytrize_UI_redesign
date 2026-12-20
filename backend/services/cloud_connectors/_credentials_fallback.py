@@ -46,7 +46,7 @@ def get_ms_client_id() -> str:
 
 def is_google_configured() -> bool:
     """Return whether Google Drive credentials are configured."""
-    return bool(get_google_client_id() and get_google_picker_api_key())
+    return bool(get_google_client_id())
 
 
 def is_microsoft_configured() -> bool:

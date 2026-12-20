@@ -192,33 +192,38 @@ class ScatterPlotSettings(TimeSeriesSettings):
         a stale name is skipped rather than displayed while collect_values() was
         still returning it.
         """
-        v = values or {}
-        p = self._pending
-        for key, dflt in (('x_col', ''), ('y_col', ''), ('color_col', ''),
-                          ('size_col', ''), ('trendline', TRENDLINES[0]),
-                          ('palette', '')):
-            raw = v.get(key, dflt)
-            p[key] = raw if raw is not None else dflt
-        for attr, key, dflt in (('_combo_x', 'x_col', ''), ('_combo_y', 'y_col', ''),
-                                ('_combo_color', 'color_col', ''),
-                                ('_combo_size', 'size_col', ''),
-                                ('_combo_trend', 'trendline', TRENDLINES[0]),
-                                ('_combo_palette', 'palette', '')):
-            w = getattr(self, attr, None)
-            if w is None:
-                continue
-            try:
-                w.blockSignals(True)
-                want = str(p.get(key) if p.get(key) is not None else dflt)
-                items = [w.itemText(i) for i in range(w.count())]
-                if want in items:
-                    w.setCurrentText(want)
-                elif items:
-                    w.setCurrentIndex(0)
-                w.blockSignals(False)
-            except Exception:
-                pass
-        self._sync_layout_palette_widget(p.get('palette'))
+        _prev_suppress = getattr(self, '_suppress', False)
+        self._suppress = True
+        try:
+            v = values or {}
+            p = self._pending
+            for key, dflt in (('x_col', ''), ('y_col', ''), ('color_col', ''),
+                              ('size_col', ''), ('trendline', TRENDLINES[0]),
+                              ('palette', '')):
+                raw = v.get(key, dflt)
+                p[key] = raw if raw is not None else dflt
+            for attr, key, dflt in (('_combo_x', 'x_col', ''), ('_combo_y', 'y_col', ''),
+                                    ('_combo_color', 'color_col', ''),
+                                    ('_combo_size', 'size_col', ''),
+                                    ('_combo_trend', 'trendline', TRENDLINES[0]),
+                                    ('_combo_palette', 'palette', '')):
+                w = getattr(self, attr, None)
+                if w is None:
+                    continue
+                try:
+                    w.blockSignals(True)
+                    want = str(p.get(key) if p.get(key) is not None else dflt)
+                    items = [w.itemText(i) for i in range(w.count())]
+                    if want in items:
+                        w.setCurrentText(want)
+                    elif items:
+                        w.setCurrentIndex(0)
+                    w.blockSignals(False)
+                except Exception:
+                    pass
+            self._sync_layout_palette_widget(p.get('palette'))
+        finally:
+            self._suppress = _prev_suppress
 
 
     def _add_scatter_rows(self, root):
@@ -230,7 +235,7 @@ class ScatterPlotSettings(TimeSeriesSettings):
                 lambda v: self._set_layout(marker_size=int(v)))
         except Exception:
             pass
-        self._add_option_row(root, grid_row('M. size', ms))
+        self._add_option_row(root, grid_row('Marker size', ms))
 
         mo = slider_with_readout(0.1, 1.0,
                                  float(self._layout_opts.get("marker_opacity", 0.8)),
@@ -241,7 +246,7 @@ class ScatterPlotSettings(TimeSeriesSettings):
                 lambda v: self._set_layout(marker_opacity=float(v)))
         except Exception:
             pass
-        self._add_option_row(root, grid_row('M. opacity', mo))
+        self._add_option_row(root, grid_row('Marker opacity', mo))
 
         # -- The one remaining old "Advanced" option -------------------------
         self._cb_rmode = QComboBox()

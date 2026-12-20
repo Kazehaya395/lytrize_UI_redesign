@@ -135,7 +135,9 @@ def profile_column(
         stats["zeros"] = zero_count
         stats["negatives"] = neg_count
 
-        mn, mx = stats.get("min"), stats.get("max")
+        raw_mn, raw_mx = row.get("min"), row.get("max")
+        mn = float(raw_mn) if raw_mn is not None and math.isfinite(float(raw_mn)) else None
+        mx = float(raw_mx) if raw_mx is not None and math.isfinite(float(raw_mx)) else None
         if mn is not None and mx is not None and mx > mn:
             n_bins = 8
             width = (mx - mn) / n_bins

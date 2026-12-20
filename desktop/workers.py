@@ -43,25 +43,30 @@ class ImportWorker(QThread):
             from pathlib import Path
 
             path = Path(self._file_path)
-            if path.suffix.lower() == ".csv":
-                # Single-pass CSV ingest + materialized Polars/Parquet dataset
-                # so downstream charts/slicers never re-scan raw CSV text.
+            suffix = path.suffix.lower()
+            if suffix in (".csv", ".tsv"):
+                sep = "\t" if suffix == ".tsv" else ","
+                # Single-pass CSV/TSV ingest + materialized Polars/Parquet dataset
+                # so downstream charts/slicers never re-scan raw text.
                 try:
                     from services.data_engine import import_csv_fast
-                    df_user, polars_data = import_csv_fast(path)
+                    df_user, polars_data = import_csv_fast(path, separator=sep)
                     self.finished_ok.emit(df_user)
                     self.polars_ready.emit(polars_data)
                     return
                 except Exception:
                     from services.polars_engine import open_csv
                     try:
-                        polars_data = open_csv(path)
+                        polars_data = open_csv(path, separator=sep)
                         self.finished_ok.emit(self._user_frame(polars_data))
                         self.polars_ready.emit(polars_data)
                         return
                     except Exception:
-                        from modules.utils.perf import read_csv_fast
-                        df = read_csv_fast(path)
+                        if suffix == ".tsv":
+                            df = pd.read_csv(path, sep="\t")
+                        else:
+                            from modules.utils.perf import read_csv_fast
+                            df = read_csv_fast(path)
                         polars_data = self._dataset_from_pandas(df, path)
                         self.finished_ok.emit(
                             self._user_frame(polars_data)
@@ -175,6 +180,7 @@ class SessionRefreshLoadWorker(QThread):
         user_id: int,
         session_id: int,
         file_path: str = "",
+        sheet_name: Any = None,
         db_spec: Optional[dict] = None,
         replay_pipeline: bool = True,
         target_table: Optional[str] = None,
@@ -185,6 +191,7 @@ class SessionRefreshLoadWorker(QThread):
         self._user_id = user_id
         self._session_id = session_id
         self._file_path = file_path
+        self._sheet_name = sheet_name
         self._db_spec = dict(db_spec or {}) if db_spec else None
         self._replay_pipeline = bool(replay_pipeline)
         self._target_table = str(target_table).strip() if target_table else None
@@ -215,7 +222,22 @@ class SessionRefreshLoadWorker(QThread):
             if self._db_spec:
                 new_df, _ds, source_spec = load_replacement_database(self._db_spec)
             else:
-                new_df, _ds, source_spec = load_replacement_file(self._file_path)
+                effective_sheet = self._sheet_name
+                if effective_sheet in (None, ""):
+                    from services.session_refresh_service import _safe_json_loads
+                    if self._target_table and meta.get("model_json"):
+                        mdata = _safe_json_loads(meta.get("model_json"), {})
+                        tinfo = (mdata.get("tables") or {}).get(self._target_table) if isinstance(mdata, dict) else None
+                        if isinstance(tinfo, dict) and tinfo.get("sheet_name") not in (None, ""):
+                            effective_sheet = tinfo["sheet_name"]
+                    if effective_sheet in (None, ""):
+                        old_spec = _safe_json_loads(meta.get("source_spec_json"), {})
+                        if isinstance(old_spec, dict) and old_spec.get("sheet_name") not in (None, ""):
+                            effective_sheet = old_spec["sheet_name"]
+                new_df, _ds, source_spec = load_replacement_file(
+                    self._file_path,
+                    sheet_name=effective_sheet,
+                )
 
             if self._target_table:
                 from services.session_refresh_service import validate_model_table_replacement
@@ -1238,9 +1260,31 @@ class DatasetComposeWorker(QThread):
                     default_table=str(self._spec.get("default_table") or ""),
                     roles=self._spec.get("roles"),
                     positions=self._spec.get("positions"),
+                    cloud_sources=self._spec.get("cloud_sources"),
+                    preloaded_frames=self._spec.get("preloaded_frames"),
                     persist=True,
                 )
-                # Apply optional Sort-by-Column rules & Auto Calendar Date Table
+                # Generate Calendar Date Table FIRST so Calendar sort_by rules & persistence apply cleanly
+                if self._spec.get("auto_calendar"):
+                    from services.relationship_model import Relationship
+                    raw_rels = self._spec.get("relationships") or []
+                    explicit_cal_rels = [
+                        r for r in raw_rels
+                        if isinstance(r, dict)
+                        and (r.get("from_table") == "Calendar" or r.get("to_table") == "Calendar")
+                    ]
+                    cal_mt = model.generate_calendar_table(auto_link=not bool(explicit_cal_rels))
+                    for rd in explicit_cal_rels:
+                        ft, tt = rd.get("from_table", ""), rd.get("to_table", "")
+                        if ft in model.tables and tt in model.tables:
+                            model.add_relationship(Relationship.from_dict(rd))
+                    try:
+                        model.persist_tables()
+                    except Exception:
+                        pass
+                    log_lines.append(
+                        f"Generated Calendar Date Table ({cal_mt.rows} days, auto Sort-by-Column & Date Table marked)."
+                    )
                 for _tbl, _smap in (self._spec.get("sort_by") or {}).items():
                     if isinstance(_smap, dict):
                         for _col, _scol in _smap.items():
@@ -1248,11 +1292,6 @@ class DatasetComposeWorker(QThread):
                                 model.set_sort_by(_tbl, _col, _scol)
                             except Exception:
                                 pass
-                if self._spec.get("auto_calendar"):
-                    cal_mt = model.generate_calendar_table(auto_link=True)
-                    log_lines.append(
-                        f"Generated Calendar Date Table ({cal_mt.rows} days, auto Sort-by-Column & Date Table marked)."
-                    )
                 df = model.default_frame()
                 if df is None:
                     raise ValueError("Relationship model produced no default table.")

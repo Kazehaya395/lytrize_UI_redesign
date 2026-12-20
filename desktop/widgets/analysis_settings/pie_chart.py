@@ -212,47 +212,52 @@ class PieChartSettings(StatisticalSettings):
         displayed -- otherwise the combo would show item 0 while
         collect_values() still returned the stale name.
         """
-        v = values or {}
-        p = self._pending
-        for key, dflt in (('x', ''), ('y', ''), ('agg', AGGS[0]),
-                          ('sort', PIE_SORTS[0]), ('palette', '')):
-            raw_v = v.get(key, dflt)
-            if key == 'palette' and isinstance(raw_v, (list, tuple)):
+        _prev_suppress = getattr(self, '_suppress', False)
+        self._suppress = True
+        try:
+            v = values or {}
+            p = self._pending
+            for key, dflt in (('x', ''), ('y', ''), ('agg', AGGS[0]),
+                              ('sort', PIE_SORTS[0]), ('palette', '')):
+                raw_v = v.get(key, dflt)
+                if key == 'palette' and isinstance(raw_v, (list, tuple)):
+                    try:
+                        from modules.charts import PALETTES
+                        rl = list(raw_v)
+                        raw_v = next((k for k, pv in PALETTES.items() if list(pv) == rl), dflt)
+                    except Exception:
+                        raw_v = dflt
+                p[key] = raw_v if raw_v is not None else dflt
+            p['top_n'] = int(v.get('top_n') or 0)
+            for attr, key, dflt in (('_combo_dim', 'x', ''), ('_combo_metric', 'y', ''),
+                                    ('_combo_agg', 'agg', AGGS[0]),
+                                    ('_combo_sort', 'sort', PIE_SORTS[0]),
+                                    ('_combo_palette', 'palette', '')):
+                w = getattr(self, attr, None)
+                if w is None:
+                    continue
                 try:
-                    from modules.charts import PALETTES
-                    rl = list(raw_v)
-                    raw_v = next((k for k, pv in PALETTES.items() if list(pv) == rl), dflt)
+                    w.blockSignals(True)
+                    want = str(p.get(key) if p.get(key) is not None else dflt)
+                    items = [w.itemText(i) for i in range(w.count())]
+                    if want in items:
+                        w.setCurrentText(want)
+                    elif items:
+                        w.setCurrentIndex(0)
+                    w.blockSignals(False)
                 except Exception:
-                    raw_v = dflt
-            p[key] = raw_v if raw_v is not None else dflt
-        p['top_n'] = int(v.get('top_n') or 0)
-        for attr, key, dflt in (('_combo_dim', 'x', ''), ('_combo_metric', 'y', ''),
-                                ('_combo_agg', 'agg', AGGS[0]),
-                                ('_combo_sort', 'sort', PIE_SORTS[0]),
-                                ('_combo_palette', 'palette', '')):
-            w = getattr(self, attr, None)
-            if w is None:
-                continue
-            try:
-                w.blockSignals(True)
-                want = str(p.get(key) if p.get(key) is not None else dflt)
-                items = [w.itemText(i) for i in range(w.count())]
-                if want in items:
-                    w.setCurrentText(want)
-                elif items:
-                    w.setCurrentIndex(0)
-                w.blockSignals(False)
-            except Exception:
-                pass
-        self._sync_layout_palette_widget(p.get('palette'))
-        w = getattr(self, '_spin_topn', None)
-        if w is not None:
-            try:
-                w.blockSignals(True)
-                w.setValue(p['top_n'])
-                w.blockSignals(False)
-            except Exception:
-                pass
+                    pass
+            self._sync_layout_palette_widget(p.get('palette'))
+            w = getattr(self, '_spin_topn', None)
+            if w is not None:
+                try:
+                    w.blockSignals(True)
+                    w.setValue(p['top_n'])
+                    w.blockSignals(False)
+                except Exception:
+                    pass
+        finally:
+            self._suppress = _prev_suppress
 
 
     def _add_pie_rows(self, root):
@@ -282,14 +287,14 @@ class PieChartSettings(StatisticalSettings):
             pass
         self._add_option_row(root, grid_row('Donut', dh))
 
-        self._cb_center_total = QCheckBox('Show metric total in centre')
+        self._cb_center_total = QCheckBox('Show metric summary in center')
         self._cb_center_total.setChecked(
             bool(self._layout_opts.get('donut_center_total', False)))
         self._cb_center_total.setToolTip(
-            'Show the sum of the visible pie slices inside the donut hole.')
+            'Show the aggregated metric summary of the visible pie slices inside the donut hole (follows the chart aggregation).')
         self._cb_center_total.toggled.connect(
-            lambda checked: self._set_layout(donut_center_total=bool(checked)))
-        self._add_option_row(root, grid_row('Centre total', self._cb_center_total))
+            lambda checked: self._set_layout(discrete=True, donut_center_total=bool(checked)))
+        self._add_option_row(root, grid_row('Center value', self._cb_center_total))
         self._sync_center_total_enabled()
 
         # -- The five options that sat behind the old "Advanced" popover -----
@@ -351,6 +356,11 @@ class PieChartSettings(StatisticalSettings):
         self._add_pie_rows(root)
         return root
 
+    def prefill_layout(self, values):
+        """Restore layout and synchronize Donut center-total enabled state."""
+        super().prefill_layout(values)
+        self._sync_center_total_enabled()
+
     def build_typography(self):
         """Shared Typography tab, minus the rows a pie cannot render.
 
@@ -361,10 +371,8 @@ class PieChartSettings(StatisticalSettings):
         """
         root = super().build_typography()
         self._mask_rows(root, ("Title size", "Title color", "Axis size", "Axis color"))
-        from .base import grid_row, slider_with_readout
-        from PySide6.QtWidgets import QLabel
-        label = QLabel("Slice values")
-        label.setProperty("theme_role", "section")
+        from .base import grid_row, section_label, slider_with_readout
+        label = section_label("Slice values")
         # Typography controls live in the first option column. Inserting
         # into page_root's outer layout puts them beside the columns and
         # can target a zero-count layout after Qt reparents the column widget.
@@ -373,9 +381,6 @@ class PieChartSettings(StatisticalSettings):
         layout = column.layout() if column is not None else None
         if layout is None:
             return root
-        # Append them to the column: Qt's layout can be temporarily empty
-        # while the tab is being rebuilt, so positional insertion is invalid.
-        layout.addWidget(label)
         # -- Slice (data-value) typography: the other half of the issue --
         # Size + colour for the labels drawn ON the slices, kept separate
         # from the donut centre total below. Bound to the typography keys
@@ -385,10 +390,8 @@ class PieChartSettings(StatisticalSettings):
         self._slice_size = slice_size._as_spin
         self._slice_size.valueChanged.connect(
             lambda value: self._set_typo(slice_value_size=int(value)))
-        layout.addWidget(grid_row("Slice size", slice_size))
         slice_color_row, self._ck_sliceauto, self._sw_slicecol = (
-            self._auto_color_control('slice_value_color', 'Slice color'))
-        layout.addWidget(slice_color_row)
+            self._auto_color_control('slice_value_color', 'Slice color', label_w=120))
         center_size = slider_with_readout(8, 28, int(self._typo_opts.get(
             "pie_center_total_size", self._layout_opts.get("pie_value_size", 12))))
         self._pie_center_size = center_size._as_spin
@@ -398,8 +401,6 @@ class PieChartSettings(StatisticalSettings):
             "pie_center_total_color", self._layout_opts.get("pie_value_color", "auto"))),
             lambda color: self._set_typo(pie_center_total_color=color))
         self._pie_center_color = center_color
-        layout.addWidget(grid_row("Donut total size", center_size))
-        layout.addWidget(grid_row("Donut total color", center_color))
         from .statistical import FSTYLES, _fonts
         fonts = _fonts()
         center_font = QComboBox()
@@ -415,7 +416,6 @@ class PieChartSettings(StatisticalSettings):
             lambda t: self._set_typo(discrete=True, pie_center_total_family=t)
         )
         self._pie_center_font = center_font
-        layout.addWidget(grid_row("Donut total font", center_font))
 
         center_style = QComboBox()
         cap_widget(center_style, 220)
@@ -428,7 +428,21 @@ class PieChartSettings(StatisticalSettings):
             lambda t: self._set_typo(discrete=True, pie_center_total_style=t)
         )
         self._pie_center_style = center_style
-        layout.addWidget(grid_row("Donut total style", center_style))
+
+        insert_at = layout.count()
+        if insert_at > 0 and layout.itemAt(insert_at - 1).spacerItem() is not None:
+            insert_at -= 1
+        for widget in (
+            label,
+            grid_row("Slice size", slice_size, 120),
+            slice_color_row,
+            grid_row("Donut total size", center_size, 120),
+            grid_row("Donut total color", center_color, 120),
+            grid_row("Donut total font", center_font, 120),
+            grid_row("Donut total style", center_style, 120),
+        ):
+            layout.insertWidget(insert_at, widget)
+            insert_at += 1
         return root
 
     def prefill_typography(self, values):

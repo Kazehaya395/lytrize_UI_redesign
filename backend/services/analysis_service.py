@@ -153,7 +153,7 @@ WIDGET_SPEC = {
         ("y", "y_cols", "list"),
         ("date_part", "date_part", "scalar"),
         ("agg", "agg", "scalar"),
-        ("dual_y_ts", "dual_y_col", "scalar"),
+        ("dual_y_ts", "dual_y_cols", "list"),
         ("dual_y_agg", "dual_y_agg", "scalar"),
         ("palette", "palette", "palette"),
     ],
@@ -165,7 +165,7 @@ WIDGET_SPEC = {
         ("agg", "agg", "scalar"),
         ("sort", "sort_by", "scalar_map"),
         ("top_n", "top_n", "number"),
-        ("dual_y", "dual_y_col", "scalar"),
+        ("dual_y", "dual_y_cols", "list"),
         ("dual_y_agg", "dual_y_agg", "scalar"),
         ("palette", "palette", "palette"),
     ],
@@ -711,23 +711,37 @@ def build_analysis_config(aid: str, df: pd.DataFrame,
             _apply_hover_extras(kwargs)
     elif aid == "time_series":
         x = _single_choice_value(g("x", NONE), NONE)
-        y = _single_choice_value(g("y", num[0] if num else NONE), num[0] if num else NONE)
+        raw_y = g("y", num[:1] if num else [])
+        if isinstance(raw_y, str):
+            y_list = [raw_y] if raw_y not in ("", NONE) else []
+        elif isinstance(raw_y, (list, tuple)):
+            y_list = list(dict.fromkeys(str(c) for c in raw_y if c not in (None, "", NONE)))
+        else:
+            y_list = []
+        if not y_list and num:
+            y_list = [num[0]]
         agg = AGG_FUNCS.get(g("agg", "Avg"), "mean")
         date_part = DATE_PARTS.get(g("date_part", "None"))
-        raw_dual = g("dual_y_ts", NONE)
-        dual_y = None if (not raw_dual or raw_dual == NONE) else raw_dual
-        if dual_y and dual_y in ([y] if y else []):
-            dual_y = None
-        dual_y_agg = AGG_FUNCS.get(g("dual_y_agg", "Avg"), "mean") if dual_y else None
-        kwargs.update(x_cols=None if x in (NONE, None, "") else [x], y_cols=[y] if y else [],
-                      agg=agg, date_part=date_part, dual_y_col=dual_y, dual_y_agg=dual_y_agg)
+        raw_dual = g("dual_y_cols", g("dual_y_ts", g("dual_y", NONE)))
+        if isinstance(raw_dual, str):
+            dual_list = [raw_dual] if raw_dual not in ("", NONE) else []
+        elif isinstance(raw_dual, (list, tuple)):
+            dual_list = list(dict.fromkeys(str(c) for c in raw_dual if c not in (None, "", NONE)))
+        else:
+            dual_list = []
+        dual_list = [c for c in dual_list if c not in y_list]
+        dual_y = dual_list[0] if dual_list else None
+        dual_y_agg = AGG_FUNCS.get(g("dual_y_agg", "Avg"), "mean") if dual_list else None
+        kwargs.update(x_cols=None if x in (NONE, None, "") else [x], y_cols=y_list,
+                      agg=agg, date_part=date_part, dual_y_col=dual_y,
+                      dual_y_cols=dual_list, dual_y_agg=dual_y_agg)
     elif aid == "line_area":
         x = _single_choice_value(g("x", NONE), NONE)
         raw_y = g("y", num[:1] if num else [])
         if isinstance(raw_y, str):
             y_list = [raw_y] if raw_y not in ("", NONE) else []
         elif isinstance(raw_y, (list, tuple)):
-            y_list = [str(c) for c in raw_y if c not in (None, "", NONE)]
+            y_list = list(dict.fromkeys(str(c) for c in raw_y if c not in (None, "", NONE)))
         else:
             y_list = []
         if not y_list and num:
@@ -737,11 +751,16 @@ def build_analysis_config(aid: str, df: pd.DataFrame,
         sort_raw = g("sort_by", g("sort", "Category (A-Z)"))
         top_n = int(g("top_n", 0) or 0)
         area_mode = str(g("area_mode", "Line") or "Line")
-        raw_dual = g("dual_y", NONE)
-        dual_y = None if (not raw_dual or raw_dual == NONE) else raw_dual
-        if dual_y and dual_y in y_list:
-            dual_y = None
-        dual_y_agg = _resolve_agg(g("dual_y_agg", "Avg"), "mean") if dual_y else None
+        raw_dual = g("dual_y_cols", g("dual_y", NONE))
+        if isinstance(raw_dual, str):
+            dual_list = [raw_dual] if raw_dual not in ("", NONE) else []
+        elif isinstance(raw_dual, (list, tuple)):
+            dual_list = list(dict.fromkeys(str(c) for c in raw_dual if c not in (None, "", NONE)))
+        else:
+            dual_list = []
+        dual_list = [c for c in dual_list if c not in y_list]
+        dual_y = dual_list[0] if dual_list else None
+        dual_y_agg = _resolve_agg(g("dual_y_agg", "Avg"), "mean") if dual_list else None
         kwargs.update(
             x_cols=None if x in (NONE, None, "") else [x],
             y_cols=y_list,
@@ -751,6 +770,7 @@ def build_analysis_config(aid: str, df: pd.DataFrame,
             top_n=top_n,
             area_mode=area_mode,
             dual_y_col=dual_y,
+            dual_y_cols=dual_list,
             dual_y_agg=dual_y_agg,
         )
 

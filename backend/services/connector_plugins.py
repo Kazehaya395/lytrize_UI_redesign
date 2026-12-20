@@ -291,8 +291,10 @@ def _check_plugin_permissions(path: Path) -> None:
         import stat
         euid = os.geteuid() if hasattr(os, "geteuid") else None
         for target in (path.parent, path):
-            st = target.stat()
-            if st.st_mode & stat.S_IWOTH:
+            st = target.lstat()
+            if stat.S_ISLNK(st.st_mode) and not bundled:
+                raise PermissionError(f"Refusing to load symlinked external plugin path: {target}")
+            if (st.st_mode & stat.S_IWOTH) or ((st.st_mode & stat.S_IWGRP) and not bundled):
                 if bundled:
                     log.warning(
                         "Bundled plugin path %s is world-writable; loading bundled connector anyway.",

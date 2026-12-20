@@ -152,36 +152,59 @@ class OutlierSettings(StatisticalSettings):
         ``column`` (the old scalar key) is honoured for configs saved before
         the multi-select existed.
         """
-        v = values or {}
-        p = self._pending
-        cols = v.get('columns')
-        if cols is None:
-            cols = v.get('column')  # legacy scalar key
-        if isinstance(cols, str):
-            cols = [cols]
-        want = [c for c in (cols or []) if c in (self._num_cols or [])]
+        _prev_suppress = getattr(self, '_suppress', False)
+        self._suppress = True
         try:
-            p['columns'] = want
-        except Exception:
-            pass
-        try:
-            mult = float(v.get('multiplier', MULTIPLIER_DEFAULT) or MULTIPLIER_DEFAULT)
-            p['multiplier'] = max(MULTIPLIER_RANGE[0],
-                                  min(MULTIPLIER_RANGE[1], mult))
-        except Exception:
-            p['multiplier'] = MULTIPLIER_DEFAULT
-        try:
-            if getattr(self, '_combo_columns', None) is not None:
-                self._combo_columns.set_selection(list(want))
-        except Exception:
-            pass
-        try:
-            if getattr(self, '_mult_spin', None) is not None:
-                self._mult_spin.blockSignals(True)
-                self._mult_spin.setValue(float(p['multiplier']))
-                self._mult_spin.blockSignals(False)
-        except Exception:
-            pass
+            v = values or {}
+            p = self._pending
+            cols = v.get('columns')
+            if cols is None:
+                cols = v.get('column')  # legacy scalar key
+            if isinstance(cols, str):
+                cols = [cols]
+            want = [c for c in (cols or []) if c in (self._num_cols or [])]
+            try:
+                p['columns'] = want
+            except Exception:
+                pass
+            try:
+                mult = float(v.get('multiplier', MULTIPLIER_DEFAULT) or MULTIPLIER_DEFAULT)
+                p['multiplier'] = max(MULTIPLIER_RANGE[0],
+                                      min(MULTIPLIER_RANGE[1], mult))
+            except Exception:
+                p['multiplier'] = MULTIPLIER_DEFAULT
+            try:
+                if getattr(self, '_combo_columns', None) is not None:
+                    self._combo_columns.set_selection(list(want))
+            except Exception:
+                pass
+            try:
+                if getattr(self, '_mult_spin', None) is not None:
+                    self._mult_spin.blockSignals(True)
+                    self._mult_spin.setValue(float(p['multiplier']))
+                    if hasattr(self._mult_spin, '_sync_slider'):
+                        self._mult_spin._sync_slider(float(p['multiplier']))
+                    self._mult_spin.blockSignals(False)
+            except Exception:
+                pass
+            if 'render_mode' in v:
+                rm = str(v.get('render_mode') or 'svg').strip().lower()
+                if rm == 'webgl':
+                    rm = 'canvas'
+                self._layout_opts['render_mode'] = rm
+                cb_rm = getattr(self, '_cb_rmode', None)
+                if cb_rm is not None:
+                    try:
+                        cb_rm.blockSignals(True)
+                        items = [cb_rm.itemText(i) for i in range(cb_rm.count())]
+                        match = next((t for t in items if t.lower() == rm), None)
+                        if match is not None:
+                            cb_rm.setCurrentText(match)
+                        cb_rm.blockSignals(False)
+                    except Exception:
+                        pass
+        finally:
+            self._suppress = _prev_suppress
 
     # -- Layout --------------------------------------------------------------
     def _add_outlier_rows(self, root):
@@ -193,7 +216,7 @@ class OutlierSettings(StatisticalSettings):
                 lambda v: self._set_layout(marker_size=int(v)))
         except Exception:
             pass
-        self._add_option_row(root, grid_row('M. size', ms))
+        self._add_option_row(root, grid_row('Marker size', ms))
 
         mo = slider_with_readout(0.1, 1.0,
                                  float(self._layout_opts.get("marker_opacity", 0.6)),
@@ -204,7 +227,7 @@ class OutlierSettings(StatisticalSettings):
                 lambda v: self._set_layout(marker_opacity=float(v)))
         except Exception:
             pass
-        self._add_option_row(root, grid_row('M. opacity', mo))
+        self._add_option_row(root, grid_row('Marker opacity', mo))
 
         self._cb_rmode = QComboBox()
         cap_widget(self._cb_rmode, 200)

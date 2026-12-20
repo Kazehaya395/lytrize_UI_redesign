@@ -51,13 +51,23 @@ class _GraphListWorker(QThread):
     consent_required = Signal(str, str)  # (message, admin_consent_url)
     failed = Signal(str)
 
-    def __init__(self, provider, task: str, arg1: str = "", arg2: str = "", parent=None) -> None:
+    def __init__(
+        self,
+        provider,
+        task: str,
+        arg1: str = "",
+        arg2: str = "",
+        *,
+        site_id: str = "",
+        parent=None,
+    ) -> None:
         """Initialize the instance and its state."""
         super().__init__(parent)
         self._provider = provider
         self._task = task
         self._arg1 = arg1
         self._arg2 = arg2
+        self._site_id = site_id
 
     def run(self) -> None:
         """Run the widget."""
@@ -72,7 +82,11 @@ class _GraphListWorker(QThread):
                 drives = self._provider.list_site_drives(self._arg1)
                 self.drives_loaded.emit(drives)
             elif self._task == "sp_children":
-                items = self._provider.list_drive_children(self._arg1, self._arg2 or "root", site_id=self._arg1)
+                items = self._provider.list_drive_children(
+                    drive_id=self._arg1,
+                    folder_id=self._arg2 or "root",
+                    site_id=self._site_id,
+                )
                 self.items_loaded.emit(items)
         except Exception as exc:
             from services.cloud_connectors import CloudCancelledError, CloudConsentRequiredError
@@ -145,6 +159,7 @@ class MSGraphBrowserDialog(QDialog):
         self._active_drive_id: str = ""
         self._list_worker: Optional[_GraphListWorker] = None
         self._dl_worker: Optional[_GraphDownloadWorker] = None
+        self._retired_workers: List[QThread] = []
 
         self.selected_cloud_ref: Any = None
         self.local_cache_path: str = ""
@@ -163,7 +178,7 @@ class MSGraphBrowserDialog(QDialog):
         title_txt = (
             "🏢 SharePoint Document Libraries"
             if self._mode == "sharepoint"
-            else "☁️ Microsoft OneDrive"
+            else "Microsoft OneDrive"
         )
         title = QLabel(title_txt)
         title.setProperty("class", "pageTitle")
@@ -267,15 +282,40 @@ class MSGraphBrowserDialog(QDialog):
             self.lbl_status.setText(msg)
         self.btn_refresh.setEnabled(not loading)
 
+    def _stop_list_worker(self) -> None:
+        """Disconnect and cleanly stop any prior listing worker before starting a new one."""
+        w = self._list_worker
+        self._list_worker = None
+        if w is None:
+            return
+        for sig in (w.sites_loaded, w.drives_loaded, w.items_loaded, w.consent_required, w.failed):
+            try:
+                sig.disconnect()
+            except (RuntimeError, TypeError):
+                pass
+        try:
+            if w.isRunning():
+                w.requestInterruption()
+                if not w.wait(2000):
+                    self._retired_workers.append(w)
+                    w.finished.connect(
+                        lambda wk=w: self._retired_workers.remove(wk) if wk in self._retired_workers else None
+                    )
+                    w.finished.connect(w.deleteLater)
+                    return
+            w.deleteLater()
+        except RuntimeError:
+            pass
+
     def _start_initial_load(self) -> None:
         """Start initial load."""
         if self._mode == "sharepoint":
+            self._stop_list_worker()
             self._set_loading(True, "Connecting to SharePoint sites…")
             w = _GraphListWorker(self._provider, "sp_sites", "*", parent=None)
             w.sites_loaded.connect(self._on_sites_loaded)
             w.consent_required.connect(self._on_consent_required)
             w.failed.connect(self._on_list_failed)
-            w.finished.connect(w.deleteLater)
             self._list_worker = w
             w.start()
         else:
@@ -283,12 +323,12 @@ class MSGraphBrowserDialog(QDialog):
 
     def _load_onedrive_folder(self, folder_id: str) -> None:
         """Load onedrive folder."""
+        self._stop_list_worker()
         self._set_loading(True, "Loading OneDrive files…")
         w = _GraphListWorker(self._provider, "onedrive_children", folder_id, parent=None)
         w.items_loaded.connect(self._on_items_loaded)
         w.consent_required.connect(self._on_consent_required)
         w.failed.connect(self._on_list_failed)
-        w.finished.connect(w.deleteLater)
         self._list_worker = w
         w.start()
 
@@ -311,11 +351,11 @@ class MSGraphBrowserDialog(QDialog):
         if idx < 0 or idx >= len(self._sites):
             return
         self._active_site_id = self._sites[idx].site_id
+        self._stop_list_worker()
         self._set_loading(True, "Loading Document Libraries…")
         w = _GraphListWorker(self._provider, "sp_drives", self._active_site_id, parent=None)
         w.drives_loaded.connect(self._on_drives_loaded)
         w.failed.connect(self._on_list_failed)
-        w.finished.connect(w.deleteLater)
         self._list_worker = w
         w.start()
 
@@ -342,11 +382,18 @@ class MSGraphBrowserDialog(QDialog):
 
     def _load_sp_folder(self, folder_id: str) -> None:
         """Load sp folder."""
+        self._stop_list_worker()
         self._set_loading(True, "Loading SharePoint files…")
-        w = _GraphListWorker(self._provider, "sp_children", self._active_drive_id, folder_id, parent=None)
+        w = _GraphListWorker(
+            self._provider,
+            "sp_children",
+            self._active_drive_id,
+            folder_id,
+            site_id=self._active_site_id,
+            parent=None,
+        )
         w.items_loaded.connect(self._on_items_loaded)
         w.failed.connect(self._on_list_failed)
-        w.finished.connect(w.deleteLater)
         self._list_worker = w
         w.start()
 
@@ -443,6 +490,9 @@ class MSGraphBrowserDialog(QDialog):
 
     def _finish_worker(self, attr: str, *, cancel: bool = False) -> None:
         """Perform finish worker."""
+        if attr == "_list_worker":
+            self._stop_list_worker()
+            return
         w = getattr(self, attr, None)
         setattr(self, attr, None)
         if w is None:
@@ -456,6 +506,17 @@ class MSGraphBrowserDialog(QDialog):
         except RuntimeError:
             # Internal C++ QThread was already deleted by deleteLater()
             pass
+
+    def _wait_retired_workers(self) -> None:
+        """Wait briefly for any retired listing workers before dialog teardown."""
+        for w in list(self._retired_workers):
+            try:
+                if w.isRunning():
+                    w.wait(3000)
+                w.deleteLater()
+            except RuntimeError:
+                pass
+        self._retired_workers.clear()
 
     def _on_download_done(self, ref, local_path: str) -> None:
         """Handle the download done event."""
@@ -474,12 +535,14 @@ class MSGraphBrowserDialog(QDialog):
         """Cancel and close the dialog."""
         self._finish_worker("_dl_worker", cancel=True)
         self._finish_worker("_list_worker", cancel=False)
+        self._wait_retired_workers()
         super().reject()
 
     def closeEvent(self, event) -> None:  # noqa: N802
         """Handle widget close cleanup."""
         self._finish_worker("_dl_worker", cancel=True)
         self._finish_worker("_list_worker", cancel=False)
+        self._wait_retired_workers()
         super().closeEvent(event)
 
     def _on_consent_required(self, msg: str, consent_url: str) -> None:

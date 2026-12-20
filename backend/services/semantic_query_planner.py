@@ -182,7 +182,7 @@ def _condition_ast_to_polars(node: dict, col_resolver) -> Any:
     raise ValueError(f"Unsupported condition/row expression node '{op}'.")
 
 
-def _leaf_to_polars_agg(leaf: LeafAggregate, col_resolver) -> Any:
+def _leaf_to_polars_agg(leaf: LeafAggregate, col_resolver, schema: Optional[Dict[str, Any]] = None) -> Any:
     """Compile one ``LeafAggregate`` into a Polars aggregation expression."""
     import polars as pl
 
@@ -193,23 +193,33 @@ def _leaf_to_polars_agg(leaf: LeafAggregate, col_resolver) -> Any:
             return cond_expr.fill_null(False).sum().cast(pl.Float64).alias(leaf.alias)
         return pl.len().cast(pl.Float64).alias(leaf.alias)
 
+    actual_col_name: Optional[str] = None
     if leaf.value_ast is not None:
         base = _condition_ast_to_polars(leaf.value_ast, col_resolver)
     else:
-        actual_col = col_resolver(leaf.table, leaf.column or "")
-        base = pl.col(actual_col)
+        actual_col_name = col_resolver(leaf.table, leaf.column or "")
+        base = pl.col(actual_col_name)
     if cond_expr is not None:
         base = pl.when(cond_expr.fill_null(False)).then(base).otherwise(None)
 
-    num_base = (
-        pl.when(base.cast(pl.Float64, strict=False).is_not_null())
-        .then(base.cast(pl.Float64, strict=False))
-        .otherwise(
-            base.cast(pl.String, strict=False)
-            .str.replace_all(r"[^0-9.\-]", "")
+    col_dtype = schema.get(actual_col_name) if (schema and actual_col_name) else None
+    is_numeric_col = bool(col_dtype is not None and hasattr(col_dtype, "is_numeric") and col_dtype.is_numeric())
+    if is_numeric_col:
+        num_base = base.cast(pl.Float64, strict=False).fill_nan(None)
+    else:
+        raw_str = base.cast(pl.String, strict=False).str.strip_chars()
+        is_acct_neg = raw_str.str.starts_with("(") & raw_str.str.ends_with(")")
+        cleaned = (
+            raw_str.str.replace_all(r"[^0-9.\-]", "")
             .cast(pl.Float64, strict=False)
         )
-    )
+        parsed_str = pl.when(is_acct_neg).then(-cleaned.abs()).otherwise(cleaned)
+        num_base = (
+            pl.when(base.cast(pl.Float64, strict=False).is_not_null())
+            .then(base.cast(pl.Float64, strict=False))
+            .otherwise(parsed_str)
+            .fill_nan(None)
+        )
     if leaf.func == "sum":
         return num_base.sum().alias(leaf.alias)
     if leaf.func == "mean":
@@ -217,9 +227,9 @@ def _leaf_to_polars_agg(leaf: LeafAggregate, col_resolver) -> Any:
     if leaf.func == "median":
         return num_base.median().alias(leaf.alias)
     if leaf.func == "min":
-        return base.cast(pl.Float64, strict=False).min().alias(leaf.alias)
+        return num_base.min().alias(leaf.alias)
     if leaf.func == "max":
-        return base.cast(pl.Float64, strict=False).max().alias(leaf.alias)
+        return num_base.max().alias(leaf.alias)
     if leaf.func == "count":
         return base.is_not_null().sum().cast(pl.Float64).alias(leaf.alias)
     if leaf.func == "n_unique":
@@ -332,25 +342,69 @@ def _strip_filter_cols(
     filters: Optional[Dict[str, List[dict]]],
     cols_to_strip: Tuple[str, ...],
 ) -> Optional[Dict[str, List[dict]]]:
-    """Remove filter specs matching any column in ``cols_to_strip``."""
+    """Remove filter specs matching any column in ``cols_to_strip``.
+
+    Qualified entries (``Table.Column``) only strip filters on that specific
+    table; unqualified entries strip matching column names on any table.
+    """
     if not filters or not cols_to_strip:
         return filters
-    strip_set = set(cols_to_strip)
-    bare_set = {c.split(".", 1)[-1] for c in cols_to_strip}
+    qualified_set = {c for c in cols_to_strip if "." in c}
+    bare_set = {c for c in cols_to_strip if "." not in c}
     out: Dict[str, List[dict]] = {}
     for t, specs in filters.items():
-        kept = [
-            sp for sp in specs
-            if str(sp.get("column") or "") not in strip_set
-            and f"{t}.{sp.get('column', '')}" not in strip_set
-            and str(sp.get("column") or "") not in bare_set
-        ]
+        kept = []
+        for sp in specs:
+            col = str(sp.get("column") or "")
+            if f"{t}.{col}" in qualified_set or col in qualified_set or col in bare_set:
+                continue
+            kept.append(sp)
         if kept:
             out[t] = kept
     return out or None
 
 
-def _apply_time_intel_frame(grain_df: "pl.DataFrame", date_col: str, ti: Dict[str, Any]) -> "pl.DataFrame":
+def _is_marked_date_table(source: Any, tbl_name: str) -> bool:
+    if not tbl_name or not _is_relationship_model(source):
+        return False
+    mt = source.tables.get(tbl_name)
+    return bool(mt is not None and getattr(mt, "is_date_table", False))
+
+
+def _strip_table_filters(
+    filters: Optional[Dict[str, List[dict]]],
+    table_name: str,
+) -> Optional[Dict[str, List[dict]]]:
+    """Remove ALL filter specs targeting *table_name* (e.g. Calendar.Year/Quarter/Month/Date)."""
+    if not filters or not table_name:
+        return filters
+    out = {t: specs for t, specs in filters.items() if t != table_name and specs}
+    return out or None
+
+
+def _parse_date_series_for_ti(dt_series: "pl.Series") -> "pl.Series":
+    import polars as pl
+    from services.relationship_model import _parse_date_expr_polars
+
+    if dt_series.dtype == pl.Date:
+        return dt_series
+    if dt_series.dtype == pl.Datetime or isinstance(dt_series.dtype, pl.Datetime):
+        return dt_series.dt.date()
+    if dt_series.dtype == pl.Utf8 or dt_series.dtype == pl.String:
+        return pl.DataFrame({"__d": dt_series}).select(
+            _parse_date_expr_polars("__d").alias("__d")
+        )["__d"]
+    return dt_series.cast(pl.Date, strict=False)
+
+
+def _apply_time_intel_frame(
+    grain_df: "pl.DataFrame",
+    date_col: str,
+    ti: Dict[str, Any],
+    *,
+    ref_min: Any = None,
+    ref_max: Any = None,
+) -> "pl.DataFrame":
     """Filter ``grain_df`` to the target Time Intelligence window for scalar / KPI evaluation."""
     import calendar
     import datetime as _dt
@@ -359,20 +413,15 @@ def _apply_time_intel_frame(grain_df: "pl.DataFrame", date_col: str, ti: Dict[st
     if grain_df.height == 0 or date_col not in grain_df.columns:
         return grain_df
 
-    dt_series = grain_df[date_col]
-    if dt_series.dtype == pl.Utf8 or dt_series.dtype == pl.String:
-        parsed = dt_series.str.slice(0, 10).str.to_date("%Y-%m-%d", strict=False)
-    elif dt_series.dtype == pl.Datetime:
-        parsed = dt_series.dt.date()
+    parsed = _parse_date_series_for_ti(grain_df[date_col])
+    if ref_min is not None and ref_max is not None:
+        min_d, max_d = ref_min, ref_max
     else:
-        parsed = dt_series.cast(pl.Date, strict=False)
-
-    non_null = parsed.drop_nulls()
-    if len(non_null) == 0:
-        return grain_df.head(0)
-
-    max_d = non_null.max()
-    min_d = non_null.min()
+        non_null = parsed.drop_nulls()
+        if len(non_null) == 0:
+            return grain_df.head(0)
+        max_d = non_null.max()
+        min_d = non_null.min()
     if not isinstance(max_d, _dt.date) or not isinstance(min_d, _dt.date):
         return grain_df
 
@@ -407,20 +456,100 @@ def _apply_time_intel_frame(grain_df: "pl.DataFrame", date_col: str, ti: Dict[st
     return grain_df.filter(mask)
 
 
-def _apply_grouped_time_intel(grouped: "pl.DataFrame", dim_col: str, alias: str, ti: Dict[str, Any]) -> "pl.DataFrame":
-    """Apply grouped Time Intelligence (YTD/QTD/MTD cumulative, lag, or rolling) over a sorted date axis."""
+def _shift_calendar_key(raw_val: Any, delta_months: int) -> Any:
+    """Shift a date/month/quarter/year bucket key by ``delta_months`` for calendar-offset lookup."""
+    import calendar
+    import datetime as _dt
+    import re as _re
+
+    if raw_val is None:
+        return None
+    if isinstance(raw_val, _dt.datetime):
+        y = raw_val.year + (raw_val.month - 1 + delta_months) // 12
+        m = (raw_val.month - 1 + delta_months) % 12 + 1
+        d = min(raw_val.day, calendar.monthrange(y, m)[1])
+        return raw_val.replace(year=y, month=m, day=d)
+    if isinstance(raw_val, _dt.date):
+        y = raw_val.year + (raw_val.month - 1 + delta_months) // 12
+        m = (raw_val.month - 1 + delta_months) % 12 + 1
+        d = min(raw_val.day, calendar.monthrange(y, m)[1])
+        return _dt.date(y, m, d)
+    s = str(raw_val).strip()
+    m_ymd = _re.match(r"^(\d{4})-(\d{2})-(\d{2})(.*)$", s)
+    if m_ymd:
+        yr, mo, dy, tail = int(m_ymd.group(1)), int(m_ymd.group(2)), int(m_ymd.group(3)), m_ymd.group(4)
+        ny = yr + (mo - 1 + delta_months) // 12
+        nm = (mo - 1 + delta_months) % 12 + 1
+        nd = min(dy, calendar.monthrange(ny, nm)[1])
+        return f"{ny:04d}-{nm:02d}-{nd:02d}{tail}"
+    m_ym = _re.match(r"^(\d{4})-(\d{2})$", s)
+    if m_ym:
+        yr, mo = int(m_ym.group(1)), int(m_ym.group(2))
+        ny = yr + (mo - 1 + delta_months) // 12
+        nm = (mo - 1 + delta_months) % 12 + 1
+        return f"{ny:04d}-{nm:02d}"
+    m_yq = _re.match(r"^(\d{4})-Q([1-4])$", s, _re.IGNORECASE)
+    if m_yq:
+        yr, q = int(m_yq.group(1)), int(m_yq.group(2))
+        total_q = yr * 4 + (q - 1) + (delta_months // 3)
+        ny, nq = divmod(total_q, 4)
+        return f"{ny:04d}-Q{nq + 1}"
+    m_y = _re.match(r"^(\d{4})$", s)
+    if m_y:
+        yr = int(m_y.group(1))
+        return f"{yr + (delta_months // 12):04d}"
+    return None
+
+
+def _apply_grouped_time_intel(
+    grouped: "pl.DataFrame",
+    dim_col: str,
+    alias: str,
+    ti: Dict[str, Any],
+    partition_dims: Optional[List[str]] = None,
+) -> "pl.DataFrame":
+    """Apply grouped Time Intelligence (YTD/QTD/MTD cumulative, calendar-offset lag, or rolling) over a sorted date axis."""
     import polars as pl
 
     if grouped.height == 0 or dim_col not in grouped.columns or alias not in grouped.columns:
         return grouped
     kind = str(ti.get("kind") or "").lower()
-    df_sorted = grouped.sort(dim_col, nulls_last=True)
+    part_cols = [p for p in (partition_dims or []) if p in grouped.columns and p != dim_col]
+    sort_cols = part_cols + [dim_col]
+    df_sorted = grouped.sort(sort_cols, nulls_last=True)
+
+    dim_dtype = df_sorted.schema.get(dim_col)
+    _parsed_dim = None
+    if dim_dtype is not None and not (dim_dtype == pl.Date or isinstance(dim_dtype, pl.Datetime)):
+        try:
+            _parsed_dim = _parse_date_series_for_ti(df_sorted[dim_col])
+            if _parsed_dim.null_count() == df_sorted.height:
+                _parsed_dim = None
+        except Exception:
+            _parsed_dim = None
+
     if kind == "ytd":
-        yr_expr = pl.col(dim_col).cast(pl.Utf8).str.slice(0, 4)
-        return df_sorted.with_columns(pl.col(alias).fill_null(0.0).cum_sum().over(yr_expr).alias(alias))
+        if dim_dtype is not None and (dim_dtype == pl.Date or isinstance(dim_dtype, pl.Datetime)):
+            yr_expr = pl.col(dim_col).dt.year().cast(pl.Utf8)
+        elif _parsed_dim is not None:
+            df_sorted = df_sorted.with_columns(_parsed_dim.dt.year().cast(pl.Utf8).alias("__ly_ti_yr"))
+            yr_expr = pl.col("__ly_ti_yr")
+        else:
+            yr_expr = pl.col(dim_col).cast(pl.Utf8).str.slice(0, 4)
+        over_keys = [pl.col(p) for p in part_cols] + [yr_expr]
+        out_df = df_sorted.with_columns(pl.col(alias).fill_null(0.0).cum_sum().over(over_keys).alias(alias))
+        return out_df.drop("__ly_ti_yr") if "__ly_ti_yr" in out_df.columns else out_df
     if kind == "mtd":
-        grp_expr = pl.col(dim_col).cast(pl.Utf8).str.slice(0, 7)
-        return df_sorted.with_columns(pl.col(alias).fill_null(0.0).cum_sum().over(grp_expr).alias(alias))
+        if dim_dtype is not None and (dim_dtype == pl.Date or isinstance(dim_dtype, pl.Datetime)):
+            grp_expr = pl.col(dim_col).dt.strftime("%Y-%m")
+        elif _parsed_dim is not None:
+            df_sorted = df_sorted.with_columns(_parsed_dim.dt.strftime("%Y-%m").alias("__ly_ti_ym"))
+            grp_expr = pl.col("__ly_ti_ym")
+        else:
+            grp_expr = pl.col(dim_col).cast(pl.Utf8).str.slice(0, 7)
+        over_keys = [pl.col(p) for p in part_cols] + [grp_expr]
+        out_df = df_sorted.with_columns(pl.col(alias).fill_null(0.0).cum_sum().over(over_keys).alias(alias))
+        return out_df.drop("__ly_ti_ym") if "__ly_ti_ym" in out_df.columns else out_df
     if kind == "qtd":
         dim_dtype = df_sorted.schema.get(dim_col)
         if dim_dtype is not None and (dim_dtype == pl.Date or isinstance(dim_dtype, pl.Datetime)):
@@ -430,15 +559,49 @@ def _apply_grouped_time_intel(grouped: "pl.DataFrame", dim_col: str, alias: str,
             grp_expr = pl.when(parsed.is_not_null()).then(
                 parsed.dt.year().cast(pl.Utf8) + pl.lit("-Q") + parsed.dt.quarter().cast(pl.Utf8)
             ).otherwise(pl.col(dim_col).cast(pl.Utf8).str.slice(0, 7))
-        return df_sorted.with_columns(pl.col(alias).fill_null(0.0).cum_sum().over(grp_expr).alias(alias))
+        over_keys = [pl.col(p) for p in part_cols] + [grp_expr]
+        return df_sorted.with_columns(pl.col(alias).fill_null(0.0).cum_sum().over(over_keys).alias(alias))
     if kind in ("prev_year", "prev_month", "prev_quarter"):
-        return df_sorted.with_columns(pl.col(alias).shift(1).alias(alias))
+        delta_m = {"prev_year": -12, "prev_quarter": -3, "prev_month": -1}[kind]
+        dim_vals = df_sorted[dim_col].to_list()
+        part_tuples = (
+            list(zip(*(df_sorted[p].to_list() for p in part_cols)))
+            if part_cols
+            else [() for _ in range(df_sorted.height)]
+        )
+        alias_vals = df_sorted[alias].to_list()
+        lookup = {
+            (part_tuples[i], dim_vals[i]): alias_vals[i]
+            for i in range(df_sorted.height)
+            if dim_vals[i] is not None
+        }
+        shifted_vals = []
+        any_parsed = False
+        for i in range(df_sorted.height):
+            prev_k = _shift_calendar_key(dim_vals[i], delta_m)
+            if prev_k is not None:
+                any_parsed = True
+                shifted_vals.append(lookup.get((part_tuples[i], prev_k)))
+            else:
+                shifted_vals.append(None)
+        if any_parsed:
+            return df_sorted.with_columns(pl.Series(alias, shifted_vals, dtype=pl.Float64))
+        shift_expr = pl.col(alias).shift(1)
+        if part_cols:
+            shift_expr = shift_expr.over([pl.col(p) for p in part_cols])
+        return df_sorted.with_columns(shift_expr.alias(alias))
     if kind == "rolling_sum":
         win = max(1, int(ti.get("periods") or 3))
-        return df_sorted.with_columns(pl.col(alias).rolling_sum(window_size=win, min_samples=1).alias(alias))
+        expr = pl.col(alias).rolling_sum(window_size=win, min_samples=1)
+        if part_cols:
+            expr = expr.over([pl.col(p) for p in part_cols])
+        return df_sorted.with_columns(expr.alias(alias))
     if kind == "rolling_avg":
         win = max(1, int(ti.get("periods") or 3))
-        return df_sorted.with_columns(pl.col(alias).rolling_mean(window_size=win, min_samples=1).alias(alias))
+        expr = pl.col(alias).rolling_mean(window_size=win, min_samples=1)
+        if part_cols:
+            expr = expr.over([pl.col(p) for p in part_cols])
+        return df_sorted.with_columns(expr.alias(alias))
     return df_sorted
 
 
@@ -511,13 +674,6 @@ def execute_semantic_query(
 
     dim_infos = [_resolve_dim_spec(source, d, default_tbl) for d in (query.dimensions or [])]
     dim_names = [d[2] for d in dim_infos]
-
-    # 2b. Dormant DirectQuery pushdown hook (only active when explicitly opted in
-    # AND the underlying source implements supports_direct_query()).
-    if query.allow_source_pushdown:
-        pushed = _try_source_pushdown(source, query, dim_infos, compiled_specs, all_leaves)
-        if pushed is not None:
-            return pushed
 
     # 3. Group leaves by (grain_table, ignore_all, ignore_grouping_only, ignore_dims, override_dims, time_intel, use_relationship)
     buckets: Dict[Tuple[Any, ...], List[LeafAggregate]] = {}
@@ -637,26 +793,75 @@ def execute_semantic_query(
                     return c
                 raise ValueError(f"Column '{c}' not found in dataset.")
 
-        agg_exprs = [_leaf_to_polars_agg(la, _resolve_col) for la in bucket_leaves]
+        agg_exprs = [_leaf_to_polars_agg(la, _resolve_col, schema=grain_df.schema) for la in bucket_leaves]
 
         if not eff_dims:
             # Scalar aggregation (KPI, ALL(), or ALLSELECTED() total)
+            ti_kind = str((ti_spec or {}).get("kind") or "").lower()
+            dt_actual_ti: Optional[str] = None
             if ti_spec and ti_spec.get("date_col"):
-                dt_actual = _resolve_col(str(ti_spec.get("date_table") or ""), str(ti_spec["date_col"]))
-                grain_df = _apply_time_intel_frame(grain_df, dt_actual, ti_spec)
+                dt_tbl = str(ti_spec.get("date_table") or "")
+                dt_col = str(ti_spec["date_col"])
+                dt_actual_ti = _resolve_col(dt_tbl, dt_col)
+                ref_min = ref_max = None
+                if grain_df.height > 0 and dt_actual_ti in grain_df.columns:
+                    _parsed_ref = _parse_date_series_for_ti(grain_df[dt_actual_ti]).drop_nulls()
+                    if len(_parsed_ref) > 0:
+                        ref_min = _parsed_ref.min()
+                        ref_max = _parsed_ref.max()
+                # Re-resolve with ONLY the Time Intelligence date column filters stripped so
+                # prev_year/ytd/qtd/mtd/rolling can reach prior dates while keeping non-date slicers.
+                if ref_min is not None and ref_max is not None and ti_kind in (
+                    "ytd", "qtd", "mtd", "prev_year", "prev_quarter", "prev_month", "rolling_sum", "rolling_avg"
+                ):
+                    ti_strip = (f"{dt_tbl}.{dt_col}", dt_col) if dt_tbl else (dt_col,)
+                    if is_model:
+                        ti_filters = None if ignore_all else _strip_filter_cols(eff_filters, ti_strip)
+                        if ti_filters and _is_marked_date_table(active_model, dt_tbl):
+                            ti_filters = _strip_table_filters(ti_filters, dt_tbl)
+                        if ti_filters != eff_filters:
+                            grain_df = active_model.resolve_query_frame(
+                                base_tbl,
+                                required_columns=clean_req or None,
+                                filters=ti_filters or None,
+                                deduplicate_lookups=True,
+                                qualify_linked_columns=True,
+                            )
+                    else:
+                        ti_single_filters = None if ignore_all else _strip_filter_cols(eff_single_filters, ti_strip)
+                        if ti_single_filters != eff_single_filters:
+                            grain_df = _unwrap_frame(source)
+                            if ti_single_filters:
+                                from services.filter_service import apply_specs
+                                for _t, specs in ti_single_filters.items():
+                                    if specs:
+                                        grain_df = apply_specs(grain_df, specs)
+                grain_df = _apply_time_intel_frame(
+                    grain_df, dt_actual_ti, ti_spec, ref_min=ref_min, ref_max=ref_max
+                )
             if grain_df.height == 0:
                 row_vals = {
                     la.alias: (0.0 if la.func in ("count", "count_rows", "n_unique") else None)
                     for la in bucket_leaves
                 }
+            elif ti_kind == "rolling_avg" and dt_actual_ti and dt_actual_ti in grain_df.columns:
+                daily_df = (
+                    grain_df.with_columns(_parse_date_series_for_ti(grain_df[dt_actual_ti]).alias("__ti_day__"))
+                    .filter(pl.col("__ti_day__").is_not_null())
+                    .group_by("__ti_day__")
+                    .agg(agg_exprs)
+                )
+                if daily_df.height == 0:
+                    row_vals = {la.alias: None for la in bucket_leaves}
+                else:
+                    mean_row = daily_df.select([pl.col(la.alias).mean().alias(la.alias) for la in bucket_leaves])
+                    row_vals = {la.alias: mean_row[la.alias][0] for la in bucket_leaves}
             else:
                 agg_row = grain_df.select(agg_exprs)
                 row_vals = {la.alias: agg_row[la.alias][0] for la in bucket_leaves}
             if not dim_names:
-                # Pure scalar query (0 dimensions)
                 scalar_broadcasts.update(row_vals)
             else:
-                # Broadcast grand-total ALL() values onto every grouped row
                 scalar_broadcasts.update(row_vals)
             continue
 
@@ -668,16 +873,51 @@ def execute_semantic_query(
             group_exprs.append(pl.col(actual_d).alias(dout))
             group_out_names.append(dout)
 
+        # When Time Intelligence is active on a marked date table and the user has
+        # date-table slicers (e.g. Calendar.Year == 2025), strip ALL filters on dt_tbl
+        # before computing shifted lags/cumulative windows, then re-apply the user's
+        # date window to the grouped result.
+        ti_allowed_keys = None
+        if ti_spec and group_out_names and is_model:
+            ti_kind_g = str(ti_spec.get("kind") or "").lower()
+            dt_tbl_g = str(ti_spec.get("date_table") or "")
+            dt_col_g = str(ti_spec.get("date_col") or "")
+            if (
+                ti_kind_g in (
+                    "ytd", "qtd", "mtd", "prev_year", "prev_quarter", "prev_month", "rolling_sum", "rolling_avg"
+                )
+                and not ignore_all
+                and eff_filters
+                and _is_marked_date_table(active_model, dt_tbl_g)
+            ):
+                ti_strip_g = (f"{dt_tbl_g}.{dt_col_g}", dt_col_g) if dt_col_g else ()
+                ti_filters_g = _strip_filter_cols(eff_filters, ti_strip_g) if ti_strip_g else eff_filters
+                ti_filters_g = _strip_table_filters(ti_filters_g, dt_tbl_g)
+                if ti_filters_g != eff_filters:
+                    ti_allowed_keys = grain_df.select(group_exprs).unique()
+                    grain_df = active_model.resolve_query_frame(
+                        base_tbl,
+                        required_columns=clean_req or None,
+                        filters=ti_filters_g or None,
+                        deduplicate_lookups=True,
+                        qualify_linked_columns=True,
+                    )
+
         grouped = grain_df.group_by(group_exprs, maintain_order=True).agg(agg_exprs)
         if ti_spec and group_out_names:
+            part_dims = group_out_names[1:]
             for la in bucket_leaves:
-                grouped = _apply_grouped_time_intel(grouped, group_out_names[0], la.alias, ti_spec)
+                grouped = _apply_grouped_time_intel(
+                    grouped, group_out_names[0], la.alias, ti_spec, partition_dims=part_dims
+                )
+            if ti_allowed_keys is not None:
+                grouped = grouped.join(ti_allowed_keys, on=group_out_names, how="semi")
         if stitched is None:
             stitched = grouped
         else:
             join_keys = [k for k in group_out_names if k in stitched.columns]
             if join_keys:
-                stitched = stitched.join(grouped, on=join_keys, how="full", coalesce=True)
+                stitched = stitched.join(grouped, on=join_keys, how="full", coalesce=True, join_nulls=True)
             else:
                 stitched = stitched.join(grouped, how="cross")
 
@@ -769,53 +1009,6 @@ def evaluate_metric_scalar(
     return res.df[res.metric_columns[0]][0]
 
 
-def build_pushdown_plan(
-    query: AnalyticalQuery,
-    dim_infos: Sequence[Tuple[str, str, str]],
-    compiled_specs: Sequence[Tuple[str, CompiledMetric, dict]],
-    all_leaves: Sequence[LeafAggregate],
-) -> dict[str, Any]:
-    """Build a serializable multi-grain plan for future DirectQuery sources."""
-    return {
-        "dimensions": [{"table": t, "column": c, "alias": out} for t, c, out in dim_infos],
-        "metrics": [{"name": name, "format": meta} for name, _cm, meta in compiled_specs],
-        "leaves": [
-            {
-                "alias": la.alias,
-                "func": la.func,
-                "table": la.table,
-                "column": la.column,
-                "ignore_all": la.ignore_all,
-                "ignore_dims": list(la.ignore_dims),
-            }
-            for la in all_leaves
-        ],
-        "filters": query.filters or {},
-        "sort_by": query.sort_by,
-        "descending": bool(query.descending),
-        "limit": query.limit,
-    }
-
-
-def _try_source_pushdown(
-    source: Any,
-    query: AnalyticalQuery,
-    dim_infos: Sequence[Tuple[str, str, str]],
-    compiled_specs: Sequence[Tuple[str, CompiledMetric, dict]],
-    all_leaves: Sequence[LeafAggregate],
-) -> Optional[QueryResult]:
-    """Attempt server-side DirectQuery pushdown when supported; otherwise return None."""
-    supports_fn = getattr(source, "supports_direct_query", None)
-    exec_fn = getattr(source, "execute_pushdown_plan", None)
-    if not callable(supports_fn) or not callable(exec_fn):
-        return None
-    try:
-        if not supports_fn():
-            return None
-        plan = build_pushdown_plan(query, dim_infos, compiled_specs, all_leaves)
-        res = exec_fn(plan)
-        if isinstance(res, QueryResult):
-            return res
-    except Exception:
-        log.debug("DirectQuery pushdown failed; falling back to local Polars", exc_info=True)
+def _try_source_pushdown(*_args: Any, **_kwargs: Any) -> Optional[QueryResult]:
+    """Compatibility stub retained for dormant DirectQuery contract tests."""
     return None

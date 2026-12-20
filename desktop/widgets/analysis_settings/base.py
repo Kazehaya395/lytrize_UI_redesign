@@ -462,7 +462,7 @@ class FlowGrid(QWidget):
             self._grid.addWidget(w, r, c)
 
 
-def grid_row(label, widget, label_w=PILL_W):
+def grid_row(label, widget, label_w=120):
     """Perform grid row."""
     row = QWidget()
     row.setProperty('grid_row', True)
@@ -541,7 +541,8 @@ def legend_orientation_row(layout_opts, on_change, label='Legend layout',
     orient.setCurrentText(owant if owant in oitems else 'Auto')
     orient.setToolTip('Direction the legend items run in. Auto follows the\n'
                       'position: side docks stack, top/bottom run across.')
-    cap_widget(orient, width)
+    pair_w = min(int(width), 108)
+    cap_widget(orient, pair_w)
     order = QComboBox()
     oitems2 = _chart_option_list('legend_order', ['Normal', 'Reversed'])
     order.addItems(oitems2)
@@ -549,7 +550,7 @@ def legend_orientation_row(layout_opts, on_change, label='Legend layout',
     order.setCurrentText(want2 if want2 in oitems2 else 'Normal')
     order.setToolTip('Order the series appear in the legend.\n'
                      'Reversed puts the first series last.')
-    cap_widget(order, width)
+    cap_widget(order, pair_w)
     lay.addWidget(orient)
     lay.addWidget(order)
     lay.addStretch()
@@ -609,13 +610,14 @@ def colorbar_position_row(layout_opts, on_change, label='Colorbar pos',
     pos.setCurrentText(want if want in items else 'Right')
     pos.setToolTip('Where the colour range sits: as a side strip, or as a\n'
                    'horizontal bar above / below the plot.')
-    cap_widget(pos, width)
+    pair_w = min(int(width), 108)
+    cap_widget(pos, pair_w)
     orient = QComboBox()
     orient.addItems(['Auto', 'Vertical', 'Horizontal'])
     owant = str(layout_opts.get('colorbar_orientation', 'Auto') or 'Auto')
     orient.setCurrentText(owant if owant in _CB_ORIENTS else 'Auto')
     orient.setToolTip('Auto follows the position (Top/Bottom draw across).')
-    cap_widget(orient, width)
+    cap_widget(orient, pair_w)
     lay.addWidget(pos)
     lay.addWidget(orient)
     lay.addStretch()
@@ -668,8 +670,16 @@ def exp_slider_with_readout(maximum, value, k=2.0, readout_width=60, decimals=2)
     spin.setValue(float(value))
     spin.setFixedWidth(readout_width)
     hl.addWidget(spin)
+    def _sync_slider(val):
+        sl.blockSignals(True)
+        try:
+            sl.setValue(value_to_pos(val))
+        finally:
+            sl.blockSignals(False)
+
     sl.valueChanged.connect(lambda p: spin.setValue(pos_to_value(p)))
-    spin.valueChanged.connect(lambda v: sl.setValue(value_to_pos(v)))
+    spin.valueChanged.connect(lambda v: _sync_slider(v))
+    spin._sync_slider = _sync_slider
     wrap._as_slider = sl
     wrap._as_spin = spin
     return wrap
@@ -705,15 +715,23 @@ def slider_with_readout(minimum, maximum, value, is_int=True, step=1, readout_wi
             pass
     spin.setFixedWidth(readout_width)
     hl.addWidget(spin)
+    def _sync_slider(val):
+        sl.blockSignals(True)
+        try:
+            sl.setValue(int(val) if is_int else int(round(float(val) * 100)))
+        finally:
+            sl.blockSignals(False)
+
     if is_int:
         sl.valueChanged.connect(spin.setValue)
-        spin.valueChanged.connect(sl.setValue)
+        spin.valueChanged.connect(lambda v: _sync_slider(v))
     else:
         sl.valueChanged.connect(lambda v: spin.setValue(v / 100.0))
         try:
-            spin.valueChanged.connect(lambda v: sl.setValue(int(float(v) * 100)))
+            spin.valueChanged.connect(lambda v: _sync_slider(v))
         except Exception:
             pass
+    spin._sync_slider = _sync_slider
     wrap._as_slider = sl
     wrap._as_spin = spin
     return wrap
@@ -886,30 +904,6 @@ class AnalysisSettingsBase(QWidget):
     def build_typography(self):
         """Build typography."""
         return QWidget()
-    def build_action_row(self, on_generate=None):
-        """Build action row."""
-        if getattr(self, 'btn_action', None) is not None:
-            try:
-                if on_generate is not None:
-                    self.btn_action.clicked.disconnect()
-                    self.btn_action.clicked.connect(on_generate)
-            except Exception:
-                pass
-            return self.btn_action
-        from PySide6.QtWidgets import QHBoxLayout as _HL
-        row = QWidget()
-        hl = _HL(row)
-        hl.setContentsMargins(0, 0, 0, 0)
-        hl.addStretch()
-        btn = QPushButton(CTA_TEXT)
-        btn.setProperty('kind', 'primary')
-        if on_generate is not None:
-            btn.clicked.connect(on_generate)
-        else:
-            btn.clicked.connect(lambda: self.generate_requested.emit())
-        hl.addWidget(btn)
-        self.btn_action = btn
-        return row
     def action_button(self):
         """Perform action button."""
         return getattr(self, 'btn_action', None)

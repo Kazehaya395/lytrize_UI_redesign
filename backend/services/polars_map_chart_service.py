@@ -23,6 +23,17 @@ import numpy as np
 from modules.chart_model import make_chart_model, validate_chart_model
 from modules.runtime_paths import assets_root as _assets_root_fn
 from services.polars_engine import PolarsDataset, _json_scalar, pl
+from services._chart_helpers import (
+    _AGGREGATIONS,
+    _heatmap_palette,
+    _number_format,
+    _numeric_values_expr,
+    _palette,
+    _robust_colour_bounds,
+    _sample_colorscale_stops,
+    _tooltip_display,
+    _typography_display,
+)
 
 _ASSETS_ROOT = _assets_root_fn()
 
@@ -680,6 +691,9 @@ def build_choropleth_chart(dataset: PolarsDataset, config: dict, *,
         "chart_background": "transparent",
         "legend": {"show": False},
         "labels": {"show": False},
+        "typography": _typography_display(typography),
+        "tooltip": _tooltip_display(layout, typography),
+        "number_format": _number_format(layout),
     }
     unresolved_row_count = max(0, total_choropleth_rows - matched_rows)
     choro_diag = {
@@ -785,7 +799,10 @@ def _build_extended_geo_layer(
         "colorbar_position": str(layout.get("colorbar_position", "right")).lower(),
         "colorbar_orientation": str(layout.get("colorbar_orientation", "auto")).lower(),
         "colorbar_border": bool(layout.get("show_border", False)),
-        "map_marker_opacity": float(config.get("marker_opacity", 0.82)),
+        "map_marker_opacity": float(layout.get("marker_opacity", config.get("marker_opacity", 0.82))),
+        "typography": _typography_display(typography),
+        "tooltip": _tooltip_display(layout, typography),
+        "number_format": _number_format(layout),
     }
 
     if map_mode.startswith("flow"):
@@ -2085,9 +2102,9 @@ def build_map_plot_chart(dataset: PolarsDataset, config: dict, *,
         # A per-ROW scatter stacks thousands of markers on one city; at the
         # default 0.82 opacity that is a solid blob where density cannot be
         # seen. Grouped (one marker per place) keeps the user's setting.
-        "map_marker_opacity": (float(config.get("marker_opacity", 0.82))
+        "map_marker_opacity": (float(layout.get("marker_opacity", config.get("marker_opacity", 0.82)))
                                if not color_only_mode else
-                               float(config.get("marker_opacity", 0.45)) * 0.5),
+                               float(layout.get("marker_opacity", config.get("marker_opacity", 0.45))) * 0.5),
         "map_marker_min": int(config.get("marker_size_min", 4)), "map_marker_max": int(config.get("marker_size_max", 22)),
         "map_marker_size": int(layout.get("marker_size", 6)),
         "map_size_by_value": effective_size_by_value,
@@ -2127,6 +2144,9 @@ def build_map_plot_chart(dataset: PolarsDataset, config: dict, *,
         "colorbar_position": str(layout.get("colorbar_position", "right")).lower(),
         "colorbar_orientation": str(layout.get("colorbar_orientation", "auto")).lower(),
         "colorbar_border": bool(layout.get("show_border", False)),
+        "typography": _typography_display(typography),
+        "tooltip": _tooltip_display(layout, typography),
+        "number_format": _number_format(layout),
     }
     # The title used to be the placeholder-looking "Map: city" -- it named a
     # COLUMN, not the analysis, and read like a stray graphic on the card.
@@ -2182,15 +2202,3 @@ def build_map_plot_chart(dataset: PolarsDataset, config: dict, *,
                 "layout": layout, "typography": typography}, display=display,
         source={"engine": "polars", "revision": dataset.revision,
                 "boundary_dataset": "Natural Earth", "boundary_version": lookup["version"]})
-
-# Imported at module bottom so both import orders (polars_chart_service ->
-# polars_map_chart_service and polars_map_chart_service -> polars_chart_service)
-# resolve cleanly without partial-initialization ImportErrors.
-from services.polars_chart_service import (  # noqa: E402
-    _AGGREGATIONS,
-    _heatmap_palette,
-    _numeric_values_expr,
-    _palette,
-    _robust_colour_bounds,
-    _sample_colorscale_stops,
-)

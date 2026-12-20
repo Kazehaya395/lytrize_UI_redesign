@@ -37,6 +37,21 @@ from services.database_service import init_db, get_or_create_guest_user
 log = logging.getLogger(__name__)
 
 
+def _read_app_version() -> str:
+    """Read application version from pyproject.toml with safe fallback."""
+    try:
+        from pathlib import Path
+        import re as _re
+        pp = Path(__file__).resolve().parents[1] / "pyproject.toml"
+        if pp.exists():
+            m = _re.search(r'^version\s*=\s*"([^"]+)"', pp.read_text(encoding="utf-8"), _re.M)
+            if m:
+                return f"v{m.group(1)}"
+    except Exception:
+        pass
+    return "v2.0.0"
+
+
 class MainWindow(QMainWindow):
     """Main application window."""
 
@@ -384,7 +399,7 @@ class MainWindow(QMainWindow):
         """Build statusbar."""
         self.status = QStatusBar()
         self.setStatusBar(self.status)
-        self.status_version = QLabel("v2.0.0")
+        self.status_version = QLabel(_read_app_version())
         self.status_version.setObjectName("version")
         self.status.addWidget(self.status_version)
 
@@ -502,18 +517,16 @@ class MainWindow(QMainWindow):
                 log.debug("home_page refresh on user change failed", exc_info=True)
 
     def _auto_save_draft(self) -> None:
-        """Auto-save the current draft state."""
+        """Auto-save the current draft state only when unsaved changes exist."""
         user_id = self.bridge.get("user_id")
         if not user_id:
             return
-
-        df = self.bridge.df
-        if df is None:
+        if not getattr(self.bridge, "is_dirty", False):
             return
 
         try:
-            self.bridge.save_draft()
-            self.status.showMessage("Draft auto-saved", 3000)
+            if self.bridge.save_draft():
+                self.status.showMessage("Draft auto-saved", 3000)
         except Exception as exc:
             log.warning("Auto-save draft failed: %s", exc)
 
@@ -535,9 +548,24 @@ class MainWindow(QMainWindow):
                 return True
         return False
 
+    def _active_page_key(self) -> str:
+        """Return the active navigation page key (e.g. 'dashboard', 'upload')."""
+        cur = self.stack.currentWidget() if hasattr(self, "stack") else None
+        for k, page in (getattr(self, "pages", {}) or {}).items():
+            if page is cur:
+                return str(k)
+        return ""
+
     def _on_global_undo(self) -> None:
-        """Handle the global undo event."""
+        """Handle the global undo event, scoped to the active page."""
         if self._focused_text_undo_redo("undo"):
+            return
+        if self._active_page_key() == "dashboard" and hasattr(self, "dashboard_page"):
+            label = self.dashboard_page.undo_board_step()
+            if label:
+                self.status.showMessage(f"↩️ Undid {label}", 3500)
+            else:
+                self.status.showMessage("Nothing to undo on board", 2500)
             return
         if hasattr(self.bridge, "undo_pipeline") and self.bridge.undo_pipeline():
             msg = "↩️ Undid last transformation step"
@@ -548,8 +576,15 @@ class MainWindow(QMainWindow):
             self.status.showMessage("Nothing to undo", 2500)
 
     def _on_global_redo(self) -> None:
-        """Handle the global redo event."""
+        """Handle the global redo event, scoped to the active page."""
         if self._focused_text_undo_redo("redo"):
+            return
+        if self._active_page_key() == "dashboard" and hasattr(self, "dashboard_page"):
+            label = self.dashboard_page.redo_board_step()
+            if label:
+                self.status.showMessage(f"↪️ Redid {label}", 3500)
+            else:
+                self.status.showMessage("Nothing to redo on board", 2500)
             return
         if hasattr(self.bridge, "redo_pipeline") and self.bridge.redo_pipeline():
             msg = "↪️ Redid transformation step"
@@ -558,6 +593,19 @@ class MainWindow(QMainWindow):
             self.status.showMessage(msg, 4000)
         else:
             self.status.showMessage("Nothing to redo", 2500)
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        """Map mouse side Back/Forward buttons to Undo/Redo on Dashboard & Data Studio."""
+        btn = event.button() if hasattr(event, "button") else None
+        if btn == Qt.MouseButton.BackButton:
+            self._on_global_undo()
+            event.accept()
+            return
+        if btn == Qt.MouseButton.ForwardButton:
+            self._on_global_redo()
+            event.accept()
+            return
+        super().mousePressEvent(event)
 
     # -- Convenience ---------------------------------------------------------
 
@@ -583,8 +631,35 @@ class MainWindow(QMainWindow):
             dash = getattr(self, "dashboard_page", None)
             if dash is not None and getattr(dash, "_draft_save_timer", None) is not None:
                 dash._draft_save_timer.stop()
+            # Gracefully cancel and stop any active page/panel background QThreads before Qt tears down widgets
+            for _page_attr in (
+                "upload_page",
+                "analysis_page",
+                "dashboard_page",
+                "profile_page",
+                "data_cleaner_panel",
+                "column_manager_panel",
+            ):
+                _pg = getattr(self, _page_attr, None)
+                if _pg is None:
+                    continue
+                if hasattr(_pg, "cancel_workers"):
+                    try:
+                        _pg.cancel_workers()
+                    except Exception:
+                        pass
+                for _w_attr in ("_worker", "_active_worker", "_chart_worker", "_export_worker"):
+                    _w = getattr(_pg, _w_attr, None)
+                    if _w is not None and hasattr(_w, "isRunning") and _w.isRunning():
+                        try:
+                            if hasattr(_w, "requestInterruption"):
+                                _w.requestInterruption()
+                            _w.quit()
+                            _w.wait(1500)
+                        except Exception:
+                            pass
             user_id = self.bridge.get("user_id")
-            if user_id and (self.bridge.df is not None or self.bridge.get("charts")):
+            if user_id and getattr(self.bridge, "is_dirty", False):
                 self.bridge.save_draft(flush_df=True)
         except Exception as exc:
             log.warning("Draft flush on close failed: %s", exc)

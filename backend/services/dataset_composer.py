@@ -101,12 +101,20 @@ def _detect_csv_separator(path: Path) -> str:
     try:
         from services.polars_engine import ensure_utf8_csv
         safe_path = ensure_utf8_csv(path)
+        import csv as _csv
         with safe_path.open("r", encoding="utf-8-sig", errors="replace") as fh:
-            first = fh.readline(8192)
-        for cand in (",", ";", "\t", "|"):
-            if first.count(cand) > 0:
-                # Pick whichever appears most frequently in the header line
-                return max((",", ";", "\t", "|"), key=lambda c: first.count(c))
+            sample = fh.read(65536)
+        if sample:
+            try:
+                dialect = _csv.Sniffer().sniff(sample, delimiters=",;\t|")
+                if dialect.delimiter in (",", ";", "\t", "|"):
+                    return dialect.delimiter
+            except _csv.Error:
+                pass
+            first = sample.splitlines()[0] if sample.splitlines() else sample[:8192]
+            for cand in (",", ";", "\t", "|"):
+                if first.count(cand) > 0:
+                    return max((",", ";", "\t", "|"), key=lambda c: first.count(c))
     except OSError:
         pass
     return ","
@@ -129,7 +137,7 @@ def inspect_source_schema(spec: Any, *, sample_rows: int = 5) -> dict[str, Any]:
         raise FileNotFoundError(f"Dataset file not found: {src.path}")
 
     ext = src.path.suffix.lower()
-    if ext == ".parquet":
+    if ext in (".parquet", ".pq"):
         lf = pl.scan_parquet(src.path)
         schema = lf.collect_schema()
         head = lf.head(sample_rows).collect()
@@ -180,7 +188,7 @@ def load_source_lazy(
         raise FileNotFoundError(f"Dataset file not found: {src.path}")
 
     ext = src.path.suffix.lower()
-    if ext == ".parquet":
+    if ext in (".parquet", ".pq"):
         lf = pl.scan_parquet(src.path)
         if cols:
             lf = lf.select(cols)
@@ -251,6 +259,7 @@ def compose_union(
     source_column: Optional[str] = "_source_file",
     preview_rows: Optional[int] = None,
     out_parquet: Optional[Path] = None,
+    load_result: bool = True,
 ) -> UnionResult:
     """Vertically combine multiple datasets with schema superset alignment.
 
@@ -299,7 +308,7 @@ def compose_union(
         out_path = Path(out_parquet).expanduser().resolve()
         out_path.parent.mkdir(parents=True, exist_ok=True)
         combined_lf.sink_parquet(out_path, compression="lz4")
-        df = pl.read_parquet(out_path)
+        df = pl.read_parquet(out_path) if load_result else pl.scan_parquet(out_path).head(0).collect()
     else:
         out_path = None
         df = combined_lf.collect()
@@ -353,9 +362,15 @@ def _align_join_keys(
             left.with_columns(pl.col(left_key).cast(pl.Int64)),
             right.with_columns(pl.col(right_key).cast(pl.Int64)),
         )
+    l_expr = pl.col(left_key).cast(pl.String).str.strip_chars()
+    r_expr = pl.col(right_key).cast(pl.String).str.strip_chars()
+    if ldt.is_numeric():
+        l_expr = l_expr.str.replace(r"\.0+$", "")
+    if rdt.is_numeric():
+        r_expr = r_expr.str.replace(r"\.0+$", "")
     return (
-        left.with_columns(pl.col(left_key).cast(pl.String).str.strip_chars()),
-        right.with_columns(pl.col(right_key).cast(pl.String).str.strip_chars()),
+        left.with_columns(l_expr),
+        right.with_columns(r_expr),
     )
 
 
@@ -365,6 +380,7 @@ def compose_join(
     *,
     preview_rows: Optional[int] = None,
     out_parquet: Optional[Path] = None,
+    load_result: bool = True,
 ) -> JoinResult:
     """Join a primary fact table with ordered dimension tables in Polars.
 
@@ -477,7 +493,7 @@ def compose_join(
         out_path = Path(out_parquet).expanduser().resolve()
         out_path.parent.mkdir(parents=True, exist_ok=True)
         merged_lf.sink_parquet(out_path, compression="lz4")
-        df = pl.read_parquet(out_path)
+        df = pl.read_parquet(out_path) if load_result else pl.scan_parquet(out_path).head(0).collect()
     else:
         out_path = None
         df = merged_lf.collect()
@@ -491,7 +507,8 @@ def compose_union_duckdb(
     *,
     source_column: Optional[str] = "_source_file",
     out_parquet: Optional[Path] = None,
-    memory_limit: str = "2GB",
+    memory_limit: Optional[str] = None,
+    load_result: bool = True,
 ) -> UnionResult:
     """Out-of-core multi-CSV/Parquet UNION ALL BY NAME via embedded DuckDB.
 
@@ -503,14 +520,20 @@ def compose_union_duckdb(
     if not paths:
         raise ValueError("No files provided for DuckDB union.")
 
+    stems = [p.stem for p in paths]
+    can_count_from_source_col = bool(source_column) and len(set(stems)) == len(stems)
+    use_temp_idx = (not can_count_from_source_col) and (out_parquet is None)
+    temp_idx_col = "__ly_union_src_idx__"
+
     with data_engine.duckdb_connection(memory_limit=memory_limit) as con:
         selects: list[str] = []
-        source_rows: dict[str, int] = {}
+        source_rows: dict[str, int] = {p.name: 0 for p in paths}
         for idx, p in enumerate(paths):
             if not p.is_file():
                 raise FileNotFoundError(p)
             ext = p.suffix.lower()
-            if ext != ".parquet":
+            is_parquet = ext in (".parquet", ".pq")
+            if not is_parquet:
                 from services.polars_engine import ensure_utf8_csv
                 p_read = ensure_utf8_csv(p)
             else:
@@ -518,20 +541,20 @@ def compose_union_duckdb(
             esc_path = str(p_read).replace("'", "''")
             reader = (
                 f"read_parquet('{esc_path}')"
-                if ext == ".parquet"
+                if is_parquet
                 else f"read_csv_auto('{esc_path}', union_by_name=true, normalize_names=false)"
             )
-            src_lit = p.stem.replace("'", "''")
+            extra_exprs: list[str] = []
             if source_column:
+                src_lit = p.stem.replace("'", "''")
                 col_ident = '"' + str(source_column).replace('"', '""') + '"'
-                selects.append(f"SELECT *, '{src_lit}' AS {col_ident} FROM {reader}")
+                extra_exprs.append(f"'{src_lit}' AS {col_ident}")
+            if use_temp_idx:
+                extra_exprs.append(f"{idx} AS \"{temp_idx_col}\"")
+            if extra_exprs:
+                selects.append(f"SELECT *, {', '.join(extra_exprs)} FROM {reader}")
             else:
                 selects.append(f"SELECT * FROM {reader}")
-            try:
-                cnt = int(con.execute(f"SELECT COUNT(*) FROM {reader}").fetchone()[0])
-            except Exception:
-                cnt = 0
-            source_rows[p.name] = cnt
 
         union_sql = "\nUNION ALL BY NAME\n".join(selects)
         if out_parquet is not None:
@@ -539,10 +562,28 @@ def compose_union_duckdb(
             out_path.parent.mkdir(parents=True, exist_ok=True)
             esc_out = str(out_path).replace("'", "''")
             con.execute(f"COPY ({union_sql}) TO '{esc_out}' (FORMAT PARQUET, COMPRESSION ZSTD)")
-            df = pl.read_parquet(out_path)
+            df = pl.read_parquet(out_path) if load_result else pl.scan_parquet(out_path).head(0).collect()
         else:
             out_path = None
             df = con.sql(union_sql).pl()
+
+        # Derive per-source row counts in a single pass from the union result
+        # (eliminates double CSV scans).
+        if can_count_from_source_col and source_column in df.columns:
+            vc = df.group_by(source_column).len()
+            counts_by_stem = {
+                str(row[0]): int(row[1]) for row in vc.iter_rows()
+            }
+            for p in paths:
+                source_rows[p.name] = counts_by_stem.get(p.stem, 0)
+        elif use_temp_idx and temp_idx_col in df.columns:
+            vc = df.group_by(temp_idx_col).len()
+            counts_by_idx = {int(row[0]): int(row[1]) for row in vc.iter_rows()}
+            for idx, p in enumerate(paths):
+                source_rows[p.name] = counts_by_idx.get(idx, 0)
+            df = df.drop(temp_idx_col)
+        elif len(paths) == 1:
+            source_rows[paths[0].name] = int(df.height)
 
     log_lines = [
         f"DuckDB UNION ALL BY NAME across {len(paths)} files -> {df.height:,} rows x {df.width} cols"

@@ -63,9 +63,15 @@ def _resolve_db_path() -> str:
     home_dir = _pathlib.Path.home() / ".local" / "share" / "lytrize"
     try:
         home_dir.mkdir(parents=True, exist_ok=True)
+        if os.name == "posix":
+            try:
+                os.chmod(home_dir, 0o700)
+            except OSError:
+                pass
         return str(home_dir / "lytrize.db")
     except Exception:
-        fallback = _pathlib.Path(_tempfile.gettempdir()) / "lytrize"
+        uid_tag = f"_{os.getuid()}" if hasattr(os, "getuid") else ""
+        fallback = _pathlib.Path(_tempfile.gettempdir()) / f"lytrize{uid_tag}"
         try:
             fallback.mkdir(parents=True, exist_ok=True, mode=0o700)
             try:
@@ -113,13 +119,16 @@ def _connect():
 
 
     conn = sqlite3.connect(DB_PATH, timeout=30.0, check_same_thread=False)
-    try:
-        os.chmod(DB_PATH, 0o600)
-    except OSError:
-        pass
     conn.execute("PRAGMA foreign_keys=ON")
     conn.execute("PRAGMA busy_timeout=30000")
     conn.execute("PRAGMA journal_mode=WAL")
+    if os.name == "posix":
+        for _sidecar in (DB_PATH, f"{DB_PATH}-wal", f"{DB_PATH}-shm"):
+            try:
+                if os.path.exists(_sidecar):
+                    os.chmod(_sidecar, 0o600)
+            except OSError:
+                pass
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute("PRAGMA cache_size=-8000")
     conn.execute("PRAGMA temp_store=MEMORY")
@@ -1717,7 +1726,7 @@ def import_sessions_from_dict(
                 "export_text_json", "export_colours_json",
                 "dataset_uri", "dataset_hash", "slicers_json", "pages_json",
                 "pipeline_json", "source_spec_json", "model_json",
-                "source", "created_at"]
+                "source", "created_at", "updated_at"]
         _vals = {
             "user_id": user_id,
             "session_uuid": payload.get("session_uuid") or None,
@@ -1744,6 +1753,7 @@ def import_sessions_from_dict(
             "model_json": payload.get("model_json") or "{}",
             "source": payload.get("source") or "local",
             "created_at": payload.get("created_at"),
+            "updated_at": payload.get("updated_at") or payload.get("created_at"),
         }
         _use = [c for c in _all if (not _cols or c in _cols)]
         _place = ",".join(["?"] * len(_use))
@@ -1864,9 +1874,8 @@ def import_sessions_from_dict(
 
 
     except Exception as e:
-        log.warning("import_sessions_from_dict: %s", e)
-        imported = 0
-        updated = 0
+        log.error("import_sessions_from_dict failed: %s", e)
+        raise
 
 
     return imported, updated, skipped

@@ -165,8 +165,10 @@
         var rect=canvas.getBoundingClientRect(),x=e.clientX-rect.left,y=e.clientY-rect.top,hit=null;
         for(var i=state.paths.length-1;i>=0;i--)if(ctx.isPointInPath(state.paths[i].path,x,y)){hit=state.paths[i];break;}
         if(hit){var name=(hit.feature.properties||{}).display_name||(hit.feature.properties||{}).name||"Region";
-          tip.textContent=name+(hit.row&&hit.row[1]!=null?"\n"+(model.display.map_value_title||"Value")+": "+hit.row[1]:"");
-          tip.style.display="block";tip.style.left=Math.min(w-180,x+12)+"px";tip.style.top=Math.max(4,y+10)+"px";
+          var curDisp=(state.model&&state.model.display)||{};
+          var curW=canvas.clientWidth||root.clientWidth||300;
+          tip.textContent=name+(hit.row&&hit.row[1]!=null?"\n"+(curDisp.map_value_title||"Value")+": "+hit.row[1]:"");
+          tip.style.display="block";tip.style.left=Math.max(4,Math.min(curW-180,x+12))+"px";tip.style.top=Math.max(4,y+10)+"px";
         }else tip.style.display="none";
       });
       canvas.addEventListener("pointerup",function(){drag=null;canvas.style.cursor="grab";});

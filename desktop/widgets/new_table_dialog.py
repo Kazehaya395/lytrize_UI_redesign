@@ -881,26 +881,31 @@ class NewTableDialog(QDialog):
             "sql": 5,
         }
         self.tabs.setCurrentIndex(tab_map.get(mode, 0))
-        if mode == "summarize":
-            if recipe.get("source_table"):
-                self.sum_source.setCurrentText(str(recipe["source_table"]))
-            gb_set = set(recipe.get("group_by") or [])
-            for i in range(self.sum_group_list.count()):
-                it = self.sum_group_list.item(i)
-                if it.text() in gb_set:
-                    it.setCheckState(Qt.CheckState.Checked)
-            for flt in (recipe.get("filters") or []):
-                self._add_filter_row(self.sum_filters, self.sum_source.currentText())
-                r = self.sum_filters.rowCount() - 1
-                self.sum_filters.cellWidget(r, 0).setCurrentText(str(flt.get("column") or ""))
-                self.sum_filters.cellWidget(r, 1).setCurrentText(str(flt.get("op") or "=="))
+        def _populate_filter_table(tbl: QTableWidget, source_tbl: str, flts: list) -> None:
+            for flt in (flts or []):
+                self._add_filter_row(tbl, source_tbl)
+                r = tbl.rowCount() - 1
+                tbl.cellWidget(r, 0).setCurrentText(str(flt.get("column") or ""))
+                tbl.cellWidget(r, 1).setCurrentText(str(flt.get("op") or "=="))
                 val = flt.get("value")
                 v_str = ", ".join(map(str, val)) if isinstance(val, list) else str(val or "")
-                w_v = self.sum_filters.cellWidget(r, 2)
+                w_v = tbl.cellWidget(r, 2)
                 if isinstance(w_v, _FilterValueCell):
                     w_v.setText(v_str)
                 else:
-                    self.sum_filters.setItem(r, 2, QTableWidgetItem(v_str))
+                    tbl.setItem(r, 2, QTableWidgetItem(v_str))
+
+        if mode == "summarize":
+            if recipe.get("source_table"):
+                self.sum_source.setCurrentText(str(recipe["source_table"]))
+            self._refresh_summarize_columns(self.sum_source.currentText())
+            gb_set = set(recipe.get("group_by") or [])
+            for i in range(self.sum_group_list.count()):
+                it = self.sum_group_list.item(i)
+                it.setCheckState(
+                    Qt.CheckState.Checked if it.text() in gb_set else Qt.CheckState.Unchecked
+                )
+            _populate_filter_table(self.sum_filters, self.sum_source.currentText(), recipe.get("filters") or [])
             for agg in (recipe.get("aggregations") or []):
                 self._add_agg_row()
                 r = self.sum_aggs.rowCount() - 1
@@ -920,6 +925,54 @@ class NewTableDialog(QDialog):
             self.sum_sort_desc.setChecked(bool(recipe.get("sort_desc", False)))
             if recipe.get("limit"):
                 self.sum_limit.setValue(int(recipe["limit"]))
+        elif mode == "distinct":
+            if recipe.get("source_table"):
+                self.dist_source.setCurrentText(str(recipe["source_table"]))
+            self._refresh_distinct_cols(self.dist_source.currentText())
+            col_set = set(recipe.get("columns") or [])
+            for i in range(self.dist_col_list.count()):
+                it = self.dist_col_list.item(i)
+                it.setCheckState(
+                    Qt.CheckState.Checked if it.text() in col_set else Qt.CheckState.Unchecked
+                )
+            self.dist_unique_first.setChecked(bool(recipe.get("unique_on_first_column", True)))
+            self.dist_drop_nulls.setChecked(bool(recipe.get("drop_nulls", True)))
+        elif mode == "filter_project":
+            if recipe.get("source_table"):
+                self.fp_source.setCurrentText(str(recipe["source_table"]))
+            _populate_filter_table(self.fp_filters, self.fp_source.currentText(), recipe.get("filters") or [])
+            for cc in (recipe.get("computed_columns") or []):
+                self._add_formula_row(self.fp_computed)
+                r = self.fp_computed.rowCount() - 1
+                self.fp_computed.setItem(r, 0, QTableWidgetItem(str(cc.get("name") or "")))
+                self.fp_computed.setItem(r, 1, QTableWidgetItem(str(cc.get("formula") or "")))
+            if recipe.get("output_columns"):
+                self.fp_out_cols.setText(", ".join(str(c) for c in recipe["output_columns"]))
+        elif mode == "join":
+            self.rel_op.setCurrentIndex(0)
+            if recipe.get("left_table"):
+                self.rel_left.setCurrentText(str(recipe["left_table"]))
+            if recipe.get("right_table"):
+                self.rel_right.setCurrentText(str(recipe["right_table"]))
+            if recipe.get("how"):
+                self.rel_how.setCurrentText(str(recipe["how"]))
+            self.rel_left_key.setText(str(recipe.get("left_key") or ""))
+            self.rel_right_key.setText(str(recipe.get("right_key") or ""))
+        elif mode == "union":
+            self.rel_op.setCurrentIndex(1)
+            tables = list(recipe.get("tables") or [])
+            if len(tables) >= 1:
+                self.rel_left.setCurrentText(str(tables[0]))
+            if len(tables) >= 2:
+                self.rel_right.setCurrentText(str(tables[1]))
+            self.rel_dedup.setChecked(bool(recipe.get("deduplicate", False)))
+        elif mode == "calendar":
+            self.cal_source.setCurrentText(str(recipe.get("source_table") or ""))
+            self._refresh_cal_cols(self.cal_source.currentText())
+            if recipe.get("date_column"):
+                self.cal_date_col.setCurrentText(str(recipe["date_column"]))
+            self.cal_start.setText(str(recipe.get("start_date") or ""))
+            self.cal_end.setText(str(recipe.get("end_date") or ""))
         elif mode == "sql":
             self.sql_editor.setPlainText(str(recipe.get("sql") or ""))
 
@@ -933,14 +986,40 @@ class NewTableDialog(QDialog):
             return
         self.btn_preview.setEnabled(False)
         self.lbl_preview_status.setText("Computing preview...")
-        worker = _DerivedTablePreviewWorker(self._model, recipe, limit=100, parent=self)
+        self._detach_preview_worker()
+        worker = _DerivedTablePreviewWorker(self._model, recipe, limit=100, parent=None)
         self._preview_worker = worker
-        worker.preview_ready.connect(self._on_preview_ready)
-        worker.preview_failed.connect(self._on_preview_failed)
+        worker.preview_ready.connect(lambda df, n, w=worker: self._on_preview_ready(df, n, w))
+        worker.preview_failed.connect(lambda err, w=worker: self._on_preview_failed(err, w))
         worker.finished.connect(worker.deleteLater)
         worker.start()
 
-    def _on_preview_ready(self, df: Any, total_rows: int) -> None:
+    def _detach_preview_worker(self) -> None:
+        w = getattr(self, "_preview_worker", None)
+        self._preview_worker = None
+        if w is not None:
+            try:
+                w.preview_ready.disconnect()
+            except Exception:
+                pass
+            try:
+                w.preview_failed.disconnect()
+            except Exception:
+                pass
+            try:
+                if w.isRunning():
+                    w.setParent(None)
+                    w.wait(250)
+            except RuntimeError:
+                pass
+
+    def done(self, result: int) -> None:
+        self._detach_preview_worker()
+        super().done(result)
+
+    def _on_preview_ready(self, df: Any, total_rows: int, worker: Any = None) -> None:
+        if worker is not None and worker is not self._preview_worker:
+            return
         self.btn_preview.setEnabled(True)
         self._preview_worker = None
         try:
@@ -951,7 +1030,9 @@ class NewTableDialog(QDialog):
         except Exception as exc:
             self.lbl_preview_status.setText(f"Preview render error: {exc}")
 
-    def _on_preview_failed(self, err: str) -> None:
+    def _on_preview_failed(self, err: str, worker: Any = None) -> None:
+        if worker is not None and worker is not self._preview_worker:
+            return
         self.btn_preview.setEnabled(True)
         self._preview_worker = None
         self.lbl_preview_status.setText(f"Preview failed: {err}")
@@ -961,6 +1042,36 @@ class NewTableDialog(QDialog):
         if not name:
             QMessageBox.warning(self, "New Table", "Please enter a table name.")
             return
+        tables = getattr(self._model, "tables", None) or {}
+        existing_meta = tables.get(name)
+        if existing_meta is None:
+            for t_key, t_meta in tables.items():
+                if str(t_key).lower() == name.lower():
+                    existing_meta = t_meta
+                    break
+        if existing_meta is not None and not getattr(existing_meta, "is_derived", False):
+            QMessageBox.warning(
+                self,
+                "Reserved Source Table Name",
+                f"'{name}' is an existing source table and cannot be overwritten by a derived table.\n\n"
+                "Please choose a different table name.",
+            )
+            self.ed_name.setFocus()
+            return
+        editing_orig = str(getattr(self, "_editing_name", "") or "").strip()
+        if existing_meta is not None and getattr(existing_meta, "is_derived", False):
+            if not editing_orig or name.lower() != editing_orig.lower():
+                ans = QMessageBox.question(
+                    self,
+                    "Overwrite Derived Table?",
+                    f"A derived table named '{name}' already exists.\n\n"
+                    "Do you want to overwrite its definition?",
+                    QMessageBox.Yes | QMessageBox.No,
+                    QMessageBox.No,
+                )
+                if ans != QMessageBox.Yes:
+                    self.ed_name.setFocus()
+                    return
         try:
             recipe = validate_derived_recipe(self._build_recipe())
         except Exception as exc:

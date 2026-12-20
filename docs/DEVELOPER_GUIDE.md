@@ -201,7 +201,7 @@ node --check docs/website/assets/js/layout.js
 node --check docs/website/assets/js/main.js
 node --check docs/website/assets/js/site-config.js
 
-# 3. Full headless unit, SQLite, AST, real-dataset, and live Node.js suite (129 tests)
+# 3. Full headless unit, SQLite, AST, real-dataset, and live Node.js suite (170 tests)
 python3 -m unittest tests/test_packaging_and_contracts.py tests/test_full_audit_hardening_r27.py -v
 
 # 4. Headless Qt / Visual Lab verification (when PySide6 + Polars venv is installed)

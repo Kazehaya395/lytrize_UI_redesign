@@ -49,46 +49,51 @@ class DistributionSettings(StatisticalSettings):
 
     def prefill(self, values):
         """Perform prefill."""
-        v = values or {}
-        # Snap the stored values to options that actually exist BEFORE pushing
-        # them into the widgets. A chart saved against a different dataset (or
-        # an older release with a different column list) can carry a colour
-        # column or palette that no longer exists; the combo would silently
-        # show item 0 while collect_values() still returned the stale name,
-        # so Generate would build a chart from a column that is not there.
-        x_want = [c for c in (list(v.get('x', []) or []))
-                  if c in (self._num_cols or [])]
-        c_opts = [NONE_SENTINEL] + list(self._cat_cols or [])
-        c_want = v.get('color', None)
-        c_want = c_want if c_want in self._cat_cols else None
-        pals = list(self._palette_names or ['Default'])
-        p_want = v.get('palette', None)
-        p_want = p_want if p_want in pals else None
+        _prev_suppress = getattr(self, '_suppress', False)
+        self._suppress = True
         try:
-            self._pending['x'] = x_want
-            self._pending['color'] = c_want
-            self._pending['palette'] = p_want or (pals[0] if pals else None)
-        except Exception:
-            pass
-        try:
-            if getattr(self, '_combo_numeric', None) is not None:
-                self._combo_numeric.set_selection(list(self._pending['x']))
-        except Exception:
-            pass
-        try:
-            if getattr(self, '_combo_color', None) is not None:
-                self._combo_color.setCurrentIndex(c_opts.index(self._pending['color'])
-                                                  if self._pending['color'] in c_opts else 0)
-        except Exception:
-            pass
-        try:
-            if getattr(self, '_combo_palette', None) is not None and self._pending.get('palette'):
-                self._combo_palette.blockSignals(True)
-                self._combo_palette.setCurrentText(str(self._pending['palette']))
-                self._combo_palette.blockSignals(False)
-        except Exception:
-            pass
-        self._sync_layout_palette_widget(self._pending.get('palette'))
+            v = values or {}
+            # Snap the stored values to options that actually exist BEFORE pushing
+            # them into the widgets. A chart saved against a different dataset (or
+            # an older release with a different column list) can carry a colour
+            # column or palette that no longer exists; the combo would silently
+            # show item 0 while collect_values() still returned the stale name,
+            # so Generate would build a chart from a column that is not there.
+            x_want = [c for c in (list(v.get('x', []) or []))
+                      if c in (self._num_cols or [])]
+            c_opts = [NONE_SENTINEL] + list(self._cat_cols or [])
+            c_want = v.get('color', None)
+            c_want = c_want if c_want in self._cat_cols else None
+            pals = list(self._palette_names or ['Default'])
+            p_want = v.get('palette', None)
+            p_want = p_want if p_want in pals else None
+            try:
+                self._pending['x'] = x_want
+                self._pending['color'] = c_want
+                self._pending['palette'] = p_want or (pals[0] if pals else None)
+            except Exception:
+                pass
+            try:
+                if getattr(self, '_combo_numeric', None) is not None:
+                    self._combo_numeric.set_selection(list(self._pending['x']))
+            except Exception:
+                pass
+            try:
+                if getattr(self, '_combo_color', None) is not None:
+                    self._combo_color.setCurrentIndex(c_opts.index(self._pending['color'])
+                                                      if self._pending['color'] in c_opts else 0)
+            except Exception:
+                pass
+            try:
+                if getattr(self, '_combo_palette', None) is not None and self._pending.get('palette'):
+                    self._combo_palette.blockSignals(True)
+                    self._combo_palette.setCurrentText(str(self._pending['palette']))
+                    self._combo_palette.blockSignals(False)
+            except Exception:
+                pass
+            self._sync_layout_palette_widget(self._pending.get('palette'))
+        finally:
+            self._suppress = _prev_suppress
 
     def _on_numeric(self, sel):
         """Handle the numeric event."""
@@ -297,13 +302,14 @@ class DistributionSettings(StatisticalSettings):
         super().prefill_layout(values)
         # The two histogram controls are the only rows statistical does not
         # already know how to restore, so they are handled here.
-        for attr, key, dflt in (("_bins_spin", "histogram_bins", 30),
-                                ("_op_spin", "histogram_opacity", 0.80)):
+        for attr, key, dflt, is_int in (("_bins_spin", "histogram_bins", 30, True),
+                                        ("_op_spin", "histogram_opacity", 0.80, False)):
             try:
                 w = getattr(self, attr, None)
                 if w is not None:
                     w.blockSignals(True)
-                    w.setValue(float(self._layout_opts.get(key, dflt)))
+                    raw_val = float(self._layout_opts.get(key, dflt))
+                    w.setValue(int(round(raw_val)) if is_int else raw_val)
                     w.blockSignals(False)
             except Exception:
                 pass

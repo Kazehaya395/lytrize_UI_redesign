@@ -38,7 +38,7 @@ body{font-family:Inter,'Noto Sans','Noto Emoji',sans-serif}
   function structSigOf(m){
     const d=(m&&m.display)||{}, dt=(m&&m.data)||{}, mp=(dt.map)||{};
     const ser=(dt.series||[]).map(function(s){return String(s.type||'')+':'+String(s.axis||0);}).join(',');
-    return [m&&m.chart_type||'',d.orientation||'',d.dual_axis?1:0,d.dual_axis_orientation||'',d.map_visualization||'',mp.id||'',d.map_basemap||'',d.map_theme||'',d.map_projection||'',d.map_scope||'',d.donut?1:0,legendClickModeOf(m),ser].join('|');
+    return [m&&m.chart_type||'',d.orientation||'',d.dual_axis?1:0,d.dual_axis_orientation||'',d.map_visualization||'',mp.id||'',d.map_basemap||'',d.map_theme||'',d.map_projection||'',d.map_scope||'',d.donut?1:0,d.donut_center_total?1:0,d.center_total_agg||'',legendClickModeOf(m),ser].join('|');
   }
   let mapLoadFailed=false;
   const pendingMaps={};
@@ -110,15 +110,15 @@ body{font-family:Inter,'Noto Sans','Noto Emoji',sans-serif}
     const previous3d=root.querySelector('canvas.lytrize-map-3d');
     if(previous3d){previous3d.remove();const tip=root.querySelector('.lytrize-map-3d-tip');if(tip)tip.remove();}
     const isMapOr3D = model.chart_type === 'map_plot';
-    const requested = (isMapOr3D || (model.display && model.display.renderer === 'canvas')) ? 'canvas' : 'svg';
+    const requested = (!isMapOr3D && model.display && model.display.renderer === 'svg') ? 'svg' : 'canvas';
     const themeMode = String((model.display && model.display.theme_mode) || 'light').toLowerCase();
     if(chart && (renderer!==requested || activeThemeMode!==themeMode)){chart.dispose();chart=null;hasPainted=false;lastStructSig='';}
-    if(!chart){chart=echarts.init(root,null,{renderer:requested});renderer=requested;activeThemeMode=themeMode;hasPainted=false;lastStructSig='';}
+    if(!chart){const initOpts={renderer:requested};chart=echarts.init(root,null,initOpts);renderer=requested;activeThemeMode=themeMode;hasPainted=false;lastStructSig='';}
     const nextSig = structSigOf(model);
     const canMerge = hasPainted && lastStructSig === nextSig;
     try{
       chart.setOption(window.LytrizeEChartsAdapter.buildOption(model,w,h,root),
-                      canMerge ? {notMerge:false,replaceMerge:['series'],lazyUpdate:true} : {notMerge:true,lazyUpdate:true});
+                      canMerge ? {notMerge:false,replaceMerge:['series','graphic'],lazyUpdate:true} : {notMerge:true,lazyUpdate:false});
       if(!hasPainted || w !== prevW || h !== prevH){
         chart.resize({width:w,height:h});
       }
@@ -231,9 +231,9 @@ _MAP_ASSETS = {
                       ("lytrize_ne_countries_50m", "lytrize_ne_countries_110m")),
     "admin1-10m": ("admin1-10m.geojson",
                    ("lytrize_ne_admin1_10m", "lytrize_ne_admin1_50m")),
-    "countries-110m": ("countries-50m.geojson",
+    "countries-110m": ("countries-110m.geojson",
                        ("lytrize_ne_countries_50m", "lytrize_ne_countries_110m")),
-    "admin1-50m": ("admin1-10m.geojson",
+    "admin1-50m": ("admin1-50m.geojson",
                    ("lytrize_ne_admin1_10m", "lytrize_ne_admin1_50m")),
 }
 _map_register_cache: dict = {}
@@ -328,16 +328,26 @@ class EChartsWebView(QWidget):
                 self._view.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
                 self._view.page().setBackgroundColor(Qt.GlobalColor.transparent)
                 settings = self._view.settings()
+                web_attr = QWebEngineSettings.WebAttribute
                 settings.setAttribute(
-                    QWebEngineSettings.WebAttribute.LocalContentCanAccessFileUrls,
+                    web_attr.LocalContentCanAccessFileUrls,
                     True,
                 )
                 # Remote access is enabled only for a chart that explicitly
                 # selects the online satellite imagery basemap.
                 settings.setAttribute(
-                    QWebEngineSettings.WebAttribute.LocalContentCanAccessRemoteUrls,
+                    web_attr.LocalContentCanAccessRemoteUrls,
                     False,
                 )
+                if hasattr(web_attr, "WebGLEnabled"):
+                    settings.setAttribute(web_attr.WebGLEnabled, True)
+                if hasattr(web_attr, "Accelerated2dCanvasEnabled"):
+                    settings.setAttribute(web_attr.Accelerated2dCanvasEnabled, True)
+                page = self._view.page()
+                if hasattr(page, "renderProcessTerminated"):
+                    page.renderProcessTerminated.connect(self._on_render_process_terminated)
+                elif hasattr(self._view, "renderProcessTerminated"):
+                    self._view.renderProcessTerminated.connect(self._on_render_process_terminated)
                 self._view.loadFinished.connect(self._on_loaded)
                 layout.addWidget(self._view)
                 base = QUrl.fromLocalFile(str(asset_dir.resolve()) + "/")
@@ -398,6 +408,35 @@ class EChartsWebView(QWidget):
         display = dict(self._model.get("display") or {})
         display["theme_mode"] = mode
         self._model["display"] = display
+
+    def _on_render_process_terminated(self, status, exit_code: int) -> None:
+        """Log abnormal WebEngine render crashes and notify the GPU crash-loop guard."""
+        is_normal = False
+        try:
+            from PySide6.QtWebEngineCore import QWebEnginePage
+            norm = getattr(
+                getattr(QWebEnginePage, "RenderProcessTerminationStatus", None),
+                "NormalTerminationStatus",
+                None,
+            )
+            if norm is not None and status == norm:
+                is_normal = True
+        except Exception:
+            pass
+        if not is_normal and "normal" in str(status).lower():
+            is_normal = True
+        if is_normal:
+            return
+        log.warning(
+            "QtWebEngine render process terminated abnormally (status=%s, exit_code=%s)",
+            status,
+            exit_code,
+        )
+        try:
+            from desktop.gpu_bootstrap import record_gpu_crash
+            record_gpu_crash(f"render_process_terminated:{status}:{exit_code}")
+        except Exception:
+            log.debug("gpu_bootstrap.record_gpu_crash failed", exc_info=True)
 
     def _on_loaded(self, ok: bool) -> None:
         """Handle the loaded event."""

@@ -172,7 +172,7 @@ class _SessionRowWidget(QWidget):
         """Open overflow menu."""
         menu = QMenu(self)
         act_open = menu.addAction("📂 Open")
-        act_rename = menu.addAction("✏️ Rename")
+        act_rename = menu.addAction(get_icon("hub.session_rename"), "Rename")
         act_delete = menu.addAction("🗑 Delete")
         chosen = menu.exec(self.btn_more.mapToGlobal(self.btn_more.rect().bottomLeft()))
         if chosen == act_open:
@@ -632,7 +632,7 @@ class HomePage(QWidget):
 
         menu = QMenu()
         action_open = menu.addAction("📂 Open")
-        action_rename = menu.addAction("✏️ Rename")
+        action_rename = menu.addAction(get_icon("hub.session_rename"), "Rename")
         action_delete = menu.addAction("🗑 Delete")
 
         action = menu.exec(self.session_list.viewport().mapToGlobal(position))
@@ -895,9 +895,21 @@ class HomePage(QWidget):
         self.navigate_requested.emit(target)
 
     def _dismiss_resume(self) -> None:
-        """Perform dismiss resume."""
+        """Dismiss the resume banner and clear the persisted draft so it does not return."""
         self._resume_target = ""
         self.resume_bar.setVisible(False)
+        try:
+            user_id = self.bridge.get("user_id")
+            if user_id:
+                from services.database_service import clear_draft
+                clear_draft(user_id)
+        except Exception:
+            log.debug("_dismiss_resume: clear_draft failed", exc_info=True)
+        try:
+            if hasattr(self.bridge, "mark_clean"):
+                self.bridge.mark_clean()
+        except Exception:
+            log.debug("_dismiss_resume: mark_clean failed", exc_info=True)
 
     # -- Public API ----------------------------------------------------------
 

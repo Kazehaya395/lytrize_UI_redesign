@@ -24,14 +24,6 @@ if str(BACKEND) not in sys.path:
 if str(BASE) not in sys.path:
     sys.path.insert(0, str(BASE))
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QIcon
-from PySide6.QtWidgets import QApplication
-
-from desktop import theme
-from desktop.main_window import MainWindow
-from desktop.session_bridge import SessionBridge
-
 log = logging.getLogger(__name__)
 
 
@@ -75,6 +67,8 @@ def _guard_crasher_emoji_fonts() -> bool:
     Returns True if the guard was installed. An existing FONTCONFIG_FILE set
     by the user is respected and never overwritten.
     """
+    if not sys.platform.startswith("linux"):
+        return False
     if os.environ.get("LYTRIZE_SKIP_FONT_GUARD"):
         return False
     if os.environ.get("FONTCONFIG_FILE"):
@@ -110,28 +104,75 @@ def _guard_crasher_emoji_fonts() -> bool:
         return False
 
 
+def _install_crash_hooks() -> None:
+    """Install faulthandler and uncaught exception hooks for desktop diagnostics."""
+    import faulthandler
+    import threading
+    import traceback
+
+    crash_dir = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "lytrize"
+    try:
+        crash_dir.mkdir(parents=True, exist_ok=True)
+        if os.name == "posix":
+            os.chmod(crash_dir, 0o700)
+        fh = open(crash_dir / "crash.log", "a", encoding="utf-8")
+        faulthandler.enable(file=fh, all_threads=True)
+    except OSError:
+        try:
+            faulthandler.enable(all_threads=True)
+        except Exception:
+            pass
+
+    def _log_exc(exc_type, exc_value, exc_tb) -> None:
+        if issubclass(exc_type, KeyboardInterrupt):
+            sys.__excepthook__(exc_type, exc_value, exc_tb)
+            return
+        tb_txt = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
+        log.critical("Unhandled exception:\n%s", tb_txt)
+
+    sys.excepthook = _log_exc
+    if hasattr(threading, "excepthook"):
+        threading.excepthook = lambda args: _log_exc(args.exc_type, args.exc_value, args.exc_traceback)
+
+
+def _acquire_single_instance(app):
+    """Acquire a per-user QLocalServer single-instance lock; return server or None if already running."""
+    try:
+        from PySide6.QtNetwork import QLocalServer, QLocalSocket
+        uid_tag = f"_{os.getuid()}" if hasattr(os, "getuid") else ""
+        server_name = f"lytrize_desktop_instance{uid_tag}"
+        probe = QLocalSocket()
+        probe.connectToServer(server_name)
+        if probe.waitForConnected(200):
+            probe.write(b"RAISE")
+            probe.flush()
+            probe.waitForBytesWritten(200)
+            probe.disconnectFromServer()
+            return None
+        QLocalServer.removeServer(server_name)
+        server = QLocalServer(app)
+        if server.listen(server_name):
+            return server
+    except Exception as exc:
+        log.debug("Single-instance guard unavailable: %s", exc)
+    return True
+
+
 def main() -> int:
     """Run the Lytrize desktop application."""
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
+    _install_crash_hooks()
 
-    QApplication.setApplicationName("Lytrize")
-    QApplication.setOrganizationName("Lytrize")
-    QApplication.setApplicationDisplayName("Lytrize")
-    QApplication.setDesktopFileName("lytrize")
-
-    # Must run before QApplication: fontconfig locks in its font set on
-    # first use, so this cannot be installed after the app object exists.
+    # Must run before QApplication and before any QtWebEngine import:
+    # fontconfig locks in its font set on first use, and Qt/Chromium read
+    # RHI/GPU environment flags during module/QApplication initialization.
     _guard_crasher_emoji_fonts()
 
-    # Prevent Chromium Linux GPU/Vulkan rasterization compositor dropouts
-    if sys.platform.startswith("linux"):
-        os.environ.setdefault(
-            "QTWEBENGINE_CHROMIUM_FLAGS",
-            "--disable-vulkan-surface --disable-gpu-rasterization --disable-zero-copy",
-        )
+    from desktop.gpu_bootstrap import configure_gpu_environment, mark_boot_healthy
+    configure_gpu_environment()
 
     # Set explicit Windows taskbar AppUserModelID so the app icon groups cleanly
     if sys.platform == "win32":
@@ -143,14 +184,31 @@ def main() -> int:
         except Exception:
             pass
 
-    # High-DPI: crisp fractional geometry and high-res pixmaps at any DPI.
-    # Both attributes are deprecated and no-ops in Qt 6 (high-DPI scaling is
-    # always on), but they are kept so an older Qt still behaves as before.
-    QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
-    QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
+    from PySide6.QtCore import Qt, QTimer
+    from PySide6.QtGui import QIcon
+    from PySide6.QtWidgets import QApplication
+
+    from desktop import theme
+    from desktop.main_window import MainWindow
+    from desktop.session_bridge import SessionBridge
+
+    QApplication.setApplicationName("Lytrize")
+    QApplication.setOrganizationName("Lytrize")
+    QApplication.setApplicationDisplayName("Lytrize")
+    QApplication.setDesktopFileName("lytrize")
 
     app = QApplication(sys.argv)
+    _instance_server = _acquire_single_instance(app)
+    if _instance_server is None:
+        log.info("Another Lytrize instance is already running; focusing existing window.")
+        return 0
     app.setQuitOnLastWindowClosed(True)
+    # Eliminate first-open QComboBox / QMenu popup animation stutter under Fusion + QSS
+    try:
+        app.setEffectEnabled(Qt.UIEffect.UI_AnimateCombo, False)
+        app.setEffectEnabled(Qt.UIEffect.UI_FadeMenu, False)
+    except Exception:
+        pass
 
     # Register the fonts the app ships (backend/assets/fonts) with Qt. This must be
     # AFTER the QApplication exists -- QFontDatabase needs one -- unlike the
@@ -179,7 +237,22 @@ def main() -> int:
 
     # Create and show the main window
     window = MainWindow(bridge)
+    if hasattr(_instance_server, "newConnection"):
+        def _on_second_instance():
+            sock = _instance_server.nextPendingConnection()
+            if sock is not None:
+                sock.close()
+                sock.deleteLater()
+            window.showNormal()
+            window.raise_()
+            window.activateWindow()
+        _instance_server.newConnection.connect(_on_second_instance)
     window.show()
+
+    # Clear the GPU crash-loop sentinel once the window survives initial paint
+    # (or when WebEngine completes first load); avoid marking healthy on abrupt crash.
+    QTimer.singleShot(5000, mark_boot_healthy)
+    app.aboutToQuit.connect(mark_boot_healthy)
 
     return app.exec()
 

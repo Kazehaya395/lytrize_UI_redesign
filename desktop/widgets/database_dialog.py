@@ -230,7 +230,7 @@ class DatabaseDialog(QDialog):
         self.lbl_sql_note = QLabel(
             "Fields mode builds sqlite:///<Database file>.\n"
             "For other engines, use Connection URI instead.")
-        self.lbl_sql_note.setStyleSheet("font-size: 10px; opacity: 0.75;")
+        self.lbl_sql_note.setStyleSheet("font-size: 10px; color: palette(dark);")
         self.lbl_sql_note.setVisible(False)
         form.addRow("", self.lbl_sql_note)
         root.addWidget(self.fields_box)
@@ -286,7 +286,7 @@ class DatabaseDialog(QDialog):
             "0 means no limit — the whole result is materialised.")
         limit_row.addWidget(self.sb_limit)
         self.lbl_limit_note = QLabel("0 = no limit")
-        self.lbl_limit_note.setStyleSheet("font-size: 10px; opacity: 0.7;")
+        self.lbl_limit_note.setStyleSheet("font-size: 10px; color: palette(dark);")
         limit_row.addWidget(self.lbl_limit_note)
         limit_row.addStretch()
         what_lay.addLayout(limit_row)

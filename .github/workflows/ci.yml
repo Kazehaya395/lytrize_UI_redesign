@@ -8,7 +8,11 @@ on:
 
 jobs:
   verify:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ ubuntu-latest, windows-latest ]
+    runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -23,23 +27,26 @@ jobs:
         with:
           node-version: "18"
 
-      - name: Install lightweight test dependencies
+      - name: Install runtime and test dependencies
         run: |
-          python3 -m pip install --upgrade pip
-          python3 -m pip install pyarrow pandas numpy openpyxl
+          python -m pip install --upgrade pip
+          python -m pip install "polars[rtcompat]==1.44.2" duckdb pyarrow pandas numpy openpyxl fastexcel cryptography msal
 
-      - name: Python syntax compilation check
+      - name: Python syntax compilation check (Linux)
+        if: runner.os != 'Windows'
         run: python3 -m compileall -q backend desktop plugins tests
+
+      - name: Python syntax compilation check (Windows)
+        if: runner.os == 'Windows'
+        run: python -m compileall -q backend desktop plugins tests
 
       - name: JavaScript syntax checks
         run: |
+          node --check backend/assets/echarts/echarts.min.js
           node --check backend/assets/echarts/lytrize_adapter.js
           node --check backend/assets/echarts/lytrize_live_filter.js
           node --check backend/assets/echarts/lytrize_map_gl.js
           node --check backend/assets/echarts/lytrize_map_3d.js
-          node --check docs/website/assets/js/layout.js
-          node --check docs/website/assets/js/main.js
-          node --check docs/website/assets/js/site-config.js
 
-      - name: Run headless contract & hardening test suite
-        run: python3 -m unittest tests/test_packaging_and_contracts.py tests/test_full_audit_hardening_r27.py -v
+      - name: Run full headless contract, behavioral & hardening test suite
+        run: python -m unittest tests/test_packaging_and_contracts.py tests/test_full_audit_hardening_r27.py tests/test_audit_remediation_r79.py -v

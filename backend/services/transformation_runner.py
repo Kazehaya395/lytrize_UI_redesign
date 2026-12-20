@@ -191,6 +191,30 @@ def preview_transformation(
             input_revision=rev,
         )
 
+    if is_sampled and total_rows > sample_df.height:
+        op_low = str(spec.operation or "").strip().lower()
+        expr_node = spec.expr if isinstance(spec.expr, dict) else (
+            spec.params.get("node") if isinstance(spec.params.get("node"), dict) else {}
+        )
+        expr_op = str(expr_node.get("op") or "").strip().lower()
+        effective_op = expr_op or op_low
+        bucket_method = str(
+            expr_node.get("method") or spec.params.get("method") or ""
+        ).strip().lower()
+        is_quantile_bucket = effective_op == "bucketize" and bucket_method in (
+            "quantile", "quantiles", "equal_freq", "percentile"
+        )
+        if effective_op in ("window", "moving_average") or is_quantile_bucket:
+            op_desc = (
+                "Quantile bucketing"
+                if is_quantile_bucket
+                else ("Moving average" if effective_op == "moving_average" else "Window calculation")
+            )
+            warnings.append(
+                f"{op_desc} preview is computed on a {sample_df.height:,}-row sample of "
+                f"{total_rows:,} total rows; exact boundaries/values may differ when applied to the full dataset."
+            )
+
     q_before = _build_source_quality(sample_df, spec)
     q_after = series_quality_counts(series)
     distinct_cnt: Optional[int] = None

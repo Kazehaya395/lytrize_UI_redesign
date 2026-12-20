@@ -15,7 +15,7 @@ from typing import Optional
 import polars as pl
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
+    QAbstractItemView, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QComboBox, QTableWidget, QTableWidgetItem, QHeaderView,
     QMessageBox, QFrame, QSizePolicy, QLineEdit, QRadioButton,
     QSplitter, QScrollArea,
@@ -28,6 +28,7 @@ from services.transformation_models import (
     validate_output_column_name,
 )
 from desktop.workers import TransformWorker
+from desktop.widgets.icon_registry import make_icon_title
 from desktop.widgets.table_index_header import auto_fit_index_header
 from desktop.widgets.resizable_table import apply_table_defaults, fit_columns_to_content
 
@@ -50,6 +51,7 @@ class DtypeTransformerPanel(QWidget):
         self._df: Optional[pl.DataFrame] = None
         self._worker = None
         self._syncing_splitter = False
+        self._preview_new_nulls: int = 0
 
         self._build_ui()
         self._connect_signals()
@@ -63,15 +65,22 @@ class DtypeTransformerPanel(QWidget):
         root.setSpacing(12)
 
         # -- Header --
-        header = QLabel("🔍 Data Type Inspector & Transformer")
-        header.setProperty("class", "sectionTitle")
-        root.addWidget(header)
+        header_wrap, _header_lbl = make_icon_title(
+            "studio.dtype_transformer",
+            "Data Type Inspector & Transformer",
+            icon_size=20,
+            title_class="sectionTitle",
+            spacing=8,
+        )
+        root.addWidget(header_wrap)
 
         # -- Current dtypes table --
         self.table_dtypes = QTableWidget()
         self.table_dtypes.setColumnCount(3)
         self.table_dtypes.setHorizontalHeaderLabels(["Column", "Current Dtype", "Sample Value"])
         self.table_dtypes.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.table_dtypes.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table_dtypes.setSelectionBehavior(QAbstractItemView.SelectRows)
         # Table styling handled by global _tables_qss
         # The dtypes table is this panel's main content: NO max-height cap.
         # It sits in the body row (stretch=3, below) so it covers ALL of the
@@ -159,7 +168,7 @@ class DtypeTransformerPanel(QWidget):
         preview_header_row.addStretch()
         # A close control so a large preview doesn't permanently squeeze the
         # panel -- the user can dismiss the result without losing anything.
-        self.btn_clear_preview = QPushButton("✖ Clear Preview")
+        self.btn_clear_preview = QPushButton("Clear Preview")
         self.btn_clear_preview.setVisible(False)
         # Highlighted accent style so the user can spot the dismiss control
         # at a glance (UI issue: the old dark-grey style was nearly invisible
@@ -194,9 +203,9 @@ class DtypeTransformerPanel(QWidget):
         # Buttons
         btn_row = QHBoxLayout()
         btn_row.addStretch()
-        self.btn_preview = QPushButton("🔎 Preview Conversion")
+        self.btn_preview = QPushButton("Preview Conversion")
         self.btn_preview.setProperty("kind", "primary")
-        self.btn_apply = QPushButton("🔄 Apply Transformation")
+        self.btn_apply = QPushButton("Apply Transformation")
         self.btn_apply.setEnabled(False)
         self.btn_apply.setProperty("kind", "success")
         btn_row.addWidget(self.btn_preview)
@@ -210,6 +219,7 @@ class DtypeTransformerPanel(QWidget):
         self.btn_apply.clicked.connect(self._on_apply)
         self.btn_clear_preview.clicked.connect(self._clear_preview)
         self.cmb_col.currentTextChanged.connect(self._on_col_changed)
+        self.table_dtypes.cellClicked.connect(self._on_dtype_row_clicked)
 
     def _on_splitter_moved(self, _pos: int, _index: int) -> None:
         """Handle the splitter moved event."""
@@ -276,8 +286,9 @@ class DtypeTransformerPanel(QWidget):
         # Populate dtype table (values centered per UI feedback)
         self.table_dtypes.setRowCount(len(df.columns))
         for i, col in enumerate(df.columns):
-            values = (col, str(df[col].dtype),
-                      str(df[col].item(0)) if len(df) > 0 else "")
+            non_null = df[col].drop_nulls().head(1)
+            sample_val = str(non_null.item(0)) if len(non_null) > 0 else ""
+            values = (col, str(df[col].dtype), sample_val)
             for j, val in enumerate(values):
                 item = QTableWidgetItem(val)
                 item.setTextAlignment(Qt.AlignCenter)
@@ -315,11 +326,21 @@ class DtypeTransformerPanel(QWidget):
         if idx >= 0:
             self.cmb_target_dtype.setCurrentIndex(idx)
 
+    def _on_dtype_row_clicked(self, row: int, _col: int) -> None:
+        """Select the clicked column in the transform dropdown."""
+        item = self.table_dtypes.item(row, 0)
+        if item is None:
+            return
+        idx = self.cmb_col.findText(item.text())
+        if idx >= 0 and idx != self.cmb_col.currentIndex():
+            self.cmb_col.setCurrentIndex(idx)
+
     def _clear_preview(self) -> None:
         """Dismiss the preview result, returning the panel to a compact state."""
         for widget in (self.lbl_preview_title, self.lbl_preview_stats, self.table_preview,
                        self.btn_clear_preview):
             widget.setVisible(False)
+        self._preview_new_nulls = 0
         self.btn_apply.setEnabled(False)
 
     def _nonsense_conversion(self, current_dtype: str, target: str) -> str:
@@ -426,6 +447,7 @@ class DtypeTransformerPanel(QWidget):
             fit_columns_to_content(self.table_preview)
 
             self._preview_rev = frame_revision_token(self._df)
+            self._preview_new_nulls = int(new_nulls)
             self.btn_apply.setEnabled(True)
             if new_nulls > 0:
                 action_note = (
@@ -462,6 +484,23 @@ class DtypeTransformerPanel(QWidget):
                 )
             except ValueError as exc:
                 QMessageBox.warning(self, "Invalid Output Column", str(exc))
+                return
+
+        if getattr(self, "_preview_new_nulls", 0) > 0:
+            dest_desc = (
+                f"new column '{out_col}'"
+                if create_new
+                else f"column '{col}' in place"
+            )
+            reply = QMessageBox.question(
+                self,
+                "Confirm Lossy Conversion",
+                f"Preview detected {self._preview_new_nulls:,} value(s) that could not be converted "
+                f"to '{target}' and will become Null in {dest_desc}.\n\nProceed with conversion?",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            if reply != QMessageBox.Yes:
                 return
 
         self.btn_apply.setEnabled(False)

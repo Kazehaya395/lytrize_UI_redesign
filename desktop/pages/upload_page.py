@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Optional
 
 import polars as pl
-from PySide6.QtCore import QSize, Qt, Signal, QTimer
+from PySide6.QtCore import QSize, Qt, Signal, QThread, QTimer
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
@@ -40,6 +40,29 @@ from desktop.widgets.applied_steps_panel import AppliedStepsPanel
 from services.column_roles import resolve_roles, value_sig_map
 
 log = logging.getLogger(__name__)
+
+
+class _CloudFileReadWorker(QThread):
+    """Load a downloaded cloud-cached file off the Qt main thread (preserving sheet_name)."""
+
+    loaded = Signal(object, object, object)  # (pl.DataFrame, PolarsDataset, source_spec)
+    failed = Signal(str)
+
+    def __init__(self, file_path: str, *, sheet_name=None, parent=None) -> None:
+        super().__init__(parent)
+        self._file_path = str(file_path or "")
+        self._sheet_name = sheet_name
+
+    def run(self) -> None:
+        try:
+            from services.session_refresh_service import load_replacement_file
+            df, polars_ds, new_spec = load_replacement_file(
+                self._file_path, sheet_name=self._sheet_name
+            )
+            self.loaded.emit(df, polars_ds, new_spec)
+        except Exception as exc:
+            log.error("Cloud file read failed: %s", exc)
+            self.failed.emit(str(exc))
 
 
 class UploadPage(QWidget):
@@ -338,6 +361,7 @@ class UploadPage(QWidget):
 
         # -- Transform Tools Tabs (hidden until data loaded) --
         self._transform_tabs = QTabWidget()
+        self._transform_tabs.setIconSize(QSize(18, 18))
 
 
         # Column Classification tab -- goes first since classifying column
@@ -350,7 +374,7 @@ class UploadPage(QWidget):
         # how Column Manager/Data Cleaner/etc. already behave.
         self._classifier_panel = ColumnClassifierPanel(self.bridge)
         self._classifier_panel.classification_confirmed.connect(self._on_classification_confirmed)
-        self._transform_tabs.addTab(self._classifier_panel, "🏷️ Column Classification")
+        self._transform_tabs.addTab(self._classifier_panel, get_icon("studio.column_classification"), "Column Classification")
 
         # Column Manager tab
         self._column_manager_panel = ColumnManagerPanel(self.bridge)
@@ -358,12 +382,12 @@ class UploadPage(QWidget):
         self._column_manager_panel.settings_width_changed.connect(
             lambda w: self._sync_transform_settings_width(self._column_manager_panel, w)
         )
-        self._transform_tabs.addTab(self._column_manager_panel, "🛠️ Column Manager")
+        self._transform_tabs.addTab(self._column_manager_panel, get_icon("studio.column_manager"), "Column Manager")
 
         # Semantic Metrics Studio tab
         self._metrics_panel = MetricsPanel(self.bridge)
         self._metrics_panel.metric_changed.connect(self._on_operation_applied)
-        self._transform_tabs.addTab(self._metrics_panel, "📐 Metrics")
+        self._transform_tabs.addTab(self._metrics_panel, get_icon("studio.metrics"), "Metrics")
 
         # Data Cleaner tab
         self._data_cleaner_panel = DataCleanerPanel(self.bridge)
@@ -371,7 +395,7 @@ class UploadPage(QWidget):
         self._data_cleaner_panel.settings_width_changed.connect(
             lambda w: self._sync_transform_settings_width(self._data_cleaner_panel, w)
         )
-        self._transform_tabs.addTab(self._data_cleaner_panel, "🧹 Data Cleaner")
+        self._transform_tabs.addTab(self._data_cleaner_panel, get_icon("studio.data_cleaner"), "Data Cleaner")
 
         # Dtype Transformer tab
         self._dtype_transformer_panel = DtypeTransformerPanel(self.bridge)
@@ -379,7 +403,7 @@ class UploadPage(QWidget):
         self._dtype_transformer_panel.settings_width_changed.connect(
             lambda w: self._sync_transform_settings_width(self._dtype_transformer_panel, w)
         )
-        self._transform_tabs.addTab(self._dtype_transformer_panel, "🔍 Dtype Transformer")
+        self._transform_tabs.addTab(self._dtype_transformer_panel, get_icon("studio.dtype_transformer"), "Dtype Transformer")
 
         # Excel Loader tab (hidden for CSV files)
         self._excel_loader_panel = ExcelLoaderPanel(self.bridge)
@@ -388,12 +412,12 @@ class UploadPage(QWidget):
         self._excel_loader_panel.settings_width_changed.connect(
             lambda w: self._sync_transform_settings_width(self._excel_loader_panel, w)
         )
-        self._transform_tabs.addTab(self._excel_loader_panel, "📑 Excel Sheets")
+        self._transform_tabs.addTab(self._excel_loader_panel, get_icon("studio.excel_sheets"), "Excel Sheets")
 
         # Applied Steps timeline & Undo/Redo / JSON Recipe tab
         self._applied_steps_panel = AppliedStepsPanel(self.bridge)
         self._applied_steps_panel.status_message.connect(self._on_operation_applied)
-        self._transform_tabs.addTab(self._applied_steps_panel, "📜 Applied Steps")
+        self._transform_tabs.addTab(self._applied_steps_panel, get_icon("studio.applied_steps"), "Applied Steps")
 
         # -- Splitter for resizable table / transform area --
         # Both panes live in the SAME splitter so a real drag handle appears
@@ -557,7 +581,7 @@ class UploadPage(QWidget):
         self.btn_import.setEnabled(False)
         self.btn_sync_now.setEnabled(False)
         label = cloud_ref.effective_filename() if cloud_ref is not None else Path(file_path).name
-        self.lbl_file.setText(f"⏳ Importing {label}…")
+        self.lbl_file.setText(f"Importing {label}…")
 
         self._import_worker = ImportWorker(file_path, self)
         self._import_worker.finished_ok.connect(self._on_import_finished)
@@ -612,7 +636,7 @@ class UploadPage(QWidget):
                 _interval = int(self.cmb_auto_sync.currentData() or 0)
                 if _interval > 0:
                     try:
-                        self._auto_sync_ctrl.configure(cloud_ref, interval_seconds=_interval)
+                        self._auto_sync_ctrl.configure(cloud_ref, interval_sec=_interval, row_count=int(getattr(df, 'height', 0) or 0))
                     except Exception:
                         pass
         self._update_cloud_sync_bar(cloud_ref, synced_note="Synced just now")
@@ -763,7 +787,7 @@ class UploadPage(QWidget):
     def _on_auto_sync_apply(self, _ref) -> None:
         """Handle the auto sync apply event."""
         if getattr(self, "_cloud_sync_worker", None) is None:
-            self._on_sync_now()
+            self._on_sync_now(interactive=False)
 
     def _on_auto_sync_notify(self, _ref) -> None:
         """Handle the auto sync notify event."""
@@ -775,12 +799,12 @@ class UploadPage(QWidget):
         self.cmb_auto_sync.setCurrentIndex(0)
         self.cmb_auto_sync.blockSignals(False)
 
-    def _on_sync_now(self) -> None:
+    def _on_sync_now(self, _checked: bool = False, *, interactive: bool = True) -> None:
         """Manually check connected cloud file(s) for changes and refresh if updated."""
         cloud_ref = getattr(self, "_active_cloud_ref", None)
         compose_cloud = getattr(self, "_active_compose_cloud_spec", None)
         if cloud_ref is None and isinstance(compose_cloud, dict) and compose_cloud.get("cloud_sources"):
-            self._on_sync_compose_cloud(compose_cloud)
+            self._on_sync_compose_cloud(compose_cloud, interactive=interactive)
             return
         if cloud_ref is None:
             return
@@ -795,7 +819,7 @@ class UploadPage(QWidget):
         self.progress.setVisible(True)
         self.lbl_cloud_status.setText("☁️ Checking for updates…")
 
-        worker = CloudSyncWorker(cloud_ref, parent=None)
+        worker = CloudSyncWorker(cloud_ref, interactive=interactive, parent=None)
         worker.status_changed.connect(lambda msg: self.lbl_cloud_status.setText(f"☁️ {msg}"))
         worker.progress_changed.connect(
             lambda pct: (
@@ -837,10 +861,129 @@ class UploadPage(QWidget):
         self._update_cloud_sync_bar(cloud_ref, synced_note=f"Up to date ({stamp})")
 
     def _on_cloud_sync_downloaded(self, cloud_ref, local_path: str) -> None:
-        """Handle the cloud sync downloaded event."""
+        """Non-destructive in-place refresh for a synced single cloud file."""
         self._finish_cloud_sync_worker()
+        existing_spec = dict(self.bridge.get("source_spec") or {}) if isinstance(self.bridge.get("source_spec"), dict) else {}
+        sheet_name = existing_spec.get("sheet_name")
+        self._pending_sync_cloud_ref = cloud_ref
+        self._pending_sync_local_path = local_path
+        self._pending_sync_sheet_name = sheet_name
+        self.progress.setRange(0, 0)
+        self.progress.setVisible(True)
+        self.lbl_cloud_status.setText("☁️ Refreshing dataset in place…")
+
+        reader = _CloudFileReadWorker(local_path, sheet_name=sheet_name, parent=self)
+        reader.loaded.connect(self._on_cloud_sync_frame_loaded)
+        reader.failed.connect(self._on_cloud_sync_failed)
+        reader.finished.connect(reader.deleteLater)
+        self._cloud_read_worker = reader
+        reader.start()
+
+    def _on_cloud_sync_frame_loaded(self, df: pl.DataFrame, polars_ds, new_spec: dict) -> None:
+        """Apply refreshed cloud frame in place, preserving model, pipeline, sheet_name & semantic catalog."""
+        from datetime import datetime
+        from services.session_refresh_service import infer_format_from_name, redact_source_spec
+
+        cloud_ref = getattr(self, "_pending_sync_cloud_ref", None) or getattr(self, "_active_cloud_ref", None)
+        local_path = str(getattr(self, "_pending_sync_local_path", "") or "")
+        sheet_name = getattr(self, "_pending_sync_sheet_name", None)
+        existing_spec = dict(self.bridge.get("source_spec") or {}) if isinstance(self.bridge.get("source_spec"), dict) else {}
+        saved_sem_cat = existing_spec.get("_semantic_catalog")
+
+        display_name = (
+            cloud_ref.effective_filename()
+            if cloud_ref is not None
+            else str(existing_spec.get("file_name") or Path(local_path).name or "dataset")
+        )
+        raw_spec = {
+            **existing_spec,
+            **(new_spec if isinstance(new_spec, dict) else {}),
+            "kind": "cloud",
+            "format": infer_format_from_name(display_name),
+            "file_name": display_name,
+            "label": display_name,
+            "source_path": local_path or existing_spec.get("source_path", ""),
+        }
+        if sheet_name is not None:
+            raw_spec["sheet_name"] = sheet_name
+        if cloud_ref is not None:
+            raw_spec["cloud_ref"] = cloud_ref.to_dict()
+        updated_spec = redact_source_spec(raw_spec, df=df)
+        if saved_sem_cat is not None:
+            updated_spec["_semantic_catalog"] = saved_sem_cat
+
+        self._current_file = local_path or self._current_file
+        self._active_cloud_ref = cloud_ref
+        self.bridge.set("source_spec", updated_spec)
+
+        model = getattr(self.bridge, "data_model", None)
+        out_df = df
+        if model is not None and getattr(model, "tables", None):
+            # Locate target table matching this cloud_ref (or fallback to active/default table)
+            ref_fid = str(getattr(cloud_ref, "file_id", "") or "")
+            target_tbl = ""
+            if ref_fid:
+                for tname, tmeta in model.tables.items():
+                    tcref = getattr(tmeta, "cloud_ref", None)
+                    if isinstance(tcref, dict) and str(tcref.get("file_id") or "") == ref_fid:
+                        target_tbl = tname
+                        break
+            if not target_tbl:
+                target_tbl = str(self.bridge.get("active_model_table") or model.default_table or "")
+            if target_tbl and target_tbl in model.tables:
+                self.bridge.pipeline.base_dfs[target_tbl] = df
+                if target_tbl == model.default_table:
+                    self.bridge.pipeline.base_df = df
+                if self.bridge.pipeline.steps:
+                    replayed, _errs = self.bridge.pipeline.replay(
+                        df, data_model=model, active_table=target_tbl, target_table=target_tbl
+                    )
+                    if replayed is not None:
+                        out_df = replayed
+                model.set_frame(target_tbl, out_df)
+                if cloud_ref is not None:
+                    model.tables[target_tbl].cloud_ref = cloud_ref.to_dict()
+                if local_path:
+                    model.tables[target_tbl].source_path = local_path
+                if sheet_name is not None:
+                    model.tables[target_tbl].sheet_name = sheet_name
+                try:
+                    from services.derived_table_service import recompute_derived_tables
+                    recompute_derived_tables(model)
+                except Exception:
+                    log.debug("recompute_derived_tables failed after cloud sync", exc_info=True)
+                active_tbl = str(self.bridge.get("active_model_table") or model.default_table or "")
+                active_df = model.get_frame(active_tbl) if active_tbl in model.tables else out_df
+                if active_df is None:
+                    active_df = out_df
+                self.bridge.set_df(active_df, reset_pipeline=False)
+                self.bridge.data_model_changed.emit(model)
+                self.bridge.state_changed.emit("model_table_updated", target_tbl)
+                self._sync_model_bar(model)
+            else:
+                self.bridge.set_df(out_df, reset_pipeline=False)
+        else:
+            self.bridge.pipeline.base_df = df
+            if self.bridge.pipeline.steps:
+                replayed, _errs = self.bridge.pipeline.replay(df)
+                if replayed is not None:
+                    out_df = replayed
+            if polars_ds is not None and not self.bridge.pipeline.steps:
+                self.bridge.set_polars_dataset(polars_ds)
+            self.bridge.set_df(out_df, reset_pipeline=False)
+
+        user_id = self.bridge.get("user_id")
+        if user_id:
+            self.bridge.save_df_snapshot_async(user_id)
+
         self.progress.setRange(0, 100)
-        self._start_file_import(local_path, cloud_ref=cloud_ref)
+        self.progress.setVisible(False)
+        self.btn_import.setEnabled(True)
+        self.btn_combine.setEnabled(True)
+        self.btn_sync_now.setEnabled(True)
+        self.lbl_file.setText(f"{display_name} — {out_df.shape[0]:,} rows × {out_df.shape[1]} columns")
+        stamp = datetime.now().strftime("%H:%M")
+        self._update_cloud_sync_bar(cloud_ref, synced_note=f"Synced ({stamp})")
 
     def _on_cloud_sync_failed(self, error: str) -> None:
         """Handle the cloud sync failed event."""
@@ -857,7 +1000,7 @@ class UploadPage(QWidget):
         )
         QMessageBox.warning(self, "Cloud Sync Error", error)
 
-    def _on_sync_compose_cloud(self, compose_spec: dict) -> None:
+    def _on_sync_compose_cloud(self, compose_spec: dict, *, interactive: bool = True) -> None:
         """Check all cloud sources in a composed Union/Join/Star Schema and re-compose if changed."""
         from desktop.widgets.cloud_import_dialog import MultiCloudSyncWorker
 
@@ -869,7 +1012,7 @@ class UploadPage(QWidget):
         self.progress.setVisible(True)
         self.lbl_cloud_status.setText("☁️ Checking cloud sources…")
 
-        worker = MultiCloudSyncWorker(compose_spec, parent=None)
+        worker = MultiCloudSyncWorker(compose_spec, interactive=interactive, parent=None)
         worker.status_changed.connect(lambda msg: self.lbl_cloud_status.setText(f"☁️ {msg}"))
         worker.progress_changed.connect(
             lambda pct: (
@@ -880,6 +1023,7 @@ class UploadPage(QWidget):
         )
         worker.up_to_date.connect(self._on_multi_cloud_sync_up_to_date)
         worker.synced.connect(self._on_multi_cloud_sync_synced)
+        worker.partial_failed.connect(self._on_multi_cloud_sync_partial_failed)
         worker.failed.connect(self._on_cloud_sync_failed)
         self._cloud_sync_worker = worker
         worker.start()
@@ -902,6 +1046,20 @@ class UploadPage(QWidget):
             synced_note=f"Up to date ({stamp})",
         )
 
+    def _on_multi_cloud_sync_partial_failed(self, updated_spec: dict, changed_names: list, table_errors: dict) -> None:
+        """Apply synced cloud tables while notifying about any tables that failed to sync."""
+        err_summary = "; ".join(f"{k}: {v}" for k, v in list((table_errors or {}).items())[:3])
+        if changed_names:
+            self.lbl_cloud_status.setText(f"⚠️ Partial sync ({len(table_errors)} error(s)) — applying updated tables…")
+            self._on_multi_cloud_sync_synced(updated_spec, changed_names)
+            QMessageBox.warning(
+                self,
+                "Partial Cloud Sync",
+                f"Updated {', '.join(changed_names)}, but some cloud tables could not sync:\n{err_summary}",
+            )
+        else:
+            self._on_cloud_sync_failed(err_summary or "One or more cloud tables failed to sync.")
+
     def _on_multi_cloud_sync_synced(self, updated_spec: dict, changed_names: list) -> None:
         """Handle the multi cloud sync synced event."""
         from services.dataset_composer import ComposeSource
@@ -917,6 +1075,7 @@ class UploadPage(QWidget):
                     name=str(item.get("name") or ""),
                     path=Path(str(item.get("path") or "")),
                     sheet_name=item.get("sheet_name"),
+                    separator=item.get("separator"),
                 )
             return item
 
@@ -937,22 +1096,146 @@ class UploadPage(QWidget):
                         new_jcs.append(jc_copy)
                 rebuilt["join_configs"] = new_jcs
 
+        # Preserve unchanged local tables in memory so local+cloud sync works even if a local file moved
+        existing_model = getattr(self.bridge, "data_model", None)
+        if mode == "model" and existing_model is not None and getattr(existing_model, "tables", None):
+            changed_set = {str(x) for x in (changed_names or [])}
+            preloaded: dict = {}
+            for _tname, _tmeta in existing_model.tables.items():
+                if getattr(_tmeta, "is_derived", False) or _tname in changed_set:
+                    continue
+                _f = existing_model.get_frame(_tname)
+                if _f is not None:
+                    preloaded[_tname] = _f
+            if preloaded:
+                rebuilt["preloaded_frames"] = preloaded
+
         self._last_compose_spec = rebuilt
         self.progress.setRange(0, 0)
         self.progress.setVisible(True)
         self.btn_import.setEnabled(False)
         self.btn_combine.setEnabled(False)
         self.btn_db.setEnabled(False)
-        self.lbl_file.setText(f"⏳ Re-composing updated cloud sources ({', '.join(changed_names[:3])})…")
+        self.lbl_file.setText(f"Re-composing updated cloud sources ({', '.join(changed_names[:3])})…")
 
+        self._pending_multi_sync_model = None
+        self._pending_multi_sync_polars = None
         worker = DatasetComposeWorker(rebuilt, self)
-        worker.finished_ok.connect(self._on_compose_finished)
-        worker.polars_ready.connect(self.bridge.set_polars_dataset)
-        worker.model_ready.connect(self.bridge.set_data_model)
+        worker.model_ready.connect(lambda m: setattr(self, "_pending_multi_sync_model", m))
+        worker.polars_ready.connect(lambda ds: setattr(self, "_pending_multi_sync_polars", ds))
+        worker.finished_ok.connect(self._on_multi_cloud_recompose_finished)
         worker.failed.connect(self._on_compose_failed)
         worker.finished.connect(worker.deleteLater)
         self._compose_worker = worker
         worker.start()
+
+    def _on_multi_cloud_recompose_finished(self, df: pl.DataFrame, summary: str, label: str) -> None:
+        """Non-destructive in-place refresh after multi-source cloud sync re-composition."""
+        from datetime import datetime
+        from services.session_refresh_service import redact_source_spec
+
+        self.progress.setRange(0, 100)
+        self.progress.setVisible(False)
+        self.btn_import.setEnabled(True)
+        self.btn_combine.setEnabled(True)
+        self.btn_db.setEnabled(True)
+        self.btn_sync_now.setEnabled(True)
+
+        existing_spec = dict(self.bridge.get("source_spec") or {}) if isinstance(self.bridge.get("source_spec"), dict) else {}
+        saved_sem_cat = existing_spec.get("_semantic_catalog")
+        raw_compose = getattr(self, "_last_compose_spec", None) or {}
+        existing_model = getattr(self.bridge, "data_model", None)
+        new_model = getattr(self, "_pending_multi_sync_model", None)
+        new_polars = getattr(self, "_pending_multi_sync_polars", None)
+        self._pending_multi_sync_model = None
+        self._pending_multi_sync_polars = None
+
+        compose_mode = str(raw_compose.get("mode") or ("model" if (existing_model or new_model) else "union"))
+        compose_source_spec = redact_source_spec({
+            **existing_spec,
+            "kind": "compose",
+            "format": "parquet",
+            "file_name": existing_spec.get("file_name") or f"{label}.parquet",
+            "label": existing_spec.get("label") or label,
+            "compose_mode": compose_mode,
+            "compose_spec": raw_compose,
+        }, df=df)
+        if saved_sem_cat is not None:
+            compose_source_spec["_semantic_catalog"] = saved_sem_cat
+        ser_cspec = compose_source_spec.get("compose_spec") if isinstance(compose_source_spec, dict) else None
+        if isinstance(ser_cspec, dict) and ser_cspec.get("cloud_sources"):
+            self._active_compose_cloud_spec = ser_cspec
+        self.bridge.set("source_spec", compose_source_spec)
+
+        out_df = df
+        if existing_model is not None and getattr(existing_model, "tables", None) and new_model is not None:
+            cloud_map = (ser_cspec.get("cloud_sources") if isinstance(ser_cspec, dict) else None) or {}
+            updated_tables: list[str] = []
+            for tname, tmeta in list(existing_model.tables.items()):
+                if getattr(tmeta, "is_derived", False):
+                    continue
+                if tname in getattr(new_model, "tables", {}):
+                    fresh_df = new_model.get_frame(tname)
+                    if fresh_df is None:
+                        continue
+                    self.bridge.pipeline.base_dfs[tname] = fresh_df
+                    if tname == existing_model.default_table:
+                        self.bridge.pipeline.base_df = fresh_df
+                    replayed = fresh_df
+                    if self.bridge.pipeline.steps:
+                        r_df, _errs = self.bridge.pipeline.replay(
+                            fresh_df, data_model=existing_model, active_table=tname, target_table=tname
+                        )
+                        if r_df is not None:
+                            replayed = r_df
+                    existing_model.set_frame(tname, replayed)
+                    new_tmeta = new_model.tables.get(tname)
+                    if new_tmeta is not None and getattr(new_tmeta, "source_path", ""):
+                        tmeta.source_path = new_tmeta.source_path
+                    if isinstance(cloud_map.get(tname), dict):
+                        tmeta.cloud_ref = dict(cloud_map[tname])
+                    updated_tables.append(tname)
+            try:
+                from services.derived_table_service import recompute_derived_tables
+                recompute_derived_tables(existing_model)
+            except Exception:
+                log.debug("recompute_derived_tables failed after multi-cloud sync", exc_info=True)
+            active_tbl = str(self.bridge.get("active_model_table") or existing_model.default_table or "")
+            active_df = existing_model.get_frame(active_tbl) if active_tbl in existing_model.tables else existing_model.default_frame()
+            if active_df is not None:
+                out_df = active_df
+            self.bridge.set_df(out_df, reset_pipeline=False)
+            self.bridge.data_model_changed.emit(existing_model)
+            self.bridge.state_changed.emit("model_table_updated", active_tbl or (updated_tables[0] if updated_tables else ""))
+            self._sync_model_bar(existing_model)
+        else:
+            if new_model is not None:
+                try:
+                    from services.derived_table_service import recompute_derived_tables
+                    recompute_derived_tables(new_model)
+                except Exception:
+                    pass
+                self.bridge.set_data_model(new_model)
+            self.bridge.pipeline.base_df = df
+            if self.bridge.pipeline.steps:
+                replayed, _errs = self.bridge.pipeline.replay(df)
+                if replayed is not None:
+                    out_df = replayed
+            if new_polars is not None and not self.bridge.pipeline.steps:
+                self.bridge.set_polars_dataset(new_polars)
+            self.bridge.set_df(out_df, reset_pipeline=False)
+
+        user_id = self.bridge.get("user_id")
+        if user_id:
+            self.bridge.save_df_snapshot_async(user_id)
+
+        self.lbl_file.setText(f"{label} — {out_df.shape[0]:,} rows × {out_df.shape[1]} columns")
+        stamp = datetime.now().strftime("%H:%M")
+        self._update_cloud_sync_bar(
+            None,
+            compose_spec=self._active_compose_cloud_spec,
+            synced_note=f"Synced ({stamp})",
+        )
 
     def _on_db_import(self) -> None:
         """Open the database connection dialog and load the chosen view."""
@@ -969,7 +1252,7 @@ class UploadPage(QWidget):
         self.progress.setValue(10)
         self.btn_db.setEnabled(False)
         self.btn_import.setEnabled(False)
-        self.lbl_file.setText("⏳ Loading from database…")
+        self.lbl_file.setText("Loading from database…")
         worker = DatabaseLoadWorker(spec, self)
         worker.finished_ok.connect(self._on_db_loaded)
         worker.polars_ready.connect(self.bridge.set_polars_dataset)
@@ -1091,10 +1374,10 @@ class UploadPage(QWidget):
             # Populate sheet browser and multi-sheet join controls from the workbook.
             self._excel_loader_panel.load_file(str(Path(self._current_file or "")))
             if excel_tab_index == -1:
-                self._transform_tabs.insertTab(0, self._excel_loader_panel, "📑 Excel Sheets")
+                self._transform_tabs.insertTab(0, self._excel_loader_panel, get_icon("studio.excel_sheets"), "Excel Sheets")
             elif excel_tab_index != 0:
                 self._transform_tabs.removeTab(excel_tab_index)
-                self._transform_tabs.insertTab(0, self._excel_loader_panel, "📑 Excel Sheets")
+                self._transform_tabs.insertTab(0, self._excel_loader_panel, get_icon("studio.excel_sheets"), "Excel Sheets")
             self._transform_tabs.setCurrentIndex(0)
         else:
             if excel_tab_index != -1:
@@ -1107,7 +1390,7 @@ class UploadPage(QWidget):
             self.bridge.save_df_snapshot_async(user_id)
 
         self.progress.setValue(100)
-        self.lbl_file.setText(f"✅ {display} — {df.shape[0]:,} rows × {df.shape[1]} columns")
+        self.lbl_file.setText(f"{display} — {df.shape[0]:,} rows × {df.shape[1]} columns")
 
         self.progress.setVisible(False)
         self.btn_import.setEnabled(True)
@@ -1138,7 +1421,7 @@ class UploadPage(QWidget):
         self.btn_import.setEnabled(False)
         self.btn_combine.setEnabled(False)
         self.btn_db.setEnabled(False)
-        self.lbl_file.setText(f"⏳ Combining datasets ({spec.get('mode', 'union')})…")
+        self.lbl_file.setText(f"Combining datasets ({spec.get('mode', 'union')})…")
 
         worker = DatasetComposeWorker(spec, self)
         worker.finished_ok.connect(self._on_compose_finished)
@@ -1172,12 +1455,17 @@ class UploadPage(QWidget):
         ser_cspec = compose_source_spec.get("compose_spec") if isinstance(compose_source_spec, dict) else None
         if isinstance(ser_cspec, dict) and ser_cspec.get("cloud_sources"):
             self._active_compose_cloud_spec = ser_cspec
+            _cur_dm = getattr(self.bridge, "data_model", None)
+            if _cur_dm is not None and getattr(_cur_dm, "tables", None):
+                for _cn, _cref in (ser_cspec.get("cloud_sources") or {}).items():
+                    if _cn in _cur_dm.tables and isinstance(_cref, dict) and _cref.get("file_id"):
+                        _cur_dm.tables[_cn].cloud_ref = dict(_cref)
         else:
             self._active_compose_cloud_spec = None
         self._ingest_loaded(
             df,
             source_name=f"{label}.parquet",
-            signature=f"composed:{label}:{df.height}x{df.width}",
+            signature=f"composed:{compose_mode}:{label}",
             is_excel=False,
             display=label,
             source_spec=compose_source_spec,
@@ -1263,11 +1551,31 @@ class UploadPage(QWidget):
                 return
             raw_name = str(self.bridge.get("file_name") or "Dataset")
             base_name = Path(raw_name).stem or "Dataset"
+            src_spec = self.bridge.get("source_spec")
+            src_path = str(
+                self.bridge.get("source_path")
+                or (src_spec.get("source_path") if isinstance(src_spec, dict) else "")
+                or getattr(self, "_current_file", "")
+                or ""
+            )
+            cloud_ref_dict = None
+            if getattr(self, "_active_cloud_ref", None) is not None:
+                try:
+                    cloud_ref_dict = self._active_cloud_ref.to_dict()
+                except Exception:
+                    cloud_ref_dict = None
+            elif isinstance(src_spec, dict) and isinstance(src_spec.get("cloud_ref"), dict):
+                cloud_ref_dict = dict(src_spec["cloud_ref"])
             model = promote_single_table_to_model(
                 df,
                 table_name=base_name,
-                source_path=str(self.bridge.get("source_path") or ""),
+                source_path=src_path,
             )
+            if model.default_table in model.tables:
+                if cloud_ref_dict:
+                    model.tables[model.default_table].cloud_ref = cloud_ref_dict
+                if isinstance(src_spec, dict) and src_spec.get("sheet_name") is not None:
+                    model.tables[model.default_table].sheet_name = src_spec.get("sheet_name")
             promoted = True
 
         active_tbl = str(self.bridge.get("active_model_table") or model.default_table or "")
@@ -1351,6 +1659,38 @@ class UploadPage(QWidget):
                     self.bridge.set_df(frame, reset_pipeline=False)
                 finally:
                     self._switching_model_table = False
+            # Keep source_spec.compose_spec.cloud_sources and sync bar aligned with edited model
+            _cs_map = {
+                tn: dict(tm.cloud_ref)
+                for tn, tm in updated.tables.items()
+                if isinstance(getattr(tm, "cloud_ref", None), dict) and tm.cloud_ref.get("file_id")
+            }
+            _spec = dict(self.bridge.get("source_spec") or {}) if isinstance(self.bridge.get("source_spec"), dict) else {}
+            if _cs_map:
+                _cspec = dict(_spec.get("compose_spec") or {}) if isinstance(_spec.get("compose_spec"), dict) else {"mode": "model"}
+                _cspec["mode"] = "model"
+                _cspec["cloud_sources"] = _cs_map
+                _cspec["sources"] = [
+                    {
+                        "name": tn,
+                        "path": str(getattr(tm, "source_path", "") or ""),
+                        "sheet_name": getattr(tm, "sheet_name", None),
+                        "separator": getattr(tm, "separator", None),
+                        **({"cloud_ref": dict(tm.cloud_ref)} if isinstance(getattr(tm, "cloud_ref", None), dict) and tm.cloud_ref.get("file_id") else {}),
+                    }
+                    for tn, tm in updated.tables.items()
+                    if not getattr(tm, "is_derived", False)
+                ]
+                _spec["kind"] = "compose"
+                _spec["compose_mode"] = "model"
+                _spec["compose_spec"] = _cspec
+                self.bridge.set("source_spec", _spec)
+                self._active_cloud_ref = None
+                self._active_compose_cloud_spec = _cspec
+                self._update_cloud_sync_bar(None, compose_spec=_cspec)
+            elif self._active_compose_cloud_spec is not None:
+                self._active_compose_cloud_spec = None
+                self._update_cloud_sync_bar(self._active_cloud_ref)
             self._sync_model_bar(updated)
         except Exception as exc:
             QMessageBox.critical(self, "Edit Relationships Failed", str(exc))
@@ -1385,7 +1725,7 @@ class UploadPage(QWidget):
             else:
                 self.bridge.set_df(frame, reset_pipeline=False)
             self.lbl_file.setText(
-                f"🧩 {table_name} ({model.tables[table_name].role.upper()}) — "
+                f"{table_name} ({model.tables[table_name].role.upper()}) — "
                 f"{frame.height:,} rows × {frame.width} columns"
             )
         finally:
@@ -1394,16 +1734,51 @@ class UploadPage(QWidget):
     def _on_df_changed(self, df: pl.DataFrame) -> None:
         """Handle a DataFrame change from the session bridge."""
         model = getattr(self.bridge, "data_model", None)
+        active_tbl = (
+            str(self.bridge.get("active_model_table") or getattr(model, "default_table", "") or "")
+            if model is not None
+            else ""
+        )
+        df_sig = (
+            id(df),
+            df.shape if df is not None else None,
+            tuple(df.columns) if df is not None else (),
+            id(model) if model is not None else 0,
+            getattr(model, "version", 0) if model is not None else 0,
+            active_tbl,
+        )
+        if getattr(self, "_last_df_changed_sig", None) == df_sig:
+            return
+        self._last_df_changed_sig = df_sig
+
         if (
             model is not None
             and df is not None
             and not getattr(self, "_switching_model_table", False)
         ):
-            active_tbl = str(self.bridge.get("active_model_table") or model.default_table or "")
             if active_tbl and active_tbl in model.tables:
                 try:
                     model.set_frame(active_tbl, df)
+                    if not getattr(model.tables.get(active_tbl), "is_derived", False):
+                        try:
+                            from services.derived_table_service import recompute_derived_tables
+                            recomputed = recompute_derived_tables(model)
+                            if recomputed:
+                                self.bridge.data_model_changed.emit(model)
+                                for dt_name in recomputed:
+                                    self.bridge.state_changed.emit("model_table_updated", dt_name)
+                        except Exception:
+                            log.debug("recompute_derived_tables failed after edit on %s", active_tbl, exc_info=True)
+                    self.bridge.state_changed.emit("model_table_updated", active_tbl)
                     self._sync_model_bar(model)
+                    self._last_df_changed_sig = (
+                        id(df),
+                        df.shape,
+                        tuple(df.columns),
+                        id(model),
+                        getattr(model, "version", 0),
+                        active_tbl,
+                    )
                 except Exception:
                     log.debug("Could not sync cleaned frame back to model table %s", active_tbl, exc_info=True)
         # 1d: go through the preview path, not straight into the model. The
@@ -1676,8 +2051,8 @@ class UploadPage(QWidget):
 
         num_cols, cat_cols, dt_cols = self._effective_classification(df)
         self.lbl_stats.setText(
-            f"🔢 {len(num_cols)} numeric  ·  🔤 {len(cat_cols)} text"
-            f"  ·  📅 {len(dt_cols)} datetime"
+            f"{len(num_cols)} numeric  ·  {len(cat_cols)} text"
+            f"  ·  {len(dt_cols)} datetime"
         )
 
     def _auto_fit_index_width(self) -> None:
@@ -1830,6 +2205,21 @@ class UploadPage(QWidget):
         self._update_preview_label()
         self._refresh_table_preserving_filter()
         if df is not None:
+            model = getattr(self.bridge, "data_model", None)
+            if model is not None and getattr(model, "tables", None):
+                active_tbl = str(self.bridge.get("active_model_table") or model.default_table or "")
+                if active_tbl and active_tbl in model.tables and not getattr(model.tables.get(active_tbl), "is_derived", False):
+                    try:
+                        model.set_frame(active_tbl, df)
+                        from services.derived_table_service import recompute_derived_tables
+                        recomputed = recompute_derived_tables(model)
+                        if recomputed:
+                            self.bridge.data_model_changed.emit(model)
+                            for dt_name in recomputed:
+                                self.bridge.state_changed.emit("model_table_updated", dt_name)
+                        self._sync_model_bar(model)
+                    except Exception:
+                        log.debug("recompute_derived_tables failed in _on_operation_applied", exc_info=True)
             self._column_manager_panel.set_dataframe(df)
             self._data_cleaner_panel.set_dataframe(df)
             self._dtype_transformer_panel.set_dataframe(df)
@@ -1863,6 +2253,17 @@ class UploadPage(QWidget):
         )
         if reply != QMessageBox.Yes:
             return
+        try:
+            from modules.report_data import clear_payload_caches
+            clear_payload_caches()
+        except Exception:
+            pass
+        try:
+            from modules.echarts_export import clear_export_caches
+            clear_export_caches()
+        except Exception:
+            pass
+        self._last_df_changed_sig = None
         try:
             self.bridge.clear_session()
         except Exception as exc:
@@ -1939,9 +2340,9 @@ class UploadPage(QWidget):
                 f"{scope} × {df.shape[1]} columns",
             )
             self.lbl_file.setText(
-                f"💾 Saved {Path(file_path).name} — {scope}"
+                f"Saved {Path(file_path).name} — {scope}"
                 if filtered_out
-                else f"💾 Saved to {Path(file_path).name}"
+                else f"Saved to {Path(file_path).name}"
             )
         except Exception as exc:
             QMessageBox.critical(self, "Save Failed", f"Failed to save CSV:\n{exc}")
@@ -1990,11 +2391,11 @@ class UploadPage(QWidget):
         self._update_preview_label()
         self.btn_go_analysis.setEnabled(True)
         self.lbl_file.setText(
-            f"✅ {disp_name} [{sheet_name}] — {df.shape[0]:,} rows × {df.shape[1]} columns"
+            f"{disp_name} [{sheet_name}] — {df.shape[0]:,} rows × {df.shape[1]} columns"
         )
         if getattr(self, "_excel_loader_panel", None) is not None:
             self._excel_loader_panel.notify_applied(
-                f"✅ Applied sheet '{sheet_name}' ({df.shape[0]:,} rows × {df.shape[1]} cols) and recorded in Applied Steps."
+                f"Applied sheet '{sheet_name}' ({df.shape[0]:,} rows × {df.shape[1]} cols) and recorded in Applied Steps."
             )
 
     def _on_excel_merged_ready(self, df: pl.DataFrame, summary: str) -> None:
@@ -2023,10 +2424,10 @@ class UploadPage(QWidget):
         self._on_preview_mode()
         self._update_preview_label()
         self.btn_go_analysis.setEnabled(True)
-        self.lbl_file.setText(f"✅ Merged table — {df.shape[0]:,} rows × {df.shape[1]} columns")
+        self.lbl_file.setText(f"Merged table — {df.shape[0]:,} rows × {df.shape[1]} columns")
         if getattr(self, "_excel_loader_panel", None) is not None:
             self._excel_loader_panel.notify_applied(
-                f"✅ Merged table applied ({df.shape[0]:,} rows × {df.shape[1]} cols) and recorded in Applied Steps."
+                f"Merged table applied ({df.shape[0]:,} rows × {df.shape[1]} cols) and recorded in Applied Steps."
             )
 
     # -- Column classification -----------------------------------------------

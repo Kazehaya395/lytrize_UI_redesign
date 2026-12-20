@@ -304,7 +304,7 @@ class KpiDialog(QDialog):
             "delta are calculated and coloured. Scoped automatically to this "
             "KPI's category/formula.")
         hint.setWordWrap(True)
-        hint.setStyleSheet("font-size: 11px; opacity: 0.75;")
+        hint.setStyleSheet("font-size: 11px; color: palette(dark);")
         lay.addWidget(hint)
 
         vis_row = QWidget()
@@ -344,7 +344,7 @@ class KpiDialog(QDialog):
         shape_lay.addWidget(self.cb_spark_type, 1)
         shape_lay.addWidget(self.chk_spark_smooth)
         lbl_w = QLabel("Stroke")
-        lbl_w.setStyleSheet("font-size: 11px; opacity: 0.75;")
+        lbl_w.setStyleSheet("font-size: 11px; color: palette(dark);")
         shape_lay.addWidget(lbl_w)
         shape_lay.addWidget(self.sp_spark_width)
         lay.addWidget(_field_row("Chart style", shape_row))
@@ -425,7 +425,7 @@ class KpiDialog(QDialog):
             "change other KPI cards. Leave controls on Auto to inherit the "
             "board theme.")
         style_hint.setWordWrap(True)
-        style_hint.setStyleSheet("font-size: 11px; opacity: 0.75;")
+        style_hint.setStyleSheet("font-size: 11px; color: palette(dark);")
         style_lay.addWidget(style_hint)
 
         sw_widget = QWidget()
@@ -562,7 +562,7 @@ class KpiDialog(QDialog):
         btn.clicked.connect(lambda: self._pick_style_color(key))
         label = QLabel(text)
         label.setAlignment(Qt.AlignCenter)
-        label.setStyleSheet("font-size: 10px; opacity: 0.75;")
+        label.setStyleSheet("font-size: 10px; color: palette(dark);")
         v.addWidget(btn)
         v.addWidget(label)
         self._style_buttons[key] = btn
@@ -788,7 +788,7 @@ class KpiDialog(QDialog):
         self.lbl_preview_spark.setFixedHeight(34)
         self.lbl_preview_delta = QLabel("")
 
-        self.lbl_preview_label.setStyleSheet("font-size: 12px; opacity: 0.78;")
+        self.lbl_preview_label.setStyleSheet("font-size: 12px; color: palette(dark);")
         self.lbl_preview_value.setStyleSheet("font-size: 28px; font-weight: 700;")
         self.lbl_preview_delta.setStyleSheet("font-size: 11px; font-weight: 600;")
 
@@ -1140,7 +1140,7 @@ class KpiDialog(QDialog):
             lbl_txt = lbl_txt.upper()
         self.lbl_preview_label.setText(lbl_txt)
         lbl_sz = int(ov.get("label_size") or 12)
-        lbl_col = f"color: {ov['label_color']};" if ov.get("label_color") else "opacity: 0.78;"
+        lbl_col = f"color: {ov['label_color']};" if ov.get("label_color") else "color: palette(dark);"
         font_css = ""
         if ov.get("font_family"):
             # The preview has to show the chosen typeface, or the picker looks

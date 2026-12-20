@@ -77,7 +77,7 @@ class _MetadataProbeWorker(QThread):
 
             ref = self._ref if isinstance(self._ref, CloudFileRef) else CloudFileRef.from_dict(self._ref)
             provider = get_provider(ref.provider)
-            probe = provider.check_metadata(ref)
+            probe = provider.check_metadata(ref, interactive=False)
             if probe.not_modified or not probe.changed:
                 self.unchanged.emit(ref)
             else:

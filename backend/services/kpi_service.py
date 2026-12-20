@@ -90,9 +90,29 @@ def _require_col(df: pl.DataFrame, col: Optional[str]) -> Optional[str]:
     return col
 
 
-def _numeric_expr(col: str) -> pl.Expr:
-    """Perform numeric expr."""
-    return pl.col(col).cast(pl.Float64, strict=False)
+def _is_date_or_datetime(dtype: Any) -> bool:
+    """Return True for pl.Date or any parameterized/tz-aware pl.Datetime."""
+    if dtype is None:
+        return False
+    if dtype == pl.Date or isinstance(dtype, pl.Datetime):
+        return True
+    try:
+        return bool(dtype.is_temporal() and dtype not in (pl.Time, pl.Duration))
+    except Exception:
+        return False
+
+
+def _numeric_expr(col: str, df: Optional[pl.DataFrame] = None, *, dtype: Any = None) -> pl.Expr:
+    """Cast *col* to Float64 with currency-string support and NaN->null sanitization."""
+    if dtype is None and df is not None and col in getattr(df, "columns", []):
+        try:
+            dtype = df.schema[col]
+        except Exception:
+            dtype = None
+    if dtype is not None:
+        from services.expression_engine import _to_numeric_expr
+        return _to_numeric_expr(pl.col(col), dtype, pl.Float64).fill_nan(None)
+    return pl.col(col).cast(pl.Float64, strict=False).fill_nan(None)
 
 
 # Unit suffixes a KPI value can be shown in.
@@ -318,7 +338,7 @@ def date_columns(df):
     out = []
     for c in frame.columns:
         try:
-            if frame[c].dtype in (pl.Date, pl.Datetime):
+            if _is_date_or_datetime(frame[c].dtype):
                 out.append(str(c))
         except Exception:
             continue
@@ -354,17 +374,17 @@ def distinct_values(df, col, limit=2000):
 
 def _kpi_sum(df: pl.DataFrame, col: str) -> Any:
     """Perform kpi sum."""
-    return df.select(_numeric_expr(col).sum()).item()
+    return df.select(_numeric_expr(col, df).sum()).item()
 
 
 def _kpi_mean(df: pl.DataFrame, col: str) -> Any:
     """Perform kpi mean."""
-    return df.select(_numeric_expr(col).mean()).item()
+    return df.select(_numeric_expr(col, df).mean()).item()
 
 
 def _kpi_median(df: pl.DataFrame, col: str) -> Any:
     """Perform kpi median."""
-    return df.select(_numeric_expr(col).median()).item()
+    return df.select(_numeric_expr(col, df).median()).item()
 
 
 def _kpi_count(df: pl.DataFrame) -> Any:
@@ -381,17 +401,17 @@ def _kpi_count_nonnull(df: pl.DataFrame, col: str) -> Any:
 
 def _kpi_min(df: pl.DataFrame, col: str) -> Any:
     """Perform kpi min."""
-    return df.select(_numeric_expr(col).min()).item()
+    return df.select(_numeric_expr(col, df).min()).item()
 
 
 def _kpi_max(df: pl.DataFrame, col: str) -> Any:
     """Perform kpi max."""
-    return df.select(_numeric_expr(col).max()).item()
+    return df.select(_numeric_expr(col, df).max()).item()
 
 
 def _kpi_std(df: pl.DataFrame, col: str) -> Any:
     """Perform kpi std."""
-    return df.select(_numeric_expr(col).std()).item()
+    return df.select(_numeric_expr(col, df).std()).item()
 
 
 def _kpi_nunique(df: pl.DataFrame, col: str) -> Any:
@@ -406,7 +426,7 @@ def _kpi_missing(df: pl.DataFrame, col: str) -> Any:
 
 def _kpi_date_range(df: pl.DataFrame, col: str) -> Any:
     """Perform kpi date range."""
-    if df[col].dtype in (pl.Date, pl.Datetime):
+    if _is_date_or_datetime(df[col].dtype):
         min_v = df.select(pl.col(col).min()).item()
         max_v = df.select(pl.col(col).max()).item()
         return f"{min_v} to {max_v}"
@@ -429,12 +449,12 @@ def _filtered(df: pl.DataFrame, col: Optional[str], val: Any) -> pl.DataFrame:
 def _kpi_share(df: pl.DataFrame, col: str, group_col: str, filter_val: Any) -> Any:
     """Perform kpi share."""
     if group_col and group_col in df.columns:
-        total = df.select(_numeric_expr(col).sum()).item()
+        total = df.select(_numeric_expr(col, df).sum()).item()
         if total == 0 or total is None:
             return 0.0
         if filter_val is not None:
             sub = _filtered(df, group_col, filter_val)
-            sub_sum = sub.select(_numeric_expr(col).sum()).item()
+            sub_sum = sub.select(_numeric_expr(col, sub).sum()).item()
         else:
             sub_sum = 0.0
         return (sub_sum or 0) / total * 100
@@ -464,7 +484,7 @@ def _kpi_extreme_cat(df: pl.DataFrame, group_col: str, metric_col: str,
         return "--"
     try:
         result = (df.group_by(group_col)
-                  .agg(_numeric_expr(metric_col).sum().alias("total"))
+                  .agg(_numeric_expr(metric_col, df).sum().alias("total"))
                   .filter(pl.col("total").is_not_null())
                   .sort("total", descending=top)
                   .head(1))
@@ -510,7 +530,7 @@ def _kpi_period_change(df: pl.DataFrame, filter_col: str, col: str, *,
         totals = (frame.with_columns(pl.col("__date").dt.truncate(interval)
                                      .alias("__period"))
                   .group_by("__period")
-                  .agg(_numeric_expr(col).sum().alias("__total")))
+                  .agg(_numeric_expr(col, df).sum().alias("__total")))
         if totals.height < 2:
             return None
         ordered = totals.sort("__period")
@@ -545,7 +565,7 @@ def _date_expr(df: pl.DataFrame, column: str) -> pl.Expr:
     whole calculation.
     """
     dtype = df[column].dtype
-    if dtype in (pl.Date, pl.Datetime):
+    if _is_date_or_datetime(dtype):
         return pl.col(column).cast(pl.Datetime)
     if dtype == pl.Utf8:
         return pl.coalesce(
@@ -635,9 +655,7 @@ def _infer_date_col(frame, schema: dict, preferred: Optional[str]) -> Optional[s
     if preferred and preferred in schema:
         return preferred
     temporal = [name for name, dtype in schema.items()
-                if dtype in (pl.Date, pl.Datetime)
-                or (hasattr(dtype, "is_temporal") and dtype.is_temporal()
-                    and dtype not in (pl.Time, pl.Duration))]
+                if _is_date_or_datetime(dtype)]
     if len(temporal) >= 1:
         return temporal[0]
     # Also detect date-shaped string columns (e.g. CSV "trans_date_trans_time"
@@ -736,7 +754,7 @@ def _attach_trend(result: dict, data, kpi_type: str, kwargs: dict) -> dict:
     bucket_col = pl.col("__trend_date").dt.truncate(interval).alias("__period")
     metric_expr = None
     if measure and measure in schema:
-        metric_expr = _numeric_expr(measure)
+        metric_expr = _numeric_expr(measure, dtype=schema.get(measure))
         if hasattr(schema[measure], "is_float") and schema[measure].is_float():
             metric_expr = metric_expr.fill_nan(None)
 
@@ -820,9 +838,6 @@ def _attach_trend(result: dict, data, kpi_type: str, kwargs: dict) -> dict:
                             if row[0] is not None and row[1] is not None and math.isfinite(float(row[1]))
                         ]
                         trend = _pts[-tail_cap:]
-                        if len(trend) >= 2:
-                            result["trend"] = trend
-                        return result
                 except Exception:
                     log.debug("Semantic trend failed for %r", _expr_text, exc_info=True)
                     return result
@@ -841,33 +856,36 @@ def _attach_trend(result: dict, data, kpi_type: str, kwargs: dict) -> dict:
         else:
             agg_expr = metric_expr.sum().alias("__value")
 
-        grouped = (scoped.group_by(bucket_col)
-                   .agg(agg_expr)
-                   .sort("__period").tail(tail_cap + (1 if key in {"mom", "yoy"} else 0)))
-        if isinstance(grouped, pl.LazyFrame):
-            grouped = grouped.collect()
-        raw_pts = [[str(period), float(value)] for period, value in grouped.iter_rows()
-                   if period is not None and value is not None and math.isfinite(float(value))]
-        if key == "running" and raw_pts:
-            acc = 0.0
-            for p_lbl, v_num in raw_pts:
-                acc += v_num
-                trend.append([p_lbl, acc])
-        elif key in {"mom", "yoy"} and len(raw_pts) >= 3:
-            for idx_p in range(1, len(raw_pts)):
-                prev_v = raw_pts[idx_p - 1][1]
-                cur_v = raw_pts[idx_p][1]
-                if prev_v != 0:
-                    trend.append([raw_pts[idx_p][0], (cur_v - prev_v) / abs(prev_v) * 100.0])
-        else:
-            trend = raw_pts[-tail_cap:]
+        if not trend:
+            grouped = (scoped.group_by(bucket_col)
+                       .agg(agg_expr)
+                       .sort("__period").tail(tail_cap + (1 if key in {"mom", "yoy"} else 0)))
+            if isinstance(grouped, pl.LazyFrame):
+                grouped = grouped.collect()
+            raw_pts = [[str(period), float(value)] for period, value in grouped.iter_rows()
+                       if period is not None and value is not None and math.isfinite(float(value))]
+            if key == "running" and raw_pts:
+                acc = 0.0
+                for p_lbl, v_num in raw_pts:
+                    acc += v_num
+                    trend.append([p_lbl, acc])
+            elif key in {"mom", "yoy"} and len(raw_pts) >= 3:
+                for idx_p in range(1, len(raw_pts)):
+                    prev_v = raw_pts[idx_p - 1][1]
+                    cur_v = raw_pts[idx_p][1]
+                    if prev_v != 0:
+                        trend.append([raw_pts[idx_p][0], (cur_v - prev_v) / abs(prev_v) * 100.0])
+            else:
+                trend = raw_pts[-tail_cap:]
+
+    if date_col:
+        result["trend_date_col"] = date_col
+    color_mode = str(spark_cfg.get("color_mode") or "auto").strip().lower()
+    inverted = (color_mode == "invert") or bool(spark_cfg.get("invert_polarity"))
 
     if len(trend) >= 2:
         result["trend"] = trend
         first, last = trend[0][1], trend[-1][1]
-        # For KPIs that ALREADY report a signed percentage change (MoM, YoY,
-        # vs_mean, mom_given), never attach a contradictory first-vs-last
-        # delta badge underneath a negative headline (e.g. "+94.0%" under "-12.2%").
         headline_change = result.get("change_pct")
         if headline_change is not None:
             try:
@@ -877,30 +895,32 @@ def _attach_trend(result: dict, data, kpi_type: str, kwargs: dict) -> dict:
         else:
             pct = ((last - first) / abs(first) * 100.0) if first else None
 
-        headline_neg = _headline_is_negative(result)
-        numeric_up = (pct >= 0) if pct is not None else (last >= first)
-        # Smart KPI-aware Auto polarity: negative headline KPI OR negative
-        # scoped trend -> negative ("down"); Invert mode flips good/bad color.
-        effective_up = (not headline_neg) and numeric_up
-        color_mode = str(spark_cfg.get("color_mode") or "auto").strip().lower()
-        if color_mode == "invert" or spark_cfg.get("invert_polarity"):
-            effective_up = not effective_up
-
-        result["trend_direction"] = "up" if effective_up else "down"
+        is_flat = (pct is not None and abs(pct) < 1e-6) or (pct is None and abs(last - first) < 1e-9)
+        numeric_up = (pct > 0) if pct is not None else (last > first)
+        if is_flat:
+            result["trend_polarity"] = "neutral"
+            result["trend_direction"] = "flat"
+        else:
+            is_good = (not numeric_up) if inverted else numeric_up
+            result["trend_polarity"] = "good" if is_good else "bad"
+            result["trend_direction"] = "up" if is_good else "down"
         result["trend_change_pct"] = pct
         if spark_cfg.get("show_delta") is False:
             result["delta"] = ""
+        elif is_flat:
+            result["delta"] = "\u2014 0.0%"
         elif key in {"mom", "yoy", "mom_given", "vs_mean"} and headline_change is not None:
-            # Headline already shows the exact %; keep sub-badge concise & consistent
             arrow = "\u25b2" if numeric_up else "\u25bc"
             result["delta"] = f"{arrow} {abs(float(headline_change)):.1f}%"
         elif pct is not None:
             arrow = "\u25b2 " if numeric_up else "\u25bc "
             result["delta"] = arrow + f"{abs(pct):.1f}%"
         else:
-            result["delta"] = "\u25b2" if numeric_up else "\u25bc"
+            result["delta"] = "\u25b2 New" if numeric_up else "\u25bc \u2014"
     elif _headline_is_negative(result):
-        result["trend_direction"] = "down"
+        is_good = inverted
+        result["trend_polarity"] = "good" if is_good else "bad"
+        result["trend_direction"] = "up" if is_good else "down"
     return result
 
 
@@ -1158,7 +1178,7 @@ def _evaluate(df: pl.DataFrame, key: str, col, group_col, metric_col,
                 "", f" ({pct:.1f}%)", None)
     if key == "std":
         name = _require(col)
-        return (fmt_num(df.select(_numeric_expr(name).std()).item()),
+        return (fmt_num(df.select(_numeric_expr(name, df).std()).item()),
                 label or f"Std dev {name}", "", "", None)
 
     # -- Simple numeric aggregates ----------------------------------------
@@ -1166,14 +1186,14 @@ def _evaluate(df: pl.DataFrame, key: str, col, group_col, metric_col,
         name = _require(col)
         aggregate = {"sum": "sum", "mean": "mean", "median": "median",
                      "min": "min", "max": "max"}[key]
-        v = df.select(getattr(_numeric_expr(name), aggregate)()).item()
+        v = df.select(getattr(_numeric_expr(name, df), aggregate)()).item()
         short = {"sum": "Total", "mean": "Avg", "median": "Median",
                  "min": "Min", "max": "Max"}[key]
         return fmt_num(v), label or f"{short} {name}", "", "", None
 
     if key == "date_range":
         name = _require(col, "Pick a date column")
-        if df[name].dtype not in (pl.Date, pl.Datetime):
+        if not _is_date_or_datetime(df[name].dtype):
             return "--", label or f"Range of {name}", "", "", None
         low, high = df.select(pl.col(name).min().alias("__min"),
                               pl.col(name).max().alias("__max")).row(0)
@@ -1184,21 +1204,21 @@ def _evaluate(df: pl.DataFrame, key: str, col, group_col, metric_col,
     # -- Share of a total --------------------------------------------------
     if key == "share":
         name = _require(col)
-        total = df.select(_numeric_expr(name).sum()).item()
+        total = df.select(_numeric_expr(name, df).sum()).item()
         if not total:
             return "0.0", label or f"{filter_val} share", "", "%", None
         sub = _filtered(df, group_col, filter_val)
-        sub_sum = sub.select(_numeric_expr(name).sum()).item() or 0
+        sub_sum = sub.select(_numeric_expr(name, sub).sum()).item() or 0
         return (fmt_pct(sub_sum / total * 100),
                 label or f"{filter_val} share of {name}", "", "%", None)
 
     if key == "vs_mean":
         name = _require(col)
-        avg = df.select(_numeric_expr(name).mean()).item()
+        avg = df.select(_numeric_expr(name, df).mean()).item()
         if not avg:
             return "--", label or f"{filter_val} vs avg {name}", "", "%", None
         sub = _filtered(df, group_col, filter_val)
-        v = sub.select(_numeric_expr(name).mean()).item()
+        v = sub.select(_numeric_expr(name, sub).mean()).item()
         if v is None:
             return "--", label or f"{filter_val} vs avg {name}", "", "%", None
         pct = (v - avg) / abs(avg) * 100
@@ -1240,7 +1260,7 @@ def _evaluate(df: pl.DataFrame, key: str, col, group_col, metric_col,
         if frame.height == 0:
             return "--", label or f"Running total {name}", "", "", None
         total, latest = frame.select(
-            _numeric_expr(name).sum(), pl.col("__date").max()).row(0)
+            _numeric_expr(name, frame).sum(), pl.col("__date").max()).row(0)
         return (fmt_num(total), label or f"Running total {name}",
                 "", "" if latest is None else f" to {latest:%d %b %y}", None)
 
@@ -1279,7 +1299,7 @@ def _kpi_month_pair(df: pl.DataFrame, filter_col, col, baseline_period):
         def _sum(y, m):
             return frame.filter((pl.col("__date").dt.year() == y)
                                 & (pl.col("__date").dt.month() == m)) \
-                .select(_numeric_expr(col).sum()).item()
+                .select(_numeric_expr(col, frame).sum()).item()
 
         return _sum(year, month), _sum(next_year, next_month)
     except Exception as exc:

@@ -253,7 +253,7 @@ class AdvancedChartSettings(CategoricalSettings):
 
     def collect_values(self):
         """Collect values."""
-        values = dict(super().collect_values())
+        values = {}
         for key in ("source_col", "target_col", "target_mode", "target_value", "target_agg",
                     "stage3_col", "stage4_col",
                     "value_col", "agg", "entity_col", "null_policy",
@@ -269,71 +269,76 @@ class AdvancedChartSettings(CategoricalSettings):
 
     def prefill(self, values):
         """Perform prefill."""
-        super().prefill(values)
-        values = dict(values or {})
-        defaults_by_key = {k: dflt for k, _choices, dflt in self._choices()}
-        for key, widget in self._extra_fields.items():
-            selected = values.get(key)
-            if key == "palette" and isinstance(selected, (list, tuple)):
+        _prev_suppress = getattr(self, '_suppress', False)
+        self._suppress = True
+        try:
+            super().prefill(values)
+            values = dict(values or {})
+            defaults_by_key = {k: dflt for k, _choices, dflt in self._choices()}
+            for key, widget in self._extra_fields.items():
+                selected = values.get(key)
+                if key == "palette" and isinstance(selected, (list, tuple)):
+                    try:
+                        from modules.charts import PALETTES
+                        sel_list = list(selected)
+                        selected = next((k for k, v in PALETTES.items() if list(v) == sel_list), None)
+                    except Exception:
+                        selected = None
                 try:
-                    from modules.charts import PALETTES
-                    sel_list = list(selected)
-                    selected = next((k for k, v in PALETTES.items() if list(v) == sel_list), None)
-                except Exception:
-                    selected = None
-            try:
-                if widget is None:
-                    continue
-                widget.blockSignals(True)
-                if key == "path_cols":
-                    widget.set_selection(list(selected or []))
-                    self._pending[key] = widget.current_selected()
-                elif isinstance(widget, QLineEdit):
-                    widget.setText("" if selected is None else str(selected))
-                    self._pending[key] = widget.text()
-                else:
-                    items = [widget.itemText(i) for i in range(widget.count())]
-                    dflt = defaults_by_key.get(key)
-                    dmatch = (
-                        next((t for t in items if t.lower() == str(dflt).strip().lower()), None)
-                        if dflt is not None and str(dflt).strip()
-                        else None
-                    )
-                    if selected is not None and str(selected).strip():
-                        want = str(selected).strip().lower()
-                        match = next((t for t in items if t.lower() == want), None)
-                        if match is not None:
-                            widget.setCurrentText(match)
+                    if widget is None:
+                        continue
+                    widget.blockSignals(True)
+                    if key == "path_cols":
+                        widget.set_selection(list(selected or []))
+                        self._pending[key] = widget.current_selected()
+                    elif isinstance(widget, QLineEdit):
+                        widget.setText("" if selected is None else str(selected))
+                        self._pending[key] = widget.text()
+                    else:
+                        items = [widget.itemText(i) for i in range(widget.count())]
+                        dflt = defaults_by_key.get(key)
+                        dmatch = (
+                            next((t for t in items if t.lower() == str(dflt).strip().lower()), None)
+                            if dflt is not None and str(dflt).strip()
+                            else None
+                        )
+                        if selected is not None and str(selected).strip():
+                            want = str(selected).strip().lower()
+                            match = next((t for t in items if t.lower() == want), None)
+                            if match is not None:
+                                widget.setCurrentText(match)
+                            elif dmatch is not None:
+                                widget.setCurrentText(dmatch)
+                            elif items:
+                                widget.setCurrentIndex(0)
                         elif dmatch is not None:
                             widget.setCurrentText(dmatch)
                         elif items:
                             widget.setCurrentIndex(0)
-                    elif dmatch is not None:
-                        widget.setCurrentText(dmatch)
-                    elif items:
-                        widget.setCurrentIndex(0)
-                    self._pending[key] = widget.currentText()
-                    if key in {"palette", "heatmap_colorscale"} and key not in self._layout_opts:
-                        self._layout_opts[key] = self._pending[key]
-                        lw = self._extra_layout_fields.get(key)
-                        if lw is not None:
-                            try:
-                                lw.blockSignals(True)
-                                lw.setCurrentText(str(self._pending[key]))
-                                lw.blockSignals(False)
-                            except Exception:
-                                pass
-            except RuntimeError:
-                # The Generate page was rebuilt and the widget's C++ object is
-                # gone (Qt deletes the old tree). The fresh build already seeded
-                # itself from _pending, so there is nothing to push.
-                continue
-            finally:
-                try:
-                    widget.blockSignals(False)
-                except Exception:
-                    pass
-        self._sync_radial_target_controls()
+                        self._pending[key] = widget.currentText()
+                        if key in {"palette", "heatmap_colorscale"} and key not in self._layout_opts:
+                            self._layout_opts[key] = self._pending[key]
+                            lw = self._extra_layout_fields.get(key)
+                            if lw is not None:
+                                try:
+                                    lw.blockSignals(True)
+                                    lw.setCurrentText(str(self._pending[key]))
+                                    lw.blockSignals(False)
+                                except Exception:
+                                    pass
+                except RuntimeError:
+                    # The Generate page was rebuilt and the widget's C++ object is
+                    # gone (Qt deletes the old tree). The fresh build already seeded
+                    # itself from _pending, so there is nothing to push.
+                    continue
+                finally:
+                    try:
+                        widget.blockSignals(False)
+                    except Exception:
+                        pass
+            self._sync_radial_target_controls()
+        finally:
+            self._suppress = _prev_suppress
 
     def prefill_layout(self, values):
         """Perform prefill layout."""
@@ -418,30 +423,30 @@ class AdvancedChartSettings(CategoricalSettings):
 
         pals = self._palette_choices()
         extras = {
-            "sankey": [("palette", "Colour palette", pals, "Node & gradient colour palette"),
+            "sankey": [("palette", "Color palette", pals, "Node & gradient colour palette"),
                        ("sankey_orient", "Orientation", ["horizontal", "vertical"], "Flow direction"),
                        ("sankey_align", "Node alignment", ["justify", "left", "right"], "Horizontal node alignment"),
-                       ("sankey_link_color", "Link colour", ["gradient", "source", "target"], "How flow ribbons are coloured"),
+                       ("sankey_link_color", "Link color", ["gradient", "source", "target"], "How flow ribbons are coloured"),
                        ("sankey_node_gap", "Node gap (px)", [], "Vertical gap between nodes"),
                        ("sankey_node_width", "Node width (px)", [], "Width of node bars"),
                        ("sankey_iterations", "Layout iterations", [], "Edge-crossing relaxation passes")],
-            "sunburst": [("palette", "Colour palette", pals, "Hierarchical slice palette"),
+            "sunburst": [("palette", "Color palette", pals, "Hierarchical slice palette"),
                          ("sunburst_node_click", "Drill behavior", ["rootToNode", "link", "false"], "Click zooms in or disables drill"),
                          ("sunburst_inner_radius", "Inner radius (%)", [], "Center hole size in percent"),
                          ("sunburst_sort", "Slice order", ["desc", "asc", "source"], "Sort slices by value or source"),
                          ("sunburst_label_rotate", "Label rotation", ["radial", "tangential", "horizontal"], "Orientation of ring labels")],
-            "calendar_heatmap": [("heatmap_colorscale", "Colour scale", list(COLORSCALES_ALL), "Continuous day intensity scale"),
+            "calendar_heatmap": [("heatmap_colorscale", "Color scale", list(COLORSCALES_ALL), "Continuous day intensity scale"),
                                  ("calendar_orient", "Orientation", ["horizontal", "vertical"], "Calendar strip direction"),
                                  ("calendar_week_start", "Week starts on", ["Monday", "Sunday"], "First day of each week"),
                                  ("calendar_cell_height", "Cell height (px)", [], "Day cell size in pixels"),
-                                 ("show_colorbar", "Colour scale bar", "bool", "Show continuous colour scale")],
-            "waterfall": [("increase_color", "Increase colour", "color", "Positive step bar colour"),
-                          ("decrease_color", "Decrease colour", "color", "Negative step bar colour"),
-                          ("total_color", "Total colour", "color", "Start, subtotal & total bar colour"),
+                                 ("show_colorbar", "Color scale bar", "bool", "Show continuous colour scale")],
+            "waterfall": [("increase_color", "Increase color", "color", "Positive step bar colour"),
+                          ("decrease_color", "Decrease color", "color", "Negative step bar colour"),
+                          ("total_color", "Total color", "color", "Start, subtotal & total bar colour"),
                           ("waterfall_start", "Starting value", [], "Opening baseline before step 1"),
                           ("waterfall_connectors", "Connector lines", "bool", "Draw dashed bridge connectors"),
                           ("waterfall_labels", "Show step labels", "bool", "Show formatted values on bars")],
-            "funnel": [("palette", "Colour palette", pals, "Stage slice colour palette"),
+            "funnel": [("palette", "Color palette", pals, "Stage slice colour palette"),
                        ("funnel_border_color", "Stage border", "color", "Border colour around stages"),
                        ("funnel_sort", "Stage order", ["none", "descending", "ascending"], "Keep sequence or sort by size"),
                        ("funnel_orient", "Orientation", ["vertical", "horizontal"], "Vertical pyramid or horizontal"),
@@ -450,14 +455,14 @@ class AdvancedChartSettings(CategoricalSettings):
                        ("funnel_gap", "Stage gap (px)", [], "Gap between stages"),
                        ("funnel_min_size", "Minimum width (%)", [], "Narrowest stage percentage"),
                        ("funnel_max_size", "Maximum width (%)", [], "Widest stage percentage")],
-            "radial_gauge": [("palette", "Colour palette", pals, "Gauge accent & zone colour palette"),
+            "radial_gauge": [("palette", "Color palette", pals, "Gauge accent & zone colour palette"),
                              ("gauge_style", "Gauge style", ["progress", "zones", "speedometer"], "Progress arc, Red/Amber/Green zones, or Speedometer"),
                              ("gauge_arc", "Arc sweep (°)", ["220", "180", "270", "300"], "Sweep angle of the radial dial"),
                              ("gauge_min", "Min value", "float", "Scale minimum (leave blank for Auto)"),
                              ("gauge_max", "Max value", "float", "Scale maximum (leave blank for Auto)"),
                              ("gauge_target", "Target value", "float", "Optional goal marker value (overrides Target column)"),
-                             ("gauge_value_color", "Accent colour", "color_auto", "Progress arc & pointer colour (Auto follows Colour palette)"),
-                             ("gauge_target_color", "Target colour", "color_auto", "Goal marker pin colour (Auto follows Colour palette)"),
+                             ("gauge_value_color", "Accent color", "color_auto", "Progress arc & pointer colour (Auto follows Colour palette)"),
+                             ("gauge_target_color", "Target color", "color_auto", "Goal marker pin colour (Auto follows Colour palette)"),
                              ("gauge_show_pointer", "Show needle pointer", "bool", "Display dial needle pointing to current value"),
                              ("gauge_show_progress", "Show progress arc", "bool", "Fill arc from minimum up to current value"),
                              ("gauge_show_ticks", "Show ticks && labels", "bool", "Display radial scale ticks and axis numbers")],
@@ -601,12 +606,112 @@ class AdvancedChartSettings(CategoricalSettings):
         rl.addStretch()
         return root
 
+    _value_size_default = 11
+    _value_size_range = (8, 36)
+    _value_section_title = "Data values"
+    _masked_typo_rows = {"Title size", "Title color", "Axis size", "Axis color",
+                         "Legend size", "Legend color"}
+
     def build_typography(self):
-        """Build typography."""
+        """Build typography with global Data values (Value size & Value color) controls."""
         root = super().build_typography()
-        self._mask_rows(root, {"Title size", "Title color", "Axis size", "Axis color",
-                               "Legend size", "Legend color"})
+        if self._masked_typo_rows:
+            self._mask_rows(root, self._masked_typo_rows)
+        from .base import grid_row, section_label, slider_with_readout
+        column = next((child for child in root.findChildren(QWidget)
+                       if child.property('option_column') is True), None)
+        layout = column.layout() if column is not None else None
+        if layout is None:
+            return root
+        lo, hi = self._value_size_range
+        raw_val = self._typo_opts.get("value_label_size")
+        if self.family == "radial_gauge" and not self._typo_opts.get("value_label_size_explicit") and raw_val in (None, "", 11):
+            init_size = int(self._value_size_default)
+        else:
+            try:
+                init_size = int(raw_val if raw_val is not None else self._value_size_default)
+            except (TypeError, ValueError):
+                init_size = int(self._value_size_default)
+        init_size = max(lo, min(hi, init_size))
+        sec_hdr = section_label(self._value_section_title)
+        val_size = slider_with_readout(lo, hi, init_size)
+        self._val_size_slider = val_size._as_slider
+        self._val_size_spin = val_size._as_spin
+        self._val_size_spin.valueChanged.connect(
+            lambda v: self._set_typo(value_label_size=int(v), value_label_size_explicit=True)
+        )
+        val_color_row, self._ck_valauto, self._sw_valcol = self._auto_color_control(
+            'value_label_color', 'Value color', label_w=120
+        )
+        insert_at = layout.count()
+        if insert_at > 0 and layout.itemAt(insert_at - 1).spacerItem() is not None:
+            insert_at -= 1
+        for w in (sec_hdr, grid_row("Value size", val_size, 120), val_color_row):
+            layout.insertWidget(insert_at, w)
+            insert_at += 1
         return root
+
+    def prefill_typography(self, values):
+        """Prefill typography including Value size and Value color controls."""
+        super().prefill_typography(values)
+        vals = dict(values or {})
+        lo, hi = self._value_size_range
+        spin = getattr(self, "_val_size_spin", None)
+        if spin is not None:
+            raw_val = vals.get("value_label_size", self._typo_opts.get("value_label_size"))
+            if self.family == "radial_gauge" and not vals.get("value_label_size_explicit") and raw_val in (None, "", 11):
+                target = int(self._value_size_default)
+            else:
+                try:
+                    target = int(raw_val if raw_val is not None else self._value_size_default)
+                except (TypeError, ValueError):
+                    target = int(self._value_size_default)
+            target = max(lo, min(hi, target))
+            try:
+                spin.blockSignals(True)
+                spin.setValue(target)
+                spin.blockSignals(False)
+            except RuntimeError:
+                pass
+        val_auto = getattr(self, "_ck_valauto", None)
+        val_swatch = getattr(self, "_sw_valcol", None)
+        if val_auto is not None and val_swatch is not None:
+            current = str(self._typo_opts.get("value_label_color", "auto") or "auto")
+            is_auto = current.lower() in ("", "auto", "none")
+            try:
+                val_auto.blockSignals(True)
+                val_auto.setChecked(is_auto)
+                val_auto.blockSignals(False)
+                val_swatch.setEnabled(not is_auto)
+                if hasattr(val_swatch, "_retint"):
+                    val_swatch._retint("auto" if is_auto else current)
+            except RuntimeError:
+                pass
+
+    def collect_typography(self):
+        """Collect typography including Value size and Value color controls."""
+        opts = super().collect_typography()
+        spin = getattr(self, "_val_size_spin", None)
+        if spin is not None:
+            try:
+                opts["value_label_size"] = int(spin.value())
+            except RuntimeError:
+                pass
+        val_auto = getattr(self, "_ck_valauto", None)
+        val_swatch = getattr(self, "_sw_valcol", None)
+        if val_auto is not None and val_swatch is not None:
+            try:
+                if val_auto.isChecked():
+                    opts["value_label_color"] = "auto"
+                else:
+                    val = str(getattr(val_swatch, "_color_value", val_swatch.text()) or "").strip()
+                    opts["value_label_color"] = "auto" if val.lower() in ("", "auto", "none") else val
+            except RuntimeError:
+                pass
+        if self._typo_opts.get("value_label_size_explicit"):
+            opts["value_label_size_explicit"] = True
+        self._typo_opts.update(opts)
+        return dict(self._typo_opts)
 
     def _gauge_palette_color(self, key: str) -> str:
         """Return the preview swatch hex for a gauge auto-colour from the active palette."""
@@ -649,7 +754,8 @@ class AdvancedChartSettings(CategoricalSettings):
                         gwidget._retint(self._gauge_palette_color(gkey))
                         self._layout_opts[gkey] = ""
         self._dirty = True
-        self.values_changed.emit({"layout": dict(self._layout_opts), "discrete": True})
+        if not getattr(self, "_suppress", False):
+            self.values_changed.emit({"layout": dict(self._layout_opts), "discrete": True})
 
     def collect_layout(self):
         """Collect layout."""
@@ -678,16 +784,16 @@ class SankeySettings(AdvancedChartSettings): family = "sankey"
 class SunburstSettings(AdvancedChartSettings): family = "sunburst"
 class CalendarHeatmapSettings(AdvancedChartSettings): family = "calendar_heatmap"
 class GlobeMapSettings(AdvancedChartSettings): family = "globe_extruded_map"
-class WaterfallSettings(AdvancedChartSettings): family = "waterfall"
+class WaterfallSettings(AdvancedChartSettings):
+    family = "waterfall"
+    _masked_typo_rows = set()
+
 class FunnelSettings(AdvancedChartSettings): family = "funnel"
 class RadialGaugeSettings(AdvancedChartSettings):
     family = "radial_gauge"
-
-    def build_typography(self):
-        """Expose tick size & tick colour in Typography Options for Radial Gauge."""
-        root = super(AdvancedChartSettings, self).build_typography()
-        self._mask_rows(root, {"Title size", "Title color", "Legend size", "Legend color"})
-        return root
+    _value_size_default = 24
+    _value_size_range = (8, 48)
+    _masked_typo_rows = {"Title size", "Title color", "Legend size", "Legend color"}
 class RoseSettings(PieChartSettings):
     family = "nightingale_rose"
     _mask_number_format = False

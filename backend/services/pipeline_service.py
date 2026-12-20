@@ -274,8 +274,12 @@ def execute_pipeline_step(
                 )
             ).to_series()
         elif "Regex" in op:
+            import re as _re
             pattern = spec["pattern"]
-            group_idx = 1 if "(" in pattern and ")" in pattern else 0
+            try:
+                group_idx = 1 if _re.compile(pattern).groups > 0 else 0
+            except _re.error:
+                group_idx = 0
             new_series = series.str.extract(pattern, group_idx)
         else:
             raise ValueError(f"Unsupported string_op '{op}' during replay.")
@@ -328,9 +332,10 @@ class TransformationPipeline:
         self.base_classifications: Dict[str, Dict[str, List[str]]] = {}
         self.steps: List[PipelineStep] = []
         self.last_import_warnings: List[str] = []
-        # Each checkpoint stores (steps_copy, current_df)
-        self._undo_stack: List[Tuple[List[PipelineStep], Optional[pl.DataFrame]]] = []
-        self._redo_stack: List[Tuple[List[PipelineStep], Optional[pl.DataFrame]]] = []
+        self.last_restored_table: str = ""
+        # Each checkpoint stores (steps_copy, current_df, table_name)
+        self._undo_stack: List[Tuple[List[PipelineStep], Optional[pl.DataFrame], str]] = []
+        self._redo_stack: List[Tuple[List[PipelineStep], Optional[pl.DataFrame], str]] = []
 
     def reset(self, base_df: Optional[pl.DataFrame] = None) -> None:
         """Reset pipeline to a freshly uploaded base DataFrame."""
@@ -338,12 +343,22 @@ class TransformationPipeline:
         self.base_dfs.clear()
         self.base_classifications.clear()
         self.steps = []
+        self.last_restored_table = ""
         self._undo_stack.clear()
         self._redo_stack.clear()
 
     def _snapshot_steps(self) -> List[PipelineStep]:
         """Perform snapshot steps."""
         return [PipelineStep.from_dict(s.to_dict()) for s in self.steps]
+
+    @staticmethod
+    def _unpack_checkpoint(
+        entry: Tuple[Any, ...],
+    ) -> Tuple[List[PipelineStep], Optional[pl.DataFrame], str]:
+        """Unpack a 3-tuple (or legacy 2-tuple) checkpoint safely."""
+        if len(entry) >= 3:
+            return entry[0], entry[1], str(entry[2] or "")
+        return entry[0], entry[1], ""
 
     @staticmethod
     def _df_bytes(df: Optional[pl.DataFrame]) -> int:
@@ -360,17 +375,27 @@ class TransformationPipeline:
             self._undo_stack.pop(0)
         while len(self._redo_stack) > self.max_checkpoints:
             self._redo_stack.pop(0)
-        total = sum(self._df_bytes(df) for _, df in self._undo_stack) + sum(
-            self._df_bytes(df) for _, df in self._redo_stack
+        total = sum(self._df_bytes(self._unpack_checkpoint(e)[1]) for e in self._undo_stack) + sum(
+            self._df_bytes(self._unpack_checkpoint(e)[1]) for e in self._redo_stack
         )
         while total > MAX_CHECKPOINT_BYTES and (len(self._undo_stack) > 1 or self._redo_stack):
             if self._redo_stack:
-                _, dropped = self._redo_stack.pop(0)
+                _, dropped, _ = self._unpack_checkpoint(self._redo_stack.pop(0))
             elif len(self._undo_stack) > 1:
-                _, dropped = self._undo_stack.pop(0)
+                _, dropped, _ = self._unpack_checkpoint(self._undo_stack.pop(0))
             else:
                 break
             total -= self._df_bytes(dropped)
+
+    def push_checkpoint(
+        self,
+        prev_df: Optional[pl.DataFrame],
+        table: str = "",
+    ) -> None:
+        """Push a checkpoint onto the bounded undo stack and clear redo."""
+        self._undo_stack.append((self._snapshot_steps(), prev_df, str(table or "")))
+        self._redo_stack.clear()
+        self._trim_checkpoints()
 
     def can_undo(self) -> bool:
         """Return whether undo."""
@@ -390,9 +415,7 @@ class TransformationPipeline:
         table: str = "",
     ) -> PipelineStep:
         """Push previous state onto bounded undo stack and append the new step."""
-        self._undo_stack.append((self._snapshot_steps(), prev_df))
-        self._redo_stack.clear()
-        self._trim_checkpoints()
+        self.push_checkpoint(prev_df, table=table)
         step = PipelineStep(
             id=uuid.uuid4().hex[:10],
             step_type=step_type,
@@ -404,24 +427,36 @@ class TransformationPipeline:
         self.steps.append(step)
         return step
 
-    def undo(self, current_df: Optional[pl.DataFrame]) -> Optional[pl.DataFrame]:
+    def undo(
+        self,
+        current_df: Optional[pl.DataFrame],
+        *,
+        table: str = "",
+    ) -> Optional[pl.DataFrame]:
         """Restore the previous DataFrame + steps snapshot and push current to redo."""
         if not self._undo_stack:
             return None
-        self._redo_stack.append((self._snapshot_steps(), current_df))
-        prev_steps, prev_df = self._undo_stack.pop()
+        prev_steps, prev_df, restored_table = self._unpack_checkpoint(self._undo_stack.pop())
+        self._redo_stack.append((self._snapshot_steps(), current_df, str(table or restored_table or "")))
         self._trim_checkpoints()
         self.steps = prev_steps
+        self.last_restored_table = restored_table
         return prev_df
 
-    def redo(self, current_df: Optional[pl.DataFrame]) -> Optional[pl.DataFrame]:
+    def redo(
+        self,
+        current_df: Optional[pl.DataFrame],
+        *,
+        table: str = "",
+    ) -> Optional[pl.DataFrame]:
         """Re-apply an undone snapshot."""
         if not self._redo_stack:
             return None
-        self._undo_stack.append((self._snapshot_steps(), current_df))
-        next_steps, next_df = self._redo_stack.pop()
+        next_steps, next_df, restored_table = self._unpack_checkpoint(self._redo_stack.pop())
+        self._undo_stack.append((self._snapshot_steps(), current_df, str(table or restored_table or "")))
         self._trim_checkpoints()
         self.steps = next_steps
+        self.last_restored_table = restored_table
         return next_df
 
     def toggle_step(self, step_id: str) -> Optional[bool]:
@@ -443,16 +478,20 @@ class TransformationPipeline:
                 return True
         return False
 
-    def delete_step(self, step_id: str, prev_df: Optional[pl.DataFrame] = None) -> bool:
+    def delete_step(
+        self,
+        step_id: str,
+        prev_df: Optional[pl.DataFrame] = None,
+        *,
+        table: str = "",
+    ) -> bool:
         """Delete step."""
         idx = next((i for i, s in enumerate(self.steps) if s.id == step_id), -1)
         if idx < 0:
             return False
         if prev_df is not None:
-            self._undo_stack.append((self._snapshot_steps(), prev_df))
-            if len(self._undo_stack) > self.max_checkpoints:
-                self._undo_stack.pop(0)
-            self._redo_stack.clear()
+            tbl = str(table or self.steps[idx].table or "")
+            self.push_checkpoint(prev_df, table=tbl)
         self.steps.pop(idx)
         return True
 
@@ -475,10 +514,23 @@ class TransformationPipeline:
             cur = self.base_df
         if cur is None:
             return None, [{"step_id": "", "label": "Pipeline", "error": "No base dataset available to replay."}]
+        legacy_table = ""
+        if data_model is not None and getattr(data_model, "tables", None):
+            legacy_table = str(
+                getattr(data_model, "default_table", "")
+                or next(iter(data_model.tables.keys()), "")
+            )
+        elif self.base_dfs:
+            legacy_table = str(active_table or next(iter(self.base_dfs.keys()), ""))
+
         errors: List[Dict[str, str]] = []
         for s in self.steps:
-            if tgt and s.table and s.table != tgt:
-                continue
+            if tgt:
+                if s.table:
+                    if s.table != tgt:
+                        continue
+                elif legacy_table and tgt != legacy_table:
+                    continue
             s.last_error = None
             if not s.enabled:
                 continue

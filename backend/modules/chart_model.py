@@ -119,9 +119,15 @@ def validate_chart_model(value: Any) -> dict:
     )
 
 
-def chart_model_to_json(value: dict) -> str:
-    """Serialize a validated model in a stable representation."""
-    return json.dumps(validate_chart_model(value), ensure_ascii=False,
+def chart_model_to_json(value: dict, *, skip_validate: bool = False) -> str:
+    """Serialize a validated model in a stable representation.
+
+    Pass ``skip_validate=True`` when *value* was just constructed by
+    ``make_chart_model()`` to avoid a redundant recursive deep-copy on large
+    scatter/time-series payloads (``allow_nan=False`` still guards non-finite floats).
+    """
+    payload = value if (skip_validate and isinstance(value, dict) and value.get("schema_version") == CHART_MODEL_VERSION) else validate_chart_model(value)
+    return json.dumps(payload, ensure_ascii=False,
                       sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 

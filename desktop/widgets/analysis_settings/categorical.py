@@ -273,46 +273,51 @@ class CategoricalSettings(StatisticalSettings):
 
     def prefill(self, values):
         """Perform prefill."""
-        v = values or {}
-        dims = list(self._group_cols or [])
-        nums = list(self._num_cols or [])
-        x_want = [c for c in _as_list(v.get('x')) if c in dims]
-        if not x_want and dims:
-            # Required control: a saved chart with no (valid) dimension falls
-            # back to the first one, exactly like the combo's own default, so
-            # the widget and collect_values() can never disagree.
-            x_want = [dims[0]]
-        y_want = [c for c in _as_list(v.get('y')) if c in nums]
-        dual = str(v.get('dual_y') or '')
-        # The same column may not appear twice (the config builder also
-        # guards this): a secondary axis duplicating the primary is nonsense.
-        dual = dual if (dual in nums and dual not in y_want) else ''
-        agg = str(v.get('agg') or '')
-        agg = agg if agg in AGGS else AGGS[0]
-        d_agg = str(v.get('dual_y_agg') or '')
-        d_agg = d_agg if d_agg in AGGS else AGGS[0]
-        direction = str(v.get('direction') or '')
-        direction = direction if direction in DIRECTIONS else DIRECTIONS[0]
-        sort_by = str(v.get('sort_by') or v.get('sort') or SORTS[0])
-        sort_by = sort_by if sort_by in SORTS else SORTS[0]
+        _prev_suppress = getattr(self, '_suppress', False)
+        self._suppress = True
         try:
-            top_n = int(v.get('top_n') or 0)
-        except Exception:
-            top_n = 0
-        top_n = max(TOP_N_RANGE[0], min(TOP_N_RANGE[1], top_n))
-        pals = list(self._palette_names or ['Default'])
-        pal = v.get('palette')
-        pal = pal if pal in pals else (pals[0] if pals else None)
-        try:
-            self._pending.update({'x': x_want, 'y': y_want, 'agg': agg,
-                                  'sort_by': sort_by,
-                                  'top_n': top_n, 'direction': direction,
-                                  'dual_y': dual, 'dual_y_agg': d_agg,
-                                  'palette': pal})
-        except Exception:
-            pass
-        self._push_prefill()
-        self._sync_layout_palette_widget(self._pending.get('palette'))
+            v = values or {}
+            dims = list(self._group_cols or [])
+            nums = list(self._num_cols or [])
+            x_want = [c for c in _as_list(v.get('x')) if c in dims]
+            if not x_want and dims:
+                # Required control: a saved chart with no (valid) dimension falls
+                # back to the first one, exactly like the combo's own default, so
+                # the widget and collect_values() can never disagree.
+                x_want = [dims[0]]
+            y_want = [c for c in _as_list(v.get('y')) if c in nums]
+            dual = str(v.get('dual_y') or '')
+            # The same column may not appear twice (the config builder also
+            # guards this): a secondary axis duplicating the primary is nonsense.
+            dual = dual if (dual in nums and dual not in y_want) else ''
+            agg = str(v.get('agg') or '')
+            agg = agg if agg in AGGS else AGGS[0]
+            d_agg = str(v.get('dual_y_agg') or '')
+            d_agg = d_agg if d_agg in AGGS else AGGS[0]
+            direction = str(v.get('direction') or '')
+            direction = direction if direction in DIRECTIONS else DIRECTIONS[0]
+            sort_by = str(v.get('sort_by') or v.get('sort') or SORTS[0])
+            sort_by = sort_by if sort_by in SORTS else SORTS[0]
+            try:
+                top_n = int(v.get('top_n') or 0)
+            except Exception:
+                top_n = 0
+            top_n = max(TOP_N_RANGE[0], min(TOP_N_RANGE[1], top_n))
+            pals = list(self._palette_names or ['Default'])
+            pal = v.get('palette')
+            pal = pal if pal in pals else (pals[0] if pals else None)
+            try:
+                self._pending.update({'x': x_want, 'y': y_want, 'agg': agg,
+                                      'sort_by': sort_by,
+                                      'top_n': top_n, 'direction': direction,
+                                      'dual_y': dual, 'dual_y_agg': d_agg,
+                                      'palette': pal})
+            except Exception:
+                pass
+            self._push_prefill()
+            self._sync_layout_palette_widget(self._pending.get('palette'))
+        finally:
+            self._suppress = _prev_suppress
 
     def _push_prefill(self):
         """Snap the widgets to ``_pending`` (if the Generate page exists)."""
@@ -398,12 +403,12 @@ class CategoricalSettings(StatisticalSettings):
         self._ck_secondary_values.setVisible(bool(self._pending.get('dual_y')))
         self._ck_secondary_values.toggled.connect(lambda value: self._set_layout(
             secondary_show_value_labels=bool(value)))
-        lay_r.addWidget(grid_row('Value labels', self._ck_primary_values))
+        self._add_option_row(root, grid_row('Value labels', self._ck_primary_values), column_index=1)
 
         # Units & Decimals are inherited from StatisticalSettings.build_layout().
         self._row_secondary_labels = grid_row('Secondary labels', self._ck_secondary_values)
         self._row_secondary_labels.setVisible(bool(self._pending.get('dual_y')))
-        lay_r.addWidget(self._row_secondary_labels)
+        self._add_option_row(root, self._row_secondary_labels, column_index=1)
         # Legend title / Legend position / Show border are deliberately NOT
         # masked here. The categorical runner draws a second series (the
         # Secondary Y-Axis overlay) and Plotly legends it, so a legend really
@@ -424,6 +429,22 @@ class CategoricalSettings(StatisticalSettings):
             except RuntimeError:
                 # A rebuilt settings page may leave Python's reference to the
                 # prior Qt widget alive after its C++ object has been deleted.
+                pass
+        for attr, key, fallback_key in (
+            ('_ck_primary_values', 'primary_show_value_labels', 'show_value_labels'),
+            ('_ck_secondary_values', 'secondary_show_value_labels', None),
+        ):
+            try:
+                w = getattr(self, attr, None)
+                if w is None:
+                    continue
+                val = self._layout_opts.get(key)
+                if val is None and fallback_key is not None:
+                    val = self._layout_opts.get(fallback_key, False)
+                w.blockSignals(True)
+                w.setChecked(bool(val))
+                w.blockSignals(False)
+            except RuntimeError:
                 pass
         fmt = dict(self._layout_opts.get('number_format') or {})
         try:

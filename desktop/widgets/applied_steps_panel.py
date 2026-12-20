@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
+    QComboBox,
     QFileDialog,
     QHBoxLayout,
     QInputDialog,
@@ -15,6 +16,8 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+
+from desktop.widgets.icon_registry import make_icon_title
 
 
 class AppliedStepsPanel(QWidget):
@@ -43,19 +46,29 @@ class AppliedStepsPanel(QWidget):
 
         hdr = QHBoxLayout()
         hdr.setSpacing(6)
-        self.lbl_title = QLabel("📜 Applied Steps")
-        self.lbl_title.setProperty("class", "sectionTitle")
-        title = self.lbl_title
+        title_wrap, self.lbl_title = make_icon_title(
+            "studio.applied_steps",
+            "Applied Steps",
+            icon_size=20,
+            title_class="sectionTitle",
+            spacing=8,
+        )
         self.lbl_count = QLabel("0 steps")
         self.lbl_count.setProperty("class", "muted")
-        hdr.addWidget(title)
+        self.cmb_table_filter = QComboBox()
+        self.cmb_table_filter.setMaximumWidth(180)
+        self.cmb_table_filter.setToolTip("Filter applied steps by table")
+        self.cmb_table_filter.currentIndexChanged.connect(self.refresh)
+        self.cmb_table_filter.setVisible(False)
+        hdr.addWidget(title_wrap)
         hdr.addWidget(self.lbl_count)
+        hdr.addWidget(self.cmb_table_filter)
         hdr.addStretch(1)
 
-        self.btn_undo = QPushButton("↩ Undo")
+        self.btn_undo = QPushButton("Undo")
         self.btn_undo.setToolTip("Undo last transformation step (Ctrl+Z)")
         self.btn_undo.clicked.connect(self._on_undo)
-        self.btn_redo = QPushButton("↪ Redo")
+        self.btn_redo = QPushButton("Redo")
         self.btn_redo.setToolTip("Redo undone transformation step (Ctrl+Y)")
         self.btn_redo.clicked.connect(self._on_redo)
         hdr.addWidget(self.btn_undo)
@@ -70,17 +83,17 @@ class AppliedStepsPanel(QWidget):
 
         actions = QHBoxLayout()
         actions.setSpacing(6)
-        self.btn_toggle = QPushButton("⏯ Toggle")
+        self.btn_toggle = QPushButton("Toggle")
         self.btn_toggle.clicked.connect(self._on_toggle)
-        self.btn_rename = QPushButton("✏️ Rename")
+        self.btn_rename = QPushButton("Rename")
         self.btn_rename.clicked.connect(self._on_rename)
-        self.btn_delete = QPushButton("🗑️ Delete")
+        self.btn_delete = QPushButton("Delete")
         self.btn_delete.clicked.connect(self._on_delete)
-        self.btn_export = QPushButton("📤 Export Recipe")
+        self.btn_export = QPushButton("Export Recipe")
         self.btn_export.clicked.connect(self._on_export)
-        self.btn_import = QPushButton("📥 Import Recipe")
+        self.btn_import = QPushButton("Import Recipe")
         self.btn_import.clicked.connect(self._on_import)
-        self.btn_apply_sync = QPushButton("▶ Apply to Current Data")
+        self.btn_apply_sync = QPushButton("Apply to Current Data")
         self.btn_apply_sync.setToolTip(
             "Verify Applied Steps against current data/classifications and re-apply any out-of-sync steps."
         )
@@ -95,6 +108,36 @@ class AppliedStepsPanel(QWidget):
         pipe = getattr(self.bridge, "pipeline", None)
         if pipe is None:
             return
+        model = getattr(self.bridge, "data_model", None)
+        model_tables = (
+            list(model.tables.keys())
+            if (model is not None and getattr(model, "tables", None))
+            else []
+        )
+        if len(model_tables) > 1:
+            prev_tbl = str(self.cmb_table_filter.currentData() or "")
+            self.cmb_table_filter.blockSignals(True)
+            self.cmb_table_filter.clear()
+            self.cmb_table_filter.addItem("All Tables", "")
+            for tname in model_tables:
+                tlabel = (
+                    model.display_name_for_table(tname)
+                    if hasattr(model, "display_name_for_table")
+                    else tname
+                )
+                self.cmb_table_filter.addItem(tlabel, tname)
+            idx_prev = self.cmb_table_filter.findData(prev_tbl)
+            self.cmb_table_filter.setCurrentIndex(idx_prev if idx_prev >= 0 else 0)
+            self.cmb_table_filter.blockSignals(False)
+            self.cmb_table_filter.setVisible(True)
+            selected_table = str(self.cmb_table_filter.currentData() or "")
+        else:
+            self.cmb_table_filter.blockSignals(True)
+            self.cmb_table_filter.clear()
+            self.cmb_table_filter.blockSignals(False)
+            self.cmb_table_filter.setVisible(False)
+            selected_table = ""
+
         cur_id = self._selected_step_id()
         self.list_steps.blockSignals(True)
         self.list_steps.clear()
@@ -104,6 +147,8 @@ class AppliedStepsPanel(QWidget):
             else {}
         )
         for idx, step in enumerate(pipe.steps, start=1):
+            if selected_table and str(getattr(step, "table", "") or "") != selected_table:
+                continue
             sync_warn = discrepancies.get(step.id, "")
             if not step.enabled:
                 icon = "⏸️"
@@ -128,11 +173,12 @@ class AppliedStepsPanel(QWidget):
                 self.list_steps.setCurrentItem(item)
         self.list_steps.blockSignals(False)
 
-        model = getattr(self.bridge, "data_model", None)
-        if model is not None and getattr(model, "tables", None) and len(model.tables) > 1:
-            self.lbl_title.setText("📜 Applied Steps (All Tables)")
+        if selected_table:
+            self.lbl_title.setText(f"Applied Steps ({selected_table})")
+        elif len(model_tables) > 1:
+            self.lbl_title.setText("Applied Steps (All Tables)")
         else:
-            self.lbl_title.setText("📜 Applied Steps")
+            self.lbl_title.setText("Applied Steps")
         total = len(pipe.steps)
         active = sum(1 for s in pipe.steps if s.enabled)
         if discrepancies:
@@ -144,9 +190,9 @@ class AppliedStepsPanel(QWidget):
         if hasattr(self, "btn_apply_sync"):
             self.btn_apply_sync.setEnabled(active > 0)
             self.btn_apply_sync.setText(
-                f"▶ Apply {len(discrepancies)} Out-of-Sync"
+                f"Apply {len(discrepancies)} Out-of-Sync"
                 if discrepancies
-                else "▶ Apply to Current Data"
+                else "Apply to Current Data"
             )
         self.btn_undo.setEnabled(pipe.can_undo())
         self.btn_redo.setEnabled(pipe.can_redo())
@@ -240,8 +286,12 @@ class AppliedStepsPanel(QWidget):
         )
         if not path:
             return
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(pipe.to_json())
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(pipe.to_json())
+        except OSError as exc:
+            QMessageBox.warning(self, "Export Failed", f"Could not write recipe file:\n{exc}")
+            return
         self.status_message.emit(f"📤 Exported {len(pipe.steps)} step(s) to recipe")
 
     def _on_import(self) -> None:
@@ -254,6 +304,16 @@ class AppliedStepsPanel(QWidget):
         )
         if not path:
             return
+        if pipe.steps:
+            reply = QMessageBox.question(
+                self,
+                "Replace Existing Steps",
+                f"Importing this recipe will replace the {len(pipe.steps)} existing step(s) in this session.\n\nProceed?",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            if reply != QMessageBox.Yes:
+                return
         try:
             with open(path, "r", encoding="utf-8") as f:
                 raw = f.read()

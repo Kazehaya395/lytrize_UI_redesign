@@ -122,7 +122,7 @@ echo "Lytrize installed successfully."
 %preun
 if [ "$1" -eq 0 ]; then
     # ── 1. Terminate any active running instances to prevent file locks ──
-    pkill -f "/opt/lytrize" 2>/dev/null || true
+    pkill -x "lytrize" 2>/dev/null || pkill -f "/opt/lytrize/launcher.py" 2>/dev/null || true
 
     # ── 2. Stop and disable systemd user services for the active launcher ──
     TARGET_USER="${SUDO_USER:-$USER}"

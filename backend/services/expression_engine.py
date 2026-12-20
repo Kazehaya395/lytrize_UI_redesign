@@ -78,7 +78,7 @@ def _dtype_is_numeric(dt: Optional[pl.DataType]) -> bool:
         return dt == pl.Decimal or str(dt).startswith("Decimal")
 
 
-_CURRENCY_CLEAN_RE = r"[^\d.\-+eE]"
+_CURRENCY_NUMBER_EXTRACT_RE = r"([-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?)"
 
 
 def _dtype_is_string_like(dt: Optional[pl.DataType]) -> bool:
@@ -96,17 +96,19 @@ def _to_numeric_expr(
     dt: Optional[pl.DataType],
     target: pl.DataType = pl.Float64,
 ) -> pl.Expr:
-    """Cast *expr* to *target*, stripping currency symbols/commas for string columns."""
+    """Cast *expr* to *target*, stripping currency symbols/ISO codes/commas for string columns."""
     if _dtype_is_numeric(dt):
         return expr.cast(target, strict=False)
     if _dtype_is_string_like(dt):
-        cleaned = (
+        s = (
             expr.cast(pl.String, strict=False)
             .str.strip_chars()
             .str.replace_all(r"^\((.*)\)$", "-$1")
-            .str.replace_all(_CURRENCY_CLEAN_RE, "")
+            .str.replace_all(",", "")
         )
-        return cleaned.cast(target, strict=False)
+        is_neg = s.str.contains(r"^\s*-")
+        val = s.str.extract(_CURRENCY_NUMBER_EXTRACT_RE, 1).cast(target, strict=False)
+        return pl.when(is_neg & (val > 0)).then(-val).otherwise(val)
     return expr.cast(target, strict=False)
 
 
@@ -789,7 +791,17 @@ def compile_node(
 
     if op in ("literal", "value"):
         val = node.get("value")
-        return pl.lit(val), warnings, {"dtype": None}
+        if isinstance(val, bool):
+            lit_dt: Optional[pl.DataType] = pl.Boolean
+        elif isinstance(val, int):
+            lit_dt = pl.Int64
+        elif isinstance(val, float):
+            lit_dt = pl.Float64
+        elif isinstance(val, str):
+            lit_dt = pl.String
+        else:
+            lit_dt = None
+        return pl.lit(val), warnings, {"dtype": lit_dt}
 
     if op in ("arithmetic", "binaryarithmetic"):
         fn = str(node.get("func") or "add").lower()
@@ -799,8 +811,10 @@ def compile_node(
         ldt, rdt = lmeta.get("dtype"), rmeta.get("dtype")
         div_zero = str(node.get("div_by_zero") or "null").lower()
         both_int = bool(
-            (ldt is None or ldt.is_integer())
-            and (rdt is None or rdt.is_integer())
+            ldt is not None
+            and rdt is not None
+            and ldt.is_integer()
+            and rdt.is_integer()
             and fn in ("add", "sub", "mul", "floordiv", "mod")
         )
         if not both_int:
@@ -1022,8 +1036,9 @@ def compile_node(
             if len(exprs) < 2:
                 raise ValueError("DIVIDE(num, den[, fallback]) requires at least 2 arguments.")
             den = _to_numeric_expr(exprs[1], args[1][2].get("dtype"), pl.Float64)
-            fb = _to_numeric_expr(exprs[2], args[2][2].get("dtype"), pl.Float64) if len(exprs) >= 3 else pl.lit(None, dtype=pl.Float64)
-            return pl.when(den.is_not_null() & (den != 0)).then(num0 / den).otherwise(fb), warnings, {"dtype": pl.Float64}
+            fb = _to_numeric_expr(exprs[2], args[2][2].get("dtype"), pl.Float64) if len(exprs) >= 3 else pl.lit(0.0, dtype=pl.Float64)
+            valid_div = den.is_not_null() & (~den.is_nan()) & (den != 0) & (~num0.is_nan())
+            return pl.when(valid_div).then(num0 / den).otherwise(fb), warnings, {"dtype": pl.Float64}
         if fn == "COALESCE":
             return pl.coalesce(exprs), warnings, {}
         raise ValueError(f"Unsupported math function '{fn}'.")
@@ -1047,7 +1062,8 @@ def compile_node(
             return s0.str.slice(0, n), warnings, {"dtype": pl.String}
         if fn == "RIGHT":
             n = max(0, int(node["args"][1]["value"]))
-            return (pl.lit("") if n == 0 else s0.str.slice(-n)), warnings, {"dtype": pl.String}
+            res_r = pl.when(s0.is_not_null()).then(pl.lit("")).otherwise(None) if n == 0 else s0.str.slice(-n)
+            return res_r, warnings, {"dtype": pl.String}
         if fn == "MID":
             st = max(0, int(node["args"][1]["value"]))
             ln = max(0, int(node["args"][2]["value"])) if len(args) > 2 else None
@@ -1141,33 +1157,46 @@ def compile_node(
             m_e = num_e.mean().over(parts) if parts else num_e.mean()
             s_e = num_e.std().over(parts) if parts else num_e.std()
             return pl.when(s_e == 0).then(0.0).otherwise((num_e - m_e) / s_e), warnings, {"dtype": pl.Float64}
+        has_order = bool(order_col and order_col in schema)
         if fn in ("cumsum", "cummax", "cummin"):
-            base_e = num_e.cum_sum() if fn == "cumsum" else (num_e.cum_max() if fn == "cummax" else num_e.cum_min())
-            if order_col and order_col in schema:
-                base_e = base_e.sort_by(order_col, descending=desc)
+            if has_order:
+                perm = pl.col(order_col).arg_sort(descending=desc)
+                sorted_num = num_e.gather(perm)
+                cum_sorted = (
+                    sorted_num.cum_sum() if fn == "cumsum"
+                    else (sorted_num.cum_max() if fn == "cummax" else sorted_num.cum_min())
+                )
+                base_e = cum_sorted.gather(perm.arg_sort())
+            else:
+                base_e = num_e.cum_sum() if fn == "cumsum" else (num_e.cum_max() if fn == "cummax" else num_e.cum_min())
             return (base_e.over(parts) if parts else base_e), warnings, {"dtype": pl.Float64}
         if fn in ("rank", "dense_rank", "row_number"):
             if fn == "row_number":
-                r_e = pl.int_range(1, pl.len() + 1)
-                if order_col and order_col in schema:
-                    r_e = r_e.sort_by(order_col, descending=desc)
+                if has_order:
+                    perm = pl.col(order_col).arg_sort(descending=desc)
+                    r_e = pl.int_range(1, pl.len() + 1).gather(perm.arg_sort())
+                else:
+                    r_e = pl.int_range(1, pl.len() + 1)
                 return (r_e.over(parts) if parts else r_e), warnings, {"dtype": pl.Int64}
             method = "dense" if fn == "dense_rank" else "min"
-            rank_target = order_col if (order_col and order_col in schema) else col
+            rank_target = order_col if has_order else col
             r_e = pl.col(rank_target).rank(method=method, descending=desc)
             return (r_e.over(parts) if parts else r_e), warnings, {"dtype": pl.UInt32}
         if fn in ("lag", "lead", "diff_prev", "pct_change"):
             offset = max(1, int(node.get("offset", 1)))
-            shifted = pl.col(col).shift(-offset if fn == "lead" else offset)
-            if order_col and order_col in schema:
-                shifted = shifted.sort_by(order_col, descending=desc)
+            shift_n = -offset if fn == "lead" else offset
+            if has_order:
+                perm = pl.col(order_col).arg_sort(descending=desc)
+                shifted = pl.col(col).gather(perm).shift(shift_n).gather(perm.arg_sort())
+            else:
+                shifted = pl.col(col).shift(shift_n)
             shifted_over = shifted.over(parts) if parts else shifted
             if fn in ("lag", "lead"):
                 return shifted_over, warnings, {}
             prev_num = _to_numeric_expr(shifted_over, schema.get(col), pl.Float64)
             if fn == "diff_prev":
                 return (num_e - prev_num), warnings, {"dtype": pl.Float64}
-            return pl.when(prev_num == 0).then(None).otherwise(((num_e - prev_num) * 100.0) / prev_num), warnings, {"dtype": pl.Float64}
+            return pl.when(prev_num.is_null() | prev_num.is_nan() | (prev_num == 0)).then(None).otherwise(((num_e - prev_num) * 100.0) / prev_num.abs()), warnings, {"dtype": pl.Float64}
         raise ValueError(f"Unsupported window function '{fn}'.")
 
     raise ValueError(f"Unsupported transformation node operation '{op}'.")

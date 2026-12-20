@@ -86,6 +86,7 @@ class GoogleDriveImportWorker(QThread):
                 ref,
                 progress_cb=_on_progress,
                 cancel_event=self._cancel_event,
+                interactive=self._interactive,
             )
             self.progress_changed.emit(100)
             self.picked_and_downloaded.emit(ref, str(local_path))
@@ -108,11 +109,12 @@ class CloudSyncWorker(QThread):
     downloaded = Signal(object, str)       # (updated CloudFileRef, local_cache_path)
     failed = Signal(str)
 
-    def __init__(self, cloud_ref: Any, *, force: bool = False, parent=None) -> None:
+    def __init__(self, cloud_ref: Any, *, force: bool = False, interactive: bool = True, parent=None) -> None:
         """Initialize the instance and its state."""
         super().__init__(parent)
         self._ref = cloud_ref
         self._force = bool(force)
+        self._interactive = bool(interactive)
         self._cancel_event = threading.Event()
 
     def request_cancel(self) -> None:
@@ -128,16 +130,23 @@ class CloudSyncWorker(QThread):
             provider = get_provider(ref.provider)
             self.status_changed.emit(f"Checking {ref.name} on {provider.display_name}…")
             self.progress_changed.emit(-1)
-            probe = provider.check_metadata(ref)
+            try:
+                probe = provider.check_metadata(ref, interactive=self._interactive)
+            except TypeError:
+                probe = provider.check_metadata(ref)
 
             cache_exists = bool(ref.local_cache_path and Path(ref.local_cache_path).is_file())
             if not self._force and probe.not_modified and cache_exists:
+                if probe.etag and not ref.etag:
+                    ref.etag = probe.etag
                 self.up_to_date.emit(ref)
                 return
 
             # Update metadata fields from probe before downloading
             if probe.modified_time:
                 ref.modified_time = probe.modified_time
+            if probe.etag:
+                ref.etag = probe.etag
             if probe.md5_checksum:
                 ref.md5_checksum = probe.md5_checksum
             if probe.size_bytes:
@@ -173,15 +182,19 @@ class MultiCloudSyncWorker(QThread):
     progress_changed = Signal(int)
     up_to_date = Signal(dict)              # (compose_spec,)
     synced = Signal(dict, list)            # (updated_compose_spec, changed_source_names)
+    partial_failed = Signal(dict, list, dict)  # (updated_compose_spec, changed_names, table_errors)
     failed = Signal(str)
 
-    def __init__(self, compose_spec: dict, *, force: bool = False, parent=None) -> None:
+    def __init__(self, compose_spec: dict, *, force: bool = False, interactive: bool = True, parent=None) -> None:
         """Initialize the instance and its state."""
         super().__init__(parent)
         import copy
         self._compose_spec = copy.deepcopy(compose_spec or {})
         self._force = bool(force)
+        self._interactive = bool(interactive)
         self._cancel_event = threading.Event()
+        self.table_errors: dict[str, str] = {}
+        self.table_succeeded: list[str] = []
 
     def request_cancel(self) -> None:
         """Perform request cancel."""
@@ -190,7 +203,7 @@ class MultiCloudSyncWorker(QThread):
     def run(self) -> None:
         """Run the widget."""
         try:
-            from services.cloud_connectors import CloudFileRef, get_provider
+            from services.cloud_connectors import CloudCancelledError, CloudFileRef, get_provider
 
             cspec = self._compose_spec
             cloud_sources = dict(cspec.get("cloud_sources") or {})
@@ -199,6 +212,8 @@ class MultiCloudSyncWorker(QThread):
                 return
 
             changed: list[str] = []
+            up_to_date_names: list[str] = []
+            table_errors: dict[str, str] = {}
             updated_paths: dict[str, str] = {}
             updated_refs: dict[str, dict] = {}
             total = len(cloud_sources)
@@ -206,53 +221,77 @@ class MultiCloudSyncWorker(QThread):
             for idx, (src_name, raw_ref) in enumerate(cloud_sources.items(), start=1):
                 if self._cancel_event.is_set():
                     return
-                ref = raw_ref if isinstance(raw_ref, CloudFileRef) else CloudFileRef.from_dict(raw_ref)
-                provider = get_provider(ref.provider)
-                self.status_changed.emit(
-                    f"Checking {src_name} ({idx}/{total}) on {provider.display_name}…"
-                )
-                self.progress_changed.emit(-1)
-                probe = provider.check_metadata(ref)
+                try:
+                    ref = raw_ref if isinstance(raw_ref, CloudFileRef) else CloudFileRef.from_dict(raw_ref)
+                    provider = get_provider(ref.provider)
+                    self.status_changed.emit(
+                        f"Checking {src_name} ({idx}/{total}) on {provider.display_name}…"
+                    )
+                    self.progress_changed.emit(-1)
+                    try:
+                        probe = provider.check_metadata(ref, interactive=self._interactive)
+                    except TypeError:
+                        probe = provider.check_metadata(ref)
 
-                cache_exists = bool(ref.local_cache_path and Path(ref.local_cache_path).is_file())
-                if not self._force and probe.not_modified and cache_exists:
+                    cache_exists = bool(ref.local_cache_path and Path(ref.local_cache_path).is_file())
+                    if not self._force and probe.not_modified and cache_exists:
+                        if probe.etag and not ref.etag:
+                            ref.etag = probe.etag
+                        updated_refs[src_name] = ref.to_dict()
+                        up_to_date_names.append(src_name)
+                        continue
+
+                    if probe.modified_time:
+                        ref.modified_time = probe.modified_time
+                    if probe.etag:
+                        ref.etag = probe.etag
+                    if probe.md5_checksum:
+                        ref.md5_checksum = probe.md5_checksum
+                    if probe.size_bytes:
+                        ref.size_bytes = probe.size_bytes
+                    if probe.name:
+                        ref.name = probe.name
+
+                    self.status_changed.emit(
+                        f"Syncing {ref.effective_filename()} ({idx}/{total})…"
+                    )
+                    self.progress_changed.emit(0 if ref.size_bytes else -1)
+
+                    def _on_progress(done: int, total_b: int) -> None:
+                        if total_b > 0:
+                            self.progress_changed.emit(min(99, max(1, int(done * 100 / total_b))))
+
+                    local_path = provider.download_to_cache(
+                        ref,
+                        progress_cb=_on_progress,
+                        cancel_event=self._cancel_event,
+                        interactive=self._interactive,
+                    )
+                    ref.local_cache_path = str(local_path)
+                    updated_paths[src_name] = str(local_path)
                     updated_refs[src_name] = ref.to_dict()
-                    continue
+                    changed.append(src_name)
+                except Exception as table_exc:
+                    if isinstance(table_exc, CloudCancelledError) or self._cancel_event.is_set():
+                        return
+                    log.warning("Cloud sync failed for table %r: %s", src_name, table_exc)
+                    table_errors[src_name] = str(table_exc)
+                    if hasattr(raw_ref, "to_dict"):
+                        updated_refs[src_name] = raw_ref.to_dict()
+                    elif isinstance(raw_ref, dict):
+                        updated_refs[src_name] = dict(raw_ref)
+                    self.status_changed.emit(f"Sync error on {src_name} — continuing…")
 
-                if probe.modified_time:
-                    ref.modified_time = probe.modified_time
-                if probe.md5_checksum:
-                    ref.md5_checksum = probe.md5_checksum
-                if probe.size_bytes:
-                    ref.size_bytes = probe.size_bytes
-                if probe.name:
-                    ref.name = probe.name
-
-                self.status_changed.emit(
-                    f"Syncing {ref.effective_filename()} ({idx}/{total})…"
-                )
-                self.progress_changed.emit(0 if ref.size_bytes else -1)
-
-                def _on_progress(done: int, total_b: int) -> None:
-                    if total_b > 0:
-                        self.progress_changed.emit(min(99, max(1, int(done * 100 / total_b))))
-
-                local_path = provider.download_to_cache(
-                    ref,
-                    progress_cb=_on_progress,
-                    cancel_event=self._cancel_event,
-                )
-                ref.local_cache_path = str(local_path)
-                updated_paths[src_name] = str(local_path)
-                updated_refs[src_name] = ref.to_dict()
-                changed.append(src_name)
-
-            if not changed:
-                self.up_to_date.emit(cspec)
-                return
+            self.table_errors = dict(table_errors)
+            self.table_succeeded = list(changed) + list(up_to_date_names)
 
             # Patch updated local cache paths and cloud_refs back into compose_spec
-            cspec["cloud_sources"] = updated_refs
+            if updated_refs:
+                cspec["cloud_sources"] = updated_refs
+            if table_errors:
+                cspec["_sync_errors"] = dict(table_errors)
+            else:
+                cspec.pop("_sync_errors", None)
 
             def _patch_src(s: Any) -> None:
                 if isinstance(s, dict):
@@ -277,8 +316,26 @@ class MultiCloudSyncWorker(QThread):
                 if isinstance(jc, dict) and jc.get("dim_source") is not None:
                     _patch_src(jc["dim_source"])
 
-            self.progress_changed.emit(100)
-            self.synced.emit(cspec, changed)
+            if changed:
+                if table_errors:
+                    err_names = ", ".join(table_errors.keys())
+                    self.status_changed.emit(
+                        f"Synced {len(changed)} table(s); {len(table_errors)} failed ({err_names})"
+                    )
+                self.progress_changed.emit(100)
+                self.synced.emit(cspec, changed)
+                if table_errors:
+                    self.partial_failed.emit(cspec, changed, dict(table_errors))
+                return
+
+            if table_errors:
+                err_lines = [f"{name}: {msg}" for name, msg in table_errors.items()]
+                up_to_date_str = ", ".join(up_to_date_names)
+                prefix = f"Up to date: {up_to_date_str}\n" if up_to_date_names else ""
+                self.failed.emit(prefix + "Failed to sync:\n" + "\n".join(err_lines))
+                return
+
+            self.up_to_date.emit(cspec)
         except Exception as exc:
             log.warning("Multi-source cloud sync failed: %s", exc)
             self.failed.emit(str(exc))

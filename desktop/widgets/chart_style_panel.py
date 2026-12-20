@@ -45,7 +45,7 @@ class ChartStylePanel(QWidget):
 
 
         # -- Colors --
-        color_group = QGroupBox("🎨 Colors")
+        color_group = QGroupBox("Colors")
         color_form = QFormLayout(color_group)
         color_form.setContentsMargins(12, 14, 12, 12)
 
@@ -62,7 +62,7 @@ class ChartStylePanel(QWidget):
         root.addWidget(color_group)
 
         # -- Layout --
-        layout_group = QGroupBox("📐 Layout")
+        layout_group = QGroupBox("Layout")
         layout_form = QFormLayout(layout_group)
         layout_form.setContentsMargins(12, 14, 12, 12)
 
@@ -87,7 +87,7 @@ class ChartStylePanel(QWidget):
         root.addWidget(layout_group)
 
         # -- Value labels --
-        label_group = QGroupBox("🔢 Value Labels")
+        label_group = QGroupBox("Value Labels")
         label_form = QFormLayout(label_group)
         label_form.setContentsMargins(12, 14, 12, 12)
 
@@ -103,7 +103,7 @@ class ChartStylePanel(QWidget):
         label_group.setVisible(not self._chart_type or self._chart_type in VALUE_LABEL_CHART_TYPES)
 
         # -- Typography --
-        font_group = QGroupBox("🔤 Typography")
+        font_group = QGroupBox("Typography")
         font_form = QFormLayout(font_group)
         font_form.setContentsMargins(12, 14, 12, 12)
 
@@ -127,7 +127,7 @@ class ChartStylePanel(QWidget):
         root.addWidget(font_group)
 
         # -- Markers (scatter/map only) --
-        self.marker_group = QGroupBox("⚫ Markers")
+        self.marker_group = QGroupBox("Markers")
         marker_form = QFormLayout(self.marker_group)
         marker_form.setContentsMargins(12, 14, 12, 12)
 
@@ -264,7 +264,6 @@ class NoteStylePanel(QWidget):
         self.sp_size.valueChanged.connect(self._emit)
         self.btn_clear.clicked.connect(self._on_clear)
         self._sync_enabled()
-        self._emit()
 
     # -- behaviour ---------------------------------------------------------
     def _mode(self) -> str:

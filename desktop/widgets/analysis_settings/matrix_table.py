@@ -74,8 +74,8 @@ class MatrixTableSettings(MatrixHeatmapSettings):
         # -- Left column: Font sizes, row height, colours --------------------
         for attr, key, lo, hi, dflt, label, cast in (
             ("_tfs_spin", "table_font_size", 8, 24, 11, "Font size", int),
-            ("_thfs_spin", "table_header_font_size", 8, 24, 12, "Hdr font", int),
-            ("_rfh_spin", "table_row_height", 18, 60, 28, "Row h", int),
+            ("_thfs_spin", "table_header_font_size", 8, 24, 12, "Header font", int),
+            ("_rfh_spin", "table_row_height", 18, 60, 28, "Row height", int),
         ):
             sl = slider_with_readout(lo, hi, int(self._layout_opts.get(key, dflt)))
             spin = sl._as_spin
@@ -89,7 +89,7 @@ class MatrixTableSettings(MatrixHeatmapSettings):
 
         for attr, key, dflt, label in (
             ("_sw_tfc", "table_font_color", "auto", "Font color"),
-            ("_sw_thc", "table_header_color", "#4f46e5", "Hdr color"),
+            ("_sw_thc", "table_header_color", "#4f46e5", "Header color"),
             ("_sw_tsec", "table_stripe_even_color", "auto", "Even stripe"),
             ("_sw_tsoc", "table_stripe_odd_color", "auto", "Odd stripe"),
         ):
@@ -110,12 +110,12 @@ class MatrixTableSettings(MatrixHeatmapSettings):
                 lambda v: self._set_layout(table_header_height=int(v)))
         except Exception:
             pass
-        self._add_option_row(root, grid_row("Hdr h", thh))
+        self._add_option_row(root, grid_row("Header height", thh))
 
         for attr, key, items, dflt, label in (
             ("_cb_ialign", "table_index_align", TABLE_ALIGNS, "left", "Index align"),
             ("_cb_dalign", "table_data_align", TABLE_ALIGNS, "right", "Data align"),
-            ("_cb_numfmt", "table_number_format", TABLE_NUM_FORMATS, ",.2f", "Num format"),
+            ("_cb_numfmt", "table_number_format", TABLE_NUM_FORMATS, ",.2f", "Number format"),
         ):
             cb = QComboBox()
             cap_widget(cb, 200)
@@ -196,6 +196,149 @@ class MatrixTableSettings(MatrixHeatmapSettings):
         self._drop_empty_option_columns(root)
         self._add_table_rows(root)
         return root
+
+    def prefill_layout(self, values):
+        """Restore all table & Pivot Matrix styling controls from saved layout."""
+        super().prefill_layout(values)
+        opts = self._layout_opts
+        for attr, key, dflt in (
+            ("_tfs_spin", "table_font_size", 11),
+            ("_thfs_spin", "table_header_font_size", 12),
+            ("_rfh_spin", "table_row_height", 28),
+            ("_rqh_spin", "table_header_height", 32),
+        ):
+            w = getattr(self, attr, None)
+            if w is not None:
+                try:
+                    w.blockSignals(True)
+                    w.setValue(int(round(float(opts.get(key, dflt)))))
+                    w.blockSignals(False)
+                except Exception:
+                    pass
+        for attr, key, dflt in (
+            ("_sw_tfc", "table_font_color", "auto"),
+            ("_sw_thc", "table_header_color", "#4f46e5"),
+            ("_sw_tsec", "table_stripe_even_color", "auto"),
+            ("_sw_tsoc", "table_stripe_odd_color", "auto"),
+            ("_sw_heat", "table_heat_color", "#3b82f6"),
+        ):
+            sw = getattr(self, attr, None)
+            if sw is not None and hasattr(sw, "_retint"):
+                try:
+                    sw._retint(str(opts.get(key, dflt) or dflt))
+                except Exception:
+                    pass
+        for attr, key, dflt in (
+            ("_cb_ialign", "table_index_align", "left"),
+            ("_cb_dalign", "table_data_align", "right"),
+            ("_cb_numfmt", "table_number_format", ",.2f"),
+        ):
+            cb = getattr(self, attr, None)
+            if cb is not None:
+                try:
+                    cb.blockSignals(True)
+                    want = str(opts.get(key, dflt) or dflt)
+                    if cb.findText(want) >= 0:
+                        cb.setCurrentText(want)
+                    cb.blockSignals(False)
+                except Exception:
+                    pass
+        style_cb = getattr(self, "_cb_style_mode", None)
+        if style_cb is not None:
+            try:
+                mode_key = _resolve_style_mode(opts)
+                style_cb.blockSignals(True)
+                style_cb.setCurrentText(_STYLE_KEY_TO_LABEL.get(mode_key, "Clean (Power BI)"))
+                style_cb.blockSignals(False)
+            except Exception:
+                pass
+        val_cb = getattr(self, "_cb_show_values_as", None)
+        if val_cb is not None:
+            try:
+                val_key = str(opts.get("table_show_values_as", "actual") or "actual").strip().lower()
+                val_cb.blockSignals(True)
+                val_cb.setCurrentText(_VALUES_KEY_TO_LABEL.get(val_key, "Actual Values"))
+                val_cb.blockSignals(False)
+            except Exception:
+                pass
+        for attr, key, dflt in (
+            ("_cb_row_totals", "table_show_row_totals", True),
+            ("_cb_col_totals", "table_show_col_totals", True),
+        ):
+            ck = getattr(self, attr, None)
+            if ck is not None:
+                try:
+                    ck.blockSignals(True)
+                    ck.setChecked(bool(opts.get(key, dflt)))
+                    ck.blockSignals(False)
+                except Exception:
+                    pass
+
+    def collect_layout(self):
+        """Collect all table & Pivot Matrix styling controls."""
+        opts = super().collect_layout()
+        for attr, key in (
+            ("_tfs_spin", "table_font_size"),
+            ("_thfs_spin", "table_header_font_size"),
+            ("_rfh_spin", "table_row_height"),
+            ("_rqh_spin", "table_header_height"),
+        ):
+            w = getattr(self, attr, None)
+            if w is not None:
+                try:
+                    opts[key] = int(w.value())
+                except Exception:
+                    pass
+        for attr, key, dflt in (
+            ("_sw_tfc", "table_font_color", "auto"),
+            ("_sw_thc", "table_header_color", "#4f46e5"),
+            ("_sw_tsec", "table_stripe_even_color", "auto"),
+            ("_sw_tsoc", "table_stripe_odd_color", "auto"),
+            ("_sw_heat", "table_heat_color", "#3b82f6"),
+        ):
+            sw = getattr(self, attr, None)
+            if sw is not None:
+                try:
+                    opts[key] = str(getattr(sw, "_color_value", dflt) or dflt)
+                except Exception:
+                    pass
+        for attr, key in (
+            ("_cb_ialign", "table_index_align"),
+            ("_cb_dalign", "table_data_align"),
+            ("_cb_numfmt", "table_number_format"),
+        ):
+            cb = getattr(self, attr, None)
+            if cb is not None:
+                try:
+                    opts[key] = str(cb.currentText() or "").strip()
+                except Exception:
+                    pass
+        style_cb = getattr(self, "_cb_style_mode", None)
+        if style_cb is not None:
+            try:
+                mode_key = _STYLE_LABEL_TO_KEY.get(str(style_cb.currentText()), "clean")
+                opts["table_style_mode"] = mode_key
+                opts["table_heat_enabled"] = (mode_key == "heat")
+            except Exception:
+                pass
+        val_cb = getattr(self, "_cb_show_values_as", None)
+        if val_cb is not None:
+            try:
+                opts["table_show_values_as"] = _VALUES_LABEL_TO_KEY.get(str(val_cb.currentText()), "actual")
+            except Exception:
+                pass
+        for attr, key in (
+            ("_cb_row_totals", "table_show_row_totals"),
+            ("_cb_col_totals", "table_show_col_totals"),
+        ):
+            ck = getattr(self, attr, None)
+            if ck is not None:
+                try:
+                    opts[key] = bool(ck.isChecked())
+                except Exception:
+                    pass
+        self._layout_opts.update(opts)
+        return dict(self._layout_opts)
 
     def build_typography(self):
         """Typography for Pivot / Data Tables: font, header, and rich tooltips."""

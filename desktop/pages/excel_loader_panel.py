@@ -39,6 +39,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from desktop.widgets.icon_registry import make_icon_title
 from desktop.widgets.resizable_table import apply_table_defaults, fit_columns_to_content
 from desktop.widgets.table_index_header import auto_fit_index_header
 from services.data_engine import (
@@ -302,9 +303,14 @@ class ExcelLoaderPanel(QWidget):
         left_outer.setContentsMargins(4, 4, 4, 4)
         left_outer.setSpacing(8)
 
-        header = QLabel("📑 Excel Workbook Browser")
-        header.setProperty("class", "sectionTitle")
-        left_outer.addWidget(header)
+        header_wrap, _header_lbl = make_icon_title(
+            "studio.excel_sheets",
+            "Excel Workbook Browser",
+            icon_size=20,
+            title_class="sectionTitle",
+            spacing=8,
+        )
+        left_outer.addWidget(header_wrap)
 
         settings_scroll = QScrollArea()
         settings_scroll.setWidgetResizable(True)
@@ -326,9 +332,11 @@ class ExcelLoaderPanel(QWidget):
         # Mode selector (horizontal compact radios)
         mode_row = QHBoxLayout()
         mode_row.setSpacing(14)
-        self.rb_single = QRadioButton("📋 Single Sheet")
+        self.rb_single = QRadioButton("Single Sheet")
+        self.rb_single.setProperty("accentLabel", True)
         self.rb_single.setChecked(True)
-        self.rb_unified = QRadioButton("🔗 Model Multiple Sheets (Join)")
+        self.rb_unified = QRadioButton("Model Multiple Sheets (Join)")
+        self.rb_unified.setProperty("accentLabel", True)
         mode_row.addWidget(self.rb_single)
         mode_row.addWidget(self.rb_unified)
         mode_row.addStretch()
@@ -356,9 +364,9 @@ class ExcelLoaderPanel(QWidget):
 
         single_btn_row = QHBoxLayout()
         single_btn_row.setSpacing(8)
-        self.btn_preview_sheet = QPushButton("🔍 Preview Sheet")
+        self.btn_preview_sheet = QPushButton("Preview Sheet")
         self.btn_preview_sheet.setProperty("kind", "secondary")
-        self.btn_use_sheet = QPushButton("✅ Use This Sheet →")
+        self.btn_use_sheet = QPushButton("Use This Sheet →")
         self.btn_use_sheet.setProperty("kind", "primary")
         single_btn_row.addWidget(self.btn_preview_sheet)
         single_btn_row.addWidget(self.btn_use_sheet)
@@ -408,9 +416,9 @@ class ExcelLoaderPanel(QWidget):
 
         merge_btn_row = QHBoxLayout()
         merge_btn_row.setSpacing(8)
-        self.btn_preview_merge = QPushButton("🔍 Preview Merge")
+        self.btn_preview_merge = QPushButton("Preview Merge")
         self.btn_preview_merge.setProperty("kind", "secondary")
-        self.btn_build_merged = QPushButton("🔗 Build Merged Table →")
+        self.btn_build_merged = QPushButton("Build Merged Table →")
         self.btn_build_merged.setProperty("kind", "primary")
         merge_btn_row.addWidget(self.btn_preview_merge)
         merge_btn_row.addWidget(self.btn_build_merged)
@@ -600,9 +608,9 @@ class ExcelLoaderPanel(QWidget):
             for name in self._sheet_names:
                 shape = self._peek_shape(name)
                 if shape is None:
-                    label = f"\U0001F4C4 {name}"
+                    label = name
                 else:
-                    label = f"\U0001F4C4 {name} — {shape[0]:,} rows × {shape[1]} cols"
+                    label = f"{name} — {shape[0]:,} rows × {shape[1]} cols"
                 item = QListWidgetItem(label)
                 item.setData(Qt.UserRole, name)
                 self.list_sheets.addItem(item)
@@ -745,7 +753,7 @@ class ExcelLoaderPanel(QWidget):
                 if shape else f"{n_cols} columns"
             )
         self.lbl_sheet_info.setText(
-            f"{shape_text}  ·  🔢 {n_num} numeric  ·  🔤 {n_cat} text  ·  📅 {n_dt} datetime"
+            f"{shape_text}  ·  {n_num} numeric  ·  {n_cat} text  ·  {n_dt} datetime"
         )
         if self.rb_single.isChecked():
             self._populate_preview_table(
@@ -772,7 +780,7 @@ class ExcelLoaderPanel(QWidget):
         self._populate_preview_table(
             df,
             summary=f"Active sheet: '{sheet_name}' — {df.height:,} rows × {df.width} columns",
-            status=f"✅ Applied sheet '{sheet_name}' ({df.height:,} rows × {df.width} cols) and recorded in Applied Steps.",
+            status=f"Applied sheet '{sheet_name}' ({df.height:,} rows × {df.width} cols) and recorded in Applied Steps.",
         )
         self.sheet_selected.emit(df, sheet_name)
 
@@ -973,7 +981,7 @@ class ExcelLoaderPanel(QWidget):
         self.merge_progress.setVisible(False)
         self.btn_build_merged.setEnabled(True)
         self.btn_preview_merge.setEnabled(True)
-        self.btn_build_merged.setText("🔗 Build Merged Table →")
+        self.btn_build_merged.setText("Build Merged Table →")
         self._merge_worker = None
         merged, log_lines = payload
         self._finish_merge_emit(merged, log_lines)
@@ -983,7 +991,7 @@ class ExcelLoaderPanel(QWidget):
         self.merge_progress.setVisible(False)
         self.btn_build_merged.setEnabled(True)
         self.btn_preview_merge.setEnabled(True)
-        self.btn_build_merged.setText("🔗 Build Merged Table →")
+        self.btn_build_merged.setText("Build Merged Table →")
         self._merge_worker = None
         QMessageBox.critical(self, "Merge Failed", err)
         log.error("Failed to build merged table: %s", err)
@@ -995,6 +1003,6 @@ class ExcelLoaderPanel(QWidget):
         self._populate_preview_table(
             polars_df,
             summary=f"Merged Table: {polars_df.height:,} rows × {polars_df.width} columns",
-            status=f"✅ Merged table applied ({polars_df.height:,} rows × {polars_df.width} cols) and recorded in Applied Steps.",
+            status=f"Merged table applied ({polars_df.height:,} rows × {polars_df.width} cols) and recorded in Applied Steps.",
         )
         self.merged_table_ready.emit(polars_df, summary)

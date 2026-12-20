@@ -136,9 +136,9 @@ class SlicerDialog(QDialog):
 
         self._sync_style_controls_from_override()
         self._wire()
+        self._on_column_changed(self.cb_column.currentText())
         self._load_existing()
         self._apply_presets()
-        self._on_column_changed(self.cb_column.currentText())
         self._sync_row_visibility()
 
     # -- Tab builders -----------------------------------------------------
@@ -192,7 +192,7 @@ class SlicerDialog(QDialog):
         targets_bar.setContentsMargins(0, 0, 0, 0)
         targets_bar.setSpacing(6)
         self.lbl_targets_count = QLabel("0 selected")
-        self.lbl_targets_count.setStyleSheet("font-size: 11px; opacity: 0.75;")
+        self.lbl_targets_count.setStyleSheet("font-size: 11px; color: palette(dark);")
         self.btn_targets_all = QPushButton("Select all")
         self.btn_targets_all.setCursor(Qt.PointingHandCursor)
         self.btn_targets_all.setStyleSheet("padding: 2px 8px; font-size: 11px;")
@@ -248,7 +248,7 @@ class SlicerDialog(QDialog):
 
         self.lbl_affected = QLabel("")
         self.lbl_affected.setWordWrap(True)
-        self.lbl_affected.setStyleSheet("font-size: 11px; opacity: 0.78;")
+        self.lbl_affected.setStyleSheet("font-size: 11px; color: palette(dark);")
         lay.addWidget(self.lbl_affected)
 
         lay.addStretch(1)
@@ -267,7 +267,7 @@ class SlicerDialog(QDialog):
             "affect other slicers on the canvas. Leave controls on Auto to "
             "inherit the board theme.")
         style_hint.setWordWrap(True)
-        style_hint.setStyleSheet("font-size: 11px; opacity: 0.75;")
+        style_hint.setStyleSheet("font-size: 11px; color: palette(dark);")
         style_lay.addWidget(style_hint)
 
         sw_widget = QWidget()
@@ -386,7 +386,7 @@ class SlicerDialog(QDialog):
         self.btn_clear_bg_img = QPushButton("Clear")
         self.btn_clear_bg_img.setCursor(Qt.PointingHandCursor)
         self.lbl_bg_img_status = QLabel("None")
-        self.lbl_bg_img_status.setStyleSheet("font-size: 11px; opacity: 0.78;")
+        self.lbl_bg_img_status.setStyleSheet("font-size: 11px; color: palette(dark);")
         bg_img_lay.addWidget(self.btn_pick_bg_img)
         bg_img_lay.addWidget(self.btn_clear_bg_img)
         bg_img_lay.addWidget(self.lbl_bg_img_status, 1)
@@ -429,7 +429,7 @@ class SlicerDialog(QDialog):
         btn.clicked.connect(lambda: self._pick_style_color(key))
         label = QLabel(text)
         label.setAlignment(Qt.AlignCenter)
-        label.setStyleSheet("font-size: 10px; opacity: 0.75;")
+        label.setStyleSheet("font-size: 10px; color: palette(dark);")
         v.addWidget(btn)
         v.addWidget(label)
         self._style_buttons[key] = btn
@@ -604,7 +604,7 @@ class SlicerDialog(QDialog):
         lay.setContentsMargins(14, 10, 14, 10)
         lay.setSpacing(3)
         self.lbl_preview_head = QLabel("Values this control will offer")
-        self.lbl_preview_head.setStyleSheet("font-size: 11px; opacity: 0.75; font-weight: 600;")
+        self.lbl_preview_head.setStyleSheet("font-size: 11px; color: palette(dark); font-weight: 600;")
         self.lbl_preview = QLabel("--")
         self.lbl_preview.setWordWrap(True)
         self.lbl_preview.setStyleSheet("font-size: 12px;")
@@ -627,7 +627,7 @@ class SlicerDialog(QDialog):
             f"#slicer_preview {{{' '.join(box_css)}}}" if box_css else "")
 
         lsz = int(ov.get("label_size") or 11)
-        lcol = f"color: {ov['label_color']};" if ov.get("label_color") else "opacity: 0.75;"
+        lcol = f"color: {ov['label_color']};" if ov.get("label_color") else "color: palette(dark);"
         lfont = f"font-family: '{ov['label_font']}';" if ov.get("label_font") else ""
         lst = str(ov.get("label_font_style") or "").lower()
         lweight = "font-weight: 400;" if lst in ("regular", "italic") else "font-weight: 700;"
@@ -882,9 +882,12 @@ class SlicerDialog(QDialog):
         column = str(s.get("column") or "")
         if column and column in self._columns:
             self.cb_column.setCurrentText(column)
+        self._on_column_changed(self.cb_column.currentText())
         widget = str(s.get("widget") or "")
         if widget:
-            self.cb_widget.setCurrentText(widget)
+            idx_w = self.cb_widget.findText(widget)
+            if idx_w >= 0:
+                self.cb_widget.setCurrentIndex(idx_w)
         existing_scope = str(s.get("scope") or "report").lower()
         if existing_scope == "charts":
             self.cb_scope.setCurrentText("Multiple charts")

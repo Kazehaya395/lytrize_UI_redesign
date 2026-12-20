@@ -12,6 +12,8 @@ Defines Lytrize's lightweight semantic objects:
 
 from __future__ import annotations
 
+import re
+
 import datetime as _dt
 import math
 import uuid
@@ -289,6 +291,35 @@ class SemanticCatalog:
 
     def __bool__(self) -> bool:
         return bool(self._metrics)
+
+    def rename_column(self, table_name: str, old_name: str, new_name: str) -> int:
+        """Propagate a column rename on *table_name* into metric formulas."""
+        t = str(table_name or "").strip()
+        old_c = str(old_name or "").strip()
+        new_c = str(new_name or "").strip()
+        if not t or not old_c or not new_c or old_c == new_c:
+            return 0
+        updated = 0
+        esc_t = re.escape(t)
+        esc_old = re.escape(old_c)
+        # Qualified forms: table[col] or table.col
+        pat_q_bracket = re.compile(rf"(?<![A-Za-z0-9_]){esc_t}\[{esc_old}\]")
+        pat_q_dot = re.compile(rf"(?<![A-Za-z0-9_]){esc_t}\.{esc_old}(?![A-Za-z0-9_])")
+        # Bare bracket form [col] when metric belongs to table_name or has no table_hint
+        pat_bare_bracket = re.compile(rf"(?<![A-Za-z0-9_])\[{esc_old}\]")
+        for spec in self._metrics.values():
+            f0 = str(spec.formula or "")
+            if not f0:
+                continue
+            f1 = pat_q_bracket.sub(f"{t}[{new_c}]", f0)
+            f1 = pat_q_dot.sub(f"{t}.{new_c}", f1)
+            hint = str(spec.table_hint or "").strip()
+            if not hint or hint == t:
+                f1 = pat_bare_bracket.sub(f"[{new_c}]", f1)
+            if f1 != f0:
+                spec.formula = f1
+                updated += 1
+        return updated
 
     def to_dict(self) -> dict:
         """Serialize the catalog to a JSON-safe dict."""

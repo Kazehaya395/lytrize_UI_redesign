@@ -212,7 +212,7 @@ def register_duckdb_sources(con: Any, sources: dict[str, Any]) -> None:
         elif isinstance(obj, (str, Path)):
             p = str(Path(obj).expanduser().resolve()).replace("'", "''")
             ext = Path(obj).suffix.lower()
-            if ext == ".parquet":
+            if ext in (".parquet", ".pq"):
                 con.execute(f"CREATE OR REPLACE TEMP VIEW {ident} AS SELECT * FROM read_parquet('{p}')")
             elif ext == ".csv":
                 from services.polars_engine import ensure_utf8_csv
@@ -229,7 +229,7 @@ def duckdb_query_polars(
     sql: str,
     *,
     params: Optional[list[Any]] = None,
-    memory_limit: str = "2GB",
+    memory_limit: Optional[str] = None,
 ) -> pl.DataFrame:
     """Execute SQL over registered Polars/Parquet sources and return Polars DataFrame."""
     with duckdb_connection(memory_limit=memory_limit) as con:
@@ -258,19 +258,24 @@ def _prune_work_parquet(keep: Optional[Path] = None) -> None:
         pass
 
 
-def import_csv_fast(
+def _collect_streaming(lf: pl.LazyFrame) -> pl.DataFrame:
+    """Collect a Polars LazyFrame using the streaming engine when supported."""
+    try:
+        return lf.collect(engine="streaming")
+    except TypeError:
+        return lf.collect()
+
+
+def import_csv_lazy(
     path: str | Path,
     *,
     separator: str = ",",
     schema_overrides: Optional[dict] = None,
-) -> tuple[pl.DataFrame, Any]:
-    """Import CSV once and produce both eager UI frame and scan-fast PolarsDataset.
+) -> Any:
+    """Open a CSV as a bounded-memory lazy ``PolarsDataset`` without eager materialization.
 
-    Eliminates repeated CSV text parsing on every chart/slicer query:
-    - Files <= 150 MiB: collect once in Polars (streaming), returning user DataFrame
-      and PolarsDataset backed by that in-memory DataFrame (zero disk re-scans).
-    - Files > 150 MiB: stream CSV -> LZ4/ZSTD Parquet cache via ``sink_parquet``,
-      and return PolarsDataset backed by ``pl.scan_parquet`` + collected UI frame.
+    Files larger than ``_PARQUET_STREAM_THRESHOLD_BYTES`` are streamed once to a
+    local LZ4 Parquet cache via ``sink_parquet`` and scanned lazily thereafter.
     """
     from services.polars_engine import PolarsDataset, ROW_ID, compute_file_signature, scan_csv_resilient
 
@@ -285,7 +290,7 @@ def import_csv_fast(
         _WORK_PARQUET_DIR.mkdir(parents=True, exist_ok=True)
         pq_path = _WORK_PARQUET_DIR / f"csv_{sig[:20]}.parquet"
         if not pq_path.exists():
-            lazy = scan_csv_resilient(
+            lazy_csv = scan_csv_resilient(
                 file_path,
                 separator=separator,
                 has_header=True,
@@ -295,7 +300,82 @@ def import_csv_fast(
                 low_memory=True,
             )
             tmp_pq = pq_path.with_suffix(".parquet.tmp")
-            lazy.sink_parquet(tmp_pq, compression="lz4")
+            lazy_csv.sink_parquet(tmp_pq, compression="lz4")
+            tmp_pq.replace(pq_path)
+            _prune_work_parquet(pq_path)
+        scan = pl.scan_parquet(pq_path)
+    else:
+        scan = scan_csv_resilient(
+            file_path,
+            separator=separator,
+            has_header=True,
+            try_parse_dates=True,
+            infer_schema_length=10_000,
+            schema_overrides=schema_overrides,
+            low_memory=True,
+        )
+
+    names = set(scan.collect_schema().names())
+    row_id = ROW_ID
+    while row_id in names:
+        row_id = "_" + row_id
+    return PolarsDataset(
+        scan.with_row_index(row_id, offset=0),
+        str(file_path),
+        sig,
+        row_id,
+    )
+
+
+def import_csv_fast(
+    path: str | Path,
+    *,
+    separator: str = ",",
+    schema_overrides: Optional[dict] = None,
+    lazy: bool = False,
+) -> tuple[Any, Any]:
+    """Import CSV once and produce both eager UI frame and scan-fast PolarsDataset.
+
+    Eliminates repeated CSV text parsing on every chart/slicer query:
+    - When ``lazy=True``: returns ``(LazyFrame, PolarsDataset)`` with zero full-frame
+      RAM materialization.
+    - Files <= 150 MiB: collect once in Polars (streaming), returning user DataFrame
+      and PolarsDataset backed by that in-memory DataFrame (zero disk re-scans).
+    - Files > 150 MiB: stream CSV -> LZ4 Parquet cache via ``sink_parquet``,
+      and return PolarsDataset backed by ``pl.scan_parquet`` + streaming-collected UI frame.
+    """
+    from services.polars_engine import PolarsDataset, ROW_ID, compute_file_signature, scan_csv_resilient
+
+    file_path = Path(path).expanduser().resolve()
+    if not file_path.is_file():
+        raise FileNotFoundError(file_path)
+
+    if lazy:
+        dataset = import_csv_lazy(
+            file_path,
+            separator=separator,
+            schema_overrides=schema_overrides,
+        )
+        return dataset.frame.drop(dataset.row_id), dataset
+
+    sig = compute_file_signature(file_path)
+    file_size = file_path.stat().st_size
+
+    if file_size > _PARQUET_STREAM_THRESHOLD_BYTES:
+        _WORK_PARQUET_DIR.mkdir(parents=True, exist_ok=True)
+        pq_path = _WORK_PARQUET_DIR / f"csv_{sig[:20]}.parquet"
+        if not pq_path.exists():
+            lazy_csv = scan_csv_resilient(
+                file_path,
+                separator=separator,
+                has_header=True,
+                try_parse_dates=True,
+                infer_schema_length=10_000,
+                schema_overrides=schema_overrides,
+                low_memory=True,
+            )
+            tmp_pq = pq_path.with_suffix(".parquet.tmp")
+            lazy_csv.sink_parquet(tmp_pq, compression="lz4")
             tmp_pq.replace(pq_path)
             _prune_work_parquet(pq_path)
 
@@ -310,10 +390,10 @@ def import_csv_fast(
             sig,
             row_id,
         )
-        df_user = scan.collect()
+        df_user = _collect_streaming(scan)
         return df_user, dataset
 
-    lazy = scan_csv_resilient(
+    lazy_csv = scan_csv_resilient(
         file_path,
         separator=separator,
         has_header=True,
@@ -322,7 +402,7 @@ def import_csv_fast(
         schema_overrides=schema_overrides,
         low_memory=True,
     )
-    df_user = lazy.collect()
+    df_user = _collect_streaming(lazy_csv)
     dataset = PolarsDataset.from_polars(
         df_user,
         source=str(file_path),

@@ -35,6 +35,7 @@ log = logging.getLogger(__name__)
 
 _SUPPORTED_FILE_EXTS = {
     ".csv": "csv",
+    ".tsv": "tsv",
     ".parquet": "parquet",
     ".pq": "parquet",
     ".xlsx": "xlsx",
@@ -267,14 +268,17 @@ def redact_source_spec(spec: Optional[dict], *, df: Any = None) -> dict:
         ser_compose = _serialize_compose_spec(raw.get("compose_spec"))
         if ser_compose:
             out["compose_spec"] = ser_compose
-    if isinstance(raw.get("cloud_ref"), dict) and raw["cloud_ref"].get("file_id"):
+    raw_cref = raw.get("cloud_ref")
+    if hasattr(raw_cref, "to_dict"):
+        raw_cref = raw_cref.to_dict()
+    if isinstance(raw_cref, dict) and raw_cref.get("file_id"):
         try:
             from services.cloud_connectors.base import CloudFileRef
-            out["cloud_ref"] = CloudFileRef.from_dict(raw["cloud_ref"]).to_dict()
+            out["cloud_ref"] = CloudFileRef.from_dict(raw_cref).to_dict()
         except Exception:
             out["cloud_ref"] = {
                 str(k): v
-                for k, v in raw["cloud_ref"].items()
+                for k, v in raw_cref.items()
                 if not any(tok in str(k).lower() for tok in ("token", "secret", "password", "api_key", "private_key"))
             }
     if isinstance(raw.get("_semantic_catalog"), dict) and raw["_semantic_catalog"]:
@@ -329,12 +333,13 @@ def load_replacement_file(
     df_user: Optional[pl.DataFrame] = None
     polars_data = None
 
-    if fmt == "csv":
+    if fmt in ("csv", "tsv"):
+        sep = "\t" if fmt == "tsv" else ","
         try:
             from services.data_engine import import_csv_fast
-            df_user, polars_data = import_csv_fast(p)
+            df_user, polars_data = import_csv_fast(p, separator=sep)
         except Exception:
-            polars_data = open_csv(p)
+            polars_data = open_csv(p, separator=sep)
             df_user = _drop_row_id(polars_data.frame.collect(),
                                    getattr(polars_data, "row_id", None))
     elif fmt == "parquet":
@@ -405,6 +410,7 @@ def auto_load_session_dataset(
 
     loaded_df = None
     polars_ds = None
+    data_model = None
     updated_spec = dict(spec)
 
     try:
@@ -434,7 +440,7 @@ def auto_load_session_dataset(
                 # Local cache missing (e.g. cleared or moved PC) — re-download silently
                 try:
                     provider = get_provider(ref.provider)
-                    dl_path = provider.download_to_cache(ref)
+                    dl_path = provider.download_to_cache(ref, interactive=False)
                     cached_p = _safe_is_local_file(dl_path)
                 except Exception as cloud_exc:
                     return {
@@ -487,7 +493,7 @@ def auto_load_session_dataset(
                         p2 = _safe_is_local_file(ref.local_cache_path)
                         if p2 is None:
                             provider = get_provider(ref.provider)
-                            dl = provider.download_to_cache(ref)
+                            dl = provider.download_to_cache(ref, interactive=False)
                             p2 = _safe_is_local_file(dl)
                         if p2 is not None:
                             ref.local_cache_path = str(p2)
@@ -520,10 +526,9 @@ def auto_load_session_dataset(
                     cspec["cloud_sources"] = cloud_map
                 updated_spec["compose_spec"] = cspec
                 compose_sources = [dc.coerce_source(s) for s in raw_sources]
-                res = dc.union_datasets(
+                res = dc.compose_union(
                     compose_sources,
                     source_column=cspec.get("source_column"),
-                    use_duckdb=bool(cspec.get("use_duckdb", False)),
                 )
                 loaded_df = res.df
                 polars_ds = ensure_dataset(loaded_df, source=str(cspec.get("label") or "union"))
@@ -556,9 +561,111 @@ def auto_load_session_dataset(
                         **jc,
                         "dim_source": dc.coerce_source(jc["dim_source"]),
                     })
-                res = dc.join_datasets(fact_src, join_cfgs)
+                res = dc.compose_join(fact_src, join_cfgs)
                 loaded_df = res.df
                 polars_ds = ensure_dataset(loaded_df, source=str(cspec.get("label") or "join"))
+            elif mode == "model":
+                from services.relationship_model import Relationship, RelationshipModel
+
+                raw_sources = list(cspec.get("sources") or [])
+                missing = []
+                for s in raw_sources:
+                    if not isinstance(s, dict) or _ensure_compose_source_local(s) is None:
+                        missing.append(str((s or {}).get("path") or (s or {}).get("name") or ""))
+                if not raw_sources or missing:
+                    return {
+                        "ok": False,
+                        "reason": "file_missing",
+                        "is_database": False,
+                        "expected_path": missing[0] if missing else "",
+                        "missing_paths": missing,
+                        "warnings": warnings,
+                    }
+                if cloud_map:
+                    cspec["cloud_sources"] = cloud_map
+                updated_spec["compose_spec"] = cspec
+
+                existing_model_json = (session_meta or {}).get("model_json") if isinstance(session_meta, dict) else None
+                model = RelationshipModel.from_json(existing_model_json) if existing_model_json else None
+                from_existing = model is not None
+                if model is None:
+                    model = RelationshipModel(semantic_catalog=spec.get("_semantic_catalog"))
+
+                roles_map = dict(cspec.get("roles") or {})
+                pos_map = dict(cspec.get("positions") or {})
+                first_loaded_name = ""
+                for s in raw_sources:
+                    csrc = dc.coerce_source(s)
+                    tname = str(s.get("name") or csrc.name)
+                    tdf = dc.load_source_lazy(csrc).collect()
+                    if not first_loaded_name:
+                        first_loaded_name = tname
+                    if tname in model.tables:
+                        model.set_frame(tname, tdf)
+                        tbl = model.tables[tname]
+                        tbl.source_path = str(s.get("path") or tbl.source_path or "")
+                        if s.get("sheet_name") not in (None, ""):
+                            tbl.sheet_name = s.get("sheet_name")
+                        if s.get("separator"):
+                            tbl.separator = str(s.get("separator"))
+                        if isinstance(s.get("cloud_ref"), dict) and s["cloud_ref"].get("file_id"):
+                            tbl.cloud_ref = dict(s["cloud_ref"])
+                    else:
+                        role = str(roles_map.get(tname) or "fact")
+                        raw_pos = pos_map.get(tname)
+                        pos = (
+                            (float(raw_pos[0]), float(raw_pos[1]))
+                            if isinstance(raw_pos, (list, tuple)) and len(raw_pos) >= 2
+                            else (0.0, 0.0)
+                        )
+                        model.add_table(
+                            tname,
+                            tdf,
+                            role=role,
+                            source_path=str(s.get("path") or ""),
+                            sheet_name=s.get("sheet_name"),
+                            separator=s.get("separator"),
+                            cloud_ref=s.get("cloud_ref") if isinstance(s.get("cloud_ref"), dict) else None,
+                            position=pos,
+                        )
+
+                if not from_existing:
+                    for raw_rel in (cspec.get("relationships") or []):
+                        if isinstance(raw_rel, dict):
+                            model.add_relationship(Relationship.from_dict(raw_rel))
+                    def_tbl = str(cspec.get("default_table") or "")
+                    if def_tbl and def_tbl in model.tables:
+                        model.default_table = def_tbl
+                elif cspec.get("default_table") and str(cspec["default_table"]) in model.tables and not model.default_table:
+                    model.default_table = str(cspec["default_table"])
+
+                if isinstance(spec.get("_semantic_catalog"), dict) and spec["_semantic_catalog"]:
+                    try:
+                        from services.semantic_model import SemanticCatalog
+                        cat = getattr(model, "semantic_catalog", None)
+                        if cat is None or not (cat.list_metrics() if hasattr(cat, "list_metrics") else getattr(cat, "metrics", None)):
+                            model.semantic_catalog = SemanticCatalog.from_dict(spec["_semantic_catalog"])
+                    except Exception:
+                        pass
+
+                try:
+                    from services.derived_table_service import recompute_derived_tables
+                    recompute_derived_tables(model)
+                except Exception as d_exc:
+                    warnings.append(f"Derived table recompute warning: {d_exc}")
+
+                if save_bundle:
+                    model.persist_all_tables()
+
+                data_model = model
+                loaded_df = model.default_frame()
+                if loaded_df is None and first_loaded_name:
+                    loaded_df = model.get_frame(first_loaded_name)
+                if loaded_df is not None:
+                    polars_ds = ensure_dataset(
+                        loaded_df,
+                        source=str(cspec.get("label") or model.default_table or "model"),
+                    )
             else:
                 return {
                     "ok": False,
@@ -607,15 +714,52 @@ def auto_load_session_dataset(
             pipe = TransformationPipeline()
             pipe.reset(base_df)
             pipe.load_json(pipeline_json)
-            replayed, err = pipe.replay(base_df)
-            if err:
-                warnings.append(f"Pipeline replay warning: {err}")
-            if replayed is not None:
-                final_df = replayed
+            if data_model is not None and getattr(data_model, "tables", None):
+                for _tn, _tm in list(data_model.tables.items()):
+                    if getattr(_tm, "is_derived", False):
+                        continue
+                    _tf = data_model.get_frame(_tn)
+                    if _tf is not None:
+                        pipe.base_dfs[_tn] = _tf
+                for _tn, _tm in list(data_model.tables.items()):
+                    if getattr(_tm, "is_derived", False):
+                        continue
+                    _tbase = pipe.base_dfs.get(_tn)
+                    if _tbase is None:
+                        continue
+                    _trep, _terr = pipe.replay(
+                        _tbase,
+                        data_model=data_model,
+                        active_table=_tn,
+                        target_table=_tn,
+                    )
+                    if _terr:
+                        warnings.append(f"Pipeline replay warning ({_tn}): {_terr}")
+                    if _trep is not None:
+                        data_model.set_frame(_tn, _trep)
+                        if _tn == data_model.default_table:
+                            final_df = _trep
+                try:
+                    from services.derived_table_service import recompute_derived_tables
+                    recompute_derived_tables(data_model)
+                except Exception:
+                    pass
+                if save_bundle:
+                    data_model.persist_all_tables()
                 polars_ds = ensure_dataset(
                     final_df,
                     source=str(updated_spec.get("source_path") or updated_spec.get("file_name") or "session"),
                 )
+            else:
+                replayed, err = pipe.replay(base_df)
+                if err:
+                    warnings.append(f"Pipeline replay warning: {err}")
+                if replayed is not None:
+                    final_df = replayed
+                    polars_ds = ensure_dataset(
+                        final_df,
+                        source=str(updated_spec.get("source_path") or updated_spec.get("file_name") or "session"),
+                    )
         except Exception as exc:
             log.warning("auto_load_session_dataset pipeline replay failed: %s", exc)
             warnings.append(f"Saved transformations could not be fully replayed: {exc}")
@@ -627,6 +771,11 @@ def auto_load_session_dataset(
             reqs = extract_session_requirements(session_meta or {}, session_charts or [])
             needed = list(reqs.get("post_pipeline_required_columns") or [])
             present = set(getattr(final_df, "columns", []) or [])
+            if data_model is not None and getattr(data_model, "tables", None):
+                for _tn, _tm in data_model.tables.items():
+                    for _c in (getattr(_tm, "columns", None) or []):
+                        present.add(str(_c))
+                        present.add(f"{_tn}.{_c}")
             missing_columns = [c for c in needed if c not in present]
             if missing_columns:
                 preview = ", ".join(missing_columns[:5])
@@ -645,7 +794,7 @@ def auto_load_session_dataset(
         except Exception:
             log.debug("auto_load_session_dataset bundle save failed", exc_info=True)
 
-    return {
+    result: Dict[str, Any] = {
         "ok": True,
         "df": final_df,
         "base_df": base_df,
@@ -656,6 +805,9 @@ def auto_load_session_dataset(
         "missing_columns": missing_columns,
         "warnings": warnings,
     }
+    if data_model is not None:
+        result["data_model"] = data_model
+    return result
 
 
 def load_replacement_database(spec: dict) -> Tuple[Any, Any, dict]:
@@ -1007,6 +1159,7 @@ def validate_replacement_dataset(
     blocking_errors: List[str] = []
     warnings: List[str] = []
     info: List[str] = []
+    pipeline_errors: List[Dict[str, str]] = []
 
     if new_df is None or getattr(new_df, "width", 0) == 0:
         blocking_errors.append("Replacement dataset has no columns.")
@@ -1430,8 +1583,26 @@ def _refresh_model_table_session(
     # 1b. Persist transformed table snapshot and update the model in-place
     tbl_hash, tbl_uri = save_dataset(transformed_df)
     model.set_frame(target_table, transformed_df)
-    model.tables[target_table].dataset_uri = tbl_uri
-    model.tables[target_table].dataset_hash = tbl_hash
+    tbl = model.tables[target_table]
+    tbl.dataset_uri = tbl_uri
+    tbl.dataset_hash = tbl_hash
+    if isinstance(source_spec, dict):
+        new_src_path = source_spec.get("source_path") or source_spec.get("file_path")
+        if new_src_path:
+            tbl.source_path = str(new_src_path)
+        if source_spec.get("sheet_name") not in (None, ""):
+            tbl.sheet_name = source_spec.get("sheet_name")
+        elif new_src_path and Path(str(new_src_path)).suffix.lower() not in (".xlsx", ".xls", ".xlsm", ".xlsb"):
+            tbl.sheet_name = None
+        if source_spec.get("separator"):
+            tbl.separator = str(source_spec.get("separator"))
+        elif new_src_path and Path(str(new_src_path)).suffix.lower() == ".tsv":
+            tbl.separator = "\t"
+        raw_cref = source_spec.get("cloud_ref")
+        if hasattr(raw_cref, "to_dict"):
+            raw_cref = raw_cref.to_dict()
+        if isinstance(raw_cref, dict) and raw_cref.get("file_id"):
+            tbl.cloud_ref = dict(raw_cref)
     # 1c. Recompute any derived/calculated tables in topological dependency order
     try:
         from services.derived_table_service import recompute_derived_tables
@@ -1506,10 +1677,35 @@ def _refresh_model_table_session(
     refreshed_top_kpis = model.recompute_kpis_for_model(top_kpis) if top_kpis else []
     kpis_refreshed = len(refreshed_top_kpis)
 
-    # 4. Refresh top-level slicers against default analysis frame
+    # 4. Refresh top-level slicers against each slicer's own model table (avoiding pruning non-default table slicers)
     default_af = frame_cache.get((model.default_table, True)) or model.build_analysis_frame(model.default_table, include_lookup_dims=True)
+
+    def _refresh_model_slicers(slist: List[dict]) -> Tuple[List[dict], List[str]]:
+        out_s: List[dict] = []
+        out_w: List[str] = []
+        for s_item in (slist or []):
+            if not isinstance(s_item, dict):
+                continue
+            s_tbl = str(s_item.get("table") or "").strip()
+            s_col = str(s_item.get("column") or "").strip()
+            s_df = default_af
+            if s_tbl and s_tbl in model.tables:
+                tf = model.get_frame(s_tbl)
+                if tf is not None:
+                    s_df = tf
+            elif s_col and s_col not in getattr(default_af, "columns", []):
+                found_t, _ = model.find_column_table(s_col)
+                if found_t and found_t in model.tables:
+                    tf = model.get_frame(found_t)
+                    if tf is not None:
+                        s_df = tf
+            r_one, w_one = _refresh_slicers([s_item], s_df)
+            out_s.extend(r_one)
+            out_w.extend(w_one)
+        return out_s, out_w
+
     top_slicers = _safe_json_loads(meta.get("slicers_json"), [])
-    refreshed_top_slicers, slicer_warns = _refresh_slicers(top_slicers, default_af)
+    refreshed_top_slicers, slicer_warns = _refresh_model_slicers(top_slicers)
     warnings.extend(slicer_warns)
     slicers_refreshed = len(refreshed_top_slicers)
 
@@ -1530,7 +1726,7 @@ def _refresh_model_table_session(
             new_page_slicers = {}
             for pid, slist in pages["page_slicers"].items():
                 if isinstance(slist, list):
-                    ref_s, sw = _refresh_slicers(slist, default_af)
+                    ref_s, sw = _refresh_model_slicers(slist)
                     new_page_slicers[pid] = ref_s
                     warnings.extend(sw)
                     slicers_refreshed += len(ref_s)
@@ -1546,10 +1742,43 @@ def _refresh_model_table_session(
     sess_dataset_uri = tbl_uri if is_default else (meta.get("dataset_uri") or "")
     sess_dataset_hash = tbl_hash if is_default else (meta.get("dataset_hash") or "")
     sess_file_name = new_file_name if is_default else (meta.get("file_name") or new_file_name)
-    new_rows = int(getattr(new_df, "height", len(new_df)))
-    new_cols = int(getattr(new_df, "width", len(getattr(new_df, "columns", []))))
+    new_rows = int(getattr(transformed_df, "height", len(transformed_df)))
+    new_cols = int(getattr(transformed_df, "width", len(getattr(transformed_df, "columns", []))))
     sess_rows = new_rows if is_default else int(meta.get("rows_count") or 0)
     sess_cols = new_cols if is_default else int(meta.get("cols_count") or 0)
+
+    # Keep source_spec_json in sync with refreshed table provenance while preserving _semantic_catalog
+    old_spec = _safe_json_loads(meta.get("source_spec_json"), {})
+    merged_spec_dict = dict(old_spec) if isinstance(old_spec, dict) else {}
+    if isinstance(merged_spec_dict.get("compose_spec"), dict):
+        cspec = copy.deepcopy(merged_spec_dict["compose_spec"])
+        for s in (cspec.get("sources") or []):
+            if isinstance(s, dict) and str(s.get("name") or "") == target_table:
+                if tbl.source_path:
+                    s["path"] = tbl.source_path
+                if tbl.sheet_name not in (None, ""):
+                    s["sheet_name"] = tbl.sheet_name
+                elif "sheet_name" in s and tbl.sheet_name is None:
+                    s.pop("sheet_name", None)
+                if tbl.separator and tbl.separator != ",":
+                    s["separator"] = tbl.separator
+                if isinstance(tbl.cloud_ref, dict) and tbl.cloud_ref.get("file_id"):
+                    s["cloud_ref"] = dict(tbl.cloud_ref)
+                    cspec.setdefault("cloud_sources", {})[target_table] = dict(tbl.cloud_ref)
+        merged_spec_dict["compose_spec"] = cspec
+    if is_default and isinstance(source_spec, dict):
+        if source_spec.get("source_path"):
+            merged_spec_dict["source_path"] = str(source_spec["source_path"])
+        if source_spec.get("sheet_name") not in (None, ""):
+            merged_spec_dict["sheet_name"] = source_spec["sheet_name"]
+        raw_cref = source_spec.get("cloud_ref")
+        if hasattr(raw_cref, "to_dict"):
+            raw_cref = raw_cref.to_dict()
+        if isinstance(raw_cref, dict) and raw_cref.get("file_id"):
+            merged_spec_dict["cloud_ref"] = dict(raw_cref)
+    updated_source_spec_json = json.dumps(
+        redact_source_spec(merged_spec_dict, df=transformed_df if is_default else None)
+    ) if merged_spec_dict else (meta.get("source_spec_json") or "{}")
 
     analysis_types = _safe_json_loads(meta.get("analysis_types"), [])
     if not isinstance(analysis_types, list):
@@ -1579,7 +1808,7 @@ def _refresh_model_table_session(
         file_name=sess_file_name,
         rows=sess_rows,
         cols=sess_cols,
-        source_spec_json=meta.get("source_spec_json") or "{}",
+        source_spec_json=updated_source_spec_json,
         model_json=updated_model_json,
     )
     invalidate_sessions_cache()
@@ -1691,6 +1920,15 @@ def refresh_session_with_dataset(
     charts_failed: List[str] = []
     warnings: List[str] = list(validation.get("warnings") or [])
 
+    _single_sem_cat = None
+    _raw_meta_spec = _safe_json_loads(meta.get("source_spec_json"), {})
+    if isinstance(_raw_meta_spec, dict) and isinstance(_raw_meta_spec.get("_semantic_catalog"), dict):
+        try:
+            from services.semantic_model import SemanticCatalog
+            _single_sem_cat = SemanticCatalog.from_dict(_raw_meta_spec["_semantic_catalog"])
+        except Exception:
+            _single_sem_cat = None
+
     for item in session_charts:
         uid, orig_title, orig_fig, desc, ctype, cmeta = item
         recipe = build_chart_recipe(uid, orig_fig, ctype, cmeta)
@@ -1699,7 +1937,13 @@ def refresh_session_with_dataset(
             recipe.get("config") or recipe.get("engine") or recipe.get("chart_model_recipe")
         ):
             try:
-                rebuilt = run_chart_recipe(recipe, transformed_df)
+                if _single_sem_cat is not None:
+                    try:
+                        rebuilt = run_chart_recipe(recipe, transformed_df, semantic_catalog=_single_sem_cat)
+                    except TypeError:
+                        rebuilt = run_chart_recipe(recipe, transformed_df)
+                else:
+                    rebuilt = run_chart_recipe(recipe, transformed_df)
             except Exception as exc:
                 log.warning("refresh_session: chart %r rebuild failed: %s", uid, exc)
                 rebuilt = None
@@ -1776,16 +2020,32 @@ def refresh_session_with_dataset(
     # 6. Persist transformed dataset snapshot as content-addressed parquet bundle
     dataset_hash, dataset_uri = save_dataset(transformed_df)
 
-    # 7. Merge & redact source_spec_json
-    merged_spec = redact_source_spec(
-        source_spec or {
+    # 7. Merge & redact source_spec_json (preserving sheet_name, cloud_ref, _semantic_catalog)
+    old_spec = _safe_json_loads(meta.get("source_spec_json"), {})
+    raw_spec = (
+        dict(source_spec)
+        if isinstance(source_spec, dict) and source_spec
+        else {
             "kind": "file",
             "format": infer_format_from_name(new_file_name),
             "file_name": new_file_name,
             "label": new_file_name,
-        },
-        df=transformed_df,
+        }
     )
+    if isinstance(old_spec, dict):
+        if not raw_spec.get("_semantic_catalog") and isinstance(old_spec.get("_semantic_catalog"), dict):
+            raw_spec["_semantic_catalog"] = dict(old_spec["_semantic_catalog"])
+        if raw_spec.get("sheet_name") in (None, "") and old_spec.get("sheet_name") not in (None, ""):
+            if infer_format_from_name(new_file_name, raw_spec) in ("xlsx", "xls"):
+                raw_spec["sheet_name"] = old_spec["sheet_name"]
+        if not raw_spec.get("cloud_ref") and isinstance(old_spec.get("cloud_ref"), dict) and old_spec["cloud_ref"].get("file_id"):
+            if (
+                raw_spec.get("kind") == "cloud"
+                or not raw_spec.get("source_path")
+                or raw_spec.get("source_path") == old_spec.get("source_path")
+            ):
+                raw_spec["cloud_ref"] = dict(old_spec["cloud_ref"])
+    merged_spec = redact_source_spec(raw_spec, df=transformed_df)
     source_spec_json = json.dumps(merged_spec)
 
     # 8. Preserve existing analysis_types list

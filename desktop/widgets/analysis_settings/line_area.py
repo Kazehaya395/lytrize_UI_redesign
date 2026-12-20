@@ -6,6 +6,8 @@ and Secondary Y-Axis.
 """
 from __future__ import annotations
 
+import logging
+
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QComboBox, QCheckBox, QLineEdit, QSpinBox, QLabel,
 )
@@ -18,6 +20,8 @@ from .base import (
 from .statistical import StatisticalSettings, NONE_SENTINEL
 from .categorical import AGGS
 from .time_series import LINE_SHAPES
+
+log = logging.getLogger(__name__)
 
 AREA_MODES = ["Line", "Area", "Stacked Area", "100% Stacked Area"]
 _AREA_MODE_DISPLAY = {
@@ -46,7 +50,7 @@ class LineAreaSettings(StatisticalSettings):
             "agg": AGGS[0],
             "sort_by": SORTS[0],
             "top_n": 0,
-            "dual_y": NONE_SENTINEL,
+            "dual_y": [],
             "dual_y_agg": AGGS[0],
             "palette": None,
         }
@@ -63,7 +67,7 @@ class LineAreaSettings(StatisticalSettings):
         for attr in (
             "_combo_x", "_combo_metrics", "_combo_color", "_combo_area_mode",
             "_combo_agg", "_combo_sort", "_spin_topn", "_combo_dual",
-            "_combo_dualagg", "_combo_palette",
+            "_combo_dualagg", "_combo_palette", "_lbl_split_hint",
             "_le_y2", "_cb_area_mode", "_aop_spin", "_ck_agrad",
             "_cb_lshape", "_lw_spin", "_cb_lstyle", "_ck_markers",
             "_ms_spin", "_ck_cnulls",
@@ -142,6 +146,12 @@ class LineAreaSettings(StatisticalSettings):
             "Split by (Series)", "Optional category to draw one line/area per group",
             [NONE_SENTINEL] + groups, NONE_SENTINEL, self._on_color_col,
         )
+        self._lbl_split_hint = hint_label("Split by pivots on the first selected metric.")
+        self._lbl_split_hint.setVisible(False)
+        try:
+            box.layout().addWidget(self._lbl_split_hint)
+        except Exception:
+            pass
         flow.add_section(box)
 
         box, self._combo_area_mode = self._combo_section(
@@ -177,11 +187,27 @@ class LineAreaSettings(StatisticalSettings):
         tl.addStretch()
         flow.add_section(section_box("Top N", tbox, "0 = show all X points"))
 
-        box, self._combo_dual = self._combo_section(
-            "Secondary Y-Axis", "Optional second metric on the right Y-axis",
-            [NONE_SENTINEL] + nums, NONE_SENTINEL, self._on_dual,
-        )
-        flow.add_section(box)
+        dbody = QWidget()
+        dl = QVBoxLayout(dbody)
+        dl.setContentsMargins(0, 0, 0, 0)
+        dl.setSpacing(HINT_GAP)
+        self._combo_dual = multi_select_combo(nums)
+        cap_widget(self._combo_dual, GEN_W)
+        default_dual = list(self._pending.get("dual_y") or [])
+        try:
+            self._combo_dual.set_selection(default_dual)
+        except Exception:
+            pass
+        try:
+            self._combo_dual.selection_changed.connect(self._on_dual)
+        except Exception:
+            pass
+        dl.addWidget(self._combo_dual)
+        dl.addStretch()
+        flow.add_section(section_box(
+            "Secondary Y-Axis", dbody,
+            "Optional metrics on the right Y-axis (empty = disabled)",
+        ))
 
         box, self._combo_dualagg = self._combo_section(
             "Secondary Agg", "Aggregation for the secondary axis",
@@ -205,15 +231,36 @@ class LineAreaSettings(StatisticalSettings):
         try:
             self._on_x(self._combo_x.currentText())
             if self._combo_metrics is not None:
-                self._pending["y"] = list(self._combo_metrics.selection())
+                self._pending["y"] = list(self._combo_metrics.current_selected())
             self._on_color_col(self._combo_color.currentText())
             self._on_gen_area_mode(self._combo_area_mode.currentText())
             self._on_agg(self._combo_agg.currentText())
             self._on_sort(self._combo_sort.currentText())
             self._on_topn(self._spin_topn.value())
-            self._on_dual(self._combo_dual.currentText())
+            if self._combo_dual is not None:
+                self._pending["dual_y"] = list(self._combo_dual.current_selected())
             self._on_dual_agg(self._combo_dualagg.currentText())
             self._on_palette(self._combo_palette.currentText())
+            self._update_split_hint()
+        except Exception:
+            log.exception("Failed to sync pending line/area settings")
+
+    @staticmethod
+    def _norm_cols(raw) -> list[str]:
+        if raw in (None, "", NONE_SENTINEL):
+            return []
+        if isinstance(raw, str):
+            return [raw] if raw not in ("", NONE_SENTINEL) else []
+        return [str(c) for c in raw if c not in (None, "", NONE_SENTINEL)]
+
+    def _update_split_hint(self):
+        lbl = getattr(self, "_lbl_split_hint", None)
+        if lbl is None:
+            return
+        has_split = self._pending.get("color_col") not in (None, "", NONE_SENTINEL)
+        multi_y = len(self._pending.get("y") or []) > 1
+        try:
+            lbl.setVisible(bool(has_split and multi_y))
         except Exception:
             pass
 
@@ -226,12 +273,14 @@ class LineAreaSettings(StatisticalSettings):
 
     def _on_metrics(self, cols):
         """Handle the metrics event."""
-        self._pending["y"] = list(cols or [])
+        self._pending["y"] = self._norm_cols(cols)
+        self._update_split_hint()
         self._mark_dirty(emit=True)
 
     def _on_color_col(self, text):
         """Handle the color col event."""
         self._pending["color_col"] = NONE_SENTINEL if not text else str(text)
+        self._update_split_hint()
         self._mark_dirty(emit=True)
 
     def _on_gen_area_mode(self, text):
@@ -278,9 +327,9 @@ class LineAreaSettings(StatisticalSettings):
         self._pending["top_n"] = int(val)
         self._mark_dirty(emit=True)
 
-    def _on_dual(self, text):
+    def _on_dual(self, cols):
         """Handle the dual event."""
-        self._pending["dual_y"] = NONE_SENTINEL if not text else str(text)
+        self._pending["dual_y"] = self._norm_cols(cols)
         self._mark_dirty(emit=True)
 
     def _on_dual_agg(self, text):
@@ -306,80 +355,90 @@ class LineAreaSettings(StatisticalSettings):
             "agg": p.get("agg", AGGS[0]),
             "sort_by": p.get("sort_by", SORTS[0]),
             "top_n": int(p.get("top_n", 0) or 0),
-            "dual_y": p.get("dual_y", NONE_SENTINEL),
+            "dual_y": self._norm_cols(p.get("dual_y")),
+            "dual_y_cols": self._norm_cols(p.get("dual_y")),
             "dual_y_agg": p.get("dual_y_agg", AGGS[0]),
             "palette": p.get("palette"),
         }
 
     def prefill(self, values):
         """Perform prefill."""
-        v = values or {}
-        p = self._pending
-        raw_x = v.get("x", v.get("x_cols", ""))
-        if isinstance(raw_x, (list, tuple)):
-            raw_x = raw_x[0] if raw_x else ""
-        p["x"] = raw_x or None
-
-        raw_y = v.get("y", v.get("y_cols", []))
-        if isinstance(raw_y, str):
-            raw_y = [raw_y] if raw_y else []
-        p["y"] = list(raw_y or [])
-
-        p["color_col"] = str(v.get("color_col") or NONE_SENTINEL)
-        raw_mode = str(v.get("area_mode") or AREA_MODES[0]).strip().lower()
-        p["area_mode"] = _AREA_MODE_DISPLAY.get(raw_mode, AREA_MODES[0])
-        p["agg"] = str(v.get("agg") or AGGS[0])
-        p["sort_by"] = str(v.get("sort_by", v.get("sort")) or SORTS[0])
+        _prev_suppress = getattr(self, '_suppress', False)
+        self._suppress = True
         try:
-            p["top_n"] = max(0, int(v.get("top_n", 0) or 0))
-        except (TypeError, ValueError):
-            p["top_n"] = 0
-        p["dual_y"] = str(v.get("dual_y", v.get("dual_y_col")) or NONE_SENTINEL)
-        p["dual_y_agg"] = str(v.get("dual_y_agg") or AGGS[0])
-        p["palette"] = v.get("palette") or ""
+            v = values or {}
+            p = self._pending
+            raw_x = v.get("x", v.get("x_cols", ""))
+            if isinstance(raw_x, (list, tuple)):
+                raw_x = raw_x[0] if raw_x else ""
+            p["x"] = raw_x or None
 
-        for attr, key, dflt in (
-            ("_combo_x", "x", ""),
-            ("_combo_color", "color_col", NONE_SENTINEL),
-            ("_combo_area_mode", "area_mode", AREA_MODES[0]),
-            ("_combo_agg", "agg", AGGS[0]),
-            ("_combo_sort", "sort_by", SORTS[0]),
-            ("_combo_dual", "dual_y", NONE_SENTINEL),
-            ("_combo_dualagg", "dual_y_agg", AGGS[0]),
-            ("_combo_palette", "palette", ""),
-        ):
-            w = getattr(self, attr, None)
-            if w is None:
-                continue
+            raw_y = v.get("y", v.get("y_cols", []))
+            if isinstance(raw_y, str):
+                raw_y = [raw_y] if raw_y else []
+            p["y"] = list(raw_y or [])
+
+            p["color_col"] = str(v.get("color_col") or NONE_SENTINEL)
+            raw_mode = str(v.get("area_mode") or AREA_MODES[0]).strip().lower()
+            p["area_mode"] = _AREA_MODE_DISPLAY.get(raw_mode, AREA_MODES[0])
+            p["agg"] = str(v.get("agg") or AGGS[0])
+            p["sort_by"] = str(v.get("sort_by", v.get("sort")) or SORTS[0])
             try:
-                w.blockSignals(True)
-                want = str(p.get(key) if p.get(key) is not None else dflt)
-                items = [w.itemText(i) for i in range(w.count())]
-                if want in items:
-                    w.setCurrentText(want)
-                elif items:
-                    w.setCurrentIndex(0)
-                w.blockSignals(False)
-            except Exception:
-                pass
+                p["top_n"] = max(0, int(v.get("top_n", 0) or 0))
+            except (TypeError, ValueError):
+                p["top_n"] = 0
+            raw_dual = v.get("dual_y_cols", v.get("dual_y", v.get("dual_y_col", [])))
+            p["dual_y"] = self._norm_cols(raw_dual)
+            p["dual_y_agg"] = str(v.get("dual_y_agg") or AGGS[0])
+            p["palette"] = v.get("palette") or ""
 
-        if self._combo_metrics is not None:
-            try:
-                self._combo_metrics.blockSignals(True)
-                self._combo_metrics.set_selection(list(p.get("y") or []))
-                self._combo_metrics.blockSignals(False)
-            except Exception:
-                pass
+            for attr, key, dflt in (
+                ("_combo_x", "x", ""),
+                ("_combo_color", "color_col", NONE_SENTINEL),
+                ("_combo_area_mode", "area_mode", AREA_MODES[0]),
+                ("_combo_agg", "agg", AGGS[0]),
+                ("_combo_sort", "sort_by", SORTS[0]),
+                ("_combo_dualagg", "dual_y_agg", AGGS[0]),
+                ("_combo_palette", "palette", ""),
+            ):
+                w = getattr(self, attr, None)
+                if w is None:
+                    continue
+                try:
+                    w.blockSignals(True)
+                    want = str(p.get(key) if p.get(key) is not None else dflt)
+                    items = [w.itemText(i) for i in range(w.count())]
+                    if want in items:
+                        w.setCurrentText(want)
+                    elif items:
+                        w.setCurrentIndex(0)
+                    w.blockSignals(False)
+                except Exception:
+                    pass
 
-        if self._spin_topn is not None:
-            try:
-                self._spin_topn.blockSignals(True)
-                self._spin_topn.setValue(int(p.get("top_n", 0)))
-                self._spin_topn.blockSignals(False)
-            except Exception:
-                pass
+            for attr, key in (("_combo_metrics", "y"), ("_combo_dual", "dual_y")):
+                w = getattr(self, attr, None)
+                if w is None:
+                    continue
+                try:
+                    w.blockSignals(True)
+                    w.set_selection(list(p.get(key) or []))
+                    w.blockSignals(False)
+                except Exception:
+                    pass
+            self._update_split_hint()
 
-        self._sync_layout_palette_widget(p.get("palette"))
+            if self._spin_topn is not None:
+                try:
+                    self._spin_topn.blockSignals(True)
+                    self._spin_topn.setValue(int(p.get("top_n", 0)))
+                    self._spin_topn.blockSignals(False)
+                except Exception:
+                    pass
+
+            self._sync_layout_palette_widget(p.get("palette"))
+        finally:
+            self._suppress = _prev_suppress
 
     # -- Layout ------------------------------------------------------------
 

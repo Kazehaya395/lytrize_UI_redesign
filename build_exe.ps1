@@ -92,12 +92,8 @@ $VenvPython = Join-Path $BuildVenv 'Scripts\python.exe'
 $BuildDir  = Join-Path $RepoRoot 'build'
 $DistDir   = Join-Path $RepoRoot 'dist'
 
-# Resolve AppName and AppVersion from pyproject.toml unless explicitly overridden
+# Standardize Windows display/executable AppName to 'Lytrize' (matching Lytrize.spec & Lytrize.iss)
 $pyproject = Join-Path $RepoRoot 'pyproject.toml'
-if (-not $AppName -and (Test-Path $pyproject)) {
-    $mName = Select-String -Path $pyproject -Pattern '^\s*name\s*=\s*["'']([^"'']+)["'']' | Select-Object -First 1
-    if ($mName) { $AppName = $mName.Matches[0].Groups[1].Value }
-}
 if (-not $AppName) { $AppName = 'Lytrize' }
 if (-not $AppVersion) {
     if (Test-Path $pyproject) {
@@ -250,6 +246,7 @@ $pyiArgs = @(
     '--collect-all', 'polars',
     '--collect-all', 'polars_runtime_compat',
     '--collect-all', 'pyarrow',
+    '--collect-all', 'msal',
     '--collect-all', 'fastexcel',
     '--collect-all', 'duckdb',
     '--collect-submodules', 'openpyxl',

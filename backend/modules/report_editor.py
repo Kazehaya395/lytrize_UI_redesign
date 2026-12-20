@@ -71,8 +71,8 @@ EDITOR_CSS = """
 .ly-ghost.on { display: block; }
 
 /* Selection outline sits on the card so it draws above the plot. */
-.ly-sel { position: absolute; inset: -2px; pointer-events: none; display: none;
-  border: 2px solid __ACCENT__; border-radius: 10px; z-index: 30; }
+.ly-sel { position: absolute; inset: 0; pointer-events: none; display: none;
+  border: 2px solid __ACCENT__; border-radius: inherit; z-index: 30; }
 .ly-selected > .ly-sel { display: block; }
 /* The card the user is working on comes to the FOREGROUND. Without this a
    card under another one could be selected but not seen: the selection
@@ -212,15 +212,15 @@ EDITOR_CSS = """
 /* Hover toolbar, mirroring the Qt card's on-hover action bar. */
 .ly-bar { position: absolute; top: 3px; right: 3px; display: none;
   gap: 2px; z-index: 35; }
-.ly-editing .ly-bar { display: flex; opacity: 0.14; transition: opacity 0.15s ease; }
-.ly-editing .tile:hover .ly-bar, .ly-editing .tile.ly-sel .ly-bar, .ly-editing .ly-bar:hover { opacity: 1; }
+.ly-editing .ly-bar { display: flex; opacity: 0; transition: opacity 0.15s ease; }
+.ly-editing .tile:hover .ly-bar, .ly-editing .tile.ly-selected .ly-bar, .ly-editing .ly-bar:hover { opacity: 1; }
 /* 17px, not 22px. The bar is chrome, not content: at 22px three of them took
    more width than the KPI card's own value, and on a small filter card they
    covered the title. 17 still clears the minimum touch target for a one-glyph
    button once the 3px gaps around it are counted. */
-.ly-btn { border: none; cursor: pointer; width: 17px; height: 17px;
-  border-radius: 4px; background: __ACCENT__; color: #fff;
-  font-size: 10px; line-height: 1; padding: 0; }
+.ly-btn { border: none; cursor: pointer; width: 22px; height: 22px;
+  border-radius: 5px; background: __ACCENT__; color: #fff;
+  font-size: 11px; line-height: 1; padding: 0; }
 .ly-btn:hover { filter: brightness(1.15); }
 /* Destructive vs. non-destructive actions on the same bar must not look
    identical. "Remove" is red and "Clear" is a neutral slate: the two used to
@@ -1148,14 +1148,16 @@ EDITOR_JS = r"""
         else valueNode.removeAttribute('title');
       }
       var sparkCfg = (kpi.sparkline && typeof kpi.sparkline === 'object') ? kpi.sparkline : null;
-      var headNeg = String(kpi.value == null ? '' : kpi.value).trim().indexOf('-') === 0;
+      var kpiPol = String(kpi.trend_polarity || '').toLowerCase();
+      var kpiDir = String(kpi.trend_direction || '').toLowerCase();
+      var kpiIsFlat = (kpiPol === 'neutral' || kpiDir === 'flat');
+      var kpiIsBad = (kpiPol === 'bad' || kpiDir === 'down');
       if (deltaNode) {
         var hideDelta = sparkCfg && sparkCfg.show_delta === false;
         var deltaTxt = hideDelta ? '' : (kpi.delta != null ? String(kpi.delta) : (kpi.trend_change_pct == null ? '' : ((kpi.trend_change_pct >= 0 ? '\u25b2 ' : '\u25bc ') + Math.abs(Number(kpi.trend_change_pct)).toFixed(1) + '%')));
         deltaNode.textContent = deltaTxt;
-        var isDown = kpi.trend_direction === 'down' || headNeg || (deltaTxt && (deltaTxt.indexOf('\u25bc') === 0 || deltaTxt.indexOf('-') === 0));
-        deltaNode.style.color = !deltaTxt ? '' : (isDown ? '#f87171' : '#34d399');
-        if (deltaTxt) deltaNode.title = isDown ? 'Negative trend' : 'Positive trend';
+        deltaNode.style.color = !deltaTxt ? '' : (kpiIsFlat ? '#94a3b8' : (kpiIsBad ? '#f87171' : '#34d399'));
+        if (deltaTxt) deltaNode.title = kpiIsFlat ? 'Flat trend' : (kpiIsBad ? 'Negative trend' : 'Positive trend');
       }
       if (sparkNode) {
         if (sparkCfg) sparkNode.setAttribute('data-ly-sparkline', JSON.stringify(sparkCfg));
@@ -1170,8 +1172,7 @@ EDITOR_JS = r"""
             var low = Math.min.apply(null, vals), high = Math.max.apply(null, vals), span = high - low || 1;
             var points = vals.map(function (v, i) { return (4 + i * 112 / (vals.length - 1)) + ',' + (27 - (v - low) * 21 / span); }).join(' ');
             var line = document.createElementNS('http://www.w3.org/2000/svg', 'polyline');
-            var effDown = kpi.trend_direction === 'down' || headNeg || Number(kpi.trend_change_pct) < 0;
-            var sCol = (sparkCfg && sparkCfg.color_mode === 'custom' && sparkCfg.line_color) ? sparkCfg.line_color : (effDown ? '#ef4444' : '#22c55e');
+            var sCol = (sparkCfg && sparkCfg.color_mode === 'custom' && sparkCfg.line_color) ? sparkCfg.line_color : (kpiIsFlat ? '#94a3b8' : (kpiIsBad ? '#ef4444' : '#22c55e'));
             line.setAttribute('points', points); line.setAttribute('fill', 'none');
             line.setAttribute('stroke', sCol);
             line.setAttribute('stroke-width', '2.3'); line.setAttribute('stroke-linecap', 'round');
@@ -1473,21 +1474,37 @@ EDITOR_JS = r"""
           loVal = (loMs === loMs) ? loMs : loMin;   /* NaN check */
           hiVal = (hiMs === hiMs) ? hiMs : loMax;
         }
-        if (loMin == null) loMin = 0;
-        if (loMax == null) loMax = 100;
-        if (loStep == null) loStep = 1;
+        if (loMin == null || loMin === '' || !isFinite(Number(loMin))) loMin = 0;
+        if (loMax == null || loMax === '' || !isFinite(Number(loMax))) loMax = 100;
+        loMin = Number(loMin);
+        loMax = Number(loMax);
+        if (loMax <= loMin) loMax = loMin + 1;
+        if (loStep == null || loStep === '' || !(Number(loStep) > 0)) loStep = 1;
+        loStep = Number(loStep);
+        if (hiStep == null || hiStep === '' || !(Number(hiStep) > 0)) hiStep = loStep;
+        hiStep = Number(hiStep);
+        if (!dateRange) {
+          var _selArr = Array.isArray(selected) ? selected : [];
+          if (loVal == null || loVal === '') loVal = (_selArr.length > 0 && _selArr[0] !== '') ? _selArr[0] : loMin;
+          if (hiVal == null || hiVal === '') hiVal = (_selArr.length > 1 && _selArr[1] !== '') ? _selArr[1] : loMax;
+          loVal = Math.max(loMin, Math.min(loMax, Number(loVal)));
+          hiVal = Math.max(loVal, Math.min(loMax, Number(hiVal)));
+        } else {
+          if (loVal == null || loVal === '' || !isFinite(Number(loVal))) loVal = loMin;
+          if (hiVal == null || hiVal === '' || !isFinite(Number(hiVal))) hiVal = loMax;
+        }
         var lo = document.createElement('input');
         lo.className = 'slicer-select';
-        lo.type = 'range'; lo.min = String(loMin); lo.max = String(loMax); lo.step = Number(loStep);
+        lo.type = 'range'; lo.min = String(loMin); lo.max = String(loMax); lo.step = String(loStep);
         lo.setAttribute('data-ly-role', 'low'); lo.dataset.lySlicer = key; lo.dataset.lyUid = uidStr;
         if (dateRange) lo.dataset.lyEpoch = '1';
-        if (loVal != null && loVal !== '') lo.value = String(loVal);
+        lo.value = String(loVal);
         var hi = document.createElement('input');
         hi.className = 'slicer-select';
-        hi.type = 'range'; hi.min = String(loMin); hi.max = String(loMax); hi.step = Number(hiStep);
+        hi.type = 'range'; hi.min = String(loMin); hi.max = String(loMax); hi.step = String(hiStep);
         hi.setAttribute('data-ly-role', 'high'); hi.dataset.lySlicer = key; hi.dataset.lyUid = uidStr;
         if (dateRange) hi.dataset.lyEpoch = '1';
-        if (hiVal != null && hiVal !== '') hi.value = String(hiVal);
+        hi.value = String(hiVal);
         /* ONE echo line for both ends ("2019-01-01 \u2192 2020-06-21"), matching
          * the exporter. Two stacked sliders plus two separate labels needed
          * ~150px of card height, so on a normally-sized card the second handle
@@ -1537,17 +1554,23 @@ EDITOR_JS = r"""
           if (document.activeElement !== hiIn) hiIn.value = lyFmt(hi);
           dates.textContent = lyFmt(lo) + ' \u2192 ' + lyFmt(hi);
         }
+        function lyParseBoxVal(raw) {
+          if (dateRange) return lyIsoToMs(raw);
+          if (raw == null || String(raw).trim() === '') return null;
+          var n = Number(raw);
+          return isFinite(n) ? n : null;
+        }
         loIn.addEventListener('change', function () {
-          var ms = lyIsoToMs(loIn.value);
-          if (ms == null) { lySync(); return; }
-          var clamped = Math.max(loMin, Math.min(ms, Number(hi.value)));
+          var parsed = lyParseBoxVal(loIn.value);
+          if (parsed == null) { lySync(); return; }
+          var clamped = Math.max(loMin, Math.min(parsed, Number(hi.value)));
           lo.value = String(clamped);
           lySync(); lyPaintFill(); lyNotify();
         });
         hiIn.addEventListener('change', function () {
-          var ms = lyIsoToMs(hiIn.value);
-          if (ms == null) { lySync(); return; }
-          var clamped = Math.min(loMax, Math.max(ms, Number(lo.value)));
+          var parsed = lyParseBoxVal(hiIn.value);
+          if (parsed == null) { lySync(); return; }
+          var clamped = Math.min(loMax, Math.max(parsed, Number(lo.value)));
           hi.value = String(clamped);
           lySync(); lyPaintFill(); lyNotify();
         });
@@ -1798,9 +1821,11 @@ EDITOR_JS = r"""
       var widgetSignature = JSON.stringify([slicer.widget || 'list', slicer.column || '',
         uid, (spec.options || []).length, spec.min, spec.max, spec.step, spec.bounds_kind,
         spec.values || [], spec.low, spec.high, spec.value, spec.n, spec.mode, spec.least]);
-      var focusedInside = document.activeElement && card.contains(document.activeElement);
-      if (card.dataset.lyWidgetSignature !== widgetSignature && !focusedInside) {
-        var existingBody = card.querySelector('.slicer-body');
+      var existingBody = card.querySelector('.slicer-body');
+      var structSig = JSON.stringify([slicer.widget || 'list', slicer.column || '', uid]);
+      var structChanged = card.dataset.lyStructSignature !== structSig;
+      var focusedInside = !!(document.activeElement && existingBody && existingBody.contains(document.activeElement));
+      if (card.dataset.lyWidgetSignature !== widgetSignature && (structChanged || !focusedInside)) {
         if (existingBody) {
           while (existingBody.firstChild) existingBody.removeChild(existingBody.firstChild);
           existingBody.appendChild(controlFor(slicer, spec,
@@ -1808,6 +1833,7 @@ EDITOR_JS = r"""
           stackRange(existingBody);
         }
         card.dataset.lyWidgetSignature = widgetSignature;
+        card.dataset.lyStructSignature = structSig;
       }
       if (!isNewCard) {
         if (geom.x !== undefined) card.style.left = (Number(geom.x) * 100) + '%';
@@ -2044,6 +2070,28 @@ EDITOR_JS = r"""
           if (sel && sel.selectedIndex >= 0) sel.selectedIndex = 0;
           var srch = card.querySelector('input.slicer-search');
           if (srch) srch.value = '';
+          Array.prototype.forEach.call(
+            card.querySelectorAll('input[type="range"]'),
+            function (r) {
+              var role = r.getAttribute('data-ly-role');
+              r.value = (role === 'high') ? r.max : r.min;
+              try { r.dispatchEvent(new Event('input', { bubbles: true })); } catch (e) {}
+            });
+          Array.prototype.forEach.call(
+            card.querySelectorAll('input[type="date"], .ly-range-date'),
+            function (inp) {
+              var role = inp.getAttribute('data-ly-role');
+              var matchRole = (role === 'high-date') ? 'high' : 'low';
+              var rng = card.querySelector('input[type="range"][data-ly-role="' + matchRole + '"]');
+              if (rng) {
+                var isEpoch = rng.getAttribute('data-ly-epoch') === '1' || inp.type === 'date';
+                if (isEpoch) {
+                  try { inp.value = new Date(Number(rng.value)).toISOString().slice(0, 10); } catch (e) {}
+                } else {
+                  inp.value = String(rng.value);
+                }
+              }
+            });
         }
         try {
           if (window.__lytrizeDrawAll) window.__lytrizeDrawAll();
@@ -2128,6 +2176,46 @@ EDITOR_JS = r"""
   });
   document.addEventListener('keydown', keyNav);
   window.addEventListener('resize', clearGhost);
+
+  /* Gaming mouse side buttons (Back=3 -> Undo, Forward=4 -> Redo) inside WebEngine. */
+  function _handleMouseHistory(ev) {
+    if (!ev || (ev.button !== 3 && ev.button !== 4)) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    if (ev.type === 'mousedown' && bridge && bridge.actionRequested) {
+      bridge.actionRequested('__history__', ev.button === 3 ? 'undo' : 'redo');
+    }
+  }
+  document.addEventListener('mousedown', _handleMouseHistory, true);
+  document.addEventListener('mouseup', _handleMouseHistory, true);
+  document.addEventListener('auxclick', _handleMouseHistory, true);
+
+  /* Instant in-place geometry restore for Undo/Redo (zero WebEngine reload). */
+  window.__lytrizeApplyGeometryMap = function (geomMap) {
+    if (!geomMap || typeof geomMap !== 'object') return false;
+    var host = document.getElementById('board');
+    if (!host) return false;
+    cards().forEach(function (el) {
+      var uid = uidOf(el);
+      if (!uid) return;
+      var g = geomMap[uid];
+      if (!g && uid.indexOf('kpi:') === 0) g = geomMap[uid.slice(4)];
+      if (!g || typeof g !== 'object') return;
+      if (FREE) {
+        var next = {
+          x: Number(g.x || 0),
+          y: Number(g.y || 0),
+          w: Number(g.w || 0.5),
+          h: Number(g.h || floorFor(el))
+        };
+        clampGeom(next, el);
+        applyGeom(el, next);
+        refit(el);
+      }
+    });
+    syncCanvasHeight(host);
+    return true;
+  };
 
   /* Exposed for the in-app injector: a chart generated while the board is
    * on screen is inserted as a finished card, and only then needs the edit

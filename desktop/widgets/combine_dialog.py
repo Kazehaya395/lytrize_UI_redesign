@@ -57,6 +57,13 @@ from services.relationship_model import (
 
 log = logging.getLogger(__name__)
 
+_CARDINALITY_LABELS: dict[str, str] = {
+    "N:1": "Many → One (N:1)",
+    "1:1": "One → One (1:1)",
+    "1:N": "One → Many (1:N)",
+    "M:N": "Many ↔ Many (M:N)",
+}
+
 
 class _ModelTableLoadWorker(QThread):
     """Background loader for newly added RelationshipModel tables."""
@@ -137,12 +144,14 @@ class CombineDatasetsDialog(QDialog):
         """Initialize the instance and its state."""
         super().__init__(parent)
         self.setWindowTitle("Combine / Merge Datasets")
-        self.setMinimumSize(860, 720)
+        self.setMinimumSize(940, 720)
         self._sources: list[dict[str, Any]] = []  # [{"name": str, "path": str, "sheet_name": Any, "columns": list[str], "dtypes": dict}]
         self._join_rows: list[dict[str, Any]] = []
         # Relationship Model state
         self._model_roles: dict[str, str] = {}
         self._auto_calendar_enabled: bool = False
+        self._existing_date_table: Optional[str] = None
+        self._existing_date_col: Optional[str] = None
         self._model_sort_by: dict[str, dict[str, str]] = {}
         self._model_rels: list[dict[str, Any]] = []
         self._selected_rel_id: str = ""
@@ -382,7 +391,11 @@ class CombineDatasetsDialog(QDialog):
         self.cmb_model_default.currentTextChanged.connect(self._on_model_default_changed)
         bar.addWidget(self.cmb_model_default)
 
-        self.btn_auto_rel = QPushButton("✨ Auto-Detect Keys")
+        self.btn_auto_rel = QPushButton("Auto-Detect Keys")
+        _ico_auto_k = get_icon("unify.auto_detect_keys")
+        if not _ico_auto_k.isNull():
+            self.btn_auto_rel.setIcon(_ico_auto_k)
+            self.btn_auto_rel.setIconSize(QSize(18, 18))
         self.btn_auto_rel.setProperty("kind", "ghost")
         self.btn_auto_rel.setToolTip(
             "Inspect table schemas and key uniqueness to automatically link Fact & Dim tables."
@@ -390,26 +403,34 @@ class CombineDatasetsDialog(QDialog):
         self.btn_auto_rel.clicked.connect(self._on_auto_detect_relationships)
         bar.addWidget(self.btn_auto_rel)
 
-        self.btn_add_rel = QPushButton("➕ Add Link")
+        self.btn_add_rel = QPushButton("Add Link")
+        _ico_add_lnk = get_icon("unify.add_link")
+        if not _ico_add_lnk.isNull():
+            self.btn_add_rel.setIcon(_ico_add_lnk)
+            self.btn_add_rel.setIconSize(QSize(18, 18))
         self.btn_add_rel.setProperty("kind", "ghost")
         self.btn_add_rel.clicked.connect(self._on_add_relationship)
         bar.addWidget(self.btn_add_rel)
 
-        self.btn_del_rel = QPushButton("🗑 Remove Link")
+        self.btn_del_rel = QPushButton("Remove Link")
+        _ico_rm_lnk = get_icon("unify.remove_link")
+        if not _ico_rm_lnk.isNull():
+            self.btn_del_rel.setIcon(_ico_rm_lnk)
+            self.btn_del_rel.setIconSize(QSize(18, 18))
         self.btn_del_rel.setProperty("kind", "ghost")
         self.btn_del_rel.setEnabled(False)
         self.btn_del_rel.clicked.connect(self._on_remove_relationship)
         bar.addWidget(self.btn_del_rel)
 
         self.btn_model_tools = QToolButton()
-        self.btn_model_tools.setText("⚙ Model Tools ▾")
+        self.btn_model_tools.setText("Schema Tools ▾")
         self.btn_model_tools.setPopupMode(QToolButton.InstantPopup)
         self.btn_model_tools.setToolTip(
             "Optional Star Schema helpers: auto-generate a Calendar Date Table for YTD/YoY "
             "or configure Sort-by-Column (e.g. sort Month by MonthNum)."
         )
         tools_menu = QMenu(self.btn_model_tools)
-        self._act_auto_cal = tools_menu.addAction("📅 Auto-Generate Calendar Date Table")
+        self._act_auto_cal = tools_menu.addAction("Auto-Generate Calendar Date Table")
         self._act_auto_cal.setCheckable(True)
         self._act_auto_cal.setChecked(False)
         self._act_auto_cal.setToolTip(
@@ -417,19 +438,34 @@ class CombineDatasetsDialog(QDialog):
             "with automatic Sort-by-Column and link it to your primary date column."
         )
         self._act_auto_cal.toggled.connect(self._on_toggle_auto_calendar)
-        act_sort_by = tools_menu.addAction("↕ Sort Column by Another Column…")
+        self._act_del_cal = tools_menu.addAction("Delete Calendar Date Table")
+        self._act_del_cal.setToolTip("Remove the generated Calendar dimension table and all of its relationships.")
+        self._act_del_cal.setEnabled(False)
+        self._act_del_cal.triggered.connect(self._on_delete_calendar_table)
+        tools_menu.addSeparator()
+        act_sort_by = tools_menu.addAction("Sort Column by Another Column…")
         act_sort_by.setToolTip(
             "Define custom label order (e.g. sort MonthName by MonthNum) across all charts and slicers."
         )
         act_sort_by.triggered.connect(self._on_configure_sort_by)
+        act_arrange = tools_menu.addAction("Auto-Arrange Star Schema")
+        act_arrange.setToolTip("Arrange Dimension tables on the left and Fact tables on the right.")
+        act_arrange.triggered.connect(lambda: self.rel_canvas.auto_arrange())
         self.btn_model_tools.setMenu(tools_menu)
         bar.addWidget(self.btn_model_tools)
         bar.addStretch(1)
         lay.addLayout(bar)
 
-        # Interactive Tableau-style Node & Noodle Canvas
+        # Interactive Power BI-style Star Schema Canvas (drag column-to-column to link)
         self.rel_canvas = RelationshipCanvas(tab)
         self.rel_canvas.relationship_selected.connect(self._on_canvas_rel_selected)
+        self.rel_canvas.link_requested.connect(self._on_canvas_link_requested)
+        self.rel_canvas.table_role_toggled.connect(self._on_canvas_toggle_table_role)
+        self.rel_canvas.table_default_requested.connect(self._on_canvas_set_default_table)
+        self.rel_canvas.table_link_requested.connect(self._on_canvas_open_add_link_for_table)
+        self.rel_canvas.table_delete_requested.connect(self._on_canvas_delete_table)
+        self.rel_canvas.relationship_toggle_active.connect(self._on_canvas_toggle_rel_active)
+        self.rel_canvas.relationship_delete_requested.connect(self._on_canvas_delete_rel)
         lay.addWidget(self.rel_canvas, stretch=1)
 
         # Compact Inspector Panel for the currently selected relationship
@@ -460,24 +496,20 @@ class CombineDatasetsDialog(QDialog):
 
         row2 = QHBoxLayout()
         row2.setSpacing(8)
-        row2.addWidget(QLabel("Match Type:"))
-        self.cmb_rel_card = QComboBox()
-        _card_choices = [
-            ("Many → One (N:1)", "N:1"),
-            ("One → One (1:1)", "1:1"),
-            ("One → Many (1:N)", "1:N"),
-            ("Many ↔ Many (M:N)", "M:N"),
-        ]
-        for _lbl, _code in _card_choices:
-            self.cmb_rel_card.addItem(_lbl, _code)
-        self.cmb_rel_card.setToolTip(
-            "How keys match between the two tables:\n"
+        row2.addWidget(QLabel("Cardinality:"))
+        self.lbl_rel_card = QLabel("—")
+        self.lbl_rel_card.setStyleSheet(
+            "QLabel { padding: 2px 8px; border-radius: 4px; "
+            "background: rgba(99, 102, 241, 0.14); font-weight: 600; font-size: 11px; }"
+        )
+        self.lbl_rel_card.setToolTip(
+            "Auto-detected from key uniqueness in your data:\n"
             "• Many → One (N:1): Many rows on left match one unique row on right (Fact → Lookup).\n"
             "• One → One (1:1): Unique key on both sides.\n"
             "• One → Many (1:N): One unique row on left matches many rows on right.\n"
             "• Many ↔ Many (M:N): Repeated keys on both sides (auto-deduplicated to prevent row inflation)."
         )
-        row2.addWidget(self.cmb_rel_card)
+        row2.addWidget(self.lbl_rel_card)
 
         self.chk_rel_active = QCheckBox("Active")
         self.chk_rel_active.setChecked(True)
@@ -489,7 +521,7 @@ class CombineDatasetsDialog(QDialog):
         row2.addWidget(self.chk_rel_active)
 
         self.lbl_rel_diag = QLabel(
-            "Click a noodle line to edit keys, or click Auto-Detect Keys."
+            "Drag a column onto another table to link, click Add Link, or click Auto-Detect Keys."
         )
         self.lbl_rel_diag.setProperty("class", "faint")
         self.lbl_rel_diag.setWordWrap(False)
@@ -501,7 +533,6 @@ class CombineDatasetsDialog(QDialog):
         self.cmb_rel_to_tbl.currentTextChanged.connect(self._on_rel_to_table_changed)
         self.cmb_rel_from_col.currentTextChanged.connect(self._on_rel_editor_changed)
         self.cmb_rel_to_col.currentTextChanged.connect(self._on_rel_editor_changed)
-        self.cmb_rel_card.currentTextChanged.connect(self._on_rel_editor_changed)
         self.chk_rel_active.toggled.connect(self._on_rel_editor_changed)
 
         self._set_rel_editor_enabled(False)
@@ -633,24 +664,69 @@ class CombineDatasetsDialog(QDialog):
 
     def load_existing_model(self, model: RelationshipModel) -> None:
         """Pre-populate the dialog from an already-loaded RelationshipModel for re-editing."""
+        from services.relationship_model import _is_calendar_table_name
+
         self._existing_model = model
         self._sources.clear()
         self._model_roles = {}
         self._model_diagnostics = {}
+        self._model_sort_by = {}
+        dt_info = model.get_date_table() if hasattr(model, "get_date_table") else None
+        self._existing_date_table = dt_info[0] if dt_info else None
+        self._existing_date_col = dt_info[1] if dt_info else None
 
+        has_cal = False
         for name, meta in model.tables.items():
+            is_cal = (name == self._existing_date_table) or _is_calendar_table_name(name, meta.columns or [])
+            if is_cal:
+                has_cal = True
+            role = "dim" if is_cal else str(meta.role or "fact")
             self._sources.append({
                 "name": name,
-                "path": str(meta.dataset_uri or ""),
-                "sheet_name": None,
+                "path": str(meta.source_path or meta.dataset_uri or ""),
+                "source_path": str(meta.source_path or ""),
+                "sheet_name": getattr(meta, "sheet_name", None),
+                "separator": getattr(meta, "separator", None),
+                "cloud_ref": (
+                    dict(meta.cloud_ref)
+                    if isinstance(getattr(meta, "cloud_ref", None), dict)
+                    else None
+                ),
+                "display_name": str(getattr(meta, "display_name", "") or ""),
+                "is_derived": bool(getattr(meta, "is_derived", False)),
+                "derivation_recipe": (
+                    dict(meta.derivation_recipe)
+                    if isinstance(getattr(meta, "derivation_recipe", None), dict)
+                    else {}
+                ),
+                "is_date_table": bool(getattr(meta, "is_date_table", False)),
+                "date_column": str(getattr(meta, "date_column", "") or ""),
                 "columns": list(meta.columns or []),
                 "dtypes": dict(meta.dtypes or {}),
                 "in_memory": True,
+                "is_calendar": is_cal,
             })
-            self._model_roles[name] = str(meta.role or "fact")
+            self._model_roles[name] = role
+            if getattr(meta, "sort_by", None):
+                self._model_sort_by[name] = dict(meta.sort_by)
+
+        self._auto_calendar_enabled = has_cal
+        if hasattr(self, "_act_auto_cal"):
+            self._act_auto_cal.blockSignals(True)
+            self._act_auto_cal.setChecked(has_cal)
+            self._act_auto_cal.blockSignals(False)
+        if hasattr(self, "_act_del_cal"):
+            self._act_del_cal.setEnabled(has_cal)
 
         self._model_rels = [r.to_dict() for r in (model.relationships or [])]
         self._selected_rel_id = self._model_rels[0]["id"] if self._model_rels else ""
+
+        # Run diagnostics on existing relationships so valid Calendar links show green immediately
+        try:
+            val = model.validate_model()
+            self._model_diagnostics = val.get("diagnostics") or {}
+        except Exception:
+            pass
 
         self._refresh_source_widgets()
         if model.default_table:
@@ -663,7 +739,7 @@ class CombineDatasetsDialog(QDialog):
         self.setWindowTitle("Edit Relationship Model")
         ok_btn = self.buttons.button(QDialogButtonBox.Ok)
         if ok_btn is not None:
-            ok_btn.setText("Save Relationships ✓")
+            ok_btn.setText("Save Relationships")
 
         # Restore saved node coordinates if present
         positions = {
@@ -681,6 +757,8 @@ class CombineDatasetsDialog(QDialog):
             df = self._existing_model.get_frame(name)
             if df is not None:
                 return df.head(max_rows)
+        if name in self._preloaded_frames and self._preloaded_frames[name] is not None:
+            return self._preloaded_frames[name].head(max_rows)
         src = ComposeSource(
             name=name,
             path=Path(src_dict["path"]),
@@ -690,20 +768,44 @@ class CombineDatasetsDialog(QDialog):
 
     def apply_to_model(self, model: RelationshipModel) -> RelationshipModel:
         """Return an updated RelationshipModel reflecting edits made in this dialog."""
+        from services.relationship_model import _is_calendar_table_name
+
         positions = self.rel_canvas.node_positions()
         new_tables: dict[str, ModelTable] = {}
         new_frames: dict[str, Any] = {}
+        cal_pos = positions.get("Calendar")
+        if cal_pos is None and "Calendar" in model.tables:
+            cal_pos = model.tables["Calendar"].position
+        cal_custom_sort = dict(self._model_sort_by.get("Calendar") or {})
 
         for s in self._sources:
             name = s["name"]
-            role = self._model_roles.get(name, "fact")
+            is_cal = bool(s.get("is_calendar")) or _is_calendar_table_name(name, s.get("columns") or [])
+            # Always regenerate Calendar over the FULL frames below when auto-calendar is enabled
+            # (never persisting the 5,000-row dialog sample with empty sort_by).
+            if self._auto_calendar_enabled and name == "Calendar":
+                continue
+            role = "dim" if is_cal else self._model_roles.get(name, "fact")
             pos = positions.get(name)
             if name in model.tables:
                 old_meta = model.tables[name]
                 df = model.get_frame(name)
+                sort_rules = dict(self._model_sort_by.get(name) or getattr(old_meta, "sort_by", None) or {})
                 new_tables[name] = ModelTable(
                     name=name,
                     role=role,
+                    source_path=str(s.get("source_path") or old_meta.source_path or ""),
+                    sheet_name=s.get("sheet_name") if s.get("sheet_name") is not None else old_meta.sheet_name,
+                    separator=s.get("separator") if s.get("separator") is not None else getattr(old_meta, "separator", None),
+                    cloud_ref=(
+                        dict(s["cloud_ref"])
+                        if isinstance(s.get("cloud_ref"), dict)
+                        else (
+                            dict(old_meta.cloud_ref)
+                            if isinstance(getattr(old_meta, "cloud_ref", None), dict)
+                            else None
+                        )
+                    ),
                     rows=int(df.height) if df is not None else old_meta.rows,
                     cols=int(df.width) if df is not None else old_meta.cols,
                     columns=list(df.columns) if df is not None else list(old_meta.columns),
@@ -711,56 +813,250 @@ class CombineDatasetsDialog(QDialog):
                     dataset_uri=old_meta.dataset_uri,
                     dataset_hash=old_meta.dataset_hash,
                     position=pos or old_meta.position,
+                    display_name=str(s.get("display_name") or old_meta.display_name or ""),
+                    is_date_table=bool(s.get("is_date_table", old_meta.is_date_table)),
+                    date_column=str(s.get("date_column") or old_meta.date_column or ""),
+                    sort_by=sort_rules,
+                    is_derived=bool(s.get("is_derived", old_meta.is_derived)),
+                    derivation_recipe=(
+                        dict(s["derivation_recipe"])
+                        if isinstance(s.get("derivation_recipe"), dict) and s["derivation_recipe"]
+                        else dict(old_meta.derivation_recipe or {})
+                    ),
                 )
                 if df is not None:
                     new_frames[name] = df
             else:
                 df = self._preloaded_frames.get(name)
-                if df is None:
+                if df is None and s.get("path"):
                     src = ComposeSource(name=name, path=Path(s["path"]), sheet_name=s.get("sheet_name"))
                     df = load_source_lazy(src).collect()
-                new_tables[name] = ModelTable(
-                    name=name,
-                    role=role,
-                    rows=int(df.height),
-                    cols=int(df.width),
-                    columns=list(df.columns),
-                    dtypes={c: str(dt) for c, dt in df.schema.items()},
-                    dataset_uri=str(s["path"]),
-                    position=pos,
-                )
-                new_frames[name] = df
+                if df is not None:
+                    new_tables[name] = ModelTable(
+                        name=name,
+                        role=role,
+                        source_path=str(s.get("source_path") or s.get("path") or ""),
+                        sheet_name=s.get("sheet_name"),
+                        separator=s.get("separator"),
+                        cloud_ref=dict(s["cloud_ref"]) if isinstance(s.get("cloud_ref"), dict) else None,
+                        rows=int(df.height),
+                        cols=int(df.width),
+                        columns=list(df.columns),
+                        dtypes={c: str(dt) for c, dt in df.schema.items()},
+                        dataset_uri=str(s.get("path") or ""),
+                        position=pos or (0.0, 0.0),
+                        display_name=str(s.get("display_name") or ""),
+                        is_date_table=bool(s.get("is_date_table", False)),
+                        date_column=str(s.get("date_column") or ""),
+                        sort_by=dict(self._model_sort_by.get(name) or {}),
+                        is_derived=bool(s.get("is_derived", False)),
+                        derivation_recipe=(
+                            dict(s["derivation_recipe"])
+                            if isinstance(s.get("derivation_recipe"), dict)
+                            else {}
+                        ),
+                    )
+                    new_frames[name] = df
 
         default_tbl = self.cmb_model_default.currentText()
         if default_tbl not in new_tables and new_tables:
-            default_tbl = next(iter(new_tables.keys()))
+            facts = [t for t, mt in new_tables.items() if mt.role == "fact"]
+            default_tbl = facts[0] if facts else next(iter(new_tables.keys()))
 
-        new_rels = [Relationship.from_dict(r) for r in self._model_rels]
-        return RelationshipModel(
+        updated = RelationshipModel(
             tables=new_tables,
-            relationships=new_rels,
+            relationships=[],
             default_table=default_tbl,
             frames=new_frames,
+            semantic_catalog=getattr(model, "semantic_catalog", None),
         )
 
+        # Regenerate Calendar over the FULL frames whenever Calendar is enabled
+        has_explicit_cal_rels = any(
+            r.get("from_table") == "Calendar" or r.get("to_table") == "Calendar"
+            for r in self._model_rels
+        )
+        _existing_date_tbl_obj = next(
+            (tm for tm in updated.tables.values() if getattr(tm, "is_date_table", False)),
+            None,
+        )
+        if self._auto_calendar_enabled and _existing_date_tbl_obj is None:
+            try:
+                cal_mt = updated.generate_calendar_table(
+                    name="Calendar",
+                    auto_link=not has_explicit_cal_rels,
+                )
+                if cal_pos is not None:
+                    cal_mt.position = cal_pos
+                if cal_custom_sort:
+                    cal_mt.sort_by.update(cal_custom_sort)
+            except Exception as exc:
+                log.warning("Calendar generation in apply_to_model failed: %s", exc)
+
+        # Attach user-edited relationships (after full Calendar exists in updated.tables)
+        for r in self._model_rels:
+            if r.get("from_table") in updated.tables and r.get("to_table") in updated.tables:
+                updated.add_relationship(Relationship.from_dict(r))
+
+        # Preserve existing Date Table designation if still present
+        if self._existing_date_table and self._existing_date_table in updated.tables:
+            updated.mark_date_table(self._existing_date_table, self._existing_date_col or "Date")
+        elif "Calendar" in updated.tables:
+            updated.mark_date_table("Calendar", "Date")
+
+        return updated
+
+    def _ensure_calendar_table_in_state(self, *, auto_link: bool = True) -> None:
+        """Materialize a real Calendar DIM table (and real N:1 links) in dialog state.
+
+        This avoids phantom preview edges so every Calendar relationship is
+        selectable, editable in the bottom bar, and deletable via Remove Link.
+        """
+        from services.relationship_model import _is_date_col_name
+
+        cal_cols = [
+            "Date", "Year", "Quarter", "QuarterNum", "Month",
+            "MonthNum", "MonthShort", "YearMonth", "Week",
+            "DayOfWeek", "DayNum", "IsWeekend",
+        ]
+        # Build a real sampled Calendar Polars DataFrame when source frames exist
+        non_cal_sources = [s for s in self._sources if not s.get("is_calendar") and s["name"] != "Calendar"]
+        if "Calendar" not in self._preloaded_frames and non_cal_sources:
+            try:
+                sample_frames = {
+                    s["name"]: self._sample_frame_for_source(s, max_rows=5_000)
+                    for s in non_cal_sources
+                }
+                tmp = RelationshipModel(frames=sample_frames, default_table=non_cal_sources[0]["name"])
+                tmp.generate_calendar_table(auto_link=False)
+                cal_df = tmp.get_frame("Calendar")
+                if cal_df is not None:
+                    self._preloaded_frames["Calendar"] = cal_df
+                    cal_cols = list(cal_df.columns)
+            except Exception as exc:
+                log.debug("Sample Calendar frame generation skipped: %s", exc)
+
+        if not any(s["name"] == "Calendar" for s in self._sources):
+            cal_df = self._preloaded_frames.get("Calendar")
+            dtypes = (
+                {c: str(dt) for c, dt in cal_df.schema.items()}
+                if cal_df is not None else {c: ("Date" if c == "Date" else "String") for c in cal_cols}
+            )
+            self._sources.append({
+                "name": "Calendar",
+                "path": "",
+                "sheet_name": None,
+                "columns": list(cal_cols),
+                "dtypes": dtypes,
+                "in_memory": True,
+                "is_calendar": True,
+            })
+        self._model_roles["Calendar"] = "dim"
+        self._existing_date_table = "Calendar"
+        self._existing_date_col = "Date"
+
+        if auto_link:
+            existing_pairs = {
+                (r.get("from_table"), r.get("to_table"))
+                for r in self._model_rels
+            } | {
+                (r.get("to_table"), r.get("from_table"))
+                for r in self._model_rels
+            }
+            for s in non_cal_sources:
+                tname = s["name"]
+                if (tname, "Calendar") in existing_pairs:
+                    continue
+                for c in (s.get("columns") or []):
+                    if _is_date_col_name(str(c), (s.get("dtypes") or {}).get(c, "")):
+                        rel = Relationship(
+                            from_table=tname,
+                            from_col=str(c),
+                            to_table="Calendar",
+                            to_col="Date",
+                            cardinality="N:1",
+                            active=True,
+                        )
+                        rd = rel.to_dict()
+                        self._model_rels.append(rd)
+                        diag = self._diagnose_single_rel(rd)
+                        if diag:
+                            self._model_diagnostics[rd["id"]] = diag
+                        existing_pairs.add((tname, "Calendar"))
+                        break
+
     def _on_toggle_auto_calendar(self, checked: bool) -> None:
-        """Toggle automatic Calendar Date Table generation on model load."""
+        """Toggle Calendar Date Table: materialize real DIM + links when ON, remove when OFF."""
         self._auto_calendar_enabled = bool(checked)
         if checked:
+            self._ensure_calendar_table_in_state(auto_link=True)
+            if self._model_rels and not self._rel_by_id(self._selected_rel_id):
+                self._selected_rel_id = self._model_rels[0]["id"]
+        else:
+            self._remove_calendar_table_from_state()
+        if hasattr(self, "_act_del_cal"):
+            self._act_del_cal.setEnabled(
+                self._auto_calendar_enabled or any(s["name"] == "Calendar" for s in self._sources)
+            )
+        self._refresh_source_widgets()
+        self.rel_canvas.auto_arrange()
+        self._load_selected_rel_into_editor()
+        if checked:
             self.lbl_rel_diag.setText(
-                "📅 Calendar Date Table will be generated and auto-linked on Load (enables YTD / YoY)."
+                "Calendar Date Table created and linked to fact date columns. Click any link to edit or remove it."
             )
         else:
-            self.lbl_rel_diag.setText("Click a noodle line to edit keys, or click Auto-Detect Keys.")
+            self.lbl_rel_diag.setText(
+                "Calendar Date Table removed. Drag a column to link, or click Auto-Detect Keys."
+            )
+
+    def _on_delete_calendar_table(self) -> None:
+        """Explicitly delete the Calendar Date Table and all of its relationships."""
+        self._auto_calendar_enabled = False
+        if hasattr(self, "_act_auto_cal"):
+            self._act_auto_cal.blockSignals(True)
+            self._act_auto_cal.setChecked(False)
+            self._act_auto_cal.blockSignals(False)
+        self._remove_calendar_table_from_state()
+        if hasattr(self, "_act_del_cal"):
+            self._act_del_cal.setEnabled(False)
+        self._refresh_source_widgets()
+        self.lbl_rel_diag.setText("Calendar Date Table deleted from the model.")
+
+    def _remove_calendar_table_from_state(self) -> None:
+        """Remove any existing Calendar table source and its relationships from dialog state."""
+        from services.relationship_model import _is_calendar_table_name
+
+        cal_names = [
+            s["name"] for s in self._sources
+            if s.get("is_calendar") or _is_calendar_table_name(s["name"], s.get("columns") or [])
+        ]
+        if not cal_names:
+            return
+        cal_set = set(cal_names)
+        self._sources = [s for s in self._sources if s["name"] not in cal_set]
+        for cn in cal_names:
+            self._model_roles.pop(cn, None)
+            self._model_sort_by.pop(cn, None)
+            self._preloaded_frames.pop(cn, None)
+            if self._existing_date_table == cn:
+                self._existing_date_table = None
+                self._existing_date_col = None
+        self._model_rels = [
+            r for r in self._model_rels
+            if r.get("from_table") not in cal_set and r.get("to_table") not in cal_set
+        ]
+        if not any(r.get("id") == self._selected_rel_id for r in self._model_rels):
+            self._selected_rel_id = self._model_rels[0]["id"] if self._model_rels else ""
 
     def _on_configure_sort_by(self) -> None:
-        """Open a compact dropdown dialog to configure model-level Sort-by-Column."""
+        """Open a dialog to configure model-level Sort-by-Column rules."""
         if not self._sources:
             QMessageBox.information(self, "Sort by Column", "Add at least one table first.")
             return
         dlg = QDialog(self)
         dlg.setWindowTitle("Sort Column by Another Column")
-        dlg.setMinimumWidth(380)
+        dlg.setMinimumWidth(420)
         v = QVBoxLayout(dlg)
         hint = QLabel(
             "Choose a display column (e.g. Month) and the numeric/order column (e.g. MonthNum) "
@@ -770,6 +1066,24 @@ class CombineDatasetsDialog(QDialog):
         hint.setProperty("class", "faint")
         v.addWidget(hint)
 
+        lbl_active = QLabel()
+        lbl_active.setWordWrap(True)
+        lbl_active.setProperty("class", "muted")
+        v.addWidget(lbl_active)
+
+        def _refresh_active_summary() -> None:
+            pairs = [
+                f"{t}.{c} -> {sc}"
+                for t, m in self._model_sort_by.items()
+                for c, sc in (m or {}).items()
+                if sc
+            ]
+            lbl_active.setText(
+                "Active rules: " + ", ".join(pairs) if pairs else "Active rules: None configured yet."
+            )
+
+        _refresh_active_summary()
+
         form = QFormLayout()
         cmb_tbl = QComboBox()
         cmb_col = QComboBox()
@@ -777,29 +1091,30 @@ class CombineDatasetsDialog(QDialog):
         for s in self._sources:
             cmb_tbl.addItem(s["name"])
 
+        def _sync_existing(col_name: str) -> None:
+            tname = cmb_tbl.currentText()
+            existing = (self._model_sort_by.get(tname) or {}).get(col_name, "")
+            idx_s = cmb_sort.findData(existing)
+            cmb_sort.setCurrentIndex(idx_s if idx_s >= 0 else 0)
+
         def _populate_cols(tname: str) -> None:
             cols = []
             for s in self._sources:
                 if s["name"] == tname:
                     cols = list(s.get("columns") or [])
                     break
+            cmb_col.blockSignals(True)
+            cmb_sort.blockSignals(True)
             cmb_col.clear()
             cmb_sort.clear()
             cmb_sort.addItem("(Default alphabetical / natural)", "")
             for c in cols:
                 cmb_col.addItem(c)
                 cmb_sort.addItem(c, c)
-            cur_map = self._model_sort_by.get(tname) or {}
-            if cols and cols[0] in cur_map:
-                idx_s = cmb_sort.findData(cur_map[cols[0]])
-                if idx_s >= 0:
-                    cmb_sort.setCurrentIndex(idx_s)
-
-        def _sync_existing(col_name: str) -> None:
-            tname = cmb_tbl.currentText()
-            existing = (self._model_sort_by.get(tname) or {}).get(col_name, "")
-            idx_s = cmb_sort.findData(existing)
-            cmb_sort.setCurrentIndex(idx_s if idx_s >= 0 else 0)
+            cmb_col.blockSignals(False)
+            cmb_sort.blockSignals(False)
+            if cols:
+                _sync_existing(cmb_col.currentText())
 
         cmb_tbl.currentTextChanged.connect(_populate_cols)
         cmb_col.currentTextChanged.connect(_sync_existing)
@@ -823,10 +1138,14 @@ class CombineDatasetsDialog(QDialog):
                 tmap = self._model_sort_by.setdefault(tname, {})
                 if scol and scol != col:
                     tmap[col] = scol
-                    self.lbl_rel_diag.setText(f"↕ Configured Sort-by-Column: {tname}.{col} sorted by {scol}.")
-                else:
+                    self.lbl_rel_diag.setText(f"Configured Sort-by-Column: {tname}.{col} sorted by {scol}.")
+                elif col in tmap:
                     tmap.pop(col, None)
                     self.lbl_rel_diag.setText(f"Cleared custom Sort-by-Column for {tname}.{col}.")
+                else:
+                    self.lbl_rel_diag.setText(
+                        f"Select a different 'Sort By Column' to override default sort for {tname}.{col}."
+                    )
 
     def compose_spec(self) -> dict[str, Any]:
         """Build specification dictionary consumable by ``DatasetComposeWorker``."""
@@ -835,8 +1154,10 @@ class CombineDatasetsDialog(QDialog):
                 name=s["name"],
                 path=Path(s["path"]),
                 sheet_name=s["sheet_name"],
+                separator=s.get("separator"),
             )
             for s in self._sources
+            if s.get("path") and not s.get("is_calendar")
         ]
         cloud_sources = {
             s["name"]: dict(s["cloud_ref"])
@@ -864,12 +1185,24 @@ class CombineDatasetsDialog(QDialog):
                 spec["cloud_sources"] = cloud_sources
             return spec
         if self.tabs.currentIndex() == 1:
+            src_by_orig_idx: dict[int, ComposeSource] = {}
+            for orig_i, s in enumerate(self._sources):
+                if s.get("path") and not s.get("is_calendar"):
+                    src_by_orig_idx[orig_i] = ComposeSource(
+                        name=s["name"],
+                        path=Path(s["path"]),
+                        sheet_name=s["sheet_name"],
+                        separator=s.get("separator"),
+                    )
             fact_idx = max(0, self.cmb_fact.currentIndex())
-            fact_src = sources[fact_idx]
+            fact_src = src_by_orig_idx.get(fact_idx) or (sources[0] if sources else None)
+            if fact_src is None:
+                raise ValueError("Select a file-backed primary dataset for Join.")
             join_configs: list[dict[str, Any]] = []
             for row in self._join_rows:
                 idx = row["source_index"]
-                if idx >= len(sources):
+                dim_src = src_by_orig_idx.get(idx)
+                if dim_src is None or dim_src.name == fact_src.name:
                     continue
                 cols_lw: QListWidget = row["list_cols"]
                 cols_to_bring = [
@@ -878,8 +1211,8 @@ class CombineDatasetsDialog(QDialog):
                     if cols_lw.item(i).isSelected()
                 ]
                 join_configs.append({
-                    "dim_source": sources[idx],
-                    "dim_name": sources[idx].name,
+                    "dim_source": dim_src,
+                    "dim_name": dim_src.name,
                     "fact_key": row["cmb_fact_key"].currentText(),
                     "dim_key": row["cmb_dim_key"].currentText(),
                     "join_type": row["cmb_join"].currentText(),
@@ -945,22 +1278,46 @@ class CombineDatasetsDialog(QDialog):
                 QMessageBox.warning(self, "Could Not Read Cloud File", f"{label}:\n{exc}")
 
     def _on_remove_selected(self) -> None:
-        """Handle the remove selected event."""
+        """Remove the selected table from the model (including Calendar DIM)."""
         row = self.list_files.currentRow()
         if 0 <= row < len(self._sources):
-            removed = self._sources.pop(row)
-            rname = removed["name"]
-            self._model_roles.pop(rname, None)
-            self._model_rels = [
-                r for r in self._model_rels
-                if r.get("from_table") != rname and r.get("to_table") != rname
-            ]
-            if not any(r.get("id") == self._selected_rel_id for r in self._model_rels):
-                self._selected_rel_id = self._model_rels[0]["id"] if self._model_rels else ""
-            self._refresh_source_widgets()
+            rname = self._sources[row]["name"]
+            self._delete_table_by_name(rname)
+
+    def _delete_table_by_name(self, rname: str) -> None:
+        """Remove *rname* and all of its relationships from the dialog state."""
+        from services.relationship_model import _is_calendar_table_name
+
+        target = self._source_by_name(rname)
+        if target is None:
+            if rname == "Calendar" and self._auto_calendar_enabled:
+                self._on_delete_calendar_table()
+            return
+        is_cal = bool(target.get("is_calendar")) or _is_calendar_table_name(rname, target.get("columns") or [])
+        self._sources = [s for s in self._sources if s["name"] != rname]
+        self._model_roles.pop(rname, None)
+        self._model_sort_by.pop(rname, None)
+        self._model_rels = [
+            r for r in self._model_rels
+            if r.get("from_table") != rname and r.get("to_table") != rname
+        ]
+        if is_cal:
+            self._auto_calendar_enabled = False
+            if self._existing_date_table == rname:
+                self._existing_date_table = None
+                self._existing_date_col = None
+            if hasattr(self, "_act_auto_cal"):
+                self._act_auto_cal.blockSignals(True)
+                self._act_auto_cal.setChecked(False)
+                self._act_auto_cal.blockSignals(False)
+            if hasattr(self, "_act_del_cal"):
+                self._act_del_cal.setEnabled(False)
+        if not any(r.get("id") == self._selected_rel_id for r in self._model_rels):
+            self._selected_rel_id = self._model_rels[0]["id"] if self._model_rels else ""
+        self._refresh_source_widgets()
 
     def _refresh_source_widgets(self) -> None:
-        """Refresh source widgets."""
+        """Refresh source widgets with clean labels (no raw parquet hashes or emojis)."""
         self.list_files.clear()
         self.cmb_fact.blockSignals(True)
         self.cmb_model_default.blockSignals(True)
@@ -976,12 +1333,23 @@ class CombineDatasetsDialog(QDialog):
         }
         for s in self._sources:
             cref = s.get("cloud_ref")
+            role_tag = self._model_roles.get(s["name"], "fact").upper()
+            raw_fname = Path(s["path"]).name if s.get("path") else ""
+            is_hash_parquet = (
+                raw_fname.endswith(".parquet")
+                and len(raw_fname) >= 40
+                and all(ch in "0123456789abcdef" for ch in raw_fname[:-8].lower())
+            )
             if isinstance(cref, dict) and cref.get("file_id"):
                 prov = _prov_names.get(str(cref.get("provider") or ""), "Cloud")
-                orig = str(cref.get("name") or Path(s["path"]).name)
-                label_txt = f"☁️ {s['name']} — {len(s['columns'])} cols ({prov}: {orig})"
+                orig = str(cref.get("name") or raw_fname)
+                label_txt = f"{s['name']} — {len(s['columns'])} cols ({prov}: {orig})"
+            elif s.get("is_calendar") or s["name"].lower() == "calendar":
+                label_txt = f"{s['name']} — {len(s['columns'])} cols (Date Dimension · DIM)"
+            elif is_hash_parquet or not raw_fname:
+                label_txt = f"{s['name']} — {len(s['columns'])} cols (Model table · {role_tag})"
             else:
-                label_txt = f"📄 {s['name']} — {len(s['columns'])} cols ({Path(s['path']).name})"
+                label_txt = f"{s['name']} — {len(s['columns'])} cols ({raw_fname})"
             self.list_files.addItem(QListWidgetItem(label_txt))
             self.cmb_fact.addItem(f"{s['name']} ({len(s['columns'])} cols)")
             self.cmb_model_default.addItem(s["name"])
@@ -996,13 +1364,12 @@ class CombineDatasetsDialog(QDialog):
         self._rebuild_join_configs()
         self._sync_rel_table_combos()
         self._redraw_relationship_canvas()
-        # Source/schema changes invalidate the previous preview.
         if hasattr(self, "preview_table"):
             self._clear_preview_table()
             if len(self._sources) < 2:
                 self.lbl_preview.setText("Add 2+ files to combine, merge, or build a Relationship Model.")
             else:
-                self.lbl_preview.setText("Settings changed — click Test & Preview to inspect sampled rows.")
+                self.lbl_preview.setText("Settings changed — click Validate Relationship Model to inspect links.")
 
     # -- Slots: Relationship Model tab --------------------------------------
 
@@ -1025,9 +1392,11 @@ class CombineDatasetsDialog(QDialog):
         for w in (
             self.cmb_rel_from_tbl, self.cmb_rel_from_col,
             self.cmb_rel_to_tbl, self.cmb_rel_to_col,
-            self.cmb_rel_card, self.chk_rel_active, self.btn_del_rel,
+            self.lbl_rel_card, self.chk_rel_active, self.btn_del_rel,
         ):
             w.setEnabled(enabled)
+        if not enabled:
+            self.lbl_rel_card.setText("—")
 
     def _sync_rel_table_combos(self) -> None:
         """Synchronize rel table combos."""
@@ -1045,7 +1414,7 @@ class CombineDatasetsDialog(QDialog):
         self._load_selected_rel_into_editor()
 
     def _redraw_relationship_canvas(self, saved_positions=None) -> None:
-        """Perform redraw relationship canvas."""
+        """Render current tables, roles, and real relationships on the Power BI Model View canvas."""
         tables = [
             {
                 "name": s["name"],
@@ -1054,11 +1423,11 @@ class CombineDatasetsDialog(QDialog):
             }
             for s in self._sources
         ]
-        if saved_positions and hasattr(self.rel_canvas, "_positions"):
-            self.rel_canvas._positions.update(saved_positions)
+        if saved_positions:
+            self.rel_canvas.set_saved_positions(saved_positions)
         self.rel_canvas.set_graph(
             tables,
-            self._model_rels,
+            list(self._model_rels),
             default_table=self.cmb_model_default.currentText(),
             selected_rel_id=self._selected_rel_id,
             diagnostics=self._model_diagnostics,
@@ -1070,12 +1439,149 @@ class CombineDatasetsDialog(QDialog):
             self._model_roles[table_name] = "fact"
         self._redraw_relationship_canvas()
 
+    def _diagnose_single_rel(self, rel_dict: dict) -> Optional[dict]:
+        """Run fast sampled diagnostics on a single relationship dict and detect cardinality."""
+        try:
+            s_from = self._source_by_name(rel_dict["from_table"])
+            s_to = self._source_by_name(rel_dict["to_table"])
+            if s_from is None or s_to is None:
+                return None
+            frames = {
+                s_from["name"]: self._sample_frame_for_source(s_from, max_rows=5_000),
+                s_to["name"]: self._sample_frame_for_source(s_to, max_rows=5_000),
+            }
+            tmp_model = RelationshipModel(frames=frames, default_table=s_from["name"])
+            rel_obj = Relationship.from_dict(rel_dict)
+            diag = tmp_model.diagnose_relationship(rel_obj)
+            return diag.to_dict()
+        except Exception:
+            return None
+
+    def _create_link_with_diagnostics(
+        self,
+        from_table: str,
+        from_col: str,
+        to_table: str,
+        to_col: str,
+        *,
+        cardinality: Optional[str] = None,
+        active: bool = True,
+    ) -> None:
+        """Create a new relationship cleanly (never overwriting an existing selected link)."""
+        if not from_table or not to_table or from_table == to_table:
+            self.lbl_rel_diag.setText("Choose two different tables to create a relationship.")
+            return
+        if not from_col or not to_col:
+            self.lbl_rel_diag.setText("Choose a key column on both tables.")
+            return
+        # Avoid exact duplicate link
+        for existing in self._model_rels:
+            same_dir = (
+                existing.get("from_table") == from_table
+                and existing.get("from_col") == from_col
+                and existing.get("to_table") == to_table
+                and existing.get("to_col") == to_col
+            )
+            rev_dir = (
+                existing.get("from_table") == to_table
+                and existing.get("from_col") == to_col
+                and existing.get("to_table") == from_table
+                and existing.get("to_col") == from_col
+            )
+            if same_dir or rev_dir:
+                self._selected_rel_id = str(existing.get("id") or "")
+                self._load_selected_rel_into_editor()
+                self._redraw_relationship_canvas()
+                self.lbl_rel_diag.setText("That relationship already exists — selected it for editing.")
+                return
+
+        # Auto-deactivate a 2nd link between the same table pair (role-playing link)
+        pair_set = {from_table, to_table}
+        has_active_pair = any(
+            bool(r.get("active", True)) and {r.get("from_table"), r.get("to_table")} == pair_set
+            for r in self._model_rels
+        )
+        eff_active = False if (active and has_active_pair) else bool(active)
+
+        rid = f"rel_{uuid.uuid4().hex[:8]}"
+        rel_dict = {
+            "id": rid,
+            "from_table": from_table,
+            "from_col": from_col,
+            "to_table": to_table,
+            "to_col": to_col,
+            "cardinality": cardinality or "N:1",
+            "active": eff_active,
+        }
+        diag = self._diagnose_single_rel(rel_dict)
+        if diag:
+            det = diag.get("detected_cardinality")
+            if cardinality is None and det in ("N:1", "1:1", "1:N", "M:N"):
+                rel_dict["cardinality"] = det
+                diag = self._diagnose_single_rel(rel_dict) or diag
+            self._model_diagnostics[rid] = diag
+
+        self._model_rels.append(rel_dict)
+        self._selected_rel_id = rid
+        self._load_selected_rel_into_editor()
+        self._redraw_relationship_canvas()
+
+    def _on_canvas_link_requested(self, ft: str, fc: str, tt: str, tc: str) -> None:
+        """Handle Power BI-style column-to-column drag-and-drop link creation on the canvas."""
+        self._create_link_with_diagnostics(ft, fc, tt, tc)
+
+    def _on_canvas_toggle_table_role(self, table_name: str) -> None:
+        """Toggle a table card's Star Schema role between FACT and DIM."""
+        cur = self._model_roles.get(table_name, "fact")
+        self._model_roles[table_name] = "dim" if cur == "fact" else "fact"
+        self._refresh_source_widgets()
+
+    def _on_canvas_set_default_table(self, table_name: str) -> None:
+        """Set a table card as the model's primary grain table."""
+        idx = self.cmb_model_default.findText(table_name)
+        if idx >= 0:
+            self.cmb_model_default.setCurrentIndex(idx)
+
+    def _on_canvas_open_add_link_for_table(self, table_name: str) -> None:
+        """Open the Create Relationship dialog pre-selected with *table_name*."""
+        self._open_create_relationship_dialog(default_from=table_name)
+
+    def _on_canvas_delete_table(self, table_name: str) -> None:
+        """Delete a table (including Calendar DIM) directly from its card context menu."""
+        self._delete_table_by_name(table_name)
+
+    def _on_canvas_toggle_rel_active(self, rel_id: str) -> None:
+        """Toggle a relationship's active/inactive state from its noodle context menu."""
+        rel = self._rel_by_id(rel_id)
+        if rel is None:
+            return
+        new_active = not bool(rel.get("active", True))
+        rel["active"] = new_active
+        if new_active:
+            pair = frozenset((rel.get("from_table", ""), rel.get("to_table", "")))
+            for other in self._model_rels:
+                if other is not rel and other.get("active", True):
+                    if frozenset((other.get("from_table", ""), other.get("to_table", ""))) == pair:
+                        other["active"] = False
+        self._selected_rel_id = rel_id
+        self._load_selected_rel_into_editor()
+        self._redraw_relationship_canvas()
+
+    def _on_canvas_delete_rel(self, rel_id: str) -> None:
+        """Delete a relationship directly from its noodle context menu."""
+        self._selected_rel_id = rel_id
+        self._on_remove_relationship()
+
     def _on_auto_detect_relationships(self) -> None:
-        """Handle the auto detect relationships event."""
+        """Run Power BI-grade Star Schema auto-detection across all loaded tables."""
         if len(self._sources) < 2:
             self.lbl_rel_diag.setText("Add at least 2 tables first to auto-detect relationships.")
             return
         try:
+            if self._auto_calendar_enabled and not any(s["name"] == "Calendar" for s in self._sources):
+                self._ensure_calendar_table_in_state(auto_link=False)
+                self._refresh_source_widgets()
+
             sample_frames = {
                 s["name"]: self._sample_frame_for_source(s, max_rows=5_000)
                 for s in self._sources
@@ -1091,17 +1597,21 @@ class CombineDatasetsDialog(QDialog):
 
             # Run quick diagnostics on the sampled frames
             model = RelationshipModel(frames=sample_frames, default_table=self.cmb_model_default.currentText())
+            for tname, role in self._model_roles.items():
+                if tname in model.tables:
+                    model.tables[tname].role = role
             for r in rels:
                 model.add_relationship(r)
             val = model.validate_model()
             self._model_diagnostics = val.get("diagnostics") or {}
 
-            self._load_selected_rel_into_editor()
             self._redraw_relationship_canvas()
+            self.rel_canvas.auto_arrange()
+            self._load_selected_rel_into_editor()
             if rels:
                 if val["ok"] and not val["warnings"]:
                     ok_msg = (
-                        f"✅ Model valid: {len(sample_frames)} tables, "
+                        f"Model valid: {len(sample_frames)} tables, "
                         f"{len(rels)} active link(s)"
                     )
                     self.lbl_preview.setText(ok_msg)
@@ -1114,42 +1624,152 @@ class CombineDatasetsDialog(QDialog):
                     )
                 elif val["warnings"]:
                     self.lbl_preview.setText(
-                        f"⚠️ Model valid ({len(sample_frames)} tables, {len(rels)} links) · "
+                        f"Model valid ({len(sample_frames)} tables, {len(rels)} links) · "
                         f"{len(val['warnings'])} note(s) (hover for details)"
                     )
                     self.lbl_preview.setToolTip("\n".join(f"• {w}" for w in val["warnings"]))
             else:
                 self.lbl_rel_diag.setText(
-                    "No obvious shared key columns found automatically — click '➕ Add Link' to connect tables manually."
+                    "No obvious shared key columns found automatically — drag a column onto another table or click Add Link."
                 )
         except Exception as exc:
             self.lbl_rel_diag.setText(f"Auto-detect failed: {exc}")
 
     def _on_add_relationship(self) -> None:
-        """Handle the add relationship event."""
+        """Open a dedicated Create Relationship dialog so manual linking never overwrites existing links."""
+        self._open_create_relationship_dialog()
+
+    def _open_create_relationship_dialog(self, default_from: str = "") -> None:
+        """Modal Power BI-style Create Relationship dialog with live cardinality preview."""
         if len(self._sources) < 2:
             self.lbl_rel_diag.setText("Add at least 2 tables before creating a relationship.")
             return
-        t1 = self.cmb_model_default.currentText() or self._sources[0]["name"]
-        other = next((s["name"] for s in self._sources if s["name"] != t1), self._sources[1]["name"])
-        s1 = self._source_by_name(t1)
-        s2 = self._source_by_name(other)
-        c1s = s1["columns"] if s1 else []
-        c2s = s2["columns"] if s2 else []
-        fk, dk = suggest_join_keys(c1s, c2s)
-        rid = f"rel_{uuid.uuid4().hex[:8]}"
-        self._model_rels.append({
-            "id": rid,
-            "from_table": t1,
-            "from_col": fk or (c1s[0] if c1s else ""),
-            "to_table": other,
-            "to_col": dk or (c2s[0] if c2s else ""),
-            "cardinality": "N:1",
-            "active": True,
-        })
-        self._selected_rel_id = rid
-        self._load_selected_rel_into_editor()
-        self._redraw_relationship_canvas()
+        names = [s["name"] for s in self._sources]
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Create Relationship")
+        dlg.setMinimumWidth(460)
+        v = QVBoxLayout(dlg)
+        v.setSpacing(10)
+
+        hint = QLabel(
+            "Select the From and To tables and their matching key columns. "
+            "Tip: you can also drag a column directly from one table card onto another on the canvas."
+        )
+        hint.setWordWrap(True)
+        hint.setProperty("class", "faint")
+        v.addWidget(hint)
+
+        form = QFormLayout()
+        cmb_ft = QComboBox()
+        cmb_fc = QComboBox()
+        cmb_tt = QComboBox()
+        cmb_tc = QComboBox()
+        lbl_card = QLabel("Auto-detected from data")
+        lbl_card.setStyleSheet(
+            "QLabel { padding: 2px 8px; border-radius: 4px; "
+            "background: rgba(99, 102, 241, 0.14); font-weight: 600; font-size: 11px; }"
+        )
+        chk_act = QCheckBox("Make this relationship active")
+        chk_act.setChecked(True)
+
+        cmb_ft.addItems(names)
+        cmb_tt.addItems(names)
+        start_from = default_from if default_from in names else (self.cmb_model_default.currentText() or names[0])
+        if start_from in names:
+            cmb_ft.setCurrentText(start_from)
+        # Prefer an unlinked table or Calendar as default target
+        linked_to_from = {
+            r["to_table"] if r["from_table"] == start_from else r["from_table"]
+            for r in self._model_rels
+            if r.get("from_table") == start_from or r.get("to_table") == start_from
+        }
+        other_candidates = [n for n in names if n != start_from]
+        unlinked = [n for n in other_candidates if n not in linked_to_from]
+        start_to = unlinked[0] if unlinked else other_candidates[0]
+        cmb_tt.setCurrentText(start_to)
+
+        form.addRow("From table:", cmb_ft)
+        form.addRow("From column:", cmb_fc)
+        form.addRow("To table:", cmb_tt)
+        form.addRow("To column:", cmb_tc)
+        form.addRow("Cardinality:", lbl_card)
+        form.addRow("", chk_act)
+        v.addLayout(form)
+
+        def _refresh_modal_card() -> None:
+            ft_v, fc_v = cmb_ft.currentText(), cmb_fc.currentText()
+            tt_v, tc_v = cmb_tt.currentText(), cmb_tc.currentText()
+            if not ft_v or not tt_v or ft_v == tt_v or not fc_v or not tc_v:
+                lbl_card.setText("Choose two different tables")
+                return
+            diag = self._diagnose_single_rel({
+                "id": "__preview__",
+                "from_table": ft_v,
+                "from_col": fc_v,
+                "to_table": tt_v,
+                "to_col": tc_v,
+                "cardinality": "N:1",
+                "active": True,
+            })
+            if diag and diag.get("detected_cardinality") in VALID_CARDINALITIES:
+                det = diag["detected_cardinality"]
+                rate = diag.get("match_rate_from")
+                pct_str = f" · {float(rate) * 100.0:.1f}% matched" if rate is not None else ""
+                lbl_card.setText(f"{_CARDINALITY_LABELS.get(det, det)}{pct_str}")
+            else:
+                lbl_card.setText("Auto-detected from data")
+
+        def _sync_cols(suggest: bool = False) -> None:
+            sf = self._source_by_name(cmb_ft.currentText())
+            st = self._source_by_name(cmb_tt.currentText())
+            c1s = list(sf["columns"]) if sf else []
+            c2s = list(st["columns"]) if st else []
+            prev1 = cmb_fc.currentText()
+            prev2 = cmb_tc.currentText()
+            cmb_fc.blockSignals(True)
+            cmb_tc.blockSignals(True)
+            cmb_fc.clear()
+            cmb_tc.clear()
+            cmb_fc.addItems(c1s)
+            cmb_tc.addItems(c2s)
+            if suggest and c1s and c2s:
+                fk, dk = suggest_join_keys(c1s, c2s)
+                if fk and fk in c1s:
+                    cmb_fc.setCurrentText(fk)
+                if dk and dk in c2s:
+                    cmb_tc.setCurrentText(dk)
+            else:
+                if prev1 in c1s:
+                    cmb_fc.setCurrentText(prev1)
+                if prev2 in c2s:
+                    cmb_tc.setCurrentText(prev2)
+            cmb_fc.blockSignals(False)
+            cmb_tc.blockSignals(False)
+            _refresh_modal_card()
+
+        cmb_ft.currentTextChanged.connect(lambda _: _sync_cols(suggest=True))
+        cmb_tt.currentTextChanged.connect(lambda _: _sync_cols(suggest=True))
+        cmb_fc.currentTextChanged.connect(lambda _: _refresh_modal_card())
+        cmb_tc.currentTextChanged.connect(lambda _: _refresh_modal_card())
+        _sync_cols(suggest=True)
+
+        btns = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        ok_b = btns.button(QDialogButtonBox.Ok)
+        if ok_b is not None:
+            ok_b.setText("Create Link")
+        btns.accepted.connect(dlg.accept)
+        btns.rejected.connect(dlg.reject)
+        v.addWidget(btns)
+
+        if dlg.exec() == QDialog.Accepted:
+            self._create_link_with_diagnostics(
+                cmb_ft.currentText(),
+                cmb_fc.currentText(),
+                cmb_tt.currentText(),
+                cmb_tc.currentText(),
+                cardinality=None,
+                active=chk_act.isChecked(),
+            )
 
     def _on_remove_relationship(self) -> None:
         """Handle the remove relationship event."""
@@ -1171,6 +1791,9 @@ class CombineDatasetsDialog(QDialog):
         rel = self._rel_by_id(self._selected_rel_id)
         if not rel:
             self._set_rel_editor_enabled(False)
+            self.lbl_rel_diag.setText(
+                "No link selected — drag a column onto another table or click Add Link."
+            )
             return
         self._set_rel_editor_enabled(True)
         self._syncing_rel_editor = True
@@ -1189,21 +1812,20 @@ class CombineDatasetsDialog(QDialog):
                 self.cmb_rel_to_col.addItems(s_to["columns"])
                 self.cmb_rel_to_col.setCurrentText(rel["to_col"])
 
-            card_code = rel.get("cardinality") or "N:1"
-            c_idx = self.cmb_rel_card.findData(card_code)
-            if c_idx >= 0:
-                self.cmb_rel_card.setCurrentIndex(c_idx)
+            card_code = str(rel.get("cardinality") or "N:1")
+            self.lbl_rel_card.setText(_CARDINALITY_LABELS.get(card_code, card_code))
             self.chk_rel_active.setChecked(bool(rel.get("active", True)))
 
             diag = self._model_diagnostics.get(rel["id"])
             if diag and diag.get("message"):
                 full_msg = str(diag["message"])
-                pct = diag.get("match_rate_pct")
-                badge = "⚠️" if diag.get("fanout_risk") else "✅"
+                raw_rate = diag.get("match_rate_from")
+                pct = float(raw_rate) * 100.0 if raw_rate is not None else None
+                prefix = "Warning:" if diag.get("fanout_risk") else "Valid:"
                 short_txt = (
-                    f"{badge} {pct:.1f}% matched — hover for details"
+                    f"{prefix} {pct:.1f}% matched — hover for details"
                     if pct is not None
-                    else f"{badge} Validated — hover for details"
+                    else f"{prefix} {full_msg}"
                 )
                 self.lbl_rel_diag.setText(short_txt)
                 self.lbl_rel_diag.setToolTip(full_msg)
@@ -1246,18 +1868,85 @@ class CombineDatasetsDialog(QDialog):
         self._on_rel_editor_changed()
 
     def _on_rel_editor_changed(self, *_args) -> None:
-        """Handle the rel editor changed event."""
+        """Handle the rel editor changed event and refresh live diagnostics."""
         if self._syncing_rel_editor:
             return
         rel = self._rel_by_id(self._selected_rel_id)
         if not rel:
             return
-        rel["from_table"] = self.cmb_rel_from_tbl.currentText()
-        rel["from_col"] = self.cmb_rel_from_col.currentText()
-        rel["to_table"] = self.cmb_rel_to_tbl.currentText()
-        rel["to_col"] = self.cmb_rel_to_col.currentText()
-        rel["cardinality"] = self.cmb_rel_card.currentData() or "N:1"
-        rel["active"] = self.chk_rel_active.isChecked()
+
+        new_ft = self.cmb_rel_from_tbl.currentText()
+        new_fc = self.cmb_rel_from_col.currentText()
+        new_tt = self.cmb_rel_to_tbl.currentText()
+        new_tc = self.cmb_rel_to_col.currentText()
+        new_active = self.chk_rel_active.isChecked()
+
+        # Block self-loops
+        if new_ft and new_tt and new_ft == new_tt:
+            self._load_selected_rel_into_editor()
+            self.lbl_rel_diag.setText("Self-referencing relationships on the same table are not allowed.")
+            return
+
+        # Block duplicate edges (same table+column pair in either direction)
+        cand_sig = {(new_ft, new_fc), (new_tt, new_tc)}
+        for other in self._model_rels:
+            if other.get("id") == rel.get("id"):
+                continue
+            other_sig = {
+                (other.get("from_table"), other.get("from_col")),
+                (other.get("to_table"), other.get("to_col")),
+            }
+            if other_sig == cand_sig:
+                self._load_selected_rel_into_editor()
+                self.lbl_rel_diag.setText("A relationship on those exact columns already exists.")
+                return
+
+        # Auto-deactivate a 2nd active link between the same table pair
+        auto_deactivated = False
+        if new_active and new_ft and new_tt:
+            pair_set = {new_ft, new_tt}
+            has_other_active = any(
+                other.get("id") != rel.get("id")
+                and bool(other.get("active", True))
+                and {other.get("from_table"), other.get("to_table")} == pair_set
+                for other in self._model_rels
+            )
+            if has_other_active:
+                new_active = False
+                auto_deactivated = True
+                self._syncing_rel_editor = True
+                try:
+                    self.chk_rel_active.setChecked(False)
+                finally:
+                    self._syncing_rel_editor = False
+
+        rel["from_table"] = new_ft
+        rel["from_col"] = new_fc
+        rel["to_table"] = new_tt
+        rel["to_col"] = new_tc
+        rel["active"] = new_active
+
+        diag = self._diagnose_single_rel(rel)
+        if diag:
+            det = diag.get("detected_cardinality")
+            if det in VALID_CARDINALITIES:
+                rel["cardinality"] = det
+                diag = self._diagnose_single_rel(rel) or diag
+            self.lbl_rel_card.setText(_CARDINALITY_LABELS.get(rel["cardinality"], rel["cardinality"]))
+            self._model_diagnostics[rel["id"]] = diag
+            full_msg = str(diag.get("message") or "")
+            raw_rate = diag.get("match_rate_from")
+            pct = float(raw_rate) * 100.0 if raw_rate is not None else None
+            prefix = "Warning:" if diag.get("fanout_risk") else "Valid:"
+            note = " (inactive: another active link exists for this table pair)" if auto_deactivated else ""
+            self.lbl_rel_diag.setText(
+                f"{prefix} {pct:.1f}% matched{note} — hover for details"
+                if pct is not None
+                else f"{prefix} {full_msg}{note}"
+            )
+            self.lbl_rel_diag.setToolTip(full_msg)
+        elif auto_deactivated:
+            self.lbl_rel_diag.setText("Deactivated: another active link already exists between these tables.")
         self._redraw_relationship_canvas()
 
     # -- Slots: Flat Join tab -----------------------------------------------
@@ -1364,20 +2053,20 @@ class CombineDatasetsDialog(QDialog):
                 if not val["ok"]:
                     full_err = "\n".join(val["errors"])
                     self.lbl_preview.setText(
-                        f"❌ Model error ({len(val['errors'])} issue{'s' if len(val['errors']) != 1 else ''}) — hover for details"
+                        f"Model error ({len(val['errors'])} issue{'s' if len(val['errors']) != 1 else ''}) — hover for details"
                     )
                     self.lbl_preview.setToolTip(full_err)
                 elif val["warnings"]:
                     full_warn = "\n".join(f"• {w}" for w in val["warnings"])
                     n_warn = len(val["warnings"])
                     self.lbl_preview.setText(
-                        f"⚠️ Model valid ({len(sample_frames)} tables, {len(spec['relationships'])} links) · "
+                        f"Model valid ({len(sample_frames)} tables, {len(spec['relationships'])} links) · "
                         f"{n_warn} note{'s' if n_warn != 1 else ''} (hover for details)"
                     )
                     self.lbl_preview.setToolTip(full_warn)
                 else:
                     ok_msg = (
-                        f"✅ Model valid: {len(sample_frames)} tables, "
+                        f"Model valid: {len(sample_frames)} tables, "
                         f"{len(spec['relationships'])} active link(s), 0 fan-out risk."
                     )
                     self.lbl_preview.setText(ok_msg)
@@ -1477,7 +2166,7 @@ class CombineDatasetsDialog(QDialog):
         if self._model_load_worker is not None and self._model_load_worker.isRunning():
             return
         self.buttons.setEnabled(False)
-        lbl = getattr(self, "lbl_preview_status", None)
+        lbl = getattr(self, "lbl_preview", None)
         if lbl is not None:
             lbl.setText(f"Loading {len(pending)} new table(s)...")
         worker = _ModelTableLoadWorker(pending, self)

@@ -44,13 +44,15 @@ outline moves, and the report is rebuilt once, on release.
 from __future__ import annotations
 
 import hashlib
+import os
+import re
 import logging
 import tempfile
 import threading
 from pathlib import Path
 from typing import Optional
 
-from PySide6.QtCore import QObject, QRunnable, QThreadPool, Qt, QUrl, Signal, Slot
+from PySide6.QtCore import QEvent, QObject, QRunnable, QThreadPool, QTimer, Qt, QUrl, Signal, Slot
 from PySide6.QtWidgets import QLabel, QVBoxLayout, QWidget
 
 
@@ -59,7 +61,28 @@ log = logging.getLogger(__name__)
 # One report file per content digest, so a re-render only rewrites the small
 # HTML and the browser still sees a genuinely new URL (a reload to the SAME url
 # is served from cache and silently shows the previous report).
-_REPORT_DIR = Path(tempfile.gettempdir()) / "lytrize_report_canvas"
+def _resolve_report_dir() -> Path:
+    """Return a user-private staging directory (0o700 on POSIX) for live canvas files."""
+    uid_tag = ""
+    try:
+        if hasattr(os, "getuid"):
+            uid_tag = f"_{os.getuid()}"
+        else:
+            user = re.sub(r"[^A-Za-z0-9_-]", "_", os.environ.get("USERNAME", "user"))
+            uid_tag = f"_{user}"
+    except Exception:
+        uid_tag = ""
+    path = Path(tempfile.gettempdir()) / f"lytrize_report_canvas{uid_tag}"
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+        if os.name != "nt":
+            os.chmod(path, 0o700)
+    except OSError:
+        pass
+    return path
+
+
+_REPORT_DIR = _resolve_report_dir()
 
 
 def _js_string(text: str) -> str:
@@ -122,6 +145,11 @@ class _ReportWriteTask(QRunnable):
         """Run the widget."""
         try:
             _REPORT_DIR.mkdir(parents=True, exist_ok=True)
+            if os.name != "nt":
+                try:
+                    os.chmod(_REPORT_DIR, 0o700)
+                except OSError:
+                    pass
             # The dataset goes in a sibling file the loaded page FETCHES. Not a
             # literal in the document (the parser would build a ~51 MB text
             # token before the first card can paint: 2.0 s to first paint at
@@ -147,10 +175,23 @@ class _ReportWriteTask(QRunnable):
                 temporary.write_text(self.html, encoding="utf-8")
                 temporary.replace(path)
             _prune_old_report_files(path)
-            self.signals.written.emit(self.html, str(path),
-                                      self.payload_digest)
+            if os.name != "nt":
+                for _p in (path, _REPORT_DIR / _DATA_FILE):
+                    try:
+                        if _p.exists():
+                            os.chmod(_p, 0o600)
+                    except OSError:
+                        pass
+            try:
+                self.signals.written.emit(self.html, str(path),
+                                          self.payload_digest)
+            except RuntimeError:
+                pass
         except OSError as exc:
-            self.signals.written.emit(self.html, "", str(exc))
+            try:
+                self.signals.written.emit(self.html, "", str(exc))
+            except RuntimeError:
+                pass
 
 
 class _ReportBridge(QObject):
@@ -165,6 +206,7 @@ class _ReportBridge(QObject):
     notes_changed = Signal(str, str)
     action_requested = Signal(str, str)
     slicer_changed = Signal(str, str)     # index, raw payload JSON
+    history_requested = Signal(str)       # 'undo' | 'redo' (mouse Back/Forward side buttons)
     editing_ready = Signal()
 
     def __init__(self, parent=None) -> None:
@@ -236,6 +278,7 @@ class ReportCanvas(QWidget):
     notes_changed = Signal(str, str)
     action_requested = Signal(str, str)
     slicer_changed = Signal(str, str)     # index, raw payload JSON
+    history_requested = Signal(str)       # 'undo' | 'redo'
 
     def __init__(self, parent=None) -> None:
         """Initialize the instance and its state."""
@@ -259,6 +302,7 @@ class ReportCanvas(QWidget):
         # the widget here once, and the page connects to the widget. Without
         # this line a slicer click reached the bridge and died there.
         self._bridge.slicer_changed.connect(self.slicer_changed)
+        self._bridge.history_requested.connect(self.history_requested)
 
         self._view = None
         self._fallback: Optional[QLabel] = None
@@ -282,12 +326,34 @@ class ReportCanvas(QWidget):
                 QWebEngineSettings.WebAttribute.LocalContentCanAccessFileUrls,
                 True,
             )
+            # Explicitly enable GPU-backed 2D Canvas & WebGL when hardware acceleration is active
+            # so ECharts canvas rendering offloads cleanly on Intel/AMD/NVIDIA iGPUs & dGPUs.
+            try:
+                from desktop.gpu_bootstrap import get_gpu_diagnostics
+                hw_on = get_gpu_diagnostics().get("effective_mode", "gpu") != "software"
+                self._view.settings().setAttribute(
+                    QWebEngineSettings.WebAttribute.Accelerated2dCanvasEnabled,
+                    hw_on,
+                )
+                self._view.settings().setAttribute(
+                    QWebEngineSettings.WebAttribute.WebGLEnabled,
+                    True,
+                )
+            except Exception:
+                pass
             # Dashboard charts and map boundaries are bundled local assets;
             # the report canvas does not need network access.
             self._channel = QWebChannel(self._view.page())
             self._channel.registerObject("bridge", self._bridge)
             self._view.page().setWebChannel(self._channel)
             self._view.loadFinished.connect(self._on_load_finished)
+            self._view.renderProcessTerminated.connect(self._on_render_process_terminated)
+            self._view.installEventFilter(self)
+            for _child in self._view.findChildren(QObject):
+                try:
+                    _child.installEventFilter(self)
+                except Exception:
+                    pass
             self._layout.addWidget(self._view)
         except ImportError:
             # Same degradation as PlotlyWebView: the app still runs, it just
@@ -302,6 +368,26 @@ class ReportCanvas(QWidget):
             self._fallback.setWordWrap(True)
             self._fallback.setProperty("class", "faint")
             self._layout.addWidget(self._fallback)
+
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802
+        """Intercept mouse Back/Forward side buttons on QWebEngineView and dynamic children."""
+        try:
+            etype = event.type()
+            if etype == QEvent.Type.ChildAdded:
+                child = event.child()
+                if child is not None:
+                    child.installEventFilter(self)
+            elif etype == QEvent.Type.MouseButtonPress:
+                btn = event.button()
+                if btn == Qt.MouseButton.BackButton:
+                    self.history_requested.emit("undo")
+                    return True
+                if btn == Qt.MouseButton.ForwardButton:
+                    self.history_requested.emit("redo")
+                    return True
+        except Exception:
+            pass
+        return super().eventFilter(obj, event)
 
     def is_available(self) -> bool:
         """False when QtWebEngine is missing; the caller falls back."""
@@ -334,12 +420,24 @@ class ReportCanvas(QWidget):
         """
         self._pending_reveal = str(selector or "")
 
+    def _ensure_page_active(self) -> None:
+        if self._view is None:
+            return
+        try:
+            from PySide6.QtWebEngineCore import QWebEnginePage
+            page = self._view.page()
+            if page.lifecycleState() != QWebEnginePage.LifecycleState.Active:
+                page.setLifecycleState(QWebEnginePage.LifecycleState.Active)
+        except Exception:
+            pass
+
     def run_js(self, script: str) -> None:
         """Evaluate JS in the report document, if there is one.
 
         A no-op without a webview, so callers do not each have to guard.
         """
         if self._view is not None:
+            self._ensure_page_active()
             self._view.page().runJavaScript(script)
 
     def set_report(self, html: str, payload_text: str = "") -> None:
@@ -357,9 +455,11 @@ class ReportCanvas(QWidget):
         """
         if self._view is None:
             return
-        if html == self._last_html:
+        html_digest = hashlib.sha1(html.encode("utf-8", errors="ignore")).hexdigest()
+        if html_digest == getattr(self, "_last_html_digest", ""):
             return
-        self._last_html = html
+        self._last_html_digest = html_digest
+        self._last_html = ""
         try:
             from PySide6.QtWebEngineCore import QWebEngineSettings
             online_imagery = 'name="lytrize-online-imagery" content="true"' in html
@@ -376,6 +476,15 @@ class ReportCanvas(QWidget):
         QThreadPool.globalInstance().start(
             _ReportWriteTask(html, payload_text, self._write_signals))
 
+    def _on_render_process_terminated(self, status, exit_code: int) -> None:
+        """Auto-recover if QtWebEngine's Chromium renderer/GPU process terminates unexpectedly."""
+        log.warning("ReportCanvas render process terminated (status=%s, exit_code=%s)", status, exit_code)
+        reloads = int(getattr(self, "_render_crash_reloads", 0))
+        if reloads < 2 and self._view is not None:
+            self._render_crash_reloads = reloads + 1
+            self._last_html_digest = ""
+            QTimer.singleShot(250, self._view.reload)
+
     def _on_report_written(self, html: str, path: str, payload_digest: str) -> None:
         """Load only the most recent report after its file write completes.
 
@@ -384,7 +493,8 @@ class ReportCanvas(QWidget):
         about to read. Without it a re-render with new data could be handed the
         previous payload out of the file cache.
         """
-        if html != self._last_html:
+        cur_digest = hashlib.sha1(html.encode("utf-8", errors="ignore")).hexdigest()
+        if cur_digest != getattr(self, "_last_html_digest", ""):
             return
         if not path:
             self._loading = False
@@ -392,6 +502,7 @@ class ReportCanvas(QWidget):
             return
         self._pending_payload_digest = payload_digest or ""
         if self._view is not None:
+            self._ensure_page_active()
             self._view.load(QUrl.fromLocalFile(path))
 
     def _write(self, html: str) -> Optional[Path]:
@@ -494,4 +605,47 @@ class ReportCanvas(QWidget):
             self._pending_reveal = ""
             self._view.page().runJavaScript(
                 "window.__lytrizeRevealNew && "
-                f"window.__lytrizeRevealNew({pending!r});")
+                f"window.__lytrizeRevealNew({_js_string(str(pending))});")
+        if not getattr(self, "_gpu_renderer_probed", False):
+            self._gpu_renderer_probed = True
+            self._probe_runtime_gpu_renderer()
+
+    def _probe_runtime_gpu_renderer(self) -> None:
+        if self._view is None:
+            return
+        probe_js = (
+            "(function(){try{var c=document.createElement('canvas');"
+            "var gl=c.getContext('webgl')||c.getContext('experimental-webgl');"
+            "if(!gl)return '';var ext=gl.getExtension('WEBGL_debug_renderer_info');"
+            "return ext?String(gl.getParameter(ext.UNMASKED_RENDERER_WEBGL)||''):"
+            "String(gl.getParameter(gl.RENDERER)||'');}catch(e){return '';}})()"
+        )
+        def _on_res(val) -> None:
+            if val:
+                try:
+                    from desktop.gpu_bootstrap import record_runtime_renderer
+                    record_runtime_renderer(str(val))
+                except Exception:
+                    pass
+        try:
+            self._view.page().runJavaScript(probe_js, _on_res)
+        except Exception:
+            pass
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        super().hideEvent(event)
+        if self._view is not None and not self._loading:
+            try:
+                from PySide6.QtWebEngineCore import QWebEnginePage
+                self._view.page().setLifecycleState(QWebEnginePage.LifecycleState.Frozen)
+            except Exception:
+                pass
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        if self._view is not None:
+            try:
+                from PySide6.QtWebEngineCore import QWebEnginePage
+                self._view.page().setLifecycleState(QWebEnginePage.LifecycleState.Active)
+            except Exception:
+                pass

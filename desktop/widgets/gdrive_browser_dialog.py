@@ -168,7 +168,7 @@ class GDriveBrowserDialog(QDialog):
 
         # Header
         hdr = QHBoxLayout()
-        title = QLabel("☁️ Google Drive & Sheets")
+        title = QLabel("Google Drive & Sheets")
         title.setProperty("class", "pageTitle")
         hdr.addWidget(title)
         hdr.addStretch()

@@ -100,22 +100,27 @@ class CorrelationSettings(StatisticalSettings):
 
     def prefill(self, values):
         """Perform prefill."""
-        v = values or {}
-        # Snap to options that actually exist BEFORE pushing them into the
-        # widgets: a chart saved against another dataset can name a column or
-        # palette that is gone, and the combo would then show item 0 while
-        # collect_values() still returned the stale name.
-        x_want = [c for c in (list(v.get('x', []) or []))
-                  if c in (self._num_cols or [])]
+        _prev_suppress = getattr(self, '_suppress', False)
+        self._suppress = True
         try:
-            self._pending['x'] = x_want
-        except Exception:
-            pass
-        try:
-            if getattr(self, '_combo_columns', None) is not None:
-                self._combo_columns.set_selection(list(self._pending['x']))
-        except Exception:
-            pass
+            v = values or {}
+            # Snap to options that actually exist BEFORE pushing them into the
+            # widgets: a chart saved against another dataset can name a column or
+            # palette that is gone, and the combo would then show item 0 while
+            # collect_values() still returned the stale name.
+            x_want = [c for c in (list(v.get('x', []) or []))
+                      if c in (self._num_cols or [])]
+            try:
+                self._pending['x'] = x_want
+            except Exception:
+                pass
+            try:
+                if getattr(self, '_combo_columns', None) is not None:
+                    self._combo_columns.set_selection(list(self._pending['x']))
+            except Exception:
+                pass
+        finally:
+            self._suppress = _prev_suppress
 
     def _on_columns(self, sel):
         """Handle the columns event."""

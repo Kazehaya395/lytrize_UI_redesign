@@ -61,6 +61,12 @@ class SessionBridge(QObject):
         # Per-table pipelines for multi-table Relationship Models so switching
         # tables in Data Studio preserves each table's Applied Steps independently.
         self._table_pipelines: dict[str, TransformationPipeline] = {}
+        # Canonical work-state fingerprint for Track 5 (Saved Session vs Resume Work):
+        # None means unsaved / fresh work; set to compute_work_fingerprint() when
+        # a session is saved or hydrated from the DB so unchanged saved sessions
+        # never re-create a draft row or trigger 'Resume Work' on next launch.
+        self._last_saved_fingerprint: Optional[str] = None
+        self._df_rev: int = 0
 
         # save_draft() is synchronous: the SQLite write is small enough
         # that handing it to a background thread was not worth the race
@@ -76,6 +82,7 @@ class SessionBridge(QObject):
     def _on_df_changed(self, df: pl.DataFrame) -> None:
         """Handle the df changed event."""
         self._last_df = df
+        self._df_rev = getattr(self, "_df_rev", 0) + 1
         # DataFrame edits still originate in legacy pages. Invalidate the
         # separate Polars snapshot so the next native operation rebuilds it
         # from the edited frame instead of silently using stale CSV rows.
@@ -91,6 +98,16 @@ class SessionBridge(QObject):
             clear_distinct_cache()
             clear_mask_cache()
         except Exception:                 # caching must never break a load
+            pass
+        try:
+            from modules.report_data import clear_payload_caches
+            clear_payload_caches()
+        except Exception:
+            pass
+        try:
+            from modules.echarts_export import clear_export_caches
+            clear_export_caches()
+        except Exception:
             pass
         self.df_changed.emit(df)
 
@@ -173,21 +190,70 @@ class SessionBridge(QObject):
             self._manager.set_df(new_df)
         self.pipeline_changed.emit()
 
+    def _frame_for_table(self, table_name: str) -> Optional[pl.DataFrame]:
+        """Return the current DataFrame for *table_name* (from RelationshipModel or active df)."""
+        _dm = getattr(self, "data_model", None)
+        _act_tbl = str(
+            self.get("active_model_table", "")
+            or (getattr(_dm, "default_table", "") if _dm else "")
+            or ""
+        )
+        if _dm is not None and table_name and table_name != _act_tbl and hasattr(_dm, "get_frame"):
+            try:
+                f = _dm.get_frame(table_name)
+                if f is not None:
+                    return f
+            except Exception:
+                pass
+        return self._manager.df
+
     def undo_pipeline(self) -> bool:
         """Restore the previous DataFrame checkpoint from the bounded undo stack."""
-        prev_df = self.pipeline.undo(self._manager.df)
+        _dm = getattr(self, "data_model", None)
+        _act_tbl = str(
+            self.get("active_model_table", "")
+            or (getattr(_dm, "default_table", "") if _dm else "")
+            or ""
+        )
+        peek_tbl = _act_tbl
+        if getattr(self.pipeline, "_undo_stack", None):
+            try:
+                _, _, cp_tbl = self.pipeline._unpack_checkpoint(self.pipeline._undo_stack[-1])
+                if cp_tbl:
+                    peek_tbl = cp_tbl
+            except Exception:
+                pass
+        cur_df = self._frame_for_table(peek_tbl)
+        prev_df = self.pipeline.undo(cur_df, table=peek_tbl)
         if prev_df is None:
             return False
-        self._manager.set_df(prev_df)
+        restored_tbl = str(getattr(self.pipeline, "last_restored_table", "") or _act_tbl)
+        self._propagate_table_replay(restored_tbl, prev_df)
         self.pipeline_changed.emit()
         return True
 
     def redo_pipeline(self) -> bool:
         """Re-apply an undone transformation checkpoint."""
-        next_df = self.pipeline.redo(self._manager.df)
+        _dm = getattr(self, "data_model", None)
+        _act_tbl = str(
+            self.get("active_model_table", "")
+            or (getattr(_dm, "default_table", "") if _dm else "")
+            or ""
+        )
+        peek_tbl = _act_tbl
+        if getattr(self.pipeline, "_redo_stack", None):
+            try:
+                _, _, cp_tbl = self.pipeline._unpack_checkpoint(self.pipeline._redo_stack[-1])
+                if cp_tbl:
+                    peek_tbl = cp_tbl
+            except Exception:
+                pass
+        cur_df = self._frame_for_table(peek_tbl)
+        next_df = self.pipeline.redo(cur_df, table=peek_tbl)
         if next_df is None:
             return False
-        self._manager.set_df(next_df)
+        restored_tbl = str(getattr(self.pipeline, "last_restored_table", "") or _act_tbl)
+        self._propagate_table_replay(restored_tbl, next_df)
         self.pipeline_changed.emit()
         return True
 
@@ -221,9 +287,13 @@ class SessionBridge(QObject):
         if _dm is not None and target_table and target_table in getattr(_dm, "tables", {}):
             try:
                 _dm.set_frame(target_table, out_df)
+                _tmeta = _dm.tables.get(target_table)
+                if _tmeta is not None and not getattr(_tmeta, "is_derived", False):
+                    from services.derived_table_service import recompute_derived_tables
+                    recompute_derived_tables(_dm)
             except Exception:
                 pass
-        if not target_table or target_table == _act_tbl:
+        if _dm is None or not target_table or target_table == _act_tbl:
             self._manager.set_df(out_df)
         self._sync_classification_after_replay(target_table)
         if _dm is not None and target_table:
@@ -248,12 +318,17 @@ class SessionBridge(QObject):
                 "audit/export only."
             )
         previous = bool(step.enabled)
+        cur_df = self._frame_for_table(_tgt_tbl)
+        prev_undo_len = len(getattr(self.pipeline, "_undo_stack", []))
+        self.pipeline.push_checkpoint(cur_df, table=_tgt_tbl)
         step.enabled = not previous
         out_df, errors = self.pipeline.replay(
             _base, data_model=_dm, active_table=_tgt_tbl, target_table=_tgt_tbl
         )
         if errors:
             step.enabled = previous
+            if len(getattr(self.pipeline, "_undo_stack", [])) > prev_undo_len:
+                self.pipeline._undo_stack.pop()
             self.pipeline_changed.emit()
             return False, errors[0]["error"]
         self._propagate_table_replay(_tgt_tbl, out_df)
@@ -279,7 +354,7 @@ class SessionBridge(QObject):
             )
         prev_steps_snapshot = self.pipeline._snapshot_steps()
         prev_undo_len = len(self.pipeline._undo_stack)
-        ok = self.pipeline.delete_step(step_id, prev_df=self._manager.df)
+        ok = self.pipeline.delete_step(step_id, prev_df=self._frame_for_table(_tgt_tbl))
         if not ok:
             return False, "Step not found."
         out_df, errors = self.pipeline.replay(
@@ -817,6 +892,8 @@ class SessionBridge(QObject):
         from services.semantic_model import SemanticCatalog
         self._semantic_catalog = SemanticCatalog()
         self._table_pipelines.clear()
+        self._last_saved_fingerprint = None
+        self._df_rev = getattr(self, "_df_rev", 0) + 1
         self.pipeline.reset(None)
         self.pipeline_changed.emit()
         self.data_model_changed.emit(None)
@@ -834,6 +911,16 @@ class SessionBridge(QObject):
         # set_df(None) routes through the property AND fires the registered
         # _on_df_changed callback, which does the invalidation and emits
         # df_changed exactly once (no double reset on the pages).
+        try:
+            from modules.report_data import clear_payload_caches
+            clear_payload_caches()
+        except Exception:
+            pass
+        try:
+            from modules.echarts_export import clear_export_caches
+            clear_export_caches()
+        except Exception:
+            pass
         self._manager.set_df(None)
         self.charts_changed.emit([])
 
@@ -844,14 +931,149 @@ class SessionBridge(QObject):
         if df is not None:
             self._manager.save_df_snapshot_async(user_id, df)
 
-    def save_draft(self, *, flush_df: bool = False) -> None:
+    def _has_active_work(self) -> bool:
+        """Return True when the workspace holds data, charts, KPIs, slicers, or model state."""
+        if self._manager.df is not None:
+            return True
+        if self._manager.get("charts") or self._manager.get("kpis") or self._manager.get("slicers"):
+            return True
+        if getattr(self.pipeline, "steps", None):
+            return True
+        if self._data_model is not None:
+            return True
+        return False
+
+    def compute_work_fingerprint(self) -> str:
+        """Compute a deterministic SHA-256 fingerprint of all persistent workspace state."""
+        import hashlib
+
+        df = self._manager.df
+        if df is not None:
+            try:
+                df_sig = {
+                    "shape": list(getattr(df, "shape", ())),
+                    "cols": list(getattr(df, "columns", ())),
+                    "rev": int(getattr(self, "_df_rev", 0)),
+                }
+            except Exception:
+                df_sig = {"rev": int(getattr(self, "_df_rev", 0))}
+        else:
+            df_sig = None
+
+        charts_sig = []
+        notes = dict(self._manager.get("chart_notes", {}) or {})
+        for entry in (self._manager.get("charts", []) or []):
+            if not isinstance(entry, (list, tuple)) or len(entry) < 3:
+                continue
+            uid, title, model = entry[0], entry[1], entry[2]
+            meta = self._manager.get(f"chart_meta_{uid}", {})
+            ct = self._manager.get(f"chart_type_{uid}", "")
+            model_sig = (
+                {
+                    "chart_type": model.get("chart_type"),
+                    "title": model.get("title"),
+                    "recipe": model.get("recipe"),
+                }
+                if isinstance(model, dict)
+                else type(model).__name__
+            )
+            charts_sig.append({
+                "uid": uid,
+                "title": title,
+                "ct": ct,
+                "meta": meta if isinstance(meta, dict) else {},
+                "note": notes.get(uid, ""),
+                "model": model_sig,
+            })
+
+        export_style = {
+            k: v
+            for k, v in sorted(self._manager.items())
+            if k.startswith("ex_") and k not in (
+                "ex_bg_image", "ex_chart_image", "ex_kpi_image",
+                "ex_title_image", "ex_card_image", "ex_tab_image",
+                "ex_chart_image_overrides",
+            )
+        }
+        try:
+            from services import page_state
+            pages_sig = page_state.page_state_json(
+                page_state.assemble_from_bridge(self._manager.get)
+            )
+        except Exception:
+            pages_sig = "{}"
+        try:
+            pipeline_sig = self.pipeline.to_json()
+        except Exception:
+            pipeline_sig = "[]"
+        try:
+            model_sig_str = self.model_json()
+        except Exception:
+            model_sig_str = "{}"
+        try:
+            sem_sig = (
+                self._semantic_catalog.to_dict()
+                if self._semantic_catalog and not self._semantic_catalog.is_empty()
+                else {}
+            )
+        except Exception:
+            sem_sig = {}
+
+        payload = {
+            "file_name": self._manager.get("file_name") or "",
+            "dataset_hash": self._manager.get("dataset_hash") or "",
+            "dashboard_title": self._manager.get("dashboard_title") or "",
+            "layout_mode": self._manager.get("layout_mode") or "portrait",
+            "grid_cols_n": self._manager.get("grid_cols_n", 2),
+            "df": df_sig,
+            "charts": charts_sig,
+            "kpis": self._manager.get("kpis", []) or [],
+            "slicers": self._manager.get("slicers", []) or [],
+            "tile_geometry": self._manager.get("tile_geometry", {}) or {},
+            "pages": pages_sig,
+            "pipeline": pipeline_sig,
+            "model": model_sig_str,
+            "semantic": sem_sig,
+            "style": export_style,
+        }
+        raw = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+    @property
+    def is_dirty(self) -> bool:
+        """True only when unsaved work exists or state diverged since last save/load."""
+        if not self._has_active_work():
+            return False
+        if self._last_saved_fingerprint is None:
+            return True
+        return self.compute_work_fingerprint() != self._last_saved_fingerprint
+
+    def mark_saved(self, session_id: Any = None, *, clear_draft_row: bool = True) -> None:
+        """Record current workspace fingerprint as clean/saved and optionally clear draft row."""
+        self._last_saved_fingerprint = self.compute_work_fingerprint()
+        if clear_draft_row:
+            user_id = self._manager.get("user_id")
+            if user_id:
+                try:
+                    from services.database_service import clear_draft
+                    clear_draft(user_id)
+                except Exception:
+                    log.debug("mark_saved: clear_draft failed", exc_info=True)
+
+    def mark_clean(self) -> None:
+        """Mark current state clean without modifying the DB draft row."""
+        self._last_saved_fingerprint = self.compute_work_fingerprint()
+
+    def save_draft(self, *, flush_df: bool = False, force: bool = False) -> bool:
         """Persist the current draft state via the database service."""
         from services.database_service import save_draft as db_save_draft
         import json
 
         user_id = self._manager.get("user_id")
         if not user_id:
-            return
+            return False
+        if not force and not self.is_dirty:
+            return False
 
         if flush_df and self._manager.df is not None:
             try:
@@ -946,8 +1168,10 @@ class SessionBridge(QObject):
                 source_spec_json=source_spec_json,
                 model_json=self.model_json(),
             )
+            return True
         except Exception as exc:
             log.error("save_draft: %s", exc)
+            return False
 
     def restore_draft(self) -> bool:
         """Restore the most recent draft for the current user."""
@@ -1061,6 +1285,7 @@ class SessionBridge(QObject):
         except Exception as exc:
             log.warning("restore_draft: source_spec_json failed: %s", exc)
 
+        model = None
         try:
             model_json = draft.get("model_json") or "{}"
             from services.relationship_model import RelationshipModel
@@ -1068,7 +1293,16 @@ class SessionBridge(QObject):
             self.set_data_model(model)
         except Exception as exc:
             log.warning("restore_draft: model_json failed: %s", exc)
+            model = None
             self.set_data_model(None)
+
+        if loaded_snapshot_df is None and model is not None and hasattr(model, "default_frame"):
+            try:
+                fallback_df = model.default_frame()
+                if fallback_df is not None:
+                    loaded_snapshot_df = fallback_df
+            except Exception as exc:
+                log.debug("restore_draft: model.default_frame() fallback failed: %s", exc)
 
         # Apply the restored DataFrame AFTER file_name, pipeline, and source_spec
         # are populated so every df_changed listener (Data Studio, Visual Lab, Board)
@@ -1175,6 +1409,8 @@ class SessionBridge(QObject):
         if charts:
             self.charts_changed.emit(charts)
 
+        # A restored draft is unsaved work until explicitly saved or dismissed.
+        self._last_saved_fingerprint = None
         log.info("restore_draft: restored %d chart(s) for user %s",
                  len(charts), user_id)
         return True

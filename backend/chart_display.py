@@ -790,8 +790,12 @@ def extract_tooltip_fields(chart_model: dict | None = None, config: dict | None 
             "default": clean_tooltip_col_label(default or k) or k,
         })
 
-    cfg = config if isinstance(config, dict) else {}
     model = chart_model if isinstance(chart_model, dict) else {}
+    if isinstance(config, dict) and config:
+        cfg = config
+    else:
+        _rec = model.get("recipe") if isinstance(model.get("recipe"), dict) else {}
+        cfg = _rec.get("config") if isinstance(_rec.get("config"), dict) else {}
     ctype = str(model.get("chart_type") or "").strip().lower()
     data = model.get("data") if isinstance(model.get("data"), dict) else {}
     display = model.get("display") if isinstance(model.get("display"), dict) else {}
@@ -817,7 +821,7 @@ def extract_tooltip_fields(chart_model: dict | None = None, config: dict | None 
     is_map = ctype in ("map_plot", "choropleth", "scatter_geo", "map", "globe_extruded_map", "geo")
     is_heatmap = ctype in ("heatmap", "matrix_heatmap")
     is_scatter = ctype in ("scatter_plot", "scatter", "bubble")
-    is_special_single = ctype in ("calendar", "sunburst", "sankey", "funnel", "waterfall")
+    is_special_single = ctype in ("calendar", "calendar_heatmap", "sunburst", "sankey", "funnel", "waterfall")
 
     if model and data:
         if is_map:
@@ -898,16 +902,33 @@ def extract_tooltip_fields(chart_model: dict | None = None, config: dict | None 
         else:
             dim_def = display.get("x_title") or _cfg_str("x", "dim_col", "date_col", "category_col", "group_by", "col") or "Category"
             _add("__header__", "Dimension", dim_def)
+            recipe_cfg = (model.get("recipe") or {}).get("config") if isinstance(model.get("recipe"), dict) else {}
+            if not isinstance(recipe_cfg, dict):
+                recipe_cfg = {}
+            split_col = (
+                _cfg_str("color_col", "split_by", "hue")
+                or str(recipe_cfg.get("color_col") or recipe_cfg.get("split_by") or recipe_cfg.get("hue") or "").strip()
+            )
+            is_categorical_split = bool(split_col and split_col.lower() != "none")
+            is_pie_like = ctype in ("pie_chart", "pie", "donut", "nightingale_rose", "rose")
             series_list = data.get("series") if isinstance(data.get("series"), list) else []
             real_series = [
                 s for s in series_list
                 if isinstance(s, dict) and str(s.get("name") or "").strip() not in ("", "__connectors", "Base")
             ]
-            for idx, s in enumerate(real_series, start=1):
+            # Skip raw categorical split values (e.g. Country/Product/City names, which can be
+            # renamed in Data Studio); expose aggregated metrics & secondary-axis metrics for renaming.
+            if is_categorical_split:
+                agg_series = [s for s in real_series if int(s.get("axis") or 0) == 1]
+            elif is_pie_like:
+                agg_series = []
+            else:
+                agg_series = real_series
+            for idx, s in enumerate(agg_series, start=1):
                 sname = str(s.get("name") or "").strip()
-                role = f"Metric {idx}" if len(real_series) > 1 else "Metric"
+                role = f"Legend / Metric {idx}" if len(agg_series) > 1 else "Legend / Metric"
                 _add(sname, role, sname)
-            if not real_series:
+            if not agg_series:
                 _add("__value__", "Metric", display.get("y_title") or _cfg_str("y", "metric", "value_col") or "Value")
     elif cfg:
         # Pre-generation fallback directly from builder config selections

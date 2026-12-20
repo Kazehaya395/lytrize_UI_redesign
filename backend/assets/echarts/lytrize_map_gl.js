@@ -11,9 +11,10 @@
     if (_webglSupported !== null) return _webglSupported;
     try {
       var canvas = document.createElement("canvas");
-      var gl = canvas.getContext("webgl2", { failIfMajorPerformanceCaveat: false }) ||
-        canvas.getContext("webgl", { failIfMajorPerformanceCaveat: false }) ||
-        canvas.getContext("experimental-webgl", { failIfMajorPerformanceCaveat: false });
+      var opts = { failIfMajorPerformanceCaveat: !global.__lytrizeForceWebGL };
+      var gl = canvas.getContext("webgl2", opts) ||
+        canvas.getContext("webgl", opts) ||
+        canvas.getContext("experimental-webgl", opts);
       _webglSupported = !!gl;
     } catch (_) {
       _webglSupported = false;
@@ -50,10 +51,27 @@
       .replace(/>/g, "&gt;").replace(/"/g, "&quot;");
   }
 
-  function fmtVal(v) {
+  function fmtVal(v, numFmt) {
     if (v === null || v === undefined) return "";
     var n = Number(v);
     if (!Number.isFinite(n)) return String(v);
+    var nf = numFmt && typeof numFmt === "object" ? numFmt : null;
+    if (nf) {
+      var uRaw = String(nf.units || "auto").toLowerCase();
+      var av = Math.abs(n), div = 1, suf = "";
+      if (uRaw === "auto") {
+        if (av >= 1e9) { div = 1e9; suf = "B"; }
+        else if (av >= 1e6) { div = 1e6; suf = "M"; }
+        else if (av >= 1e3) { div = 1e3; suf = "K"; }
+      } else if (uRaw === "b" || uRaw === "billions") { div = 1e9; suf = "B"; }
+      else if (uRaw === "m" || uRaw === "millions") { div = 1e6; suf = "M"; }
+      else if (uRaw === "k" || uRaw === "thousands") { div = 1e3; suf = "K"; }
+      var dec = (nf.decimals !== undefined && nf.decimals !== null && nf.decimals !== "" && nf.decimals !== "auto")
+        ? Math.max(0, Math.min(6, Number(nf.decimals))) : 2;
+      var scaled = n / div;
+      var body = scaled.toLocaleString(undefined, { maximumFractionDigits: dec });
+      return String(nf.prefix || "") + body + suf + String(nf.suffix || "");
+    }
     if (Math.abs(n) >= 1000) return n.toLocaleString(undefined, { maximumFractionDigits: 2 });
     return Number.isInteger(n) ? String(n) : n.toFixed(2).replace(/\.?0+$/, "");
   }
@@ -460,11 +478,16 @@
     if (!tip) return;
     var typ = readTypo(model);
     var sz = Math.max(8, Math.min(48, Number(typ.tooltip_size || 12)));
+    var disp = (model && model.display) || {};
+    var isLightMap = String(disp.theme_mode || "light").toLowerCase() === "light" &&
+      String(disp.map_theme || "").toLowerCase() !== "dark" &&
+      String(disp.map_basemap || "").toLowerCase() !== "satellite";
     var rawClr = String(typ.tooltip_color || "").trim();
-    var clr = (rawClr && rawClr.toLowerCase() !== "auto") ? rawClr : "#f8fafc";
+    var isAutoClr = !rawClr || rawClr.toLowerCase() === "auto";
+    var clr = isAutoClr ? (isLightMap ? "#0f172a" : "#f8fafc") : rawClr;
     var fam = String(typ.family || "Inter").trim() || "Inter";
     var fst = String(typ.font_style || "").toLowerCase();
-    var darkText = rawClr && rawClr.toLowerCase() !== "auto" && hexOrRgbLuma(clr) < 0.35;
+    var darkText = isAutoClr ? isLightMap : (hexOrRgbLuma(clr) < 0.35);
     tip.style.color = clr;
     tip.style.fontSize = sz + "px";
     tip.style.fontFamily = '"' + fam + '",sans-serif';
@@ -820,7 +843,7 @@
         var m = state.model, cfg = (m.recipe && m.recipe.config) || {}, mMeta = (m.data && m.data.map) || {};
         var targetCol = (mMeta.mode === "choropleth" || mMeta.mode === "geojson")
           ? (cfg.geo_col || cfg.location_col) : (cfg.location_col || cfg.color_col);
-        var val = props.__lyLabel || props.__lySeries;
+        var val = props.__lyRawKey || props.__lyKey || props.__lyLabel || props.__lySeries;
         if (targetCol && val && val !== "Location" && val !== "Density" && val !== "Hexbin") {
           var keyAttr = (root.id || "").replace(/^chart-/, "");
           global.__lyToggleMapCrossFilter(keyAttr, m.uid || ("chart-" + keyAttr), targetCol, val);
@@ -843,7 +866,7 @@
 
   function render(root, model, geojson) {
     if (!shouldUseGL(model) || !root) return false;
-    var disp = model.display || {}, meta = (model.data && model.data.map) || {};
+    var disp = model.display || {}, meta = (model.data && model.data.map) || {}, cfg = (model.recipe && model.recipe.config) || {};
     var viz = String(disp.map_visualization || "").toLowerCase();
     var sat = String(disp.map_basemap || "").toLowerCase() === "satellite";
     var dark = String(disp.map_theme || "").toLowerCase() === "dark";
@@ -852,7 +875,7 @@
     var camCenter = Array.isArray(disp.map_center) ? disp.map_center : [0, 20];
     var span = Number(disp.map_frame_span || 0);
     var mapZoom = span > 0 ? Math.max(0.8, Math.min(9.5, Math.log2(360 / span))) : Math.max(0.8, Number(disp.map_zoom || 1.2) - 0.3);
-    var styleKey = [viz, sat ? "sat" : (dark ? "dark" : "light"), mode, disp.map_borders !== false ? 1 : 0, (disp.heatmap_colors || []).join(","), Number(disp.map_marker_opacity || 0.85).toFixed(2), disp.map_kde_radius || 24, meta.id || ""].join("|");
+    var styleKey = [viz, sat ? "sat" : (dark ? "dark" : "light"), mode, disp.map_borders !== false ? 1 : 0, (disp.heatmap_colors || []).join(","), Number(disp.map_marker_opacity || 0.85).toFixed(2), disp.map_kde_radius || 24, meta.id || "", disp.map_projection || "", disp.map_cluster ? 1 : 0, disp.map_marker_size || "", disp.map_show_labels ? 1 : 0, disp.theme_mode || ""].join("|");
     var srcs = buildGeoJsonSources(model, geojson);
 
     if (!st) {
@@ -873,7 +896,7 @@
           pitch: viz === "extruded" ? 45 : 0,
           bearing: viz === "extruded" ? -14 : 0,
           attributionControl: false,
-          preserveDrawingBuffer: true,
+          preserveDrawingBuffer: Boolean((typeof window !== "undefined" && window.__lytrizeExportMode) || cfg.preserve_drawing_buffer || disp.preserve_drawing_buffer),
         });
       } catch (err) {
         holder.remove();

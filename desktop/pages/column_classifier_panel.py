@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
     QListWidget, QListWidgetItem, QMessageBox, QFrame,
 )
 
+from desktop.widgets.icon_registry import make_icon_title
 from services.transform_service import classify_columns
 
 log = logging.getLogger(__name__)
@@ -120,13 +121,18 @@ class ColumnClassifierPanel(QWidget):
     def _build_ui(self) -> None:
         """Build ui."""
         root = QVBoxLayout(self)
-        root.setContentsMargins(0, 0, 0, 0)
+        root.setContentsMargins(12, 8, 12, 8)
         root.setSpacing(12)
 
         # -- Header --
-        header = QLabel("🏷️ Column Classification")
-        header.setProperty("class", "sectionTitle")
-        root.addWidget(header)
+        header_wrap, _header_lbl = make_icon_title(
+            "studio.column_classification",
+            "Column Classification",
+            icon_size=20,
+            title_class="sectionTitle",
+            spacing=8,
+        )
+        root.addWidget(header_wrap)
 
         desc = QLabel(
             "Review the auto-detected column types below. "
@@ -142,18 +148,21 @@ class ColumnClassifierPanel(QWidget):
         move_row.setSpacing(8)
         move_row.addWidget(QLabel("Move selected to:"))
         # Button styling handled by global QSS kind=ghost
-        self.btn_move_num = QPushButton("📊 Numeric")
+        self.btn_move_num = QPushButton("Numeric")
         self.btn_move_num.setProperty("kind", "ghost")
+        self.btn_move_num.setProperty("accentLabel", True)
         self.btn_move_num.clicked.connect(lambda: self._move_selected_to("numeric"))
         move_row.addWidget(self.btn_move_num)
 
-        self.btn_move_cat = QPushButton("🏷️ Categorical")
+        self.btn_move_cat = QPushButton("Categorical")
         self.btn_move_cat.setProperty("kind", "ghost")
+        self.btn_move_cat.setProperty("accentLabel", True)
         self.btn_move_cat.clicked.connect(lambda: self._move_selected_to("categorical"))
         move_row.addWidget(self.btn_move_cat)
 
-        self.btn_move_dt = QPushButton("📅 Date/Time")
+        self.btn_move_dt = QPushButton("Date/Time")
         self.btn_move_dt.setProperty("kind", "ghost")
+        self.btn_move_dt.setProperty("accentLabel", True)
         self.btn_move_dt.clicked.connect(lambda: self._move_selected_to("datetime"))
         move_row.addWidget(self.btn_move_dt)
         move_row.addStretch()
@@ -169,8 +178,9 @@ class ColumnClassifierPanel(QWidget):
         num_layout = QVBoxLayout(num_group)
         num_layout.setContentsMargins(8, 8, 8, 8)
         num_layout.setSpacing(4)
-        num_header = QLabel("📊 Metrics Columns (Numeric)")
+        num_header = QLabel("Metrics Columns (Numeric)")
         num_header.setProperty("class", "cardSub")
+        num_header.setStyleSheet("font-weight: 700;")
         num_layout.addWidget(num_header)
         self.list_num = _ClassifyList(self)
         num_layout.addWidget(self.list_num)
@@ -182,8 +192,9 @@ class ColumnClassifierPanel(QWidget):
         cat_layout = QVBoxLayout(cat_group)
         cat_layout.setContentsMargins(8, 8, 8, 8)
         cat_layout.setSpacing(4)
-        cat_header = QLabel("🏷️ Dimension Columns (Categorical)")
+        cat_header = QLabel("Dimension Columns (Categorical)")
         cat_header.setProperty("class", "cardSub")
+        cat_header.setStyleSheet("font-weight: 700;")
         cat_layout.addWidget(cat_header)
         self.list_cat = _ClassifyList(self)
         cat_layout.addWidget(self.list_cat)
@@ -195,8 +206,9 @@ class ColumnClassifierPanel(QWidget):
         dt_layout = QVBoxLayout(dt_group)
         dt_layout.setContentsMargins(8, 8, 8, 8)
         dt_layout.setSpacing(4)
-        dt_header = QLabel("📅 Date/Time Columns")
+        dt_header = QLabel("Date/Time Columns")
         dt_header.setProperty("class", "cardSub")
+        dt_header.setStyleSheet("font-weight: 700;")
         dt_layout.addWidget(dt_header)
         self.list_dt = _ClassifyList(self)
         dt_layout.addWidget(self.list_dt)
@@ -219,7 +231,7 @@ class ColumnClassifierPanel(QWidget):
         self.lbl_status.setVisible(False)
         btn_row.addWidget(self.lbl_status)
         btn_row.addStretch()
-        self.btn_confirm = QPushButton("✓ Apply Classification")
+        self.btn_confirm = QPushButton("Apply Classification")
         self.btn_confirm.setProperty("kind", "primary")
         self.btn_confirm.setEnabled(False)
         btn_row.addWidget(self.btn_confirm)

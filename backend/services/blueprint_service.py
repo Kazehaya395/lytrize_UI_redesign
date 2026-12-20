@@ -285,9 +285,13 @@ def validate_blueprint_against_bridge(blueprint: Dict[str, Any], bridge: Any) ->
     missing_columns: Dict[str, List[str]] = {}
     warnings: List[str] = []
 
+    _bp_model_meta = blueprint.get("model") or {}
+    _auto_derived_names = set((_bp_model_meta.get("derived_tables") or {}).keys()) | set((_bp_model_meta.get("date_tables") or {}).keys())
     if exp.get("is_multi_table") and len(exp_tables) > 1:
         for tname, exp_cols in exp_tables.items():
             if tname not in loaded_tables:
+                if tname in _auto_derived_names:
+                    continue
                 missing_tables.append(tname)
                 continue
             miss = [
@@ -444,23 +448,13 @@ def apply_blueprint_to_bridge(
     model_meta = blueprint.get("data_model_meta")
     if isinstance(model_meta, dict) and dm is not None and getattr(dm, "tables", None):
         try:
-            from services.relationship_model import Relationship
+            from services.relationship_model import Relationship, _is_calendar_table_name
 
             for tname, role in (model_meta.get("table_roles") or {}).items():
                 if tname in dm.tables:
                     dm.tables[tname].role = str(role)
-            for tname, dt_info in (model_meta.get("date_tables") or {}).items():
-                if tname in dm.tables and isinstance(dt_info, dict):
-                    dm.tables[tname].is_date_table = bool(dt_info.get("is_date_table", False))
-                    dcol = str(dt_info.get("date_column") or "")
-                    if dcol and dcol in (_frame_columns(dm.get_frame(tname)) if hasattr(dm, "get_frame") else list(getattr(dm.tables[tname], "columns", None) or [])):
-                        dm.tables[tname].date_column = dcol
-            for tname, sb_map in (model_meta.get("sort_by") or {}).items():
-                if tname in dm.tables and isinstance(sb_map, dict):
-                    tcols = set((_frame_columns(dm.get_frame(tname)) if hasattr(dm, "get_frame") else list(getattr(dm.tables[tname], "columns", None) or [])))
-                    for col, scol in sb_map.items():
-                        if col in tcols and scol in tcols:
-                            dm.set_sort_by(tname, col, scol)
+
+            # Rebuild missing derived tables (including Calendar) before applying date_tables / sort_by / relationships
             for tname, dinfo in (model_meta.get("derived_tables") or {}).items():
                 if not isinstance(dinfo, dict):
                     continue
@@ -471,22 +465,50 @@ def apply_blueprint_to_bridge(
                         dm.tables[tname].derivation_recipe = copy.deepcopy(recipe)
                 elif isinstance(recipe, dict) and recipe:
                     try:
-                        from services.derived_table_service import build_derived_table
-                        derived_df = build_derived_table(dm, recipe)
-                        if derived_df is not None and hasattr(dm, "add_table"):
-                            dm.add_table(
-                                tname,
-                                derived_df,
-                                role=str((model_meta.get("table_roles") or {}).get(tname) or "fact"),
-                                is_derived=True,
-                                derivation_recipe=copy.deepcopy(recipe),
-                            )
+                        from services.derived_table_service import apply_derived_table, execute_derived_table
+
+                        role = str(
+                            (model_meta.get("table_roles") or {}).get(tname)
+                            or ("dim" if str(recipe.get("mode") or "").lower() == "calendar" else "fact")
+                        )
+                        apply_derived_table(dm, tname, copy.deepcopy(recipe), role=role, auto_link=False)
+                        _ = execute_derived_table  # imported for derived-table execution parity
                     except Exception as exc:
                         warnings.append(
                             f"Could not rebuild derived table '{tname}' from blueprint recipe: {exc}"
                         )
+
+            # Auto-recreate derived Calendar table when blueprint date_tables references it
+            for tname, dt_info in (model_meta.get("date_tables") or {}).items():
+                if not isinstance(dt_info, dict):
+                    continue
+                if (
+                    tname not in dm.tables
+                    and bool(dt_info.get("is_date_table", False))
+                    and _is_calendar_table_name(tname)
+                    and hasattr(dm, "generate_calendar_table")
+                ):
+                    try:
+                        dm.generate_calendar_table(name=tname, auto_link=False)
+                    except Exception as exc:
+                        warnings.append(
+                            f"Could not auto-recreate Calendar date table '{tname}' from blueprint: {exc}"
+                        )
+                if tname in dm.tables:
+                    dm.tables[tname].is_date_table = bool(dt_info.get("is_date_table", False))
+                    dcol = str(dt_info.get("date_column") or "")
+                    if dcol and dcol in (_frame_columns(dm.get_frame(tname)) if hasattr(dm, "get_frame") else list(getattr(dm.tables[tname], "columns", None) or [])):
+                        dm.tables[tname].date_column = dcol
+
+            for tname, sb_map in (model_meta.get("sort_by") or {}).items():
+                if tname in dm.tables and isinstance(sb_map, dict):
+                    tcols = set((_frame_columns(dm.get_frame(tname)) if hasattr(dm, "get_frame") else list(getattr(dm.tables[tname], "columns", None) or [])))
+                    for col, scol in sb_map.items():
+                        if col in tcols and scol in tcols:
+                            dm.set_sort_by(tname, col, scol)
+
             existing_sig = {
-                (r.from_table, r.from_column, r.to_table, r.to_column)
+                (r.from_table, r.from_col, r.to_table, r.to_col)
                 for r in (getattr(dm, "relationships", None) or [])
             }
             for raw_rel in model_meta.get("relationships") or []:
@@ -495,11 +517,11 @@ def apply_blueprint_to_bridge(
                 rel = Relationship.from_dict(raw_rel)
                 if rel.from_table not in dm.tables or rel.to_table not in dm.tables:
                     warnings.append(
-                        f"Skipped relationship {rel.from_table}.{rel.from_column} -> "
-                        f"{rel.to_table}.{rel.to_column}: table not loaded."
+                        f"Skipped relationship {rel.from_table}.{rel.from_col} -> "
+                        f"{rel.to_table}.{rel.to_col}: table not loaded."
                     )
                     continue
-                sig = (rel.from_table, rel.from_column, rel.to_table, rel.to_column)
+                sig = (rel.from_table, rel.from_col, rel.to_table, rel.to_col)
                 if sig not in existing_sig:
                     dm.add_relationship(rel)
                     existing_sig.add(sig)
@@ -521,7 +543,7 @@ def apply_blueprint_to_bridge(
                     dm.semantic_catalog = loaded_cat
                 else:
                     bridge._semantic_catalog = loaded_cat
-                metrics_loaded = len(getattr(loaded_cat, "metrics", {}) or {})
+                metrics_loaded = len(loaded_cat.list_metrics()) if hasattr(loaded_cat, "list_metrics") else len(getattr(loaded_cat, "_metrics", {}) or {})
                 if hasattr(bridge, "notify_semantic_catalog_changed"):
                     bridge.notify_semantic_catalog_changed()
         except Exception as exc:
@@ -543,7 +565,22 @@ def apply_blueprint_to_bridge(
             continue
         rebuilt = None
         try:
-            rebuilt = run_chart_recipe(recipe, active_df)
+            _sem_cat = getattr(dm, "semantic_catalog", None) if dm is not None else getattr(bridge, "semantic_catalog", None)
+            _chart_df = active_df
+            if dm is not None:
+                _ctbl = str(recipe.get("model_table") or cmeta.get("model_table") or dm.default_table or "")
+                if _ctbl in dm.tables:
+                    try:
+                        _chart_df = dm.build_analysis_frame(_ctbl, include_lookup_dims=True)
+                    except Exception:
+                        _chart_df = dm.get_frame(_ctbl) or active_df
+            if dm is not None or _sem_cat is not None:
+                try:
+                    rebuilt = run_chart_recipe(recipe, _chart_df, data_model=dm, semantic_catalog=_sem_cat)
+                except TypeError:
+                    rebuilt = run_chart_recipe(recipe, _chart_df)
+            else:
+                rebuilt = run_chart_recipe(recipe, _chart_df)
         except Exception as exc:
             log.warning("apply_blueprint: chart %r rebuild failed: %s", uid, exc)
             rebuilt = None
@@ -592,7 +629,14 @@ def apply_blueprint_to_bridge(
     raw_kpis = dashboard.get("kpis") or []
     if raw_kpis and active_df is not None:
         try:
-            recomp = recompute_all(raw_kpis, active_df)
+            _sem_cat_k = getattr(dm, "semantic_catalog", None) if dm is not None else getattr(bridge, "semantic_catalog", None)
+            if dm is not None or _sem_cat_k is not None:
+                try:
+                    recomp = recompute_all(raw_kpis, active_df, data_model=dm, semantic_catalog=_sem_cat_k)
+                except TypeError:
+                    recomp = recompute_all(raw_kpis, active_df)
+            else:
+                recomp = recompute_all(raw_kpis, active_df)
             bridge.set("kpis", recomp)
             kpis_recomputed = len(recomp)
         except Exception as exc:
@@ -602,7 +646,8 @@ def apply_blueprint_to_bridge(
     raw_slicers = dashboard.get("slicers") or []
     if raw_slicers and active_df is not None:
         try:
-            ref_slicers, s_warns = _refresh_slicers(raw_slicers, active_df)
+            _sl_df = dm.build_analysis_frame(dm.default_table, include_lookup_dims=True) if (dm is not None and dm.default_table in dm.tables) else active_df
+            ref_slicers, s_warns = _refresh_slicers(raw_slicers, _sl_df)
             bridge.set("slicers", ref_slicers)
             slicers_refreshed = len(ref_slicers)
             warnings.extend(s_warns)
@@ -614,16 +659,18 @@ def apply_blueprint_to_bridge(
         try:
             from services import page_state
             pages_copy = copy.deepcopy(pages_state)
+            _sem_cat_p = getattr(dm, "semantic_catalog", None) if dm is not None else getattr(bridge, "semantic_catalog", None)
+            _sl_df_p = dm.build_analysis_frame(dm.default_table, include_lookup_dims=True) if (dm is not None and dm.default_table in dm.tables) else active_df
             if isinstance(pages_copy.get("page_kpis"), dict) and active_df is not None:
                 pages_copy["page_kpis"] = {
-                    pid: recompute_all(plist, active_df) if isinstance(plist, list) else plist
+                    pid: recompute_all(plist, active_df, data_model=dm, semantic_catalog=_sem_cat_p) if isinstance(plist, list) else plist
                     for pid, plist in pages_copy["page_kpis"].items()
                 }
             if isinstance(pages_copy.get("page_slicers"), dict) and active_df is not None:
                 new_ps = {}
                 for pid, slist in pages_copy["page_slicers"].items():
                     if isinstance(slist, list):
-                        rs, sw = _refresh_slicers(slist, active_df)
+                        rs, sw = _refresh_slicers(slist, _sl_df_p)
                         new_ps[pid] = rs
                         warnings.extend(sw)
                     else:

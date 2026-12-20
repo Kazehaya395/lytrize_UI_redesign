@@ -109,7 +109,7 @@ THEMES = {
         "status_text": "#cbd5e1",
         "scrollbar_bg": "#1e293b",
         "scrollbar_handle": "#334155",
-        "warning_text": "#b45309",
+        "warning_text": "#fbbf24",
         "warning_fill": "#2a1f0a",
         "warning_border": "#5c4214",
         "hero_bg": "#111c33",
@@ -243,8 +243,8 @@ def build_palette(mode=None):
     pal.setColor(QPalette.BrightText, c("#ffffff"))
     pal.setColor(QPalette.Highlight, c(ACCENT))
     pal.setColor(QPalette.HighlightedText, c("#ffffff"))
-    pal.setColor(QPalette.Link, c(ACCENT_LIGHT))
-    pal.setColor(QPalette.LinkVisited, c(ACCENT_LIGHT))
+    pal.setColor(QPalette.Link, c(t["text_bright"]))
+    pal.setColor(QPalette.LinkVisited, c(t["text_bright"]))
     pal.setColor(QPalette.Disabled, QPalette.Text, c(t["text_faint"]))
     pal.setColor(QPalette.Disabled, QPalette.ButtonText, c(t["btn_disabled_text"]))
     pal.setColor(QPalette.Disabled, QPalette.WindowText, c(t["text_faint"]))
@@ -268,16 +268,18 @@ def build_palette(mode=None):
 
 # Global QSS construction
 def build_qss(mode=None):
-    # The main stylesheet uses palette() role references so that changing
-    # QPalette (cheap) updates all colors without re-parsing the QSS (expensive).
-    # Accent/danger/warning fills use hardcoded rgba that work on both modes.
+    # The main stylesheet uses palette() role references where possible and
+    # mode_tokens(mode) for mode-specific contrast tokens.
     """Build qss."""
+    t = mode_tokens(mode)
+    is_dark = (mode or _current_mode) == "dark"
+    delta_up = "#34d399" if is_dark else "#059669"
     qss = f"""
 /* ---- Window shell ---- */
 QMainWindow, QStackedWidget#stack {{ background: palette(window); }}
-QWidget {{ color: palette(window-text); font-weight: 600; font-family: 'Inter'; }}
+QWidget {{ color: palette(window-text); font-weight: 400; font-family: 'Inter', 'Noto Emoji'; }}
 /* ---- Sidebar ---- */
-QFrame#sidebar {{ background: palette(window); border-right: 1px solid palette(midlight); }}
+QFrame#sidebar {{ background: {t["sidebar_bg"]}; border-right: 1px solid {t["sidebar_border"]}; }}
 QLabel#brand {{ font-size: 20px; font-weight: 700; color: palette(window-text); }}
 QLabel#brand_sub {{ font-size: 12px; font-weight: 600; color: palette(window-text); padding: 0 0 12px; }}
 QLabel#version {{ font-size: 11px; color: palette(dark); padding: 0px 8px; }}
@@ -294,24 +296,24 @@ QLabel[class="pageTitle"] {{ font-size: 20px; font-weight: 700; color: palette(w
 QLabel[class="cardTitle"] {{ font-size: 14px; font-weight: 600; color: palette(window-text); }}
 QLabel[class="cardSub"] {{ font-size: 12px; font-weight: 600; color: palette(window-text); }}
 QLabel[class="sectionTitle"] {{ font-size: 15px; font-weight: 700; color: palette(window-text); margin-top: 8px; }}
-QLabel[class="muted"] {{ color: palette(window-text); }}
+QLabel[class="muted"] {{ color: palette(dark); }}
 QLabel[class="faint"] {{ color: palette(dark); }}
 QLabel[class="kpiLabel"] {{ font-size: 11px; font-weight: 700; color: palette(window-text); }}
 QLabel[class="kpiValue"] {{ font-size: 14px; font-weight: 700; color: palette(window-text); }}
-QLabel[class="kpiDelta"] {{ font-size: 11px; color: #34d399; }}
+QLabel[class="kpiDelta"] {{ font-size: 11px; font-weight: 600; color: {delta_up}; }}
 QLabel[class="heroHeadline"] {{ font-size: 25px; font-weight: 700; color: palette(window-text); }}
-QLabel[class="heroSubtitle"] {{ font-size: 15px; font-weight: 700; color: palette(dark); }}
+QLabel[class="heroSubtitle"] {{ font-size: 15px; font-weight: 600; color: palette(dark); }}
 QLabel[class="statValue"] {{ font-size: 26px; font-weight: 700; color: palette(window-text); }}
-QLabel[class="statLabel"] {{ font-size: 12px; font-weight: 700; color: palette(dark); }}
-QLabel[class="warning"] {{ font-size: 12px; font-weight: 600; color: #b45309; background: {WARNING_RGBA}; border: 1px solid {WARNING_RGBA_BORDER}; border-radius: 6px; padding: 8px; }}
+QLabel[class="statLabel"] {{ font-size: 12px; font-weight: 600; color: palette(dark); }}
+QLabel[class="warning"] {{ font-size: 12px; font-weight: 600; color: {t["warning_text"]}; background: {t["warning_fill"]}; border: 1px solid {t["warning_border"]}; border-radius: 6px; padding: 8px 12px; }}
 QLabel[class="iconEmoji"] {{ font-size: 18px; }}
 """
     qss += _statusbar_qss()
-    qss += _buttons_qss()
+    qss += _buttons_qss(mode)
     qss += _inputs_qss()
     qss += _tables_qss()
     qss += _lists_qss()
-    qss += _tabs_qss()
+    qss += _tabs_qss(mode)
     qss += _groupbox_qss()
     # mode is threaded explicitly: the chart-card rule below resolves a
     # per-mode colour, and reading the module-global _current_mode instead
@@ -330,36 +332,43 @@ def _statusbar_qss():
     return f"""QStatusBar {{ background: palette(window); color: palette(window-text); border-top: 1px solid palette(midlight); }}"""
 
 
-def _buttons_qss():
+def _buttons_qss(mode=None):
     """Perform buttons qss."""
+    t = mode_tokens(mode)
+    accent_label = ACCENT_LIGHT if (mode or _current_mode) == "dark" else t["text_bright"]
     return f"""
-QPushButton {{ background: transparent; color: palette(window-text); border: 1.5px solid palette(mid); border-radius: 8px; padding: 7px 14px; font-weight: 700; font-size: {BASE_FONT_PT}dpt; }}
+QPushButton {{ background: transparent; color: palette(window-text); border: 1.5px solid palette(mid); border-radius: 6px; padding: 7px 14px; font-weight: 600; font-size: {BASE_FONT_PT}dpt; }}
 QPushButton:hover {{ background: {ACCENT_RGBA_HOVER}; border-color: {ACCENT_LIGHT}; color: palette(window-text); }}
 QPushButton:pressed {{ background: {ACCENT_RGBA_SELECTED}; border-color: {ACCENT}; }}
+QPushButton:focus {{ border-color: {ACCENT}; }}
 QPushButton:disabled {{ background: transparent; color: palette(mid); border: 1.5px solid palette(midlight); }}
-QPushButton[kind="primary"] {{ background: transparent; color: palette(window-text); border: 1.5px solid {ACCENT}; }}
-QPushButton[kind="primary"]:hover {{ background: rgba(99,102,241,0.12); border: 2px solid {ACCENT_LIGHT}; color: palette(window-text); }}
-QPushButton[kind="primary"]:pressed {{ background: rgba(99,102,241,0.20); border: 2px solid {ACCENT}; }}
+QPushButton[kind="primary"] {{ background: transparent; color: palette(window-text); border: 1.5px solid {ACCENT}; font-weight: 600; }}
+QPushButton[kind="primary"]:hover {{ background: rgba(99,102,241,0.12); border-color: {ACCENT_LIGHT}; color: palette(window-text); }}
+QPushButton[kind="primary"]:pressed {{ background: rgba(99,102,241,0.20); border-color: {ACCENT}; color: palette(window-text); }}
+QPushButton[kind="primary"]:focus {{ border-color: {ACCENT_LIGHT}; }}
 QPushButton[kind="primary"]:disabled {{ background: transparent; color: palette(mid); border: 1.5px solid palette(midlight); }}
 QPushButton[kind="success"] {{ background: transparent; color: palette(window-text); border: 1.5px solid #10b981; }}
-QPushButton[kind="success"]:hover {{ background: rgba(16,185,129,0.12); border: 2px solid #34d399; color: palette(window-text); }}
-QPushButton[kind="success"]:pressed {{ background: rgba(16,185,129,0.20); border: 2px solid #10b981; }}
+QPushButton[kind="success"]:hover {{ background: rgba(16,185,129,0.12); border-color: #34d399; color: palette(window-text); }}
+QPushButton[kind="success"]:pressed {{ background: rgba(16,185,129,0.20); border-color: #10b981; }}
 QPushButton[kind="success"]:disabled {{ background: transparent; color: palette(mid); border: 1.5px solid palette(midlight); }}
 QPushButton[kind="danger"] {{ background: transparent; color: palette(window-text); border: 1.5px solid #ef4444; }}
-QPushButton[kind="danger"]:hover {{ background: rgba(239,68,68,0.12); border: 2px solid #f87171; color: palette(window-text); }}
-QPushButton[kind="danger"]:pressed {{ background: rgba(239,68,68,0.20); border: 2px solid #ef4444; }}
+QPushButton[kind="danger"]:hover {{ background: rgba(239,68,68,0.12); border-color: #f87171; color: palette(window-text); }}
+QPushButton[kind="danger"]:pressed {{ background: rgba(239,68,68,0.20); border-color: #ef4444; }}
 QPushButton[kind="danger"]:disabled {{ background: transparent; color: palette(mid); border: 1.5px solid palette(midlight); }}
-QPushButton[kind="ghost"] {{ background: transparent; color: palette(window-text); border: 1px solid transparent; padding: 6px 10px; border-radius: 8px; }}
+QPushButton[kind="ghost"] {{ background: transparent; color: palette(window-text); border: 1.5px solid transparent; padding: 6px 10px; border-radius: 6px; }}
 QPushButton[kind="ghost"]:hover {{ background: {ACCENT_RGBA_HOVER}; border-color: rgba(99,102,241,0.45); color: palette(window-text); }}
-QPushButton[kind="secondary"] {{ background: transparent; color: palette(window-text); border: 1.5px solid rgba(99,102,241,0.48); border-radius: 8px; padding: 7px 14px; font-weight: 700; }}
-QPushButton[kind="secondary"]:hover {{ background: rgba(99,102,241,0.10); border: 2px solid {ACCENT_LIGHT}; color: palette(window-text); }}
+QPushButton[kind="secondary"] {{ background: transparent; color: palette(window-text); border: 1.5px solid rgba(99,102,241,0.48); border-radius: 6px; padding: 7px 14px; font-weight: 600; }}
+QPushButton[kind="secondary"]:hover {{ background: rgba(99,102,241,0.10); border-color: {ACCENT_LIGHT}; color: palette(window-text); }}
 QPushButton[kind="secondary"]:pressed {{ background: {ACCENT_RGBA_SELECTED}; border-color: {ACCENT}; }}
-QPushButton[kind="secondary"]:checked {{ background: rgba(99,102,241,0.24); color: palette(window-text); border: 2px solid {ACCENT_LIGHT}; }}
+QPushButton[kind="secondary"]:checked {{ background: rgba(99,102,241,0.24); color: palette(window-text); border-color: {ACCENT_LIGHT}; }}
 QPushButton[kind="secondary"]:disabled {{ background: transparent; color: palette(mid); border: 1.5px solid palette(midlight); }}
-QPushButton[kind="icon"] {{ background: transparent; color: palette(window-text); border: none; border-radius: 4px; font-size: 13px; padding: 2px; }}
+QPushButton[kind="icon"] {{ background: transparent; color: palette(window-text); border: none; border-radius: 6px; font-size: 13px; padding: 2px; }}
 QPushButton[kind="icon"]:hover {{ background: {ACCENT_RGBA_HOVER}; color: palette(window-text); }}
 QPushButton[kind="icon"]:checked {{ background: {ACCENT_RGBA_SELECTED}; color: palette(text); }}
 QPushButton[kind="icon"]:disabled {{ color: palette(mid); background: transparent; }}
+QPushButton[accentLabel="true"] {{ color: {accent_label}; font-weight: 700; }}
+QPushButton[accentLabel="true"]:hover {{ color: {accent_label}; }}
+QRadioButton[accentLabel="true"] {{ color: {accent_label}; font-weight: 700; }}
 """
 
 
@@ -368,7 +377,7 @@ def _inputs_qss():
     return f"""
 QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QDateEdit, QTimeEdit {{ background: palette(base); color: palette(window-text); border: 1px solid palette(mid); border-radius: 6px; padding: 6px 10px; font-size: {BASE_FONT_PT}dpt; selection-background-color: {ACCENT}; selection-color: #ffffff; }}
 QLineEdit:hover, QComboBox:hover, QSpinBox:hover, QDoubleSpinBox:hover {{ border-color: {ACCENT_LIGHT}; }}
-QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus {{ border-color: {ACCENT_LIGHT}; }}
+QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus, QDateEdit:focus, QTimeEdit:focus {{ border: 1.5px solid {ACCENT}; }}
 QComboBox::drop-down {{ border: none; width: 24px; }}
 QComboBox::down-arrow {{ image: none; border-left: 5px solid transparent; border-right: 5px solid transparent; border-top: 6px solid palette(window-text); }}
 QComboBox QAbstractItemView {{ background: palette(base); color: palette(window-text); border: 1px solid palette(mid); border-radius: 4px; selection-background-color: {ACCENT}; selection-color: #ffffff; outline: none; }}
@@ -390,20 +399,22 @@ QTableCornerButton::section {{ background: palette(highlight); border: none; }}
 def _lists_qss():
     """Perform lists qss."""
     return f"""
-QListWidget, QListView {{ background: palette(window); color: palette(window-text); border: 1px solid palette(midlight); border-radius: 8px; font-size: {BASE_FONT_PT}dpt; outline: none; }}
+QListWidget, QListView {{ background: palette(window); color: palette(window-text); border: 1px solid palette(midlight); border-radius: 6px; font-size: {BASE_FONT_PT}dpt; outline: none; }}
+QListWidget:focus, QListView:focus {{ border-color: {ACCENT}; }}
 QListWidget::item, QListView::item {{ padding: 6px 10px; border-radius: 4px; }}
 QListWidget::item:hover, QListView::item:hover {{ background: {ACCENT_RGBA_HOVER}; }}
 QListWidget::item:selected, QListView::item:selected {{ background: {ACCENT_RGBA_SELECTED}; color: palette(text); }}
 """
 
 
-def _tabs_qss():
+def _tabs_qss(mode=None):
     """Perform tabs qss."""
+    t = mode_tokens(mode)
     return f"""
 QTabWidget::pane {{ border: 1px solid palette(midlight); border-radius: 6px; background: palette(window); top: -1px; }}
-QTabBar::tab {{ background: transparent; color: palette(window-text); padding: 8px 14px; border: none; border-bottom: 2px solid transparent; font-weight: 700; font-size: {BASE_FONT_PT}dpt; }}
+QTabBar::tab {{ background: transparent; color: palette(dark); padding: 8px 14px; border: none; border-bottom: 2px solid transparent; font-weight: 600; font-size: {BASE_FONT_PT}dpt; }}
 QTabBar::tab:hover {{ color: palette(window-text); }}
-QTabBar::tab:selected {{ color: {ACCENT}; border-bottom: 2px solid {ACCENT}; }}
+QTabBar::tab:selected {{ color: {t["text_bright"]}; border-bottom: 2px solid {ACCENT}; font-weight: 700; }}
 """
 
 
@@ -429,13 +440,13 @@ def _cards_qss(mode=None):
     # desktop -> backend dependency for two hex values. Keep them in sync.
     chart_canvas = CHART_CANVAS[t["chart_canvas_key"]]
     return f"""
-QFrame#kpi_card, QFrame#stat_card {{ background: palette(alternate-base); border: 1px solid palette(midlight); border-radius: 12px; }}
+QFrame#kpi_card, QFrame#stat_card {{ background: palette(alternate-base); border: 1px solid palette(midlight); border-radius: 10px; }}
 QFrame#stat_card:hover {{ border: 1px solid {ACCENT}; }}
 QLabel#stat_icon_badge {{ font-size: 18px; padding: 6px 8px; border-radius: 8px; background: {t["hero_badge_bg"]}; }}
 QFrame#home_hero {{ background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 {t["hero_bg"]}, stop:1 {t["hero_bg_end"]}); border: 1px solid {t["hero_border"]}; border-radius: 14px; }}
 QFrame#home_resume_bar {{ background: {t["resume_bg"]}; border: 1px solid {t["resume_border"]}; border-radius: 10px; }}
 QFrame#home_resume_bar QLabel {{ color: {t["resume_text"]}; background: transparent; border: none; }}
-QFrame#home_sessions_card {{ background: palette(alternate-base); border: 1px solid palette(midlight); border-radius: 12px; }}
+QFrame#home_sessions_card {{ background: palette(alternate-base); border: 1px solid palette(midlight); border-radius: 10px; }}
 QFrame#home_empty_state {{ background: transparent; border: 1px dashed {t["empty_border"]}; border-radius: 10px; }}
 /* The KPI dialog's live preview card, and the inline notice that replaces it
    when the chosen metric cannot be calculated. The notice is a calm warning
@@ -445,7 +456,7 @@ QFrame#kpi_preview {{ background: palette(alternate-base); border: 1px solid pal
 QFrame#kpi_preview_error {{ background: {WARNING_RGBA}; border: 1px solid {WARNING_RGBA_BORDER}; border-radius: 8px; }}
 QLabel#kpi_preview_error_icon {{ color: #f59e0b; font-size: 15pt; background: transparent; border: none; }}
 QLabel#kpi_preview_error_title {{ color: palette(window-text); font-size: 10.5pt; font-weight: 700; background: transparent; border: none; }}
-QLabel#kpi_preview_error_detail {{ color: palette(window-text); opacity: 0.72; font-size: 9.5pt; background: transparent; border: none; }}
+QLabel#kpi_preview_error_detail {{ color: palette(dark); font-size: 9.5pt; background: transparent; border: none; }}
 QFrame#chart_card {{ background: {chart_canvas}; border: 1px solid palette(midlight); border-radius: 10px; }}
 QLabel#welcome_banner {{ background: palette(alternate-base); border: 1px solid palette(midlight); border-radius: 8px; padding: 16px; color: palette(window-text); }}
 QFrame#welcome_banner {{ background: palette(alternate-base); border: 1px solid palette(midlight); border-radius: 8px; }}
@@ -486,13 +497,8 @@ def _scroll_split_qss():
 QScrollArea { background: transparent; border: none; }
 QSplitter::handle { background: palette(midlight); }
 QSplitter::handle:hover { background: palette(mid); }
-QSplitter[style="analysis_v"]::handle { background: #1e293b; }
-QSplitter[style="analysis_v"]::handle:hover { background: #334155; }
 QSplitter::handle:horizontal { width: 6px; }
 QSplitter::handle:vertical { height: 6px; }
-
-/* Tab buttons (+/x) restyle */
-QTabBar::tab { padding: 6px 10px; }
 """
 
 
@@ -509,12 +515,12 @@ def _chrome_qss(mode=None):
     """Perform chrome qss."""
     t = mode_tokens(mode)
     return f"""
-QScrollBar:vertical {{ background: palette(window); width: 12px; margin: 0; }}
-QScrollBar::handle:vertical {{ background: palette(mid); border-radius: 6px; min-height: 24px; }}
+QScrollBar:vertical {{ background: {t["scrollbar_bg"]}; width: 10px; margin: 0; }}
+QScrollBar::handle:vertical {{ background: {t["scrollbar_handle"]}; border-radius: 5px; min-height: 24px; }}
 QScrollBar::handle:vertical:hover {{ background: {ACCENT_LIGHT}; }}
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
-QScrollBar:horizontal {{ background: palette(window); height: 12px; margin: 0; }}
-QScrollBar::handle:horizontal {{ background: palette(mid); border-radius: 6px; min-width: 24px; }}
+QScrollBar:horizontal {{ background: {t["scrollbar_bg"]}; height: 10px; margin: 0; }}
+QScrollBar::handle:horizontal {{ background: {t["scrollbar_handle"]}; border-radius: 5px; min-width: 24px; }}
 QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{ width: 0; }}
 QScrollBar::add-page, QScrollBar::sub-page {{ background: none; }}
 QToolTip {{ background: {t["tooltip_bg"]}; color: {t["text"]}; border: 1px solid {t["border"]}; padding: 4px 8px; border-radius: 4px; }}
@@ -631,6 +637,22 @@ def _make_theme_aware_fusion_style():
 
         def clear_icon_cache(self) -> None:
             self._icon_cache.clear()
+
+        def polish(self, widget):
+            super().polish(widget)
+            try:
+                from PySide6.QtWidgets import QAbstractItemView, QComboBox
+                if isinstance(widget, QComboBox) and not widget.property("_ly_combo_tuned"):
+                    widget.setProperty("_ly_combo_tuned", True)
+                    if widget.maxVisibleItems() == 10:
+                        widget.setMaxVisibleItems(16)
+                    view = widget.view()
+                    if view is not None:
+                        if hasattr(view, "setUniformItemSizes"):
+                            view.setUniformItemSizes(True)
+                        view.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
+            except Exception:
+                pass
 
         @staticmethod
         def _is_washed_out_light_mono(pm: QPixmap) -> bool:

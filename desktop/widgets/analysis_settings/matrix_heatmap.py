@@ -203,52 +203,57 @@ class MatrixHeatmapSettings(CorrelationSettings):
         the combo would then show item 0 while collect_values() still returned
         the stale name.
         """
-        v = values or {}
-        for key, attr, dflt in (('index_col', '_combo_index', ''),
-                                ('columns_col', '_combo_columns_col', ''),
-                                ('values_col', '_combo_values', ''),
-                                ('agg', '_combo_magg', MATRIX_AGGS[0]),
-                                ('sort_rows', '_combo_msort', MATRIX_SORTS[0])):
-            self._pending[key] = v.get(key, dflt)
-            w = getattr(self, attr, None)
-            if w is None:
-                continue
-            try:
-                w.blockSignals(True)
-                want = str(self._pending.get(key) if self._pending.get(key) is not None else dflt)
-                items = [w.itemText(i) for i in range(w.count())]
-                if want in items:
-                    w.setCurrentText(want)
-                elif items:
-                    w.setCurrentIndex(0)
-                w.blockSignals(False)
-            except Exception:
-                pass
-        self._pending['top_n_rows'] = int(v.get('top_n_rows') or 0)
-        if getattr(self, 'supports_row_hierarchy', False):
-            hierarchy = [c for c in (v.get('row_hierarchy') or [])
-                         if c in (self._all_cols or [])][:3]
-            self._pending['row_hierarchy'] = hierarchy
-            for level in range(3):
-                w = getattr(self, f'_combo_row_level_{level}', None)
-                if w is not None:
-                    w.blockSignals(True)
-                    w.setCurrentText(hierarchy[level] if level < len(hierarchy) else NONE_SENTINEL)
-                    w.blockSignals(False)
-        w = getattr(self, '_spin_topn', None)
-        if w is not None:
-            try:
-                w.blockSignals(True)
-                w.setValue(self._pending['top_n_rows'])
-                w.blockSignals(False)
-            except Exception:
-                pass
-        # The inherited page keeps its own 'x' list; keep it consistent so a
-        # later super() call does not see a stale value.
+        _prev_suppress = getattr(self, '_suppress', False)
+        self._suppress = True
         try:
-            self._pending['x'] = list(v.get('x', []) or [])
-        except Exception:
-            pass
+            v = values or {}
+            for key, attr, dflt in (('index_col', '_combo_index', ''),
+                                    ('columns_col', '_combo_columns_col', ''),
+                                    ('values_col', '_combo_values', ''),
+                                    ('agg', '_combo_magg', MATRIX_AGGS[0]),
+                                    ('sort_rows', '_combo_msort', MATRIX_SORTS[0])):
+                self._pending[key] = v.get(key, dflt)
+                w = getattr(self, attr, None)
+                if w is None:
+                    continue
+                try:
+                    w.blockSignals(True)
+                    want = str(self._pending.get(key) if self._pending.get(key) is not None else dflt)
+                    items = [w.itemText(i) for i in range(w.count())]
+                    if want in items:
+                        w.setCurrentText(want)
+                    elif items:
+                        w.setCurrentIndex(0)
+                    w.blockSignals(False)
+                except Exception:
+                    pass
+            self._pending['top_n_rows'] = int(v.get('top_n_rows') or 0)
+            if getattr(self, 'supports_row_hierarchy', False):
+                hierarchy = [c for c in (v.get('row_hierarchy') or [])
+                             if c in (self._all_cols or [])][:3]
+                self._pending['row_hierarchy'] = hierarchy
+                for level in range(3):
+                    w = getattr(self, f'_combo_row_level_{level}', None)
+                    if w is not None:
+                        w.blockSignals(True)
+                        w.setCurrentText(hierarchy[level] if level < len(hierarchy) else NONE_SENTINEL)
+                        w.blockSignals(False)
+            w = getattr(self, '_spin_topn', None)
+            if w is not None:
+                try:
+                    w.blockSignals(True)
+                    w.setValue(self._pending['top_n_rows'])
+                    w.blockSignals(False)
+                except Exception:
+                    pass
+            # The inherited page keeps its own 'x' list; keep it consistent so a
+            # later super() call does not see a stale value.
+            try:
+                self._pending['x'] = list(v.get('x', []) or [])
+            except Exception:
+                pass
+        finally:
+            self._suppress = _prev_suppress
 
     def _on_row_hierarchy(self, _level):
         """Handle the row hierarchy event."""

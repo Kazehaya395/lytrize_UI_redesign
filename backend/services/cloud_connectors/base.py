@@ -167,7 +167,13 @@ class CloudProvider(ABC):
         """Return signed-in email/display label, or empty string if signed out."""
 
     @abstractmethod
-    def authenticate(self, *, force_interactive: bool = False, cancel_event: Optional[Event] = None) -> str:
+    def authenticate(
+        self,
+        *,
+        force_interactive: bool = False,
+        interactive: bool = True,
+        cancel_event: Optional[Event] = None,
+    ) -> str:
         """Ensure a valid access token exists (refresh silently or run browser OAuth)."""
 
     @abstractmethod
@@ -175,7 +181,7 @@ class CloudProvider(ABC):
         """Remove locally persisted tokens for this provider."""
 
     @abstractmethod
-    def check_metadata(self, file_ref: CloudFileRef) -> RemoteChangeResult:
+    def check_metadata(self, file_ref: CloudFileRef, *, interactive: bool = True) -> RemoteChangeResult:
         """Perform a lightweight remote metadata check without downloading file content."""
 
     @abstractmethod
@@ -183,6 +189,7 @@ class CloudProvider(ABC):
         self,
         file_ref: CloudFileRef,
         *,
+        interactive: bool = True,
         progress_cb: Optional[ProgressCallback] = None,
         cancel_event: Optional[Event] = None,
     ) -> Path:

@@ -153,6 +153,33 @@ def _parse_http_error(exc: urllib.error.HTTPError) -> tuple[int, str, Dict[str, 
     return status, text, parsed
 
 
+def _parse_retry_after_seconds(raw_val, default: float = 60.0) -> float:
+    """Parse HTTP Retry-After header (numeric seconds or RFC 7231 HTTP-date)."""
+    if not raw_val:
+        return default
+    txt = str(raw_val).strip()
+    try:
+        return max(1.0, min(300.0, float(txt)))
+    except ValueError:
+        pass
+    try:
+        from email.utils import parsedate_to_datetime
+        import datetime as _dt
+        dt = parsedate_to_datetime(txt)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=_dt.timezone.utc)
+        delta = (dt - _dt.datetime.now(_dt.timezone.utc)).total_seconds()
+        return max(1.0, min(300.0, float(delta)))
+    except Exception:
+        return default
+
+
+def _https_urlopen(req, *, timeout: float = 25.0):
+    """Execute HTTP request via HTTPS-only redirect opener (strips cross-host auth)."""
+    opener = urllib.request.build_opener(_StripAuthRedirectHandler())
+    return opener.open(req, timeout=timeout)
+
+
 class MSGraphProvider(CloudProvider):
     """Unified Microsoft OneDrive (Personal/Business) & SharePoint provider."""
 
@@ -169,7 +196,9 @@ class MSGraphProvider(CloudProvider):
         """Initialize the instance and its state."""
         self.provider_id = "sharepoint" if provider_id == "sharepoint" else "onedrive"
         self.display_name = "SharePoint" if self.provider_id == "sharepoint" else "Microsoft OneDrive"
-        self._store = token_store or LocalTokenStore()
+        self._store = token_store
+        self._auth_lock = threading.RLock()
+        self._auth_epoch = 0 or LocalTokenStore()
         self._client_id = client_id if client_id is not None else creds.get_ms_client_id()
 
     def _require_configured(self) -> None:
@@ -207,15 +236,18 @@ class MSGraphProvider(CloudProvider):
         )
         return app, cache
 
-    def _save_msal_cache(self, cache, *, account: Optional[Dict[str, Any]] = None) -> None:
-        """Save msal cache."""
-        existing = self._store.get_tokens(_TOKEN_STORE_KEY) or {}
-        if getattr(cache, "has_state_changed", False) or account:
-            existing["msal_cache"] = cache.serialize()
-            if account:
-                existing["account_email"] = str(account.get("username") or existing.get("account_email") or "")
-                existing["tenant_id"] = str(account.get("realm") or existing.get("tenant_id") or "")
-            self._store.set_tokens(_TOKEN_STORE_KEY, existing)
+    def _save_msal_cache(self, cache, *, account: Optional[Dict[str, Any]] = None, expected_epoch: Optional[int] = None) -> None:
+        """Save msal cache (guarded against concurrent sign_out)."""
+        with self._auth_lock:
+            if expected_epoch is not None and self._auth_epoch != expected_epoch:
+                return
+            existing = self._store.get_tokens(_TOKEN_STORE_KEY) or {}
+            if getattr(cache, "has_state_changed", False) or account:
+                existing["msal_cache"] = cache.serialize()
+                if account:
+                    existing["account_email"] = str(account.get("username") or existing.get("account_email") or "")
+                    existing["tenant_id"] = str(account.get("realm") or existing.get("tenant_id") or "")
+                self._store.set_tokens(_TOKEN_STORE_KEY, existing)
 
     def is_authenticated(self) -> bool:
         """Return whether authenticated."""
@@ -235,7 +267,9 @@ class MSGraphProvider(CloudProvider):
 
     def sign_out(self) -> None:
         """Perform sign out."""
-        self._store.delete_tokens(_TOKEN_STORE_KEY)
+        with self._auth_lock:
+            self._auth_epoch += 1
+            self._store.delete_tokens(_TOKEN_STORE_KEY)
 
     # ------------------------------------------------------------------
     # Authentication (MSAL PKCE + Silent Refresh + Incremental Consent)
@@ -246,16 +280,19 @@ class MSGraphProvider(CloudProvider):
         *,
         force_interactive: bool = False,
         force_refresh: bool = False,
+        interactive: bool = True,
         cancel_event: Optional[threading.Event] = None,
         scopes: Optional[List[str]] = None,
     ) -> str:
         """Perform authenticate."""
+        with self._auth_lock:
+            _start_epoch = self._auth_epoch
         req_scopes = list(scopes or (SHAREPOINT_SCOPES if self.provider_id == "sharepoint" else ONEDRIVE_SCOPES))
         app, cache = self._load_msal_app()
         accounts = app.get_accounts()
         result: Optional[Dict[str, Any]] = None
 
-        if not force_interactive and accounts:
+        if (not force_interactive or not interactive) and accounts:
             try:
                 result = app.acquire_token_silent(req_scopes, account=accounts[0], force_refresh=force_refresh)
             except Exception as exc:
@@ -264,6 +301,11 @@ class MSGraphProvider(CloudProvider):
                 log.debug("MSAL silent token acquisition failed: %s", exc)
 
         if not result or "access_token" not in result:
+            if not interactive:
+                raise CloudAuthError(
+                    f"{self.display_name} sign-in is required or has expired. "
+                    f"Reconnect via Import -> {self.display_name}."
+                )
             if cancel_event is not None and cancel_event.is_set():
                 raise CloudCancelledError("Microsoft sign-in cancelled.")
             try:
@@ -301,7 +343,7 @@ class MSGraphProvider(CloudProvider):
 
         accts_after = app.get_accounts()
         acct = accts_after[0] if accts_after else None
-        self._save_msal_cache(cache, account=acct)
+        self._save_msal_cache(cache, account=acct, expected_epoch=_start_epoch)
         return str(result["access_token"])
 
     # ------------------------------------------------------------------
@@ -314,16 +356,17 @@ class MSGraphProvider(CloudProvider):
         *,
         scopes: List[str],
         extra_headers: Optional[Dict[str, str]] = None,
+        interactive: bool = True,
         _retried: bool = False,
     ) -> tuple[int, Dict[str, Any]]:
         """Perform graph get json."""
-        token = self.authenticate(scopes=scopes)
+        token = self.authenticate(scopes=scopes, interactive=interactive)
         headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
         if extra_headers:
             headers.update(extra_headers)
         req = urllib.request.Request(url, headers=headers)
         try:
-            with urllib.request.urlopen(req, timeout=25) as resp:
+            with _https_urlopen(req, timeout=25) as resp:
                 status = int(getattr(resp, "status", 200) or 200)
                 body = resp.read().decode("utf-8", errors="replace")
                 return status, (json.loads(body) if body else {})
@@ -332,10 +375,21 @@ class MSGraphProvider(CloudProvider):
             if status == 304:
                 return 304, {}
             if status == 401 and not _retried:
-                self.authenticate(force_interactive=False, force_refresh=True, scopes=scopes)
-                return self._graph_get_json(url, scopes=scopes, extra_headers=extra_headers, _retried=True)
+                self.authenticate(
+                    force_interactive=False,
+                    force_refresh=True,
+                    interactive=interactive,
+                    scopes=scopes,
+                )
+                return self._graph_get_json(
+                    url,
+                    scopes=scopes,
+                    extra_headers=extra_headers,
+                    interactive=interactive,
+                    _retried=True,
+                )
             if status == 429:
-                retry_after = float(exc.headers.get("Retry-After") or 60.0)
+                retry_after = _parse_retry_after_seconds(exc.headers.get("Retry-After"), 60.0)
                 raise CloudRateLimitError("Microsoft Graph rate limit reached.", retry_after=retry_after) from exc
             err_obj = parsed.get("error") if isinstance(parsed.get("error"), dict) else {}
             msg = err_obj.get("message") or text[:240]
@@ -514,11 +568,16 @@ class MSGraphProvider(CloudProvider):
         """Perform scopes for ref."""
         return SHAREPOINT_SCOPES if (file_ref.provider == "sharepoint" or file_ref.site_id) else ONEDRIVE_SCOPES
 
-    def check_metadata(self, file_ref: CloudFileRef) -> RemoteChangeResult:
+    def check_metadata(self, file_ref: CloudFileRef, *, interactive: bool = True) -> RemoteChangeResult:
         """Check metadata."""
         url = f"{self._item_base_url(file_ref)}?$select=id,name,size,lastModifiedDateTime,eTag,file"
         extra = {"If-None-Match": file_ref.etag} if file_ref.etag else None
-        status, data = self._graph_get_json(url, scopes=self._scopes_for_ref(file_ref), extra_headers=extra)
+        status, data = self._graph_get_json(
+            url,
+            scopes=self._scopes_for_ref(file_ref),
+            extra_headers=extra,
+            interactive=interactive,
+        )
         if status == 304:
             return RemoteChangeResult(
                 changed=False,
@@ -558,13 +617,14 @@ class MSGraphProvider(CloudProvider):
         self,
         file_ref: CloudFileRef,
         *,
+        interactive: bool = True,
         progress_cb: Optional[ProgressCallback] = None,
         cancel_event: Optional[threading.Event] = None,
         _retried: bool = False,
     ) -> pathlib.Path:
         """Download to cache."""
         scopes = self._scopes_for_ref(file_ref)
-        token = self.authenticate(scopes=scopes, cancel_event=cancel_event)
+        token = self.authenticate(scopes=scopes, interactive=interactive, cancel_event=cancel_event)
         prov = file_ref.provider or self.provider_id
         cache_dir = get_cloud_cache_dir(prov)
 
@@ -611,15 +671,21 @@ class MSGraphProvider(CloudProvider):
             self._safe_unlink(part_path)
             status, text, parsed = _parse_http_error(exc)
             if status == 401 and not _retried:
-                self.authenticate(force_refresh=True, scopes=scopes, cancel_event=cancel_event)
+                self.authenticate(
+                    force_refresh=True,
+                    interactive=interactive,
+                    scopes=scopes,
+                    cancel_event=cancel_event,
+                )
                 return self.download_to_cache(
                     file_ref,
+                    interactive=interactive,
                     progress_cb=progress_cb,
                     cancel_event=cancel_event,
                     _retried=True,
                 )
             if status == 429:
-                retry_after = float(exc.headers.get("Retry-After") or 60.0)
+                retry_after = _parse_retry_after_seconds(exc.headers.get("Retry-After"), 60.0)
                 raise CloudRateLimitError("Microsoft Graph rate limit reached.", retry_after=retry_after) from exc
             err_obj = parsed.get("error") if isinstance(parsed.get("error"), dict) else {}
             msg = err_obj.get("message") or text[:200]

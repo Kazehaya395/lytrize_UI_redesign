@@ -33,9 +33,9 @@ can express, and all of which the service's ``time_series`` branch reads by
 name.
 """
 from __future__ import annotations
-from PySide6.QtWidgets import QWidget, QVBoxLayout, QComboBox, QCheckBox
-from .base import (hint_label, cap_widget, slider_with_readout, page_root,
-                   section_box, grid_row, FlowGrid, GEN_W, HINT_GAP)
+from PySide6.QtWidgets import QWidget, QVBoxLayout, QComboBox, QCheckBox, QLabel, QLineEdit
+from .base import (hint_label, cap_widget, slider_with_readout, multi_select_combo,
+                   page_root, section_box, grid_row, FlowGrid, GEN_W, HINT_GAP)
 from .statistical import StatisticalSettings, NONE_SENTINEL
 from .categorical import AGGS
 
@@ -60,8 +60,8 @@ class TimeSeriesSettings(StatisticalSettings):
         # The template's x/y/palette shape is wrong for a time series: the date
         # column is a single choice (a line needs one x), the metric is one
         # column, and there are three scalars the template has no field for.
-        self._pending = {'x': None, 'y': None, 'date_part': DATE_PARTS[0],
-                         'agg': AGGS[0], 'dual_y_ts': NONE_SENTINEL,
+        self._pending = {'x': None, 'y': [], 'date_part': DATE_PARTS[0],
+                         'agg': AGGS[0], 'dual_y_ts': [],
                          'dual_y_agg': AGGS[0], 'palette': None}
         for attr in ('_combo_x', '_combo_y', '_combo_dpart', '_combo_agg',
                      '_combo_dual', '_combo_dualagg', '_combo_palette',
@@ -110,10 +110,24 @@ class TimeSeriesSettings(StatisticalSettings):
         flow.add_section(box)
 
         nums = list(self._num_cols or [])
-        box, self._combo_y = self._combo_section(
-            'Metric', 'Value to plot over time',
-            nums if nums else [''], nums[0] if nums else '', self._on_y)
-        flow.add_section(box)
+        mbody = QWidget()
+        ml = QVBoxLayout(mbody)
+        ml.setContentsMargins(0, 0, 0, 0)
+        ml.setSpacing(HINT_GAP)
+        self._combo_y = multi_select_combo(nums)
+        cap_widget(self._combo_y, GEN_W)
+        default_y = list(self._pending.get('y') or (nums[:1] if nums else []))
+        try:
+            self._combo_y.set_selection(default_y)
+        except Exception:
+            pass
+        try:
+            self._combo_y.selection_changed.connect(self._on_y)
+        except Exception:
+            pass
+        ml.addWidget(self._combo_y)
+        ml.addStretch()
+        flow.add_section(section_box('Metrics', mbody, 'One or more numeric columns to plot over time'))
 
         box, self._combo_dpart = self._combo_section(
             'Granularity', 'None keeps the raw dates',
@@ -125,10 +139,24 @@ class TimeSeriesSettings(StatisticalSettings):
             AGGS, AGGS[0], self._on_agg)
         flow.add_section(box)
 
-        box, self._combo_dual = self._combo_section(
-            'Secondary Y-Axis', 'None = disabled.',
-            [NONE_SENTINEL] + nums, NONE_SENTINEL, self._on_dual)
-        flow.add_section(box)
+        dbody = QWidget()
+        dl = QVBoxLayout(dbody)
+        dl.setContentsMargins(0, 0, 0, 0)
+        dl.setSpacing(HINT_GAP)
+        self._combo_dual = multi_select_combo(nums)
+        cap_widget(self._combo_dual, GEN_W)
+        default_dual = list(self._pending.get('dual_y_ts') or [])
+        try:
+            self._combo_dual.set_selection(default_dual)
+        except Exception:
+            pass
+        try:
+            self._combo_dual.selection_changed.connect(self._on_dual)
+        except Exception:
+            pass
+        dl.addWidget(self._combo_dual)
+        dl.addStretch()
+        flow.add_section(section_box('Secondary Y-Axis', dbody, 'Optional metrics on the right Y-axis (empty = disabled)'))
 
         box, self._combo_dualagg = self._combo_section(
             'Secondary Agg', 'Aggregation for the secondary axis',
@@ -145,14 +173,24 @@ class TimeSeriesSettings(StatisticalSettings):
         self._sync_pending()
         return root
 
+    @staticmethod
+    def _norm_cols(raw) -> list[str]:
+        if raw in (None, '', NONE_SENTINEL):
+            return []
+        if isinstance(raw, str):
+            return [raw] if raw not in ('', NONE_SENTINEL) else []
+        return [str(c) for c in raw if c not in (None, '', NONE_SENTINEL)]
+
     def _sync_pending(self):
         """Pull every Generate control's value into ``_pending``."""
         try:
             self._on_x(self._combo_x.currentText())
-            self._on_y(self._combo_y.currentText())
+            if self._combo_y is not None:
+                self._pending['y'] = list(self._combo_y.current_selected())
             self._on_date_part(self._combo_dpart.currentText())
             self._on_agg(self._combo_agg.currentText())
-            self._on_dual(self._combo_dual.currentText())
+            if self._combo_dual is not None:
+                self._pending['dual_y_ts'] = list(self._combo_dual.current_selected())
             self._on_dual_agg(self._combo_dualagg.currentText())
             self._on_palette(self._combo_palette.currentText())
         except Exception:
@@ -164,9 +202,9 @@ class TimeSeriesSettings(StatisticalSettings):
         self._pending['x'] = str(text) if text else None
         self._mark_dirty(emit=True)
 
-    def _on_y(self, text):
+    def _on_y(self, cols):
         """Handle the y event."""
-        self._pending['y'] = str(text) if text else None
+        self._pending['y'] = self._norm_cols(cols)
         self._mark_dirty(emit=True)
 
     def _on_date_part(self, text):
@@ -179,9 +217,9 @@ class TimeSeriesSettings(StatisticalSettings):
         self._pending['agg'] = str(text)
         self._mark_dirty(emit=True)
 
-    def _on_dual(self, text):
+    def _on_dual(self, cols):
         """Handle the dual event."""
-        self._pending['dual_y_ts'] = '' if text == '' else str(text)
+        self._pending['dual_y_ts'] = self._norm_cols(cols)
         self._mark_dirty(emit=True)
 
     def _on_dual_agg(self, text):
@@ -199,10 +237,13 @@ class TimeSeriesSettings(StatisticalSettings):
     def collect_values(self):
         """The Generate values, keyed as the time-series service branch reads them."""
         p = self._pending
-        return {'x': p.get('x'), 'y': p.get('y'),
+        y_vals = self._norm_cols(p.get('y'))
+        dual_vals = self._norm_cols(p.get('dual_y_ts'))
+        return {'x': p.get('x'), 'y': y_vals,
                 'date_part': p.get('date_part', DATE_PARTS[0]),
                 'agg': p.get('agg', AGGS[0]),
-                'dual_y_ts': p.get('dual_y_ts', NONE_SENTINEL),
+                'dual_y_ts': dual_vals,
+                'dual_y_cols': dual_vals,
                 'dual_y_agg': p.get('dual_y_agg', AGGS[0]),
                 'palette': p.get('palette')}
 
@@ -213,36 +254,54 @@ class TimeSeriesSettings(StatisticalSettings):
         a stale name is skipped rather than displayed while still being returned
         by collect_values().
         """
-        v = values or {}
-        p = self._pending
-        for key, dflt in (('x', ''), ('y', ''), ('date_part', DATE_PARTS[0]),
-                          ('agg', AGGS[0]), ('dual_y_ts', NONE_SENTINEL),
-                          ('dual_y_agg', AGGS[0]), ('palette', '')):
-            raw = v.get(key, dflt)
-            if key in ('x', 'y') and isinstance(raw, (list, tuple)):
-                raw = raw[0] if raw else dflt
-            p[key] = raw if raw is not None else dflt
-        for attr, key, dflt in (('_combo_x', 'x', ''), ('_combo_y', 'y', ''),
-                                ('_combo_dpart', 'date_part', DATE_PARTS[0]),
-                                ('_combo_agg', 'agg', AGGS[0]),
-                                ('_combo_dual', 'dual_y_ts', NONE_SENTINEL),
-                                ('_combo_dualagg', 'dual_y_agg', AGGS[0]),
-                                ('_combo_palette', 'palette', '')):
-            w = getattr(self, attr, None)
-            if w is None:
-                continue
-            try:
-                w.blockSignals(True)
-                want = str(p.get(key) if p.get(key) is not None else dflt)
-                items = [w.itemText(i) for i in range(w.count())]
-                if want in items:
-                    w.setCurrentText(want)
-                elif items:
-                    w.setCurrentIndex(0)
-                w.blockSignals(False)
-            except Exception:
-                pass
-        self._sync_layout_palette_widget(p.get('palette'))
+        _prev_suppress = getattr(self, '_suppress', False)
+        self._suppress = True
+        try:
+            v = values or {}
+            p = self._pending
+            raw_x = v.get('x', v.get('x_cols', ''))
+            if isinstance(raw_x, (list, tuple)):
+                raw_x = raw_x[0] if raw_x else ''
+            p['x'] = raw_x or ''
+            p['y'] = self._norm_cols(v.get('y', v.get('y_cols', [])))
+            p['date_part'] = str(v.get('date_part') or DATE_PARTS[0])
+            p['agg'] = str(v.get('agg') or AGGS[0])
+            raw_dual = v.get('dual_y_cols', v.get('dual_y_ts', v.get('dual_y', v.get('dual_y_col', []))))
+            p['dual_y_ts'] = self._norm_cols(raw_dual)
+            p['dual_y_agg'] = str(v.get('dual_y_agg') or AGGS[0])
+            p['palette'] = v.get('palette') or ''
+            for attr, key, dflt in (('_combo_x', 'x', ''),
+                                    ('_combo_dpart', 'date_part', DATE_PARTS[0]),
+                                    ('_combo_agg', 'agg', AGGS[0]),
+                                    ('_combo_dualagg', 'dual_y_agg', AGGS[0]),
+                                    ('_combo_palette', 'palette', '')):
+                w = getattr(self, attr, None)
+                if w is None:
+                    continue
+                try:
+                    w.blockSignals(True)
+                    want = str(p.get(key) if p.get(key) is not None else dflt)
+                    items = [w.itemText(i) for i in range(w.count())]
+                    if want in items:
+                        w.setCurrentText(want)
+                    elif items:
+                        w.setCurrentIndex(0)
+                    w.blockSignals(False)
+                except Exception:
+                    pass
+            for attr, key in (('_combo_y', 'y'), ('_combo_dual', 'dual_y_ts')):
+                w = getattr(self, attr, None)
+                if w is None:
+                    continue
+                try:
+                    w.blockSignals(True)
+                    w.set_selection(list(p.get(key) or []))
+                    w.blockSignals(False)
+                except Exception:
+                    pass
+            self._sync_layout_palette_widget(p.get('palette'))
+        finally:
+            self._suppress = _prev_suppress
 
 
     def _add_line_rows(self, root):
@@ -286,5 +345,18 @@ class TimeSeriesSettings(StatisticalSettings):
         root = super().build_layout()
         masked = ("Bar mode", "Bar gap", "Units", "Decimals") if self._mask_number_format else ("Bar mode", "Bar gap")
         self._mask_rows(root, masked)
+        try:
+            y_row = self._le_y.parentWidget()
+            for lbl in y_row.findChildren(QLabel):
+                if lbl.text() == "Y-axis":
+                    lbl.setText("Y-axis (left)")
+                    break
+            col_lay = y_row.parentWidget().layout()
+            idx = col_lay.indexOf(y_row)
+            self._le_y2 = QLineEdit(str(self._layout_opts.get("y2_label", "") or ""))
+            self._le_y2.textChanged.connect(lambda t: self._set_layout(y2_label=t))
+            col_lay.insertWidget(idx + 1, grid_row("Y-axis (right)", self._le_y2))
+        except Exception:
+            pass
         self._add_line_rows(root)
         return root

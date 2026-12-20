@@ -113,6 +113,18 @@ SETTLE_INTERVAL_MS = 250
 SETTLE_OK_BASE = 2
 
 
+def _inject_export_mode_flag(html: str) -> str:
+    """Set window.__lytrizeExportMode = true before MapLibre GL initializes."""
+    flag_tag = "<script>window.__lytrizeExportMode=true;</script>"
+    if "__lytrizeExportMode" in html:
+        return html
+    idx = html.lower().find("<head>")
+    if idx >= 0:
+        ins = idx + len("<head>")
+        return html[:ins] + flag_tag + html[ins:]
+    return flag_tag + html
+
+
 def settle_required_oks(map_count: int) -> int:
     """Consecutive ready polls needed before capturing PNG or printing PDF."""
     return SETTLE_OK_BASE + 2 * max(0, int(map_count))
@@ -159,7 +171,8 @@ class OffscreenPdfExporter:
         tmp_dir = Path(tempfile.gettempdir()) / "lytrize_pdf_export"
         tmp_dir.mkdir(parents=True, exist_ok=True)
         html_path = tmp_dir / f"{self._safe_file}_print.html"
-        html_path.write_text(html, encoding="utf-8")
+        html_export = _inject_export_mode_flag(html)
+        html_path.write_text(html_export, encoding="utf-8")
         self._html_path = html_path
 
         view = QWebEngineView()
@@ -322,7 +335,8 @@ class OffscreenPngExporter:
         tmp_dir = Path(tempfile.gettempdir()) / "lytrize_png_export"
         tmp_dir.mkdir(parents=True, exist_ok=True)
         html_path = tmp_dir / f"{self._safe_file}_render.html"
-        html_path.write_text(html, encoding="utf-8")
+        html_export = _inject_export_mode_flag(html)
+        html_path.write_text(html_export, encoding="utf-8")
         self._html_path = html_path
 
         view = QWebEngineView()

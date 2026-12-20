@@ -54,9 +54,23 @@ CONDITIONAL_AGG_OPS = {"count_if", "sum_if", "avg_if", "pct_if"}
 ALL_AGG_OPS = STANDARD_AGG_OPS | CONDITIONAL_AGG_OPS
 
 _FORBIDDEN_SQL_RE = re.compile(
-    r"\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|TRUNCATE|REPLACE|COPY|"
-    r"ATTACH|DETACH|PRAGMA|MERGE|GRANT|REVOKE|EXECUTE|EXEC|CALL|VACUUM)\b",
+    r"\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|TRUNCATE|COPY|"
+    r"ATTACH|DETACH|PRAGMA|MERGE|GRANT|REVOKE|EXECUTE|EXEC|CALL|VACUUM)\b"
+    r"|\bREPLACE\s+INTO\b",
     re.IGNORECASE,
+)
+
+_FORBIDDEN_SQL_FILE_FN_RE = re.compile(
+    r"\b(READ_CSV|READ_PARQUET|READ_NDJSON|READ_JSON|READ_IPC|READ_AVRO|"
+    r"READ_EXCEL|SCAN_CSV|SCAN_PARQUET|SCAN_NDJSON|SCAN_IPC|GLOB)\s*\(",
+    re.IGNORECASE,
+)
+
+_SQL_STRING_OR_COMMENT_RE = re.compile(
+    r"'(?:''|[^'])*'"
+    r'|"(?:""|[^"])*"'
+    r'|--[^\n]*|/\*.*?\*/',
+    re.DOTALL,
 )
 
 # Table-wide / window helper macros supported inside post-aggregation formulas.
@@ -108,18 +122,29 @@ def validate_readonly_sql(sql_text: str) -> str:
     cleaned = str(sql_text or "").strip()
     if not cleaned:
         raise ValueError("SQL query cannot be empty.")
-    # Strip trailing semicolon only; reject embedded semicolons (multi-statement).
+    # Strip trailing semicolon only; mask quoted string literals & comments before validation.
     body = cleaned.rstrip(";").strip()
-    if ";" in body:
+
+    def _mask_token(m: re.Match) -> str:
+        tok = m.group(0)
+        if tok.startswith("'") or tok.startswith('"'):
+            return "''"
+        return " "
+
+    sanitized = _SQL_STRING_OR_COMMENT_RE.sub(_mask_token, body).strip()
+    if ";" in sanitized:
         raise ValueError("Only a single read-only SELECT statement is allowed (no embedded ';').")
-    # Remove single-line and block SQL comments before checking keywords.
-    no_comments = re.sub(r"--[^\n]*", " ", body)
-    no_comments = re.sub(r"/\*.*?\*/", " ", no_comments, flags=re.DOTALL).strip()
-    if not re.match(r"^(SELECT|WITH)\b", no_comments, re.IGNORECASE):
+    if not re.match(r"^(SELECT|WITH)\b", sanitized, re.IGNORECASE):
         raise ValueError("SQL query must start with SELECT or WITH (read-only queries only).")
-    m = _FORBIDDEN_SQL_RE.search(no_comments)
+    m = _FORBIDDEN_SQL_RE.search(sanitized)
     if m:
-        raise ValueError(f"Disallowed SQL keyword '{m.group(1).upper()}' in read-only query.")
+        kw = (m.group(1) or m.group(0)).strip().upper()
+        raise ValueError(f"Disallowed SQL keyword '{kw}' in read-only query.")
+    fm = _FORBIDDEN_SQL_FILE_FN_RE.search(sanitized)
+    if fm:
+        raise ValueError(
+            f"External file-reading function '{fm.group(1).upper()}()' is disallowed in read-only SQL mode."
+        )
     return body
 
 
@@ -172,7 +197,7 @@ def topological_derived_order(model: Any) -> List[str]:
         deps = extract_recipe_dependencies(recipe)
         # Also detect table names referenced in SQL mode against known derived tables.
         if str(recipe.get("mode") or "").lower() == "sql":
-            sql_txt = str(recipe.get("sql") or "")
+            sql_txt = _SQL_STRING_OR_COMMENT_RE.sub(" ", str(recipe.get("sql") or ""))
             for candidate in derived_names:
                 if candidate != name and re.search(rf"\b{re.escape(candidate)}\b", sql_txt):
                     if candidate not in deps:
@@ -257,7 +282,7 @@ def _apply_filters(df: "pl.DataFrame", filters: Sequence[dict]) -> "pl.DataFrame
         elif op in ("==", "=", "eq"):
             cond = expr_col == _cast_val(val)
         elif op in ("!=", "<>", "ne"):
-            cond = expr_col != _cast_val(val)
+            cond = ~(expr_col == _cast_val(val)).fill_null(False)
         elif op in (">", "gt"):
             cond = expr_col > _cast_val(val)
         elif op in (">=", "gte"):
@@ -277,7 +302,7 @@ def _apply_filters(df: "pl.DataFrame", filters: Sequence[dict]) -> "pl.DataFrame
                 s.strip() for s in str(val or "").split(",") if s.strip()
             ]
             items = [_cast_val(x) for x in items]
-            cond = ~expr_col.is_in(items)
+            cond = ~expr_col.is_in(items).fill_null(False)
         elif op == "contains":
             cond = expr_col.cast(pl.String).str.to_lowercase().str.contains(
                 str(val or "").lower(), literal=True
@@ -285,7 +310,7 @@ def _apply_filters(df: "pl.DataFrame", filters: Sequence[dict]) -> "pl.DataFrame
         elif op == "not_contains":
             cond = ~expr_col.cast(pl.String).str.to_lowercase().str.contains(
                 str(val or "").lower(), literal=True
-            )
+            ).fill_null(False)
         elif op == "between":
             if isinstance(val, (list, tuple)) and len(val) >= 2:
                 lo, hi = _cast_val(val[0]), _cast_val(val[1])
@@ -439,7 +464,7 @@ def _resolve_base_with_related(
     if len(req_cols) <= 1:
         return base_df
 
-    resolved = model.resolve_query_frame(source_table, req_cols)
+    resolved = model.resolve_query_frame(source_table, required_columns=req_cols)
     out = _coerce_df(resolved)
     rename_map: Dict[str, str] = {}
     for qual, alias in extra_aliases:
@@ -534,7 +559,7 @@ def _exec_summarize(model: Any, recipe: dict) -> "pl.DataFrame":
         elif op == "count_distinct":
             if not col or col not in df.columns:
                 raise ValueError(f"count_distinct '{out_name}' requires a valid column.")
-            agg_exprs.append(pl.col(col).n_unique().alias(out_name))
+            agg_exprs.append(pl.col(col).drop_nulls().n_unique().alias(out_name))
         elif op in ("sum", "avg", "mean", "median", "min", "max", "stddev", "first", "last"):
             if not col or col not in df.columns:
                 raise ValueError(f"Aggregation '{out_name}' ({op}) requires a valid column.")
@@ -674,16 +699,18 @@ def _exec_join(model: Any, recipe: dict) -> "pl.DataFrame":
     how = str(recipe.get("how") or "left").strip().lower()
 
     if left_key and right_key and left_tbl in model.tables and right_tbl in model.tables:
-        from services.dataset_composer import compose_join
-        res = compose_join(
-            model.get_frame(left_tbl),
-            model.get_frame(right_tbl),
-            left_on=[left_key],
-            right_on=[right_key],
-            how=how,
-            suffix=f"_{right_tbl}",
-        )
-        out = _coerce_df(res.frame)
+        from services.dataset_composer import ComposeSource, compose_join
+        fact_src = ComposeSource(name=left_tbl, frame=model.get_frame(left_tbl))
+        join_cfg = {
+            "dim_source": ComposeSource(name=right_tbl, frame=model.get_frame(right_tbl)),
+            "dim_name": right_tbl,
+            "fact_key": left_key,
+            "dim_key": right_key,
+            "join_type": how,
+            "dedupe_dim": bool(recipe.get("dedupe_dim", False)),
+        }
+        res = compose_join(fact_src, [join_cfg])
+        out = _coerce_df(res.df)
     else:
         # Use RelationshipModel active relationships
         req_cols: Dict[str, List[str]] = {}
@@ -698,7 +725,7 @@ def _exec_join(model: Any, recipe: dict) -> "pl.DataFrame":
                     req_cols[tbl] = list(_coerce_df(model.get_frame(tbl)).columns)
         if not left_tbl or left_tbl not in model.tables:
             raise ValueError(f"Base table '{left_tbl}' not found in model.")
-        out = _coerce_df(model.resolve_query_frame(left_tbl, req_cols))
+        out = _coerce_df(model.resolve_query_frame(left_tbl, required_columns=req_cols))
 
     out = _apply_filters(out, recipe.get("filters") or ())
     out = _apply_computed_columns(
@@ -717,20 +744,18 @@ def _exec_join(model: Any, recipe: dict) -> "pl.DataFrame":
 
 
 def _exec_union(model: Any, recipe: dict) -> "pl.DataFrame":
-    from services.dataset_composer import compose_union
+    from services.dataset_composer import ComposeSource, compose_union
 
     tables = [str(t).strip() for t in (recipe.get("tables") or []) if str(t).strip()]
-    frames = []
+    sources = []
     for tbl in tables:
         if tbl not in model.tables:
             raise ValueError(f"Union source table '{tbl}' not found in model.")
-        frames.append(model.get_frame(tbl))
-    res = compose_union(
-        frames,
-        source_labels=tables if bool(recipe.get("add_source_column", False)) else None,
-        add_source_column=bool(recipe.get("add_source_column", False)),
-    )
-    out = _coerce_df(res.frame)
+        sources.append(ComposeSource(name=tbl, frame=model.get_frame(tbl)))
+    add_src = bool(recipe.get("add_source_column", False))
+    src_col = str(recipe.get("source_column") or "_source_file") if add_src else None
+    res = compose_union(sources, source_column=src_col)
+    out = _coerce_df(res.df)
     out = _apply_filters(out, recipe.get("filters") or ())
     if bool(recipe.get("deduplicate", False)):
         out = out.unique(maintain_order=True)
@@ -745,7 +770,8 @@ def _exec_calendar(model: Any, recipe: dict) -> "pl.DataFrame":
     if (not start_date or not end_date) and source_table in model.tables and date_col:
         src = _coerce_df(model.get_frame(source_table))
         if date_col in src.columns:
-            s = src[date_col].drop_nulls()
+            from services.relationship_model import _normalize_date_series_polars
+            s = _normalize_date_series_polars(src[date_col]).drop_nulls()
             if len(s) > 0:
                 mn = s.min()
                 mx = s.max()
@@ -813,6 +839,9 @@ def promote_single_table_to_model(
     table_name: str = "Dataset",
     *,
     source_path: str = "",
+    sheet_name: Optional[str] = None,
+    separator: Optional[str] = None,
+    cloud_ref: Optional[dict] = None,
 ) -> Any:
     """Wrap a single dataset in a 1-table ``RelationshipModel`` so derived tables can coexist."""
     from services.relationship_model import RelationshipModel
@@ -824,6 +853,9 @@ def promote_single_table_to_model(
         df,
         role="fact",
         source_path=str(source_path or ""),
+        sheet_name=sheet_name,
+        separator=separator,
+        cloud_ref=dict(cloud_ref) if isinstance(cloud_ref, dict) else None,
     )
     model.default_table = clean_name
     return model
@@ -839,7 +871,7 @@ def apply_derived_table(
     link_column: Optional[str] = None,
 ) -> Tuple[Any, "pl.DataFrame", Optional[Any]]:
     """Materialize *recipe*, register/update *table_name* in *model*, and optionally auto-link."""
-    from services.relationship_model import Relationship
+    from services.relationship_model import Relationship, _is_date_col_name
 
     clean_name = str(table_name or "").strip()
     if not clean_name:
@@ -847,24 +879,85 @@ def apply_derived_table(
     clean_recipe = validate_derived_recipe(recipe)
     out_df = execute_derived_table(model, clean_recipe)
 
+    eff_role = "dim" if clean_recipe["mode"] == "calendar" else (role if role in ("fact", "dim") else "fact")
     meta = model.add_table(
         clean_name,
         out_df,
-        role=role if role in ("fact", "dim") else "fact",
+        role=eff_role,
         source_path="",
     )
     meta.is_derived = True
     meta.derivation_recipe = dict(clean_recipe)
-    if clean_recipe["mode"] == "calendar" and "date" in out_df.columns:
-        try:
-            model.mark_date_table(clean_name, "date")
-        except Exception:
-            pass
+
+    cal_date_col: Optional[str] = None
+    if clean_recipe["mode"] == "calendar":
+        cal_date_col = next(
+            (str(c) for c in out_df.columns if str(c).strip().lower() == "date"),
+            None,
+        )
+        if cal_date_col:
+            try:
+                model.mark_date_table(clean_name, cal_date_col)
+            except Exception:
+                pass
+        for disp_c, ord_c in (
+            ("Month", "MonthNum"),
+            ("MonthShort", "MonthNum"),
+            ("Quarter", "QuarterNum"),
+            ("DayOfWeek", "DayNum"),
+        ):
+            if disp_c in out_df.columns and ord_c in out_df.columns:
+                try:
+                    model.set_sort_by(clean_name, disp_c, ord_c)
+                except Exception:
+                    pass
 
     created_rel = None
     if auto_link:
         src_tbl = str(clean_recipe.get("source_table") or "").strip()
-        if src_tbl and src_tbl in model.tables and src_tbl != clean_name:
+        if clean_recipe["mode"] == "calendar" and cal_date_col:
+            target_tables: List[str] = []
+            if src_tbl and src_tbl in model.tables and src_tbl != clean_name:
+                target_tables.append(src_tbl)
+            for tname, tmeta in model.tables.items():
+                if tname == clean_name or tname in target_tables:
+                    continue
+                if tmeta.role == "fact" or tname == getattr(model, "default_table", ""):
+                    target_tables.append(tname)
+            for ft in target_tables:
+                if any(
+                    (r.from_table == ft and r.to_table == clean_name)
+                    or (r.from_table == clean_name and r.to_table == ft)
+                    for r in model.relationships
+                ):
+                    continue
+                ft_meta = model.tables.get(ft)
+                ft_frame = model.get_frame(ft)
+                ft_cols = list(ft_frame.columns) if ft_frame is not None else list(getattr(ft_meta, "columns", []) or [])
+                ft_dtypes = getattr(ft_meta, "dtypes", {}) or {}
+                fc = ""
+                if ft == src_tbl and link_column and str(link_column).strip() in ft_cols:
+                    fc = str(link_column).strip()
+                elif ft == src_tbl and clean_recipe.get("date_column") and str(clean_recipe["date_column"]).strip() in ft_cols:
+                    fc = str(clean_recipe["date_column"]).strip()
+                else:
+                    fc = next(
+                        (str(c) for c in ft_cols if _is_date_col_name(str(c), ft_dtypes.get(str(c), ""))),
+                        "",
+                    )
+                if fc:
+                    rel = Relationship(
+                        from_table=ft,
+                        from_col=fc,
+                        to_table=clean_name,
+                        to_col=cal_date_col,
+                        cardinality="N:1",
+                        active=True,
+                    )
+                    model.add_relationship(rel)
+                    if created_rel is None:
+                        created_rel = rel
+        elif src_tbl and src_tbl in model.tables and src_tbl != clean_name:
             src_df = _coerce_df(model.get_frame(src_tbl))
             cand_col = str(link_column or "").strip()
             if not cand_col:

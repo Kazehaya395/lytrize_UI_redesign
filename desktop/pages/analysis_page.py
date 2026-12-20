@@ -175,7 +175,7 @@ class AnalysisPage(QWidget):
         mg_lay = QHBoxLayout(self.model_grain_bar)
         mg_lay.setContentsMargins(10, 6, 10, 6)
         mg_lay.setSpacing(10)
-        lbl_g = QLabel("🧩 Table / Grain:")
+        lbl_g = QLabel("Table / Grain:")
         lbl_g.setStyleSheet("font-weight: 600;")
         mg_lay.addWidget(lbl_g)
         self.cmb_grain_table = QComboBox()
@@ -352,9 +352,17 @@ class AnalysisPage(QWidget):
             self.bridge.data_model_changed.connect(self._sync_model_grain_bar)
         if hasattr(self.bridge, "semantic_catalog_changed"):
             self.bridge.semantic_catalog_changed.connect(self._on_semantic_catalog_changed)
+        if hasattr(self.bridge, "state_changed"):
+            self.bridge.state_changed.connect(self._on_bridge_state_changed)
         self.cmb_grain_table.currentIndexChanged.connect(self._on_grain_changed)
         self.chk_include_lookups.toggled.connect(self._on_grain_changed)
         self._sync_model_grain_bar(getattr(self.bridge, "data_model", None))
+
+    def _on_bridge_state_changed(self, key: str, _value=None) -> None:
+        """Invalidate cached grain frames when a RelationshipModel table updates."""
+        if str(key) == "model_table_updated":
+            self._grain_frame_cache = None
+            self._sync_model_grain_bar(getattr(self.bridge, "data_model", None))
 
     def _sync_model_grain_bar(self, model=None) -> None:
         """Populate and toggle the Relationship Model Table/Grain selector."""
@@ -415,18 +423,25 @@ class AnalysisPage(QWidget):
         if model is None or not tbl:
             return self.bridge.df
         inc_lookups = bool(self.chk_include_lookups.isChecked())
-        sig = (
-            id(model),
-            tbl,
-            inc_lookups,
-            tuple((k, v.rows, v.cols) for k, v in model.tables.items()),
-            len(model.relationships),
+        struct_sig = (
+            model.structural_signature()
+            if hasattr(model, "structural_signature")
+            else (
+                getattr(model, "version", 0),
+                tuple((k, v.rows, v.cols) for k, v in model.tables.items()),
+                len(model.relationships),
+            )
         )
+        sig = (id(model), struct_sig, tbl, inc_lookups)
         if self._grain_frame_cache is not None and self._grain_frame_cache[0] == sig:
             return self._grain_frame_cache[1]
         try:
             frame = model.build_analysis_frame(tbl, include_lookup_dims=inc_lookups)
             self._grain_frame_cache = (sig, frame)
+            dedup_warns = list(getattr(model, "last_dedup_warnings", []) or [])
+            if dedup_warns and hasattr(self, "lbl_grain_hint"):
+                self.lbl_grain_hint.setText(f"⚠ {dedup_warns[0]}")
+                self.lbl_grain_hint.setToolTip("\n".join(dedup_warns))
             return frame
         except Exception as exc:
             log.warning("RelationshipModel analysis frame failed for '%s': %s", tbl, exc)
@@ -1125,7 +1140,9 @@ class AnalysisPage(QWidget):
             except Exception:
                 log.exception("native chart preview failed for %s", uid)
                 return
-            new_title = str(layout.get("title") or "").strip() or new_model["title"]
+            default_title = str(old_model.get("default_title") or old_model.get("title") or new_model.get("title") or "")
+            new_model["default_title"] = default_title
+            new_title = str(layout.get("title") or "").strip() or default_title or new_model["title"]
             new_model["title"] = new_title
             self._bridge_write_guard = True
             try:
@@ -1755,6 +1772,11 @@ class AnalysisPage(QWidget):
             return
         try:
             slicer = dialog.result_slicer()
+            data_model = getattr(self.bridge, "data_model", None)
+            if data_model is not None and isinstance(slicer, dict):
+                tbl, _raw = data_model.find_column_table(str(slicer.get("column") or ""))
+                if tbl:
+                    slicer["table"] = tbl
         except ValueError as exc:
             # make_slicer refuses a chart-scoped slicer with no target; show
             # it as the form error it is rather than swallowing it.

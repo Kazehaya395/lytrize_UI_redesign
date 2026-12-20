@@ -3,32 +3,24 @@
 Subclasses ``MatrixTableSettings`` so it inherits the exact twelve table Layout
 styling controls (font sizes, colors, row/header heights, alignment, number
 format, striping, conditional heat coloring) and clean Typography tab, while
-replacing the Generate tab with a multi-column picker, sort selector, row cap,
-and totals-row toggle.
+replacing the Generate tab with a compact multi-select column dropdown, sort
+selector, row cap, and totals-row toggle.
 """
 from __future__ import annotations
 
-from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
-    QHBoxLayout,
-    QListWidget,
-    QListWidgetItem,
-    QPushButton,
     QSpinBox,
-    QVBoxLayout,
-    QWidget,
 )
 
 from .base import (
     FlowGrid,
     GEN_W,
-    HINT_GAP,
     cap_widget,
     hint_label,
+    multi_select_combo,
     page_root,
-    section_box,
 )
 from .matrix_table import MatrixTableSettings
 from .statistical import NONE_SENTINEL
@@ -44,7 +36,7 @@ class DataTableSettings(MatrixTableSettings):
     def _build(self):
         super()._build()
         for attr in (
-            "_dt_col_list",
+            "_dt_col_combo",
             "_dt_sort_col",
             "_dt_sort_dir",
             "_dt_max_rows",
@@ -54,7 +46,7 @@ class DataTableSettings(MatrixTableSettings):
                 setattr(self, attr, None)
 
     def build_generate(self):
-        """Multi-column picker + Sort + Max rows + Totals toggle."""
+        """Multi-column dropdown + Sort + Max rows + Totals toggle."""
         self._build()
         root, rl = page_root()
         rl.addWidget(hint_label(
@@ -64,44 +56,15 @@ class DataTableSettings(MatrixTableSettings):
         flow = FlowGrid()
 
         cols = [str(c) for c in (self._all_cols or [])]
-        # -- Columns multi-select checklist ---------------------------------
-        col_box = QWidget()
-        cbl = QVBoxLayout(col_box)
-        cbl.setContentsMargins(0, 0, 0, 0)
-        cbl.setSpacing(HINT_GAP)
-
-        btn_row = QHBoxLayout()
-        btn_row.setContentsMargins(0, 0, 0, 0)
-        btn_row.setSpacing(6)
-        btn_all = QPushButton("All")
-        btn_none = QPushButton("Clear")
-        btn_all.setFixedHeight(24)
-        btn_none.setFixedHeight(24)
-        btn_all.clicked.connect(lambda: self._toggle_all_columns(True))
-        btn_none.clicked.connect(lambda: self._toggle_all_columns(False))
-        btn_row.addWidget(btn_all)
-        btn_row.addWidget(btn_none)
-        btn_row.addStretch()
-        cbl.addLayout(btn_row)
-
-        lst = QListWidget()
-        lst.setMinimumWidth(220)
-        lst.setMaximumHeight(170)
-        lst.setDragDropMode(QListWidget.DragDropMode.InternalMove)
+        # -- Columns compact multi-select dropdown --------------------------
+        self._dt_col_combo = multi_select_combo(cols)
+        cap_widget(self._dt_col_combo, GEN_W)
         default_sel = cols[:12]
-        for c in cols:
-            it = QListWidgetItem(c)
-            it.setFlags(it.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-            it.setCheckState(
-                Qt.CheckState.Checked if c in default_sel else Qt.CheckState.Unchecked
-            )
-            lst.addItem(it)
-        lst.itemChanged.connect(self._on_columns_changed)
-        self._dt_col_list = lst
-        cbl.addWidget(lst)
-        flow.add_section(section_box(
-            "Columns (drag to reorder)", col_box,
-            "Checked columns appear left-to-right in the table"
+        self._dt_col_combo.set_selection(default_sel)
+        self._dt_col_combo.selection_changed.connect(self._on_columns_changed)
+        flow.add_section(self._single_section(
+            "Columns", self._dt_col_combo,
+            "Choose columns to display in the table",
         ))
 
         # -- Sort column & direction ----------------------------------------
@@ -145,26 +108,9 @@ class DataTableSettings(MatrixTableSettings):
         return root
 
     def _checked_columns(self) -> list[str]:
-        if self._dt_col_list is None:
+        if self._dt_col_combo is None:
             return []
-        out = []
-        for i in range(self._dt_col_list.count()):
-            it = self._dt_col_list.item(i)
-            if it and it.checkState() == Qt.CheckState.Checked:
-                out.append(it.text())
-        return out
-
-    def _toggle_all_columns(self, checked: bool) -> None:
-        if self._dt_col_list is None:
-            return
-        self._dt_col_list.blockSignals(True)
-        state = Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
-        for i in range(self._dt_col_list.count()):
-            it = self._dt_col_list.item(i)
-            if it:
-                it.setCheckState(state)
-        self._dt_col_list.blockSignals(False)
-        self._sync_pending(emit=True)
+        return list(self._dt_col_combo.current_selected())
 
     def _sync_pending(self, *, emit: bool = True) -> None:
         self._pending["columns"] = self._checked_columns()
@@ -214,27 +160,25 @@ class DataTableSettings(MatrixTableSettings):
         }
 
     def prefill(self, values: dict) -> None:
-        v = values or {}
-        if self._dt_col_list is not None and isinstance(v.get("columns"), (list, tuple)):
-            wanted = [str(c) for c in v["columns"]]
-            wanted_set = set(wanted)
-            self._dt_col_list.blockSignals(True)
-            for i in range(self._dt_col_list.count()):
-                it = self._dt_col_list.item(i)
-                if it:
-                    it.setCheckState(
-                        Qt.CheckState.Checked if it.text() in wanted_set else Qt.CheckState.Unchecked
-                    )
-            self._dt_col_list.blockSignals(False)
-        if self._dt_sort_col is not None:
-            sc = v.get("sort_col")
-            idx = self._dt_sort_col.findText(str(sc)) if sc else 0
-            self._dt_sort_col.setCurrentIndex(idx if idx >= 0 else 0)
-        if self._dt_sort_dir is not None and v.get("sort_dir"):
-            sd = str(v["sort_dir"]).lower()
-            self._dt_sort_dir.setCurrentIndex(1 if sd.startswith("desc") or "↓" in sd else 0)
-        if self._dt_max_rows is not None and v.get("top_n_rows"):
-            self._dt_max_rows.setValue(max(1, min(2000, int(v["top_n_rows"]))))
-        if self._dt_show_totals is not None and "show_totals" in v:
-            self._dt_show_totals.setChecked(bool(v["show_totals"]))
-        self._sync_pending(emit=False)
+        _prev_suppress = getattr(self, '_suppress', False)
+        self._suppress = True
+        try:
+            v = values or {}
+            if self._dt_col_combo is not None and isinstance(v.get("columns"), (list, tuple)):
+                existing_set = set(str(c) for c in (self._all_cols or []))
+                wanted = [str(c) for c in v["columns"] if str(c) in existing_set]
+                self._dt_col_combo.set_selection(wanted)
+            if self._dt_sort_col is not None:
+                sc = v.get("sort_col")
+                idx = self._dt_sort_col.findText(str(sc)) if sc else 0
+                self._dt_sort_col.setCurrentIndex(idx if idx >= 0 else 0)
+            if self._dt_sort_dir is not None and v.get("sort_dir"):
+                sd = str(v["sort_dir"]).lower()
+                self._dt_sort_dir.setCurrentIndex(1 if sd.startswith("desc") or "↓" in sd else 0)
+            if self._dt_max_rows is not None and v.get("top_n_rows"):
+                self._dt_max_rows.setValue(max(1, min(2000, int(v["top_n_rows"]))))
+            if self._dt_show_totals is not None and "show_totals" in v:
+                self._dt_show_totals.setChecked(bool(v["show_totals"]))
+            self._sync_pending(emit=False)
+        finally:
+            self._suppress = _prev_suppress

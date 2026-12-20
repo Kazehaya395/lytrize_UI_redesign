@@ -17,7 +17,7 @@ import operator
 import logging
 import re
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
@@ -54,12 +54,17 @@ class PolarsDataset:
     source: str
     revision: str
     row_id: str = ROW_ID
+    _cached_schema: Optional[dict] = field(default=None, init=False, repr=False, compare=False)
 
     @property
     def schema(self) -> dict:
-        """Perform schema."""
+        """Return cached Polars schema dict without re-invoking collect_schema()."""
         _require_polars()
-        return dict(self.frame.collect_schema())
+        cached = self._cached_schema
+        if cached is None:
+            cached = dict(self.frame.collect_schema())
+            object.__setattr__(self, "_cached_schema", cached)
+        return dict(cached)
 
     @property
     def columns(self) -> list[str]:
@@ -443,16 +448,33 @@ def _prune_utf8_cache(keep: Optional[Path] = None) -> None:
 _CSV_ENC_CACHE: dict[tuple[str, int, int], Optional[str]] = {}
 
 
-def _detect_csv_non_utf8_encoding(file_path: Path) -> Optional[str]:
-    """Return None if *file_path* is valid UTF-8, otherwise return its fallback encoding."""
+def _strip_leading_utf8_continuations(data: bytes) -> bytes:
+    """Advance past up to 3 UTF-8 continuation bytes when starting mid-file."""
+    i = 0
+    n = min(3, len(data))
+    while i < n and (data[i] & 0xC0) == 0x80:
+        i += 1
+    return data[i:]
+
+
+def _detect_csv_non_utf8_encoding(file_path: Path, *, force_full_scan: bool = False) -> Optional[str]:
+    """Return None if *file_path* is valid UTF-8, otherwise return its fallback encoding.
+
+    Uses a bounded probe (head 1 MiB + mid 64 KiB + tail 64 KiB) for fast-path
+    UTF-8 detection so 500+ MB CSVs are not scanned byte-by-byte in Python.
+    Pass ``force_full_scan=True`` to scan the entire file (e.g. after a Polars
+    UTF-8 decode error).
+    """
     import codecs
 
     try:
         st = file_path.stat()
-        cache_key = (str(file_path.resolve()), int(st.st_size), int(st.st_mtime_ns))
-        if cache_key in _CSV_ENC_CACHE:
+        file_size = int(st.st_size)
+        cache_key = (str(file_path.resolve()), file_size, int(st.st_mtime_ns))
+        if not force_full_scan and cache_key in _CSV_ENC_CACHE:
             return _CSV_ENC_CACHE[cache_key]
     except Exception:
+        file_size = -1
         cache_key = None
 
     def _remember(val: Optional[str]) -> Optional[str]:
@@ -462,26 +484,58 @@ def _detect_csv_non_utf8_encoding(file_path: Path) -> Optional[str]:
             _CSV_ENC_CACHE[cache_key] = val
         return val
 
+    head_bytes = 1024 * 1024
+    probe_bytes = 64 * 1024
+    bad_chunk: Optional[bytes] = None
+
     with file_path.open("rb") as fh:
-        head = fh.read(4)
-        if head.startswith((b"\xff\xfe", b"\xfe\xff")):
+        bom = fh.read(4)
+        if bom.startswith((b"\xff\xfe", b"\xfe\xff")):
             return _remember("utf-16")
         fh.seek(0)
-        decoder = codecs.getincrementaldecoder("utf-8")("strict")
-        bad_chunk: Optional[bytes] = None
-        while True:
-            chunk = fh.read(1024 * 1024)
-            if not chunk:
+
+        if force_full_scan or file_size < 0 or file_size <= head_bytes:
+            decoder = codecs.getincrementaldecoder("utf-8")("strict")
+            while True:
+                chunk = fh.read(head_bytes)
+                if not chunk:
+                    try:
+                        decoder.decode(b"", final=True)
+                    except UnicodeDecodeError:
+                        bad_chunk = b""
+                    break
                 try:
-                    decoder.decode(b"", final=True)
+                    decoder.decode(chunk, final=False)
                 except UnicodeDecodeError:
-                    bad_chunk = b""
-                break
+                    bad_chunk = chunk
+                    break
+        else:
+            # 1. Head 1 MiB (incremental final=False tolerates split trailing char)
+            head_chunk = fh.read(head_bytes)
             try:
-                decoder.decode(chunk, final=False)
+                codecs.getincrementaldecoder("utf-8")("strict").decode(head_chunk, final=False)
             except UnicodeDecodeError:
-                bad_chunk = chunk
-                break
+                bad_chunk = head_chunk
+
+            # 2. Mid 64 KiB
+            if bad_chunk is None and file_size > head_bytes + probe_bytes:
+                mid_offset = max(head_bytes, (file_size - probe_bytes) // 2)
+                fh.seek(mid_offset)
+                mid_chunk = _strip_leading_utf8_continuations(fh.read(probe_bytes))
+                try:
+                    codecs.getincrementaldecoder("utf-8")("strict").decode(mid_chunk, final=False)
+                except UnicodeDecodeError:
+                    bad_chunk = mid_chunk
+
+            # 3. Tail 64 KiB (reaches EOF, so final=True validates cleanly)
+            if bad_chunk is None:
+                tail_offset = max(head_bytes, file_size - probe_bytes)
+                fh.seek(tail_offset)
+                tail_chunk = _strip_leading_utf8_continuations(fh.read(probe_bytes))
+                try:
+                    tail_chunk.decode("utf-8", errors="strict")
+                except UnicodeDecodeError:
+                    bad_chunk = tail_chunk
 
     if bad_chunk is None:
         return _remember(None)
@@ -495,13 +549,13 @@ def _detect_csv_non_utf8_encoding(file_path: Path) -> Optional[str]:
     return _remember("latin-1")
 
 
-def ensure_utf8_csv(path: str | Path) -> Path:
+def ensure_utf8_csv(path: str | Path, *, force_full_scan: bool = False) -> Path:
     """Return *path* unchanged if valid UTF-8, else stream-transcode once to a cached UTF-8 CSV."""
     file_path = Path(path).expanduser().resolve()
     if not file_path.is_file():
         return file_path
 
-    src_enc = _detect_csv_non_utf8_encoding(file_path)
+    src_enc = _detect_csv_non_utf8_encoding(file_path, force_full_scan=force_full_scan)
     if src_enc is None:
         return file_path
 
@@ -557,12 +611,20 @@ def _strip_bom_column_names(lf: "pl.LazyFrame") -> "pl.LazyFrame":
 def scan_csv_resilient(path: str | Path, **kwargs) -> "pl.LazyFrame":
     """Scan a CSV lazily with automatic non-UTF-8 encoding detection and fallback."""
     _require_polars()
-    safe_path = ensure_utf8_csv(path)
+    orig_path = Path(path).expanduser().resolve()
+    safe_path = ensure_utf8_csv(orig_path)
     try:
         lf = pl.scan_csv(safe_path, **kwargs)
         return _strip_bom_column_names(lf)
     except Exception as exc:
         if "utf-8" in str(exc).lower() or "utf8" in str(exc).lower():
+            if safe_path == orig_path:
+                full_path = ensure_utf8_csv(orig_path, force_full_scan=True)
+                if full_path != orig_path:
+                    try:
+                        return _strip_bom_column_names(pl.scan_csv(full_path, **kwargs))
+                    except Exception:
+                        safe_path = full_path
             fallback_kwargs = dict(kwargs)
             fallback_kwargs["encoding"] = "utf8-lossy"
             return _strip_bom_column_names(pl.scan_csv(safe_path, **fallback_kwargs))
@@ -705,11 +767,20 @@ def period_change(dataset: PolarsDataset, date_column: str, value_column: str,
     values = pl.col(value_column).cast(pl.Float64, strict=False)
     if schema[value_column].is_float():
         values = values.fill_nan(None)
-    grouped = (valid.with_columns(pl.col("__ly_date").dt.truncate(interval)
+    _norm_date = pl.col("__ly_date")
+    try:
+        if getattr(valid.collect_schema()["__ly_date"], "time_zone", None) is not None:
+            _norm_date = _norm_date.dt.replace_time_zone(None)
+    except Exception:
+        pass
+    grouped = (valid.with_columns(_norm_date.dt.truncate(interval)
                                  .alias("__period"))
                .group_by("__period")
                .agg(values.sum().alias("__total")).collect())
-    totals = {date: total for date, total in grouped.iter_rows()}
+    totals = {
+        (date.replace(tzinfo=None) if hasattr(date, "tzinfo") and date.tzinfo is not None else date): total
+        for date, total in grouped.iter_rows()
+    }
     previous = totals.get(previous_period)
     latest = totals.get(latest_period)
     if previous is None or latest is None or previous == 0:
@@ -718,16 +789,27 @@ def period_change(dataset: PolarsDataset, date_column: str, value_column: str,
 
 
 def _parse_dates(dataset: PolarsDataset, column: str):
-    """Parse dates."""
+    """Parse dates consistently using column-level dayfirst inference."""
     dtype = dataset.schema[column]
     if dtype == pl.String:
         raw = pl.col(column).str.strip_chars()
+        dayfirst = False
+        try:
+            from services.transform_service import _detect_dayfirst
+            sample_s = dataset.frame.select(pl.col(column)).head(256).collect().get_column(column)
+            dayfirst = bool(_detect_dayfirst(sample_s))
+        except Exception:
+            dayfirst = False
+        if dayfirst:
+            return pl.coalesce(
+                raw.str.to_datetime(strict=False),
+                raw.str.to_datetime("%d/%m/%Y", strict=False),
+                raw.str.to_datetime("%d-%m-%Y", strict=False),
+            )
         return pl.coalesce(
             raw.str.to_datetime(strict=False),
             raw.str.to_datetime("%m/%d/%Y", strict=False),
-            raw.str.to_datetime("%d/%m/%Y", strict=False),
             raw.str.to_datetime("%m-%d-%Y", strict=False),
-            raw.str.to_datetime("%d-%m-%Y", strict=False),
         )
     if dtype == pl.Date:
         return pl.col(column).cast(pl.Datetime)

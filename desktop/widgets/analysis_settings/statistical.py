@@ -188,6 +188,9 @@ class StatisticalSettings(AnalysisSettingsBase):
                             want = friendly[dflt]
                             self._layout_opts[key] = dflt
                     else:
+                        if key == "render_mode" and want.strip().lower() == "webgl":
+                            want = "canvas"
+                            self._layout_opts[key] = "canvas"
                         items = [w.itemText(i) for i in range(w.count())]
                         if want not in items:
                             ci = next((t for t in items if t.lower() == want.lower()), None)
@@ -229,10 +232,10 @@ class StatisticalSettings(AnalysisSettingsBase):
                     if w is not None:
                         w.blockSignals(True)
                         val = self._layout_opts.get(key, dflt)
-                        if isinstance(dflt, float):
-                            w.setValue(float(val if val is not None else dflt))
-                        else:
-                            w.setValue(int(val if val is not None else dflt))
+                        coerced = float(val if val is not None else dflt) if isinstance(dflt, float) else int(val if val is not None else dflt)
+                        w.setValue(coerced)
+                        if hasattr(w, "_sync_slider"):
+                            w._sync_slider(coerced)
                         w.blockSignals(False)
                 except Exception:
                     pass
@@ -773,7 +776,7 @@ class StatisticalSettings(AnalysisSettingsBase):
         cl.setSpacing(SECTION_GAP)
         # Narrow label column: these three stacks sit side by side, so the
         # controls need the horizontal room (chart_designs.pdf).
-        label_w = 104
+        label_w = 120
         body, bl = self._option_column()
         head, hl = self._option_column()
         axis, al = self._option_column()
@@ -848,7 +851,6 @@ class StatisticalSettings(AnalysisSettingsBase):
         self._prev2 = live_preview_label()
         hl.addWidget(self._prev2)
         hl.addStretch()
-        cl.addWidget(head, stretch=1)
         # -- Column 3: axis + legend typography -----------------------------
         ts = slider_with_readout(8, 32, int(self._typo_opts.get('axis_title_size', 16)))
         self._ts_slider = ts._as_slider
@@ -887,8 +889,7 @@ class StatisticalSettings(AnalysisSettingsBase):
         tooltip_color_row, self._ck_tipauto, self._sw_tipcol = self._auto_color_control(
             'tooltip_color', 'Tooltip color', label_w)
         al.addWidget(tooltip_color_row)
-        tip_hdr = QLabel('Tooltip text')
-        tip_hdr.setStyleSheet('font-weight:600; color:#4f46e5; margin-top:4px;')
+        tip_hdr = section_label('Tooltip text')
         tip_hdr.setToolTip(
             "Custom labels for each field shown in hover tooltips. "
             "Leave any box blank to use the auto-cleaned column name."
@@ -910,7 +911,7 @@ class StatisticalSettings(AnalysisSettingsBase):
         rl.addStretch()
         self._refresh_previews()
         return root
-    def _auto_color_control(self, key, label, label_w=104):
+    def _auto_color_control(self, key, label, label_w=120):
         """Color picker with a theme-aware automatic-contrast default.
 
         Built as one compact widget and handed to ``grid_row`` -- exactly how

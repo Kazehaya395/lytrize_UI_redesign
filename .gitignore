@@ -38,7 +38,9 @@ browser-profiles/
 streamlit.log
 backend/services/cloud_connectors/app_credentials.py
 docs/AI_AGENT_CODEBASE_CONTEXT.md
-
+.agent
+*.zip
+AGENTS.md
 # ── Build artifacts ────────────────────────────────────────────────────────
 *.deb
 *.rpm
@@ -48,7 +50,7 @@ docs/AI_AGENT_CODEBASE_CONTEXT.md
 extra/
 Old codebase(Do not delete)/
 tests/
-extra(Do Not Delete)
+extra(Do Not read⁄touch this folder)
 log-journal
 docs/AI_AGENT_CODEBASE_CONTEXT.md
 

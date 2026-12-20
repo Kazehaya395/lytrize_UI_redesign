@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import re
 import logging
 import os
 import pathlib
@@ -49,6 +50,7 @@ log = logging.getLogger(__name__)
 _AUTH_ENDPOINT = "https://accounts.google.com/o/oauth2/v2/auth"
 _TOKEN_ENDPOINT = "https://oauth2.googleapis.com/token"
 _USERINFO_ENDPOINT = "https://www.googleapis.com/oauth2/v2/userinfo"
+_DRIVE_ABOUT_API = "https://www.googleapis.com/drive/v3/about"
 _DRIVE_FILES_API = "https://www.googleapis.com/drive/v3/files"
 
 # Non-sensitive per-file scope (required standalone for Google's 2026 Desktop Picker).
@@ -58,8 +60,11 @@ GOOGLE_SCOPES = (
 
 _PICKER_MIMETYPES = ",".join([
     "text/csv",
+    "text/tab-separated-values",
     "application/vnd.ms-excel",
     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "application/vnd.apache.parquet",
+    "application/octet-stream",
     GOOGLE_SHEET_MIME,
 ])
 
@@ -145,6 +150,33 @@ def _is_network_error(exc: Exception) -> bool:
     return isinstance(exc, (urllib.error.URLError, socket.gaierror, TimeoutError, ConnectionError))
 
 
+def _parse_retry_after_seconds(raw_val, default: float = 60.0) -> float:
+    """Parse HTTP Retry-After header (numeric seconds or RFC 7231 HTTP-date)."""
+    if not raw_val:
+        return default
+    txt = str(raw_val).strip()
+    try:
+        return max(1.0, min(300.0, float(txt)))
+    except ValueError:
+        pass
+    try:
+        from email.utils import parsedate_to_datetime
+        import datetime as _dt
+        dt = parsedate_to_datetime(txt)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=_dt.timezone.utc)
+        delta = (dt - _dt.datetime.now(_dt.timezone.utc)).total_seconds()
+        return max(1.0, min(300.0, float(delta)))
+    except Exception:
+        return default
+
+
+def _https_urlopen(req, *, timeout: float = 20.0):
+    """Execute HTTP request via HTTPS-only redirect opener (strips cross-host auth)."""
+    opener = urllib.request.build_opener(_HttpsOnlyRedirectHandler())
+    return opener.open(req, timeout=timeout)
+
+
 class GoogleDriveProvider(CloudProvider):
     """Unified Google Drive + Google Sheets adapter."""
 
@@ -160,7 +192,9 @@ class GoogleDriveProvider(CloudProvider):
         picker_api_key: Optional[str] = None,
     ) -> None:
         """Initialize the instance and its state."""
-        self._store = token_store or LocalTokenStore()
+        self._store = token_store
+        self._auth_lock = threading.RLock()
+        self._auth_epoch = 0 or LocalTokenStore()
         self._client_id = client_id if client_id is not None else creds.get_google_client_id()
         self._client_secret = client_secret if client_secret is not None else creds.get_google_client_secret()
         self._picker_api_key = picker_api_key if picker_api_key is not None else creds.get_google_picker_api_key()
@@ -192,7 +226,9 @@ class GoogleDriveProvider(CloudProvider):
 
     def sign_out(self) -> None:
         """Perform sign out."""
-        self._store.delete_tokens(self.provider_id)
+        with self._auth_lock:
+            self._auth_epoch += 1
+            self._store.delete_tokens(self.provider_id)
 
     # ------------------------------------------------------------------
     # OAuth 2.0 + PKCE + Silent Refresh
@@ -203,6 +239,7 @@ class GoogleDriveProvider(CloudProvider):
         *,
         force_interactive: bool = False,
         force_refresh: bool = False,
+        interactive: bool = True,
         cancel_event: Optional[threading.Event] = None,
     ) -> str:
         """Perform authenticate."""
@@ -210,7 +247,7 @@ class GoogleDriveProvider(CloudProvider):
         tok = self._store.get_tokens(self.provider_id) or {}
         now = time.time()
 
-        if not force_interactive:
+        if not force_interactive or not interactive:
             access_token = str(tok.get("access_token") or "")
             expires_at = float(tok.get("expires_at") or 0.0)
             if not force_refresh and access_token and expires_at > now + 60.0:
@@ -220,7 +257,18 @@ class GoogleDriveProvider(CloudProvider):
                 try:
                     return self._refresh_access_token(refresh_token, existing=tok)
                 except CloudAuthError:
+                    if not interactive:
+                        raise CloudAuthError(
+                            "Google Drive sign-in expired or was revoked. "
+                            "Reconnect via Import -> Google Drive."
+                        )
                     log.info("Stored Google refresh token expired/revoked; prompting sign-in.")
+
+        if not interactive:
+            raise CloudAuthError(
+                "Google Drive sign-in is required or has expired. "
+                "Reconnect via Import -> Google Drive."
+            )
 
         # Interactive PKCE loopback flow
         verifier, challenge = _pkce_pair()
@@ -257,7 +305,7 @@ class GoogleDriveProvider(CloudProvider):
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
+            with _https_urlopen(req, timeout=30) as resp:
                 return json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             status, text, parsed = _parse_http_error(exc)
@@ -287,10 +335,12 @@ class GoogleDriveProvider(CloudProvider):
         if not access_token:
             raise CloudAuthError("Google OAuth response did not include an access token.")
         expires_in = float(payload.get("expires_in") or 3600)
-        email = self._fetch_user_email(access_token)
+        existing = self._store.get_tokens(self.provider_id) or {}
+        email = self._fetch_user_email(access_token) or str(existing.get("account_email") or "")
+        refresh_tok = str(payload.get("refresh_token") or "").strip() or str(existing.get("refresh_token") or "").strip()
         stored = {
             "access_token": access_token,
-            "refresh_token": str(payload.get("refresh_token") or ""),
+            "refresh_token": refresh_tok,
             "expires_at": time.time() + expires_in,
             "account_email": email,
         }
@@ -298,7 +348,9 @@ class GoogleDriveProvider(CloudProvider):
         return access_token
 
     def _refresh_access_token(self, refresh_token: str, *, existing: Dict[str, Any]) -> str:
-        """Refresh access token."""
+        """Refresh access token (guarded against concurrent sign_out)."""
+        with self._auth_lock:
+            start_epoch = self._auth_epoch
         form = {
             "client_id": self._client_id,
             "refresh_token": refresh_token,
@@ -313,26 +365,44 @@ class GoogleDriveProvider(CloudProvider):
         expires_in = float(payload.get("expires_in") or 3600)
         updated = dict(existing)
         updated["access_token"] = access_token
-        if payload.get("refresh_token"):
-            updated["refresh_token"] = str(payload["refresh_token"])
+        new_refresh = str(payload.get("refresh_token") or "").strip()
+        if new_refresh:
+            updated["refresh_token"] = new_refresh
+        elif refresh_token and not str(updated.get("refresh_token") or "").strip():
+            updated["refresh_token"] = refresh_token
         updated["expires_at"] = time.time() + expires_in
         if not updated.get("account_email"):
             updated["account_email"] = self._fetch_user_email(access_token)
-        self._store.set_tokens(self.provider_id, updated)
+        with self._auth_lock:
+            if self._auth_epoch != start_epoch:
+                raise CloudAuthError("Google Drive session was signed out during token refresh.")
+            self._store.set_tokens(self.provider_id, updated)
         return access_token
 
     def _fetch_user_email(self, access_token: str) -> str:
-        """Fetch user email."""
-        req = urllib.request.Request(
-            _USERINFO_ENDPOINT,
-            headers={"Authorization": f"Bearer {access_token}"},
-        )
+        """Fetch signed-in user email via Drive about endpoint, falling back to userinfo."""
+        headers = {"Authorization": f"Bearer {access_token}"}
+        about_url = f"{_DRIVE_ABOUT_API}?fields={urllib.parse.quote('user(emailAddress)', safe='()')}"
         try:
-            with urllib.request.urlopen(req, timeout=15) as resp:
+            req = urllib.request.Request(about_url, headers=headers)
+            with _https_urlopen(req, timeout=15) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
-                return str(data.get("email") or "")
+                user_info = data.get("user") if isinstance(data, dict) else None
+                if isinstance(user_info, dict):
+                    email = str(user_info.get("emailAddress") or "").strip()
+                    if email:
+                        return email
         except Exception:
-            return ""
+            pass
+        try:
+            req = urllib.request.Request(_USERINFO_ENDPOINT, headers=headers)
+            with _https_urlopen(req, timeout=15) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                if isinstance(data, dict):
+                    return str(data.get("email") or "").strip()
+        except Exception:
+            pass
+        return ""
 
     # ------------------------------------------------------------------
     # File Selection (Google Picker via System Browser Loopback)
@@ -416,7 +486,12 @@ class GoogleDriveProvider(CloudProvider):
     ) -> List[DriveItem]:
         """List Drive files & folders already authorized for Lytrize under ``drive.file``."""
         token = self.authenticate()
-        q = f"'{folder_id}' in parents and trashed = false" if folder_id else "trashed = false"
+        if folder_id:
+            if not re.fullmatch(r"[A-Za-z0-9_\-]{1,128}", str(folder_id)):
+                raise CloudError("Invalid Google Drive folder_id format.")
+            q = f"'{folder_id}' in parents and trashed = false"
+        else:
+            q = "trashed = false"
         params = urllib.parse.urlencode({
             "q": q,
             "fields": "files(id,name,mimeType,size,modifiedTime,md5Checksum,webViewLink)",
@@ -428,7 +503,7 @@ class GoogleDriveProvider(CloudProvider):
         url = f"{_DRIVE_FILES_API}?{params}"
         req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
         try:
-            with urllib.request.urlopen(req, timeout=20) as resp:
+            with _https_urlopen(req, timeout=20) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             status, text, parsed = _parse_http_error(exc)
@@ -436,7 +511,7 @@ class GoogleDriveProvider(CloudProvider):
                 self.authenticate(force_refresh=True)
                 return self.list_authorized_items(folder_id=folder_id, _retried=True)
             if status == 429:
-                retry_after = float(exc.headers.get("Retry-After") or 60.0)
+                retry_after = _parse_retry_after_seconds(exc.headers.get("Retry-After"), 60.0)
                 raise CloudRateLimitError("Google Drive rate limit reached.", retry_after=retry_after) from exc
             msg = (parsed.get("error") or {}).get("message") if isinstance(parsed.get("error"), dict) else text[:200]
             raise CloudError(f"Google Drive list error ({status}): {msg}") from exc
@@ -487,21 +562,23 @@ class GoogleDriveProvider(CloudProvider):
     # Metadata Probe & Streaming Download
     # ------------------------------------------------------------------
 
-    def _get_file_metadata_raw(self, file_id: str, token: str, *, _retried: bool = False) -> Dict[str, Any]:
+    def _get_file_metadata_raw(
+        self, file_id: str, token: str, *, interactive: bool = True, _retried: bool = False
+    ) -> Dict[str, Any]:
         """Return file metadata raw."""
         fields = "id,name,mimeType,modifiedTime,md5Checksum,size,webViewLink"
         url = f"{_DRIVE_FILES_API}/{urllib.parse.quote(file_id, safe='')}?fields={urllib.parse.quote(fields, safe=',')}&supportsAllDrives=true"
         req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
         try:
-            with urllib.request.urlopen(req, timeout=20) as resp:
+            with _https_urlopen(req, timeout=20) as resp:
                 return json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             status, text, parsed = _parse_http_error(exc)
             if status == 401 and not _retried:
-                new_tok = self.authenticate(force_refresh=True)
-                return self._get_file_metadata_raw(file_id, new_tok, _retried=True)
+                new_tok = self.authenticate(force_refresh=True, interactive=interactive)
+                return self._get_file_metadata_raw(file_id, new_tok, interactive=interactive, _retried=True)
             if status == 429:
-                retry_after = float(exc.headers.get("Retry-After") or 60.0)
+                retry_after = _parse_retry_after_seconds(exc.headers.get("Retry-After"), 60.0)
                 raise CloudRateLimitError("Google Drive rate limit reached.", retry_after=retry_after) from exc
             if status == 404:
                 raise CloudError(
@@ -515,10 +592,10 @@ class GoogleDriveProvider(CloudProvider):
                 raise CloudOfflineError("Cannot reach Google Drive (offline).") from exc
             raise
 
-    def check_metadata(self, file_ref: CloudFileRef) -> RemoteChangeResult:
+    def check_metadata(self, file_ref: CloudFileRef, *, interactive: bool = True) -> RemoteChangeResult:
         """Check metadata."""
-        token = self.authenticate()
-        meta = self._get_file_metadata_raw(file_ref.file_id, token)
+        token = self.authenticate(interactive=interactive)
+        meta = self._get_file_metadata_raw(file_ref.file_id, token, interactive=interactive)
         new_mod = str(meta.get("modifiedTime") or "")
         new_md5 = str(meta.get("md5Checksum") or "")
         new_size = int(meta.get("size") or 0)
@@ -546,12 +623,13 @@ class GoogleDriveProvider(CloudProvider):
         self,
         file_ref: CloudFileRef,
         *,
+        interactive: bool = True,
         progress_cb: Optional[ProgressCallback] = None,
         cancel_event: Optional[threading.Event] = None,
         _retried: bool = False,
     ) -> pathlib.Path:
         """Download to cache."""
-        token = self.authenticate(cancel_event=cancel_event)
+        token = self.authenticate(interactive=interactive, cancel_event=cancel_event)
         cache_dir = get_cloud_cache_dir(self.provider_id)
 
         if file_ref.is_google_sheet:
@@ -562,7 +640,7 @@ class GoogleDriveProvider(CloudProvider):
             )
         else:
             suffix = pathlib.Path(file_ref.name or "").suffix.lower()
-            ext = suffix if suffix in (".csv", ".xlsx", ".xls", ".parquet", ".tsv") else ".csv"
+            ext = suffix if suffix in (".csv", ".xlsx", ".xls", ".parquet", ".pq", ".tsv") else ".csv"
             url = (
                 f"{_DRIVE_FILES_API}/{urllib.parse.quote(file_ref.file_id, safe='')}"
                 f"?alt=media&supportsAllDrives=true"
@@ -610,15 +688,16 @@ class GoogleDriveProvider(CloudProvider):
             self._safe_unlink(part_path)
             status, text, parsed = _parse_http_error(exc)
             if status == 401 and not _retried:
-                self.authenticate(force_refresh=True, cancel_event=cancel_event)
+                self.authenticate(force_refresh=True, interactive=interactive, cancel_event=cancel_event)
                 return self.download_to_cache(
                     file_ref,
+                    interactive=interactive,
                     progress_cb=progress_cb,
                     cancel_event=cancel_event,
                     _retried=True,
                 )
             if status == 429:
-                retry_after = float(exc.headers.get("Retry-After") or 60.0)
+                retry_after = _parse_retry_after_seconds(exc.headers.get("Retry-After"), 60.0)
                 raise CloudRateLimitError("Google Drive rate limit reached.", retry_after=retry_after) from exc
             if status == 403 and "exportSizeLimitExceeded" in text:
                 raise CloudExportLimitError(

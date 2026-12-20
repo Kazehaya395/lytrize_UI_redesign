@@ -17,14 +17,14 @@ import tempfile
 from typing import Any, Optional
 import zipfile
 
-from PySide6.QtCore import QSize, Signal, Slot, QRunnable, QThreadPool, QObject
+from PySide6.QtCore import QSize, Signal, Slot, QRunnable, QThread, QThreadPool, QObject
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QFileDialog, QMessageBox, QFrame, QGroupBox, QComboBox,
     QCheckBox, QDialog, QScrollArea,
 )
 
-from desktop.theme import PAGE_MARGINS
+from desktop.theme import PAGE_MARGINS, current_mode
 from desktop.widgets.icon_registry import get_icon, make_icon_title, make_info_badge
 from desktop.session_bridge import SessionBridge
 from desktop.workers import SessionRefreshApplyWorker, SessionRefreshLoadWorker
@@ -60,6 +60,7 @@ def _migrate_backup_manifest(manifest: Any) -> dict:
     out["version"] = _BACKUP_VERSION
     return out
 _MAX_BACKUP_UNPACKED = 8 * 1024 * 1024 * 1024
+_MAX_MANIFEST_BYTES = 256 * 1024 * 1024  # 256 MiB streaming cap on manifest.json
 
 
 class _BackupSignals(QObject):
@@ -150,33 +151,70 @@ def _package_backup(path: Path, sessions: list[dict]) -> list[str]:
         "missing_datasets": sorted(missing),
     }
     path.parent.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED,
-                         compresslevel=6) as archive:
-        archive.writestr("manifest.json", json.dumps(
-            manifest, ensure_ascii=False, separators=(",", ":"),
-            default=str).encode("utf-8"))
-        for archive_name, source in files.items():
-            archive.write(source, archive_name)
+    # Atomic temp-file write + ZIP_STORED for already-compressed Parquet assets
+    # so large backups do not re-compress Parquet or leave a partial .zip on crash.
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(path.parent), prefix=".lytrize-backup-", suffix=".tmp"
+    )
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_DEFLATED,
+                             compresslevel=6) as archive:
+            archive.writestr(
+                "manifest.json",
+                json.dumps(
+                    manifest, ensure_ascii=False, separators=(",", ":"),
+                    default=str,
+                ).encode("utf-8"),
+                compress_type=zipfile.ZIP_DEFLATED,
+                compresslevel=6,
+            )
+            for archive_name, source in files.items():
+                archive.write(source, archive_name, compress_type=zipfile.ZIP_STORED)
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+        raise
     return sorted(missing)
 
 
-def _commit_staged_backup(staged: Optional[dict]) -> None:
-    """Install verified staged Parquet files into bundle_dir after DB commit."""
+def _commit_staged_backup(staged: Optional[dict]) -> list[Path]:
+    """Install verified staged Parquet files into bundle_dir; returns newly written paths."""
+    installed: list[Path] = []
     if not staged:
-        return
+        return installed
     bundle_dir: Path = staged["bundle_dir"]
     installs: list[tuple[Path, str, str]] = staged.get("installs") or []
-    for staged_file, uri, expected_hash in installs:
-        destination = bundle_dir / uri
-        current_hash = ""
-        if destination.is_file():
-            current = hashlib.sha256()
-            with destination.open("rb") as stream:
-                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-                    current.update(chunk)
-            current_hash = current.hexdigest()
-        if current_hash != expected_hash:
-            os.replace(staged_file, destination)
+    try:
+        for staged_file, uri, expected_hash in installs:
+            destination = bundle_dir / uri
+            current_hash = ""
+            if destination.is_file():
+                current = hashlib.sha256()
+                with destination.open("rb") as stream:
+                    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                        current.update(chunk)
+                current_hash = current.hexdigest()
+            if current_hash != expected_hash:
+                os.replace(staged_file, destination)
+                installed.append(destination)
+        return installed
+    except Exception:
+        _rollback_committed_backup(installed)
+        raise
+
+
+def _rollback_committed_backup(installed: list[Path]) -> None:
+    """Best-effort removal of newly installed Parquet files if DB import fails."""
+    for dest in installed or []:
+        try:
+            dest.unlink(missing_ok=True)
+        except Exception:
+            pass
 
 
 def _cleanup_staged_backup(staged: Optional[dict]) -> None:
@@ -240,7 +278,16 @@ def _stage_backup(path: Path) -> tuple[list[dict], list[str], Optional[dict]]:
         names = [info.filename for info in infos]
         if len(names) != len(set(names)) or "manifest.json" not in names:
             raise ValueError("Backup package has duplicate entries or no manifest.")
-        manifest = json.loads(archive.read("manifest.json").decode("utf-8"))
+        # Stream manifest.json with a strict byte cap to defeat zip-bomb manifests.
+        manifest_chunks: list[bytes] = []
+        manifest_total = 0
+        with archive.open("manifest.json", "r") as msrc:
+            for chunk in iter(lambda: msrc.read(1024 * 1024), b""):
+                manifest_total += len(chunk)
+                if manifest_total > _MAX_MANIFEST_BYTES:
+                    raise ValueError("Backup manifest exceeds the 256 MiB safety limit.")
+                manifest_chunks.append(chunk)
+        manifest = json.loads(b"".join(manifest_chunks).decode("utf-8"))
         manifest = _migrate_backup_manifest(manifest)
         sessions = manifest.get("sessions")
         assets = manifest.get("assets", [])
@@ -253,6 +300,7 @@ def _stage_backup(path: Path) -> tuple[list[dict], list[str], Optional[dict]]:
         bundle_dir = _bundle_dir()
         bundle_dir.mkdir(parents=True, exist_ok=True)
         installs: list[tuple[Path, str, str]] = []
+        uri_remap: dict[str, str] = {}
         # Stage inside bundle_dir so os.replace() stays on the same filesystem (avoids EXDEV on tmpfs /tmp)
         staged_dir = tempfile.TemporaryDirectory(prefix=".lytrize-restore-", dir=str(bundle_dir))
         try:
@@ -265,33 +313,67 @@ def _stage_backup(path: Path) -> tuple[list[dict], list[str], Optional[dict]]:
                 uri = str(asset.get("uri") or "")
                 member = str(asset.get("path") or "")
                 digest_expected = str(asset.get("sha256") or "")
-                if (not uri or Path(uri).name != uri or not member.startswith("datasets/")
-                        or Path(member).name != uri or member not in archived
-                        or uri in mapped_uris or len(digest_expected) != 64):
+                expected_size = asset.get("size")
+                if (
+                    not uri
+                    or "/" in uri
+                    or "\\" in uri
+                    or ".." in uri
+                    or Path(uri).name != uri
+                    or not member.startswith("datasets/")
+                    or "\\" in member
+                    or ".." in member
+                    or member != f"datasets/{uri}"
+                    or member not in archived
+                    or uri in mapped_uris
+                    or len(digest_expected) != 64
+                    or not isinstance(expected_size, int)
+                    or isinstance(expected_size, bool)
+                    or expected_size < 0
+                ):
                     raise ValueError("Backup contains an unsafe dataset asset path.")
                 mapped_uris.add(uri)
-                staged_file = staging / uri
+
+                # Windows-safe versioned target URI: if an existing Parquet file
+                # has a different content hash, allocate a content-addressed
+                # filename instead of os.replace() over an open memory-mapped handle.
+                target_uri = uri
+                existing_dest = bundle_dir / uri
+                if existing_dest.is_file():
+                    cur_h = hashlib.sha256()
+                    with existing_dest.open("rb") as estream:
+                        for echunk in iter(lambda: estream.read(1024 * 1024), b""):
+                            cur_h.update(echunk)
+                    if cur_h.hexdigest() != digest_expected:
+                        stem = Path(uri).stem
+                        suffix = Path(uri).suffix or ".parquet"
+                        target_uri = f"{stem}_{digest_expected[:12]}{suffix}"
+                        uri_remap[uri] = target_uri
+
+                staged_file = staging / target_uri
                 digest = hashlib.sha256()
                 size = 0
                 with archive.open(member, "r") as source, staged_file.open("wb") as target:
                     for chunk in iter(lambda: source.read(1024 * 1024), b""):
                         size += len(chunk)
-                        if size > int(asset.get("size", -1)):
+                        if size > expected_size:
                             raise ValueError(f"Dataset asset size mismatch: {uri}")
                         digest.update(chunk)
                         target.write(chunk)
-                if (size != int(asset.get("size", -1))
-                        or digest.hexdigest() != digest_expected):
+                if size != expected_size or digest.hexdigest() != digest_expected:
                     raise ValueError(f"Dataset asset checksum mismatch: {uri}")
-                installs.append((staged_file, uri, digest_expected))
+                installs.append((staged_file, target_uri, digest_expected))
 
             unavailable = set(str(uri) for uri in manifest.get("missing_datasets", []))
             for session in sessions:
                 uri = str(session.get("dataset_uri") or "")
-                if uri and Path(uri).name not in mapped_uris:
+                base_uri = Path(uri).name if uri else ""
+                if uri and base_uri not in mapped_uris:
                     unavailable.add(uri)
                     session["dataset_uri"] = ""
                     session["dataset_hash"] = ""
+                elif base_uri and base_uri in uri_remap:
+                    session["dataset_uri"] = uri_remap[base_uri]
                 raw_m = session.get("model_json")
                 if raw_m and isinstance(raw_m, str) and raw_m.strip() not in ("", "{}"):
                     try:
@@ -301,10 +383,14 @@ def _stage_backup(path: Path) -> tuple[list[dict], list[str], Optional[dict]]:
                             if not isinstance(tmeta, dict):
                                 continue
                             turi = str(tmeta.get("dataset_uri") or "")
-                            if turi and Path(turi).name not in mapped_uris:
+                            tbase = Path(turi).name if turi else ""
+                            if turi and tbase not in mapped_uris:
                                 unavailable.add(turi)
                                 tmeta["dataset_uri"] = ""
                                 tmeta["dataset_hash"] = ""
+                                changed_m = True
+                            elif tbase and tbase in uri_remap:
+                                tmeta["dataset_uri"] = uri_remap[tbase]
                                 changed_m = True
                         if changed_m:
                             session["model_json"] = json.dumps(mdata)
@@ -320,6 +406,75 @@ def _stage_backup(path: Path) -> tuple[list[dict], list[str], Optional[dict]]:
         except Exception:
             staged_dir.cleanup()
             raise
+
+
+class _ComposedCloudValidateWorker(QThread):
+    """Validate an in-memory recomposed cloud DataFrame against a saved session off-thread."""
+
+    validated = Signal(object, object, object)  # df, source_spec, report
+    failed = Signal(str)
+
+    def __init__(
+        self,
+        *,
+        user_id: int,
+        session_id: int,
+        new_df: Any,
+        source_spec: dict,
+        replay_pipeline: bool = True,
+        target_table: Optional[str] = None,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self._user_id = user_id
+        self._session_id = session_id
+        self._new_df = new_df
+        self._source_spec = dict(source_spec or {})
+        self._replay_pipeline = bool(replay_pipeline)
+        self._target_table = str(target_table).strip() if target_table else None
+
+    def run(self) -> None:
+        try:
+            from services.database_service import get_session_charts, get_session_meta
+            from services.session_bundle import load_frame
+            from services.session_refresh_service import (
+                extract_session_requirements,
+                validate_model_table_replacement,
+                validate_replacement_dataset,
+            )
+
+            meta = get_session_meta(self._session_id, self._user_id)
+            if not meta:
+                raise ValueError("Selected session could not be found.")
+            charts = get_session_charts(self._session_id, self._user_id)
+            old_df = None
+            if meta.get("dataset_uri"):
+                try:
+                    old_df = load_frame(meta["dataset_uri"])
+                except Exception:
+                    old_df = None
+            if self._target_table:
+                report = validate_model_table_replacement(
+                    self._new_df,
+                    meta,
+                    self._target_table,
+                    session_charts=charts,
+                    new_source_spec=self._source_spec,
+                )
+            else:
+                reqs = extract_session_requirements(meta, charts, old_df=old_df)
+                report = validate_replacement_dataset(
+                    self._new_df,
+                    reqs,
+                    old_meta=meta,
+                    new_source_spec=self._source_spec,
+                    old_df=old_df,
+                    replay_pipeline=self._replay_pipeline,
+                )
+            self.validated.emit(self._new_df, self._source_spec, report)
+        except Exception as exc:
+            log.error("Composed cloud validation failed: %s", exc)
+            self.failed.emit(str(exc))
 
 
 class ProfilePage(QWidget):
@@ -349,6 +504,12 @@ class ProfilePage(QWidget):
         self._last_refreshed_sid: Optional[int] = None
         self._last_refreshed_name: str = ""
         self._sessions_cache: list[tuple] = []
+        self._selected_cloud_ref: Optional[dict] = None
+        self._selected_cloud_compose_spec: Optional[dict] = None
+        self._pending_cloud_ref: Optional[dict] = None
+        self._cloud_sync_worker: Any = None
+        self._cloud_compose_worker: Any = None
+        self._cloud_validate_worker: Any = None
 
         self._build_ui()
         self._connect_signals()
@@ -356,6 +517,7 @@ class ProfilePage(QWidget):
             self.bridge.theme_changed.connect(self._apply_privacy_badge_theme)
         self._refresh_user_info()
         self._populate_sessions_combo()
+        self._refresh_gpu_diagnostics()
 
     # -- UI construction ----------------------------------------------------
 
@@ -564,6 +726,19 @@ class ProfilePage(QWidget):
         self.btn_pick_db.setProperty("kind", "ghost")
         src_row.addWidget(self.btn_pick_db)
 
+        self.btn_sync_cloud = QPushButton("Sync from Cloud")
+        _ico_cloud = get_icon("vault.sync")
+        if not _ico_cloud.isNull():
+            self.btn_sync_cloud.setIcon(_ico_cloud)
+            self.btn_sync_cloud.setIconSize(QSize(20, 20))
+        self.btn_sync_cloud.setProperty("kind", "ghost")
+        self.btn_sync_cloud.setToolTip(
+            "Download the latest data from this session's connected cloud source "
+            "(Google Drive, OneDrive, or SharePoint) and validate it for refresh."
+        )
+        self.btn_sync_cloud.setEnabled(False)
+        src_row.addWidget(self.btn_sync_cloud)
+
         self.chk_replay_pipeline = QCheckBox("Replay saved Applied Steps")
         self.chk_replay_pipeline.setChecked(True)
         self.chk_replay_pipeline.setToolTip(
@@ -628,6 +803,64 @@ class ProfilePage(QWidget):
         refresh_layout.addLayout(act_row)
         root.addWidget(refresh_group)
 
+        # -- Hardware Acceleration preference & GPU diagnostics --
+        _gpu_tip = (
+            "Choose how Lytrize renders charts and the Board Canvas. "
+            "Auto GPU detects NVIDIA, AMD, and Intel graphics automatically and falls back "
+            "to Software Safe Mode if consecutive GPU crashes occur. Changes take effect on restart."
+        )
+        gpu_group = QGroupBox("")
+        gpu_layout = QVBoxLayout(gpu_group)
+        gpu_layout.setContentsMargins(16, 12, 16, 16)
+        gpu_layout.setSpacing(10)
+
+        gpu_head = QHBoxLayout()
+        gpu_head.setSpacing(6)
+        gpu_title_wrap, _ = make_icon_title(
+            "vault.sync", "Hardware Acceleration", icon_size=22, title_class="cardTitle", spacing=8
+        )
+        gpu_title_wrap.setToolTip(_gpu_tip)
+        gpu_head.addWidget(gpu_title_wrap)
+        gpu_head.addWidget(make_info_badge(_gpu_tip))
+        gpu_head.addStretch(1)
+        gpu_layout.addLayout(gpu_head)
+
+        gpu_mode_row = QHBoxLayout()
+        gpu_mode_row.setSpacing(8)
+        lbl_gpu_mode = QLabel("Rendering mode:")
+        lbl_gpu_mode.setStyleSheet("QLabel { font-weight: 600; }")
+        gpu_mode_row.addWidget(lbl_gpu_mode)
+
+        self.cmb_gpu_mode = QComboBox()
+        self.cmb_gpu_mode.setMinimumWidth(240)
+        self.cmb_gpu_mode.setMaximumWidth(340)
+        self.cmb_gpu_mode.addItem("Auto GPU (Default)", "auto")
+        self.cmb_gpu_mode.addItem("Force GPU", "force_gpu")
+        self.cmb_gpu_mode.addItem("Software Safe Mode", "software")
+        gpu_mode_row.addWidget(self.cmb_gpu_mode)
+
+        self.lbl_gpu_restart_note = QLabel("")
+        self.lbl_gpu_restart_note.setObjectName("gpuRestartNote")
+        self.lbl_gpu_restart_note.setStyleSheet(
+            "QLabel#gpuRestartNote { font-size: 12px; font-weight: 600; color: #f59e0b; }"
+        )
+        self.lbl_gpu_restart_note.setVisible(False)
+        gpu_mode_row.addWidget(self.lbl_gpu_restart_note)
+        gpu_mode_row.addStretch(1)
+        gpu_layout.addLayout(gpu_mode_row)
+
+        self.lbl_gpu_diagnostics = QLabel("")
+        self.lbl_gpu_diagnostics.setObjectName("gpuDiagnosticsBox")
+        self.lbl_gpu_diagnostics.setProperty("class", "muted")
+        self.lbl_gpu_diagnostics.setWordWrap(True)
+        self.lbl_gpu_diagnostics.setStyleSheet(
+            "QLabel#gpuDiagnosticsBox { font-size: 12px; padding: 8px 10px; "
+            "border: 1px solid rgba(128,128,128,0.25); border-radius: 6px; }"
+        )
+        gpu_layout.addWidget(self.lbl_gpu_diagnostics)
+
+        root.addWidget(gpu_group)
+
         # -- Data location highlighted local-first feature card --
         data_group = QFrame()
         data_group.setObjectName("localFeatureBanner")
@@ -650,7 +883,7 @@ class ProfilePage(QWidget):
         )
         data_head.addWidget(data_title_wrap)
         self._privacy_badge = QLabel("Local-First Privacy")
-        self._apply_privacy_badge_theme(str(self.bridge.get("theme_mode", "dark") or "dark"))
+        self._apply_privacy_badge_theme(str(self.bridge.get("theme_mode", current_mode()) or current_mode()))
         data_head.addWidget(self._privacy_badge)
         data_head.addStretch(1)
         data_layout.addLayout(data_head)
@@ -658,13 +891,13 @@ class ProfilePage(QWidget):
         data_desc = QLabel(
             "All data is stored locally on this device. No data is sent to any server."
         )
-        data_desc.setStyleSheet("font-size: 12px; font-weight: 600; background: transparent;")
+        data_desc.setStyleSheet("QLabel { font-size: 12px; font-weight: 600; background: transparent; }")
         data_desc.setWordWrap(True)
         data_layout.addWidget(data_desc)
 
         self.lbl_db_path = QLabel("")
         self.lbl_db_path.setProperty("class", "faint")
-        self.lbl_db_path.setStyleSheet("font-size: 11px; background: transparent;")
+        self.lbl_db_path.setStyleSheet("QLabel { font-size: 11px; background: transparent; }")
         self.lbl_db_path.setWordWrap(True)
         data_layout.addWidget(self.lbl_db_path)
 
@@ -686,7 +919,9 @@ class ProfilePage(QWidget):
         self.cmb_session.currentIndexChanged.connect(self._on_session_selection_changed)
         self.btn_pick_file.clicked.connect(self._on_pick_replacement_file)
         self.btn_pick_db.clicked.connect(self._on_pick_replacement_db)
+        self.btn_sync_cloud.clicked.connect(self._on_sync_session_cloud)
         self.chk_replay_pipeline.toggled.connect(self._on_replay_toggled)
+        self.cmb_gpu_mode.currentIndexChanged.connect(self._on_gpu_mode_changed)
         self.btn_apply_refresh.clicked.connect(self._on_apply_refresh)
         self.btn_open_refreshed.clicked.connect(self._on_open_refreshed_dashboard)
 
@@ -721,6 +956,7 @@ class ProfilePage(QWidget):
                 self.cmb_session.setEnabled(False)
                 self.btn_pick_file.setEnabled(False)
                 self.btn_pick_db.setEnabled(False)
+                self.btn_sync_cloud.setEnabled(False)
             else:
                 self.cmb_session.setEnabled(not self._refresh_busy)
                 self.btn_pick_file.setEnabled(not self._refresh_busy)
@@ -773,9 +1009,13 @@ class ProfilePage(QWidget):
         """Populate the Target Table picker when the selected session has a Relationship Model."""
         user_id = self.bridge.get("user_id")
         sid = self._selected_session_id()
+        self._selected_cloud_ref = None
+        self._selected_cloud_compose_spec = None
         if not user_id or sid is None:
             self.model_table_row.setVisible(False)
+            self.btn_sync_cloud.setEnabled(False)
             return
+        meta = None
         try:
             from services.database_service import get_session_meta
             from services.session_refresh_service import parse_session_model_tables
@@ -783,6 +1023,9 @@ class ProfilePage(QWidget):
             tables = parse_session_model_tables(meta)
         except Exception:
             tables = []
+        self._extract_session_cloud_info(meta)
+        has_cloud = bool(self._selected_cloud_ref or self._selected_cloud_compose_spec)
+        self.btn_sync_cloud.setEnabled(has_cloud and not self._refresh_busy)
         self.cmb_model_table.blockSignals(True)
         try:
             self.cmb_model_table.clear()
@@ -832,6 +1075,7 @@ class ProfilePage(QWidget):
             return
         self._pending_file_path = file_path
         self._pending_db_spec = None
+        self._pending_cloud_ref = None
         self.btn_open_refreshed.setVisible(False)
         self._start_validation_worker()
 
@@ -850,6 +1094,7 @@ class ProfilePage(QWidget):
             return
         self._pending_db_spec = dict(spec)
         self._pending_file_path = ""
+        self._pending_cloud_ref = None
         self.btn_open_refreshed.setVisible(False)
         self._start_validation_worker()
 
@@ -861,6 +1106,8 @@ class ProfilePage(QWidget):
         self.btn_refresh_sessions.setEnabled(not busy)
         self.btn_pick_file.setEnabled(has_sessions and not busy)
         self.btn_pick_db.setEnabled(has_sessions and not busy)
+        has_cloud = bool(self._selected_cloud_ref or self._selected_cloud_compose_spec)
+        self.btn_sync_cloud.setEnabled(has_sessions and has_cloud and not busy)
         self.chk_replay_pipeline.setEnabled(not busy)
         if busy:
             self.btn_apply_refresh.setEnabled(False)
@@ -901,7 +1148,11 @@ class ProfilePage(QWidget):
     def _on_refresh_validated(self, new_df, source_spec: dict, report: dict) -> None:
         """Handle the refresh validated event."""
         self._pending_df = new_df
-        self._pending_source_spec = dict(source_spec or {})
+        merged_spec = dict(source_spec or {})
+        if getattr(self, "_pending_cloud_ref", None) and not merged_spec.get("cloud_ref"):
+            merged_spec["kind"] = "cloud"
+            merged_spec["cloud_ref"] = dict(self._pending_cloud_ref)
+        self._pending_source_spec = merged_spec
         self._pending_report = dict(report or {})
         self._set_refresh_busy(False)
 
@@ -1060,6 +1311,301 @@ class ProfilePage(QWidget):
         self.bridge.set("view_session_name", self._last_refreshed_name)
         self.navigate_requested.emit("dashboard")
 
+    # -- One-Click Cloud Sync for Saved Sessions ----------------------------
+
+    def _extract_session_cloud_info(self, meta: Optional[dict]) -> None:
+        """Detect cloud_ref or compose_spec.cloud_sources on a saved session metadata row."""
+        self._selected_cloud_ref = None
+        self._selected_cloud_compose_spec = None
+        if not isinstance(meta, dict):
+            return
+        raw_spec = meta.get("source_spec_json")
+        if isinstance(raw_spec, str) and raw_spec.strip():
+            try:
+                spec = json.loads(raw_spec)
+            except Exception:
+                spec = {}
+            if isinstance(spec, dict):
+                cref = spec.get("cloud_ref")
+                if isinstance(cref, dict) and cref.get("file_id"):
+                    self._selected_cloud_ref = dict(cref)
+                    return
+                cspec = spec.get("compose_spec")
+                if isinstance(cspec, dict) and isinstance(cspec.get("cloud_sources"), dict) and cspec["cloud_sources"]:
+                    self._selected_cloud_compose_spec = dict(cspec)
+                    return
+        raw_model = meta.get("model_json")
+        if isinstance(raw_model, str) and raw_model.strip() not in ("", "{}"):
+            try:
+                mdata = json.loads(raw_model)
+                cloud_tables: dict[str, dict] = {}
+                sources_list: list[dict] = []
+                for tname, tmeta in (mdata.get("tables") or {}).items():
+                    if not isinstance(tmeta, dict):
+                        continue
+                    tcref = tmeta.get("cloud_ref")
+                    if isinstance(tcref, dict) and tcref.get("file_id"):
+                        cloud_tables[str(tname)] = dict(tcref)
+                    if not tmeta.get("is_derived", False):
+                        sources_list.append({
+                            "name": str(tname),
+                            "path": str(tmeta.get("source_path") or ""),
+                            "sheet_name": tmeta.get("sheet_name"),
+                            "separator": tmeta.get("separator"),
+                        })
+                if len(cloud_tables) == 1:
+                    self._selected_cloud_ref = next(iter(cloud_tables.values()))
+                    return
+                if len(cloud_tables) > 1:
+                    self._selected_cloud_compose_spec = {
+                        "mode": "model",
+                        "sources": sources_list,
+                        "cloud_sources": cloud_tables,
+                    }
+                    return
+            except Exception:
+                pass
+
+    def _on_sync_session_cloud(self) -> None:
+        """Non-blocking one-click cloud sync for the selected saved session."""
+        sid = self._selected_session_id()
+        if sid is None or self._refresh_busy:
+            return
+        if self._selected_cloud_ref is not None:
+            from services.cloud_connectors import CloudFileRef
+            from desktop.widgets.cloud_import_dialog import CloudSyncWorker
+
+            ref = CloudFileRef.from_dict(self._selected_cloud_ref)
+            self.btn_open_refreshed.setVisible(False)
+            self._set_refresh_busy(True, "☁️ Downloading latest cloud dataset…")
+            self.lbl_refresh_details.setVisible(False)
+
+            worker = CloudSyncWorker(ref, force=True, parent=None)
+            worker.status_changed.connect(lambda msg: self.lbl_refresh_status.setText(f"☁️ {msg}"))
+            worker.downloaded.connect(self._on_profile_cloud_downloaded)
+            worker.up_to_date.connect(self._on_profile_cloud_up_to_date)
+            worker.failed.connect(self._on_profile_cloud_failed)
+            self._cloud_sync_worker = worker
+            worker.start()
+        elif self._selected_cloud_compose_spec is not None:
+            from desktop.widgets.cloud_import_dialog import MultiCloudSyncWorker
+
+            self.btn_open_refreshed.setVisible(False)
+            self._set_refresh_busy(True, "☁️ Syncing multi-source cloud files…")
+            self.lbl_refresh_details.setVisible(False)
+
+            worker = MultiCloudSyncWorker(dict(self._selected_cloud_compose_spec), force=True, parent=None)
+            worker.status_changed.connect(lambda msg: self.lbl_refresh_status.setText(f"☁️ {msg}"))
+            worker.synced.connect(self._on_profile_multi_cloud_synced)
+            worker.up_to_date.connect(lambda spec: self._on_profile_multi_cloud_synced(spec, []))
+            if hasattr(worker, "partial_failed"):
+                worker.partial_failed.connect(self._on_profile_multi_cloud_partial)
+            worker.failed.connect(self._on_profile_cloud_failed)
+            self._cloud_sync_worker = worker
+            worker.start()
+
+    def _release_profile_cloud_worker(self) -> None:
+        w = getattr(self, "_cloud_sync_worker", None)
+        self._cloud_sync_worker = None
+        if w is not None:
+            try:
+                if w.isRunning():
+                    w.wait(2000)
+                w.deleteLater()
+            except RuntimeError:
+                pass
+
+    def _on_profile_cloud_downloaded(self, cloud_ref, local_path: str) -> None:
+        self._release_profile_cloud_worker()
+        self._pending_file_path = str(local_path or "")
+        self._pending_db_spec = None
+        self._pending_cloud_ref = cloud_ref.to_dict() if cloud_ref is not None else None
+        self._start_validation_worker()
+
+    def _on_profile_cloud_up_to_date(self, cloud_ref) -> None:
+        self._release_profile_cloud_worker()
+        cached = str(getattr(cloud_ref, "local_cache_path", "") or "")
+        if cached and Path(cached).is_file():
+            self._pending_file_path = cached
+            self._pending_db_spec = None
+            self._pending_cloud_ref = cloud_ref.to_dict()
+            self._start_validation_worker()
+            return
+        self._set_refresh_busy(False)
+        self.lbl_refresh_status.setText("☁️ Cloud source is already up to date.")
+
+    def _on_profile_cloud_failed(self, error: str) -> None:
+        self._release_profile_cloud_worker()
+        self._set_refresh_busy(False)
+        self.lbl_refresh_status.setText("❌ Cloud sync failed.")
+        self.lbl_refresh_details.setText(str(error))
+        self.lbl_refresh_details.setVisible(True)
+
+    def _on_profile_multi_cloud_partial(self, updated_spec: dict, changed_names: list, table_errors: dict) -> None:
+        errs = "; ".join(f"{k}: {v}" for k, v in (table_errors or {}).items())
+        self.lbl_refresh_details.setText(f"Partial cloud sync warnings: {errs}")
+        self.lbl_refresh_details.setVisible(True)
+        self._on_profile_multi_cloud_synced(updated_spec, changed_names)
+
+    def _on_profile_multi_cloud_synced(self, updated_spec: dict, changed_names: list) -> None:
+        from services.dataset_composer import ComposeSource
+        from desktop.workers import DatasetComposeWorker
+
+        self._release_profile_cloud_worker()
+
+        def _to_cs(item):
+            if isinstance(item, ComposeSource):
+                return item
+            if isinstance(item, dict):
+                return ComposeSource(
+                    name=str(item.get("name") or ""),
+                    path=Path(str(item.get("path") or "")),
+                    sheet_name=item.get("sheet_name"),
+                    separator=item.get("separator"),
+                )
+            return item
+
+        rebuilt = dict(updated_spec)
+        mode = str(rebuilt.get("mode") or "union").lower()
+        if mode in ("union", "model") and isinstance(rebuilt.get("sources"), list):
+            rebuilt["sources"] = [_to_cs(s) for s in rebuilt["sources"]]
+        elif mode == "join":
+            if rebuilt.get("fact_source") is not None:
+                rebuilt["fact_source"] = _to_cs(rebuilt["fact_source"])
+            if isinstance(rebuilt.get("join_configs"), list):
+                rebuilt["join_configs"] = [
+                    {**jc, "dim_source": _to_cs(jc["dim_source"])} if isinstance(jc, dict) and jc.get("dim_source") is not None else jc
+                    for jc in rebuilt["join_configs"]
+                ]
+
+        self._pending_compose_cloud_spec = updated_spec
+        self._pending_composed_model = None
+        self.lbl_refresh_status.setText("⏳ Re-composing cloud sources & validating schema…")
+        worker = DatasetComposeWorker(rebuilt, self)
+        if hasattr(worker, "model_ready"):
+            worker.model_ready.connect(lambda m: setattr(self, "_pending_composed_model", m))
+        worker.finished_ok.connect(self._on_profile_multi_cloud_composed)
+        worker.failed.connect(self._on_profile_cloud_failed)
+        worker.finished.connect(worker.deleteLater)
+        self._cloud_compose_worker = worker
+        worker.start()
+
+    def _on_profile_multi_cloud_composed(self, df, _summary: str, label: str) -> None:
+        from services.session_refresh_service import redact_source_spec
+
+        user_id = self.bridge.get("user_id")
+        sid = self._selected_session_id()
+        if not user_id or sid is None:
+            self._set_refresh_busy(False)
+            return
+        cspec = dict(getattr(self, "_pending_compose_cloud_spec", None) or {})
+        source_spec = redact_source_spec({
+            "kind": "compose",
+            "format": "parquet",
+            "file_name": f"{label}.parquet",
+            "label": label,
+            "compose_mode": str(cspec.get("mode") or "union"),
+            "compose_spec": cspec,
+        }, df=df)
+        self._pending_file_path = ""
+        self._pending_db_spec = None
+        self._pending_cloud_ref = None
+        _target_tbl = self._selected_model_table()
+        _effective_df = df
+        _cmodel = getattr(self, "_pending_composed_model", None)
+        if _cmodel is not None and _target_tbl:
+            try:
+                _tbl_df = _cmodel.get_frame(_target_tbl)
+                if _tbl_df is not None:
+                    _effective_df = _tbl_df
+            except Exception:
+                pass
+        val_worker = _ComposedCloudValidateWorker(
+            user_id=user_id,
+            session_id=sid,
+            new_df=_effective_df,
+            source_spec=source_spec,
+            replay_pipeline=self.chk_replay_pipeline.isChecked(),
+            target_table=_target_tbl,
+            parent=self,
+        )
+        val_worker.validated.connect(self._on_refresh_validated)
+        val_worker.failed.connect(self._on_refresh_load_failed)
+        val_worker.finished.connect(val_worker.deleteLater)
+        self._cloud_validate_worker = val_worker
+        val_worker.start()
+
+    # -- Hardware Acceleration Preferences & GPU Diagnostics ----------------
+
+    def _refresh_gpu_diagnostics(self) -> None:
+        """Load persisted GPU mode and detected hardware diagnostics from desktop.gpu_bootstrap."""
+        if not hasattr(self, "cmb_gpu_mode") or not hasattr(self, "lbl_gpu_diagnostics"):
+            return
+        try:
+            from desktop.gpu_bootstrap import get_gpu_diagnostics, get_gpu_mode
+
+            mode = get_gpu_mode()
+            diag = get_gpu_diagnostics()
+        except Exception as exc:
+            log.debug("Could not load GPU diagnostics: %s", exc)
+            self.lbl_gpu_diagnostics.setText("GPU diagnostics unavailable in this environment.")
+            return
+
+        self.cmb_gpu_mode.blockSignals(True)
+        try:
+            idx = self.cmb_gpu_mode.findData(mode)
+            if idx >= 0:
+                self.cmb_gpu_mode.setCurrentIndex(idx)
+        finally:
+            self.cmb_gpu_mode.blockSignals(False)
+
+        probe = diag.get("probe") or {}
+        effective = str(diag.get("effective_mode") or "unconfigured")
+        profile = str(diag.get("profile") or "unconfigured")
+        primary = str(probe.get("primary_vendor") or "none").upper()
+        vendors = [str(v).upper() for v in (probe.get("vendors") or [])]
+        ds = str(probe.get("display_server") or probe.get("os") or "unknown")
+        has_hw = bool(probe.get("has_hardware_gpu"))
+        nv_ver = probe.get("nvidia_driver_version")
+        fallback_reason = str(diag.get("auto_fallback_reason") or "").strip()
+
+        hw_desc = (
+            f"{', '.join(vendors)} (primary: {primary})"
+            if vendors
+            else "No hardware GPU detected"
+        )
+        if nv_ver:
+            hw_desc += f" · NVIDIA driver {nv_ver}"
+        eff_label = (
+            "Hardware GPU" if effective == "gpu"
+            else ("Software Safe Mode" if effective == "software" else effective)
+        )
+        runtime_renderer = str(diag.get("runtime_renderer") or "").strip()
+        runtime_hw = diag.get("runtime_hw_verified")
+        lines = [
+            f"Active renderer: {eff_label} ({profile})  ·  Display: {ds}",
+            f"Detected graphics: {hw_desc}  ·  Hardware GPU: {'Yes' if has_hw else 'No'}",
+        ]
+        if runtime_renderer:
+            hw_tag = "Hardware verified" if runtime_hw else "Software fallback"
+            lines.append(f"Live WebGL/Canvas GPU: {runtime_renderer} ({hw_tag})")
+        if fallback_reason:
+            lines.append(f"Auto-fallback notice: {fallback_reason}")
+        self.lbl_gpu_diagnostics.setText("\n".join(lines))
+
+    def _on_gpu_mode_changed(self, _index: int) -> None:
+        """Persist the user's Hardware Acceleration preference via desktop.gpu_bootstrap."""
+        mode = str(self.cmb_gpu_mode.currentData() or "auto")
+        try:
+            from desktop.gpu_bootstrap import set_gpu_mode
+            set_gpu_mode(mode)
+            self.lbl_gpu_restart_note.setText("Saved — restart Lytrize to apply.")
+            self.lbl_gpu_restart_note.setVisible(True)
+            self._refresh_gpu_diagnostics()
+        except Exception as exc:
+            log.warning("Failed to save GPU mode %r: %s", mode, exc)
+            QMessageBox.warning(self, "Hardware Acceleration", f"Could not save GPU preference:\n{exc}")
+
     # -- Backup / Restore ---------------------------------------------------
 
     def _on_backup(self) -> None:
@@ -1145,12 +1691,21 @@ class ProfilePage(QWidget):
                                 "No sessions found in the backup file.")
             return
         user_id = self.bridge.get("user_id")
+        installed_paths: list[Path] = []
         try:
+            # Fail-loud DB import first; only commit staged Parquet files after DB succeeds.
             imported, updated, skipped = import_sessions_from_dict(user_id, sessions)
-            _commit_staged_backup(staged)
+            installed_paths = _commit_staged_backup(staged)
             invalidate_sessions_cache()
-            # Immediately expose restored sessions in the Update Session Dataset picker
+            # Immediately expose restored sessions in both Profile and Home pages
             self._populate_sessions_combo()
+            win = self.window()
+            hp = getattr(win, "home_page", None)
+            if hp is not None and hasattr(hp, "refresh"):
+                try:
+                    hp.refresh()
+                except Exception:
+                    log.debug("HomePage refresh after restore failed", exc_info=True)
             msg = f"Imported: {imported}\nUpdated: {updated}"
             if skipped:
                 msg += f"\nSkipped: {len(skipped)}"
@@ -1160,6 +1715,7 @@ class ProfilePage(QWidget):
                     msg += f"\n…and {len(warnings) - 8} more unavailable datasets."
             QMessageBox.information(self, "Restore Complete", msg)
         except Exception as exc:
+            _rollback_committed_backup(installed_paths)
             log.exception("Restoring sessions into the local database failed")
             QMessageBox.critical(self, "Restore Error", str(exc))
         finally:
@@ -1307,3 +1863,4 @@ class ProfilePage(QWidget):
         self._refresh_user_info()
         target_sid = self.bridge.pop("refresh_target_session_id", None)
         self._populate_sessions_combo(select_session_id=target_sid)
+        self._refresh_gpu_diagnostics()

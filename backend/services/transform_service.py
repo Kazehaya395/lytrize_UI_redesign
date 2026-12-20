@@ -517,14 +517,21 @@ def preview_dtype_conversion(series: pl.Series, new_dtype: str) -> dict:
             converted = series.cast(pl.Categorical)
         elif new_dtype == "bool":
             converted = _parse_bool(series)
-        elif new_dtype == "int64":
-            direct = series.cast(pl.Int64, strict=False)
-            fallback = series.cast(pl.Float64, strict=False).cast(pl.Int64, strict=False)
-            converted = pl.DataFrame({"d": direct, "f": fallback}).select(
-                pl.coalesce([pl.col("d"), pl.col("f")]).alias("out")
-            ).get_column("out")
-        elif new_dtype == "float64":
-            converted = series.cast(pl.Float64, strict=False)
+        elif new_dtype in ("int64", "float64"):
+            if series.dtype in (pl.Utf8, pl.String, pl.Categorical):
+                from services.expression_engine import _to_numeric_expr
+                cleaned_f = pl.DataFrame({"_v": series}).select(
+                    _to_numeric_expr(pl.col("_v")).alias("out")
+                ).get_column("out")
+                converted = cleaned_f.cast(pl.Int64, strict=False) if new_dtype == "int64" else cleaned_f
+            elif new_dtype == "int64":
+                direct = series.cast(pl.Int64, strict=False)
+                fallback = series.cast(pl.Float64, strict=False).cast(pl.Int64, strict=False)
+                converted = pl.DataFrame({"d": direct, "f": fallback}).select(
+                    pl.coalesce([pl.col("d"), pl.col("f")]).alias("out")
+                ).get_column("out")
+            else:
+                converted = series.cast(pl.Float64, strict=False)
         else:
             converted = series
     except Exception as exc:

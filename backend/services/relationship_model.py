@@ -27,6 +27,7 @@ Relationships ("Noodles") on top of Polars LazyFrame:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import uuid
@@ -38,6 +39,7 @@ log = logging.getLogger(__name__)
 
 VALID_CARDINALITIES = ("N:1", "1:1", "1:N", "M:N")
 VALID_ROLES = ("fact", "dim")
+VALID_CROSS_FILTERS = ("single", "both")
 
 
 def _new_rel_id() -> str:
@@ -68,6 +70,97 @@ def _strip_internal_cols(df: Any) -> Any:
     return df
 
 
+def _is_date_col_name(col: str, dtype: Any = "") -> bool:
+    """Return True when *col* has a temporal dtype or a date-like column name."""
+    dt_str = str(dtype or "").lower()
+    if "date" in dt_str or "datetime" in dt_str:
+        return True
+    cl = str(col or "").strip().lower()
+    if cl in ("dayofweek", "daynum", "weekday", "day_of_week", "day_num", "isweekend", "days"):
+        return False
+    if any(k in cl for k in ("date", "order_dt", "created_at", "timestamp", "activityday", "sleepday")):
+        return True
+    if cl.endswith("day") and cl not in ("weekday", "birthday_month", "holiday"):
+        return True
+    return False
+
+
+def _is_calendar_table_name(name: str, columns: Sequence[str] = ()) -> bool:
+    """Return True when a table looks like a conformed Date/Calendar dimension."""
+    nl = str(name or "").strip().lower()
+    cols_l = {str(c).strip().lower() for c in (columns or ())}
+    if nl in ("calendar", "dimdate", "dim_date", "date_table", "datetable", "dates"):
+        return True
+    if "date" in cols_l and len(cols_l & {"year", "quarter", "month", "monthnum", "yearmonth", "dayofweek"}) >= 2:
+        return True
+    return False
+
+
+def _detect_day_first_values(values: Sequence[Any]) -> bool:
+    """Detect EU DD/MM/YYYY vs US MM/DD/YYYY at column level from sampled string values."""
+    for raw in values:
+        if raw is None:
+            continue
+        s = str(raw).strip().split("T")[0].split(" ")[0]
+        parts = s.split("/") if "/" in s else (s.split("-") if "-" in s else [])
+        if len(parts) == 3 and len(parts[2]) == 4 and parts[0].isdigit() and parts[1].isdigit():
+            p0, p1 = int(parts[0]), int(parts[1])
+            if p0 > 12 and 1 <= p1 <= 12:
+                return True
+            if p1 > 12 and 1 <= p0 <= 12:
+                return False
+    return False
+
+
+def _parse_date_expr_polars_ordered(col_name: str, *, day_first: bool = False):
+    """Return a Polars expression that parses common ISO/US/EU date strings to ``pl.Date``."""
+    import polars as pl
+
+    cleaned = (
+        pl.col(col_name)
+        .cast(pl.String)
+        .str.strip_chars()
+        .str.replace(r"[T ].*$", "")
+    )
+    slash_fmts = ("%d/%m/%Y", "%m/%d/%Y") if day_first else ("%m/%d/%Y", "%d/%m/%Y")
+    dash_fmts = ("%d-%m-%Y", "%m-%d-%Y") if day_first else ("%m-%d-%Y", "%d-%m-%Y")
+    return pl.coalesce([
+        cleaned.str.to_date("%Y-%m-%d", strict=False),
+        cleaned.str.to_date(slash_fmts[0], strict=False),
+        cleaned.str.to_date(slash_fmts[1], strict=False),
+        cleaned.str.to_date("%Y/%m/%d", strict=False),
+        cleaned.str.to_date(dash_fmts[0], strict=False),
+        cleaned.str.to_date(dash_fmts[1], strict=False),
+    ])
+
+
+def _parse_date_expr_polars(col_name: str):
+    """Return a Polars expression that parses common ISO/US/EU date strings to ``pl.Date``."""
+    return _parse_date_expr_polars_ordered(col_name, day_first=False)
+
+
+def _normalize_date_series_polars(series: Any) -> Any:
+    """Normalize a Polars Date/Datetime/date-string Series to ``pl.Date`` when parseable."""
+    import polars as pl
+
+    fam = _dtype_family(getattr(series, "dtype", ""))
+    if fam == "datetime":
+        if series.dtype == pl.Date:
+            return series
+        if hasattr(series, "dt"):
+            return series.dt.date()
+        return series.cast(pl.Date, strict=False)
+    if fam == "string":
+        _day_first = _detect_day_first_values(series.drop_nulls().head(200).to_list())
+        tmp_df = pl.DataFrame({"__d": series})
+        parsed = tmp_df.select(_parse_date_expr_polars_ordered("__d", day_first=_day_first).alias("__d"))["__d"]
+        nn_orig = int(series.drop_nulls().len())
+        nn_parsed = int(parsed.drop_nulls().len())
+        if nn_orig > 0 and nn_parsed >= max(1, int(nn_orig * 0.5)):
+            return parsed
+    return series
+
+
 @dataclass
 class ModelTable:
     """Metadata for one logical table in a RelationshipModel."""
@@ -75,7 +168,9 @@ class ModelTable:
     name: str
     role: str = "fact"                    # "fact" | "dim"
     source_path: str = ""
-    sheet_name: Any = None
+    sheet_name: Optional[str] = None
+    separator: Optional[str] = None
+    cloud_ref: Optional[dict] = None
     dataset_uri: str = ""
     dataset_hash: str = ""
     rows: int = 0
@@ -101,6 +196,7 @@ class ModelTable:
             "role": self.role if self.role in VALID_ROLES else "fact",
             "source_path": self.source_path,
             "sheet_name": self.sheet_name,
+            "separator": self.separator,
             "dataset_uri": self.dataset_uri,
             "dataset_hash": self.dataset_hash,
             "rows": int(self.rows),
@@ -121,6 +217,8 @@ class ModelTable:
             out["is_derived"] = True
         if self.derivation_recipe:
             out["derivation_recipe"] = dict(self.derivation_recipe)
+        if isinstance(self.cloud_ref, dict) and self.cloud_ref:
+            out["cloud_ref"] = dict(self.cloud_ref)
         return out
 
     @classmethod
@@ -134,6 +232,8 @@ class ModelTable:
             role=str(raw.get("role") or "fact"),
             source_path=str(raw.get("source_path") or ""),
             sheet_name=raw.get("sheet_name"),
+            separator=raw.get("separator"),
+            cloud_ref=dict(raw["cloud_ref"]) if isinstance(raw.get("cloud_ref"), dict) else None,
             dataset_uri=str(raw.get("dataset_uri") or ""),
             dataset_hash=str(raw.get("dataset_hash") or ""),
             rows=int(raw.get("rows") or 0),
@@ -160,6 +260,7 @@ class Relationship:
     to_col: str
     cardinality: str = "N:1"              # "N:1" | "1:1" | "1:N" | "M:N"
     active: bool = True
+    cross_filter: str = "single"          # "single" | "both"
     id: str = field(default_factory=_new_rel_id)
 
     def to_dict(self) -> dict:
@@ -172,11 +273,15 @@ class Relationship:
             "to_col": self.to_col,
             "cardinality": self.cardinality if self.cardinality in VALID_CARDINALITIES else "N:1",
             "active": bool(self.active),
+            "cross_filter": self.cross_filter if self.cross_filter in VALID_CROSS_FILTERS else "single",
         }
 
     @classmethod
     def from_dict(cls, raw: dict) -> "Relationship":
         """Perform from dict."""
+        cf = str(raw.get("cross_filter") or "single").strip().lower()
+        if cf not in VALID_CROSS_FILTERS:
+            cf = "single"
         return cls(
             id=str(raw.get("id") or _new_rel_id()),
             from_table=str(raw.get("from_table") or ""),
@@ -185,6 +290,7 @@ class Relationship:
             to_col=str(raw.get("to_col") or ""),
             cardinality=str(raw.get("cardinality") or "N:1"),
             active=bool(raw.get("active", True)),
+            cross_filter=cf,
         )
 
 
@@ -232,6 +338,7 @@ class RelationshipModel:
         """Initialize the instance and its state."""
         from services.semantic_model import SemanticCatalog
 
+        self.version: int = 0
         self.tables: Dict[str, ModelTable] = dict(tables or {})
         self.relationships: List[Relationship] = list(relationships or [])
         self.frames: Dict[str, Any] = {}
@@ -249,6 +356,7 @@ class RelationshipModel:
             self.semantic_catalog = SemanticCatalog.from_dict(semantic_catalog)
         else:
             self.semantic_catalog = SemanticCatalog()
+        self.last_dedup_warnings: List[str] = []
 
     # -- Table & frame accessors --------------------------------------------
 
@@ -260,7 +368,15 @@ class RelationshipModel:
         role: str = "fact",
         source_path: str = "",
         sheet_name: Any = None,
+        separator: Optional[str] = None,
+        cloud_ref: Optional[dict] = None,
         position: Tuple[float, float] = (0.0, 0.0),
+        display_name: str = "",
+        is_date_table: bool = False,
+        date_column: str = "",
+        sort_by: Optional[Dict[str, str]] = None,
+        is_derived: bool = False,
+        derivation_recipe: Optional[Dict[str, Any]] = None,
     ) -> ModelTable:
         """Add table."""
         meta = ModelTable(
@@ -268,9 +384,18 @@ class RelationshipModel:
             role=role if role in VALID_ROLES else "fact",
             source_path=source_path,
             sheet_name=sheet_name,
+            separator=separator,
+            cloud_ref=dict(cloud_ref) if isinstance(cloud_ref, dict) else None,
             position=position,
+            display_name=display_name,
+            is_date_table=bool(is_date_table),
+            date_column=str(date_column or ""),
+            sort_by=dict(sort_by) if isinstance(sort_by, dict) else {},
+            is_derived=bool(is_derived),
+            derivation_recipe=dict(derivation_recipe) if isinstance(derivation_recipe, dict) else {},
         )
         self.tables[name] = meta
+        self.version += 1
         if df is not None:
             self.set_frame(name, df)
         if not self.default_table:
@@ -289,6 +414,7 @@ class RelationshipModel:
         t.columns = [str(c) for c in getattr(cleaned, "columns", [])]
         schema = getattr(cleaned, "schema", {}) or {}
         t.dtypes = {str(k): str(v) for k, v in schema.items()}
+        self.version += 1
 
     def get_frame(self, name: str) -> Any:
         """Return eager Polars DataFrame for *name*, loading lazily from Parquet URI if needed."""
@@ -313,12 +439,32 @@ class RelationshipModel:
     def add_relationship(self, rel: Relationship) -> None:
         """Add relationship."""
         self.relationships.append(rel)
+        self.version += 1
 
     def remove_relationship(self, rel_id: str) -> bool:
         """Remove relationship."""
         before = len(self.relationships)
         self.relationships = [r for r in self.relationships if r.id != rel_id]
-        return len(self.relationships) < before
+        removed = len(self.relationships) < before
+        if removed:
+            self.version += 1
+        return removed
+
+    def remove_table(self, name: str) -> bool:
+        """Remove a table (including a generated Calendar dimension) and all its links."""
+        if name not in self.tables:
+            return False
+        self.tables.pop(name, None)
+        self.frames.pop(name, None)
+        self.relationships = [
+            r for r in self.relationships
+            if r.from_table != name and r.to_table != name
+        ]
+        if self.default_table == name:
+            facts = [t for t, mt in self.tables.items() if mt.role == "fact"]
+            self.default_table = facts[0] if facts else (next(iter(self.tables.keys()), ""))
+        self.version += 1
+        return True
 
     def relationships_using_column(self, table_name: str, column_name: str) -> List[Relationship]:
         """Return relationships where *(table_name, column_name)* is a join key."""
@@ -373,22 +519,36 @@ class RelationshipModel:
                 if changed_sb:
                     meta.sort_by = new_sort_by
                     updated += 1
+        if getattr(self, "semantic_catalog", None) is not None and hasattr(self.semantic_catalog, "rename_column"):
+            updated += int(self.semantic_catalog.rename_column(t, old_c, new_c) or 0)
+        if updated > 0 or (meta is not None and new_c in meta.columns):
+            self.version += 1
         return updated
 
     def remove_column_metadata(self, table_name: str, removed_cols: Sequence[str]) -> int:
-        """Clean up ``sort_by`` and ``date_column`` references when columns are removed."""
+        """Clean up ``dtypes``, relationships, ``sort_by``, and ``date_column`` when columns are removed."""
         t = str(table_name or "").strip()
         meta = self.tables.get(t)
         drop_set = {str(c).strip() for c in (removed_cols or []) if str(c).strip()}
         if meta is None or not drop_set:
             return 0
         changed = 0
+        mutated = False
         if meta.columns:
-            meta.columns = [c for c in meta.columns if c not in drop_set]
+            new_cols = [c for c in meta.columns if c not in drop_set]
+            if len(new_cols) != len(meta.columns):
+                meta.columns = new_cols
+                mutated = True
+        if isinstance(getattr(meta, "dtypes", None), dict):
+            for c in drop_set:
+                if c in meta.dtypes:
+                    meta.dtypes.pop(c, None)
+                    mutated = True
         if meta.date_column in drop_set:
             meta.date_column = ""
             meta.is_date_table = False
             changed += 1
+            mutated = True
         if meta.sort_by:
             kept = {
                 k: v for k, v in meta.sort_by.items()
@@ -397,6 +557,21 @@ class RelationshipModel:
             if len(kept) != len(meta.sort_by):
                 meta.sort_by = kept
                 changed += 1
+                mutated = True
+        before_rels = len(self.relationships)
+        self.relationships = [
+            r for r in self.relationships
+            if not (
+                (r.from_table == t and r.from_col in drop_set)
+                or (r.to_table == t and r.to_col in drop_set)
+            )
+        ]
+        removed_rels = before_rels - len(self.relationships)
+        if removed_rels > 0:
+            changed += removed_rels
+            mutated = True
+        if mutated:
+            self.version += 1
         return changed
 
     def active_relationships(self) -> List[Relationship]:
@@ -406,19 +581,13 @@ class RelationshipModel:
     # -- Persistence --------------------------------------------------------
 
     def persist_tables(self) -> Dict[str, Tuple[str, str]]:
-        """Persist every loaded table via ``session_bundle.save_dataset``."""
-        from services.session_bundle import save_dataset
-
-        saved: Dict[str, Tuple[str, str]] = {}
-        for name, tbl in self.tables.items():
-            df = self.frames.get(name)
-            if df is None:
-                continue
-            dhash, duri = save_dataset(df)
-            tbl.dataset_hash = dhash
-            tbl.dataset_uri = duri
-            saved[name] = (dhash, duri)
-        return saved
+        """Persist every loaded table by delegating to ``persist_all_tables``."""
+        uris = self.persist_all_tables()
+        return {
+            name: (self.tables[name].dataset_hash, uri)
+            for name, uri in uris.items()
+            if name in self.tables
+        }
 
     # -- Semantic Layer (Reusable Metrics & Display Aliases) ----------------
 
@@ -532,6 +701,7 @@ class RelationshipModel:
                     to_col=r.to_col,
                     cardinality=r.cardinality,
                     active=new_active,
+                    cross_filter=r.cross_filter,
                 )
             )
         if not matched and ft and fc and tt and tc and ft in self.tables and tt in self.tables:
@@ -558,10 +728,12 @@ class RelationshipModel:
         self,
         name: str = "Calendar",
         *,
+        table_name: Optional[str] = None,
         start_date: Optional[str] = None,
         end_date: Optional[str] = None,
         auto_link: bool = True,
-    ) -> ModelTable:
+        register: bool = True,
+    ) -> Any:
         """Generate a ready-to-use Calendar / Date Table covering the model's date span.
 
         Populates ``Date``, ``Year``, ``Quarter``, ``QuarterNum``, ``Month``,
@@ -572,46 +744,58 @@ class RelationshipModel:
         """
         import datetime as _dt
 
+        if table_name:
+            name = str(table_name)
+
         def _parse_iso(val: Any) -> Optional[_dt.date]:
             if isinstance(val, _dt.datetime):
                 return val.date()
             if isinstance(val, _dt.date):
                 return val
             s = str(val or "").strip()
-            if len(s) >= 10:
+            if not s:
+                return None
+            head = s.split(" ")[0].split("T")[0].strip()
+            if len(head) == 10:
                 try:
-                    return _dt.date.fromisoformat(s[:10])
+                    return _dt.date.fromisoformat(head)
                 except ValueError:
-                    return None
+                    pass
+            for fmt in ("%m/%d/%Y", "%d/%m/%Y", "%Y/%m/%d", "%m-%d-%Y", "%d-%m-%Y"):
+                try:
+                    return _dt.datetime.strptime(head, fmt).date()
+                except ValueError:
+                    continue
             return None
 
-        d_start = _parse_iso(start_date) if start_date else None
-        d_end = _parse_iso(end_date) if end_date else None
-        first_fact_date: Optional[Tuple[str, str]] = None
+        explicit_start = _parse_iso(start_date) if start_date else None
+        explicit_end = _parse_iso(end_date) if end_date else None
+        d_start = explicit_start
+        d_end = explicit_end
+        fact_date_targets: List[Tuple[str, str]] = []
+        seen_fact_tables: set[str] = set()
 
-        # Scan existing tables to infer date range & best fact date key
+        # Scan existing tables to infer date range & all fact date keys (conformed Star Schema)
         for tname, mt in self.tables.items():
             if tname == name:
                 continue
             df = self.frames.get(tname)
             for col in mt.columns:
                 dt_str = str(mt.dtypes.get(col) or "").lower()
-                is_date_col = ("date" in dt_str or "datetime" in dt_str) or (
-                    any(k in col.lower() for k in ("date", "order_dt", "created_at", "timestamp"))
-                )
-                if not is_date_col:
+                if not _is_date_col_name(col, dt_str):
                     continue
-                if first_fact_date is None and (mt.role == "fact" or tname == self.default_table):
-                    first_fact_date = (tname, col)
-                if df is not None and col in getattr(df, "columns", []):
+                if tname not in seen_fact_tables and (mt.role == "fact" or tname == self.default_table):
+                    fact_date_targets.append((tname, col))
+                    seen_fact_tables.add(tname)
+                if (explicit_start is None or explicit_end is None) and df is not None and col in getattr(df, "columns", []):
                     try:
-                        s_non_null = df[col].drop_nulls()
+                        s_non_null = _normalize_date_series_polars(df[col]).drop_nulls()
                         if len(s_non_null) > 0:
                             lo = _parse_iso(s_non_null.min())
                             hi = _parse_iso(s_non_null.max())
-                            if lo and (d_start is None or lo < d_start):
+                            if explicit_start is None and lo and (d_start is None or lo < d_start):
                                 d_start = lo
-                            if hi and (d_end is None or hi > d_end):
+                            if explicit_end is None and hi and (d_end is None or hi > d_end):
                                 d_end = hi
                     except Exception:
                         pass
@@ -621,9 +805,11 @@ class RelationshipModel:
             d_start = _dt.date(today.year - 1, 1, 1)
         if d_end is None or d_end < d_start:
             d_end = _dt.date(max(today.year, d_start.year), 12, 31)
-        # Snap to full calendar year boundaries so YTD / YoY always have complete years
-        d_start = _dt.date(d_start.year, 1, 1)
-        d_end = _dt.date(d_end.year, 12, 31)
+        # Snap to full calendar year boundaries only when bounds were auto-inferred
+        if explicit_start is None:
+            d_start = _dt.date(d_start.year, 1, 1)
+        if explicit_end is None:
+            d_end = _dt.date(d_end.year, 12, 31)
         # Safety cap: max 40 years (~14,610 rows)
         if (d_end - d_start).days > 14610:
             d_end = d_start + _dt.timedelta(days=14610)
@@ -699,9 +885,12 @@ class RelationshipModel:
                 "DayNum": day_nums,
                 "IsWeekend": weekends,
             })
+            if not register:
+                return df
             self.set_frame(name, df)
         except Exception:
-            pass
+            if not register:
+                raise
 
         mt = self.tables.get(name) or ModelTable(name=name)
         mt.role = "dim"
@@ -710,27 +899,29 @@ class RelationshipModel:
         mt.columns = cal_cols
         mt.dtypes = cal_dtypes
         mt.sort_by = cal_sort_by
+        mt.is_derived = True
+        mt.derivation_recipe = {"mode": "calendar", "table_name": name, "auto_span": True}
         self.tables[name] = mt
         self.mark_date_table(name, "Date")
 
-        if auto_link and first_fact_date is not None:
-            ft, fc = first_fact_date
-            exists = any(
-                (r.from_table == ft and r.to_table == name)
-                or (r.from_table == name and r.to_table == ft)
-                for r in self.relationships
-            )
-            if not exists:
-                self.relationships.append(
-                    Relationship(
-                        from_table=ft,
-                        from_col=fc,
-                        to_table=name,
-                        to_col="Date",
-                        cardinality="N:1",
-                        active=True,
-                    )
+        if auto_link and fact_date_targets:
+            for ft, fc in fact_date_targets:
+                exists = any(
+                    (r.from_table == ft and r.to_table == name)
+                    or (r.from_table == name and r.to_table == ft)
+                    for r in self.relationships
                 )
+                if not exists:
+                    self.add_relationship(
+                        Relationship(
+                            from_table=ft,
+                            from_col=fc,
+                            to_table=name,
+                            to_col="Date",
+                            cardinality="N:1",
+                            active=True,
+                        )
+                    )
         return mt
 
     def to_dict(self) -> dict:
@@ -812,8 +1003,42 @@ class RelationshipModel:
 
     # -- Graph traversal ----------------------------------------------------
 
+    def structural_signature(self) -> str:
+        """Deterministic SHA-256 fingerprint of model tables, schemas, relationships, and version."""
+        payload = {
+            "version": int(getattr(self, "version", 0) or 0),
+            "default_table": str(getattr(self, "default_table", "") or ""),
+            "tables": [
+                {
+                    "name": k,
+                    "role": str(getattr(v, "role", "") or ""),
+                    "rows": int(getattr(v, "rows", 0) or 0),
+                    "cols": int(getattr(v, "cols", 0) or 0),
+                    "columns": list(getattr(v, "columns", []) or []),
+                    "date_column": str(getattr(v, "date_column", "") or ""),
+                }
+                for k, v in sorted(self.tables.items())
+            ],
+            "relationships": sorted(
+                [
+                    (
+                        str(r.from_table),
+                        str(r.from_col),
+                        str(r.to_table),
+                        str(r.to_col),
+                        str(r.cardinality),
+                        bool(r.active),
+                        str(getattr(r, "cross_filter", "single") or "single"),
+                    )
+                    for r in (self.relationships or [])
+                ]
+            ),
+        }
+        raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return hashlib.sha256(raw).hexdigest()
+
     def shortest_path(
-        self, start_table: str, target_table: str
+        self, start_table: str, target_table: str, *, respect_cross_filter: bool = False
     ) -> Optional[List[Tuple[Relationship, str]]]:
         """BFS shortest active path from *start_table* to *target_table*.
 
@@ -830,8 +1055,11 @@ class RelationshipModel:
         adj: Dict[str, List[Tuple[str, Relationship, str]]] = {t: [] for t in self.tables}
         for rel in self.active_relationships():
             if rel.from_table in adj and rel.to_table in adj:
-                adj[rel.from_table].append((rel.to_table, rel, "forward"))
-                adj[rel.to_table].append((rel.from_table, rel, "reverse"))
+                cf_mode = str(getattr(rel, "cross_filter", "single") or "single").lower()
+                if not respect_cross_filter or cf_mode == "both" or rel.cardinality in ("N:1", "1:1"):
+                    adj[rel.from_table].append((rel.to_table, rel, "forward"))
+                if not respect_cross_filter or cf_mode == "both" or rel.cardinality in ("1:N", "1:1"):
+                    adj[rel.to_table].append((rel.from_table, rel, "reverse"))
 
         visited = {start_table}
         q: deque[Tuple[str, List[Tuple[Relationship, str]]]] = deque([(start_table, [])])
@@ -882,6 +1110,7 @@ class RelationshipModel:
                 message="Join key column missing from one of the tables.",
             )
 
+        _sampled = (f_from.height > sample_limit) or (f_to.height > sample_limit)
         s_from = f_from[rel.from_col].head(sample_limit)
         s_to = f_to[rel.to_col].head(sample_limit)
 
@@ -908,19 +1137,23 @@ class RelationshipModel:
             detected = "M:N"
 
         # Match rate: normalize Date vs Datetime and Int vs Float before comparing
+        import polars as pl
+
         _f_cmp, _t_cmp = nn_from, nn_to
         if n_from and n_to:
             _fl, _tl = _dtype_family(_f_cmp.dtype), _dtype_family(_t_cmp.dtype)
-            if _fl == "datetime" and _tl == "datetime" and _f_cmp.dtype != _t_cmp.dtype:
-                if _f_cmp.dtype == pl.Date and hasattr(_t_cmp, "dt"):
-                    _t_cmp = _t_cmp.dt.date()
-                elif _t_cmp.dtype == pl.Date and hasattr(_f_cmp, "dt"):
-                    _f_cmp = _f_cmp.dt.date()
+            if "datetime" in (_fl, _tl):
+                _f_cmp = _normalize_date_series_polars(_f_cmp)
+                _t_cmp = _normalize_date_series_polars(_t_cmp)
+            elif _fl == "string" and _tl == "string" and (_is_date_col_name(rel.from_col) or _is_date_col_name(rel.to_col)):
+                _f_cmp = _normalize_date_series_polars(_f_cmp)
+                _t_cmp = _normalize_date_series_polars(_t_cmp)
             elif _fl == "numeric" and _tl == "numeric" and _f_cmp.dtype != _t_cmp.dtype:
-                _f_cmp = _f_cmp.cast(pl.Float64)
-                _t_cmp = _t_cmp.cast(pl.Float64)
-        set_from = set(_f_cmp.cast(str).unique().to_list()) if n_from else set()
-        set_to = set(_t_cmp.cast(str).unique().to_list()) if n_to else set()
+                # Precision-safe normalized string key avoids Float64 rounding on Int64 > 2^53
+                _f_cmp = _f_cmp.cast(pl.String).str.strip_chars().str.replace(r"\.0+$", "")
+                _t_cmp = _t_cmp.cast(pl.String).str.strip_chars().str.replace(r"\.0+$", "")
+        set_from = set(_f_cmp.drop_nulls().cast(str).unique().to_list()) if n_from else set()
+        set_to = set(_t_cmp.drop_nulls().cast(str).unique().to_list()) if n_to else set()
         inter = len(set_from & set_to)
         rate_from = (inter / len(set_from)) if set_from else 0.0
         rate_to = (inter / len(set_to)) if set_to else 0.0
@@ -1005,6 +1238,40 @@ class RelationshipModel:
                 warnings.append(
                     f"{rel.from_table}.{rel.from_col} ↔ {rel.to_table}.{rel.to_col}: {diag.message}"
                 )
+
+        # Detect duplicate active edges between the same table pair & active cycles
+        active_pairs: Dict[Tuple[str, str], Relationship] = {}
+        parent: Dict[str, str] = {t: t for t in self.tables}
+
+        def _uf_find(x: str) -> str:
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+
+        for rel in self.active_relationships():
+            if (
+                rel.from_table == rel.to_table
+                or rel.from_table not in self.tables
+                or rel.to_table not in self.tables
+            ):
+                continue
+            pair = (rel.from_table, rel.to_table) if rel.from_table < rel.to_table else (rel.to_table, rel.from_table)
+            if pair in active_pairs:
+                errors.append(
+                    f"Duplicate active relationship between '{pair[0]}' and '{pair[1]}' — "
+                    "deactivate secondary/role-playing links."
+                )
+                continue
+            active_pairs[pair] = rel
+            ra, rb = _uf_find(pair[0]), _uf_find(pair[1])
+            if ra == rb:
+                errors.append(
+                    f"Circular active relationship path detected involving '{pair[0]}' and '{pair[1]}' — "
+                    "deactivate one edge to break the cycle."
+                )
+            else:
+                parent[ra] = rb
 
         # Check disconnected tables
         if len(self.tables) > 1 and self.default_table in self.tables:
@@ -1104,38 +1371,72 @@ class RelationshipModel:
             right_col: str,
             left_dtype: Any,
             right_dtype: Any,
-        ) -> Tuple[pl.LazyFrame, pl.LazyFrame]:
+        ) -> Tuple[pl.LazyFrame, pl.LazyFrame, str, str, bool]:
+            """Cast mismatched join keys onto temporary ``__ly_jk_l`` / ``__ly_jk_r`` columns.
+
+            Never mutates ``base_table``'s original key column dtype in place.
+            Returns ``(left_lf, right_lf, join_l_col, join_r_col, used_temp)``.
+            """
             lfam = _dtype_family(left_dtype)
             rfam = _dtype_family(right_dtype)
+            l_expr = None
+            r_expr = None
+
             if lfam != rfam:
-                return (
-                    left_lf.with_columns(pl.col(left_col).cast(pl.String)),
-                    right_lf.with_columns(pl.col(right_col).cast(pl.String)),
-                )
-            # Align cross-subtype temporal keys (e.g. Date vs Datetime) and numeric keys (Int* vs Float*)
-            if left_dtype != right_dtype:
+                # Date/Datetime joined to a date-formatted String (e.g. Calendar.Date <-> "4/12/2016")
+                if lfam == "datetime" and rfam == "string":
+                    l_expr = pl.col(left_col) if left_dtype == pl.Date else pl.col(left_col).dt.date()
+                    r_expr = _parse_date_expr_polars(right_col)
+                elif rfam == "datetime" and lfam == "string":
+                    l_expr = _parse_date_expr_polars(left_col)
+                    r_expr = pl.col(right_col) if right_dtype == pl.Date else pl.col(right_col).dt.date()
+                else:
+                    def _norm_str_key(c: str, fam: str):
+                        if fam == "numeric":
+                            return pl.col(c).cast(pl.String).str.strip_chars().str.replace(r"\.0+$", "")
+                        return pl.col(c).cast(pl.String).str.strip_chars()
+                    l_expr = _norm_str_key(left_col, lfam)
+                    r_expr = _norm_str_key(right_col, rfam)
+            elif lfam == "string" and rfam == "string" and (_is_date_col_name(left_col) or _is_date_col_name(right_col)):
+                l_expr = pl.coalesce([_parse_date_expr_polars(left_col).cast(pl.String), pl.col(left_col)])
+                r_expr = pl.coalesce([_parse_date_expr_polars(right_col).cast(pl.String), pl.col(right_col)])
+            elif left_dtype != right_dtype:
+                # Align cross-subtype temporal keys (e.g. Date vs Datetime) and numeric keys (Int* vs Float*)
                 if lfam == "datetime":
                     l_is_date = left_dtype == pl.Date
                     r_is_date = right_dtype == pl.Date
                     if l_is_date and not r_is_date:
-                        return left_lf, right_lf.with_columns(pl.col(right_col).dt.date())
-                    if r_is_date and not l_is_date:
-                        return left_lf.with_columns(pl.col(left_col).dt.date()), right_lf
-                    return (
-                        left_lf.with_columns(pl.col(left_col).cast(pl.Datetime("us"))),
-                        right_lf.with_columns(pl.col(right_col).cast(pl.Datetime("us"))),
-                    )
-                if lfam == "numeric":
-                    return (
-                        left_lf.with_columns(pl.col(left_col).cast(pl.Float64)),
-                        right_lf.with_columns(pl.col(right_col).cast(pl.Float64)),
-                    )
-            return left_lf, right_lf
+                        l_expr = pl.col(left_col)
+                        right_lf = right_lf.with_columns(pl.col(right_col).dt.date())
+                        r_expr = pl.col(right_col)
+                    elif r_is_date and not l_is_date:
+                        l_expr = pl.col(left_col).dt.date()
+                        r_expr = pl.col(right_col)
+                    else:
+                        l_expr = pl.col(left_col).cast(pl.Datetime("us"))
+                        r_expr = pl.col(right_col).cast(pl.Datetime("us"))
+                elif lfam == "numeric":
+                    # Precision-safe normalized string key avoids Float64 rounding on Int64 > 2^53
+                    l_expr = pl.col(left_col).cast(pl.String).str.strip_chars().str.replace(r"\.0+$", "")
+                    r_expr = pl.col(right_col).cast(pl.String).str.strip_chars().str.replace(r"\.0+$", "")
 
-        # Order other_tables by path length from base_table so intermediate hops join first
+            if l_expr is not None and r_expr is not None:
+                return (
+                    left_lf.with_columns(l_expr.alias("__ly_jk_l")),
+                    right_lf.with_columns(r_expr.alias("__ly_jk_r")),
+                    "__ly_jk_l",
+                    "__ly_jk_r",
+                    True,
+                )
+            return left_lf, right_lf, left_col, right_col, False
+
+        self.last_dedup_warnings = []
+        # Order other_tables by path length from base_table so intermediate hops join first.
+        # Keep lookup resolution (req_map) independent from cross-filter propagation (filter-only).
         paths: Dict[str, List[Tuple[Relationship, str]]] = {}
         for target in other_tables:
-            p = self.shortest_path(base_table, target)
+            is_filter_only = (target in filt_map) and not bool(req_map.get(target))
+            p = self.shortest_path(base_table, target, respect_cross_filter=is_filter_only)
             if p is None:
                 log.warning(
                     "RelationshipModel: table '%s' is unreachable from '%s'; skipping.",
@@ -1145,6 +1446,23 @@ class RelationshipModel:
             paths[target] = p
 
         ordered_targets = sorted(paths.keys(), key=lambda t: len(paths[t]))
+
+        # Pre-compute outgoing hop keys for every intermediate table across ALL paths
+        # BEFORE the join loop so snowflake chains (Fact -> Dim1 -> Dim2) always project
+        # Dim1's outgoing join key on its very first join.
+        required_hop_keys: Dict[str, List[str]] = {}
+        intermediate_tables: set[str] = set()
+        for _p in paths.values():
+            for _h_idx in range(len(_p) - 1):
+                _r_cur, _d_cur = _p[_h_idx]
+                _r_nxt, _d_nxt = _p[_h_idx + 1]
+                _mid_tbl = _r_cur.to_table if _d_cur == "forward" else _r_cur.from_table
+                _out_key = _r_nxt.from_col if _d_nxt == "forward" else _r_nxt.to_col
+                intermediate_tables.add(_mid_tbl)
+                if _out_key:
+                    _klist = required_hop_keys.setdefault(_mid_tbl, [])
+                    if _out_key not in _klist:
+                        _klist.append(_out_key)
 
         # Pre-count how many tables in this query expose each non-key column name.
         # If a column name (e.g. "ActivityDate" or "Calories") appears in 2+ tables
@@ -1194,13 +1512,11 @@ class RelationshipModel:
                 is_final_hop = (hop_idx == len(path) - 1)
                 wanted_cols = list(req_map.get(dst_tbl) or [])
 
-                # Also keep any outgoing join key needed by subsequent hops in this path
-                extra_hop_keys: List[str] = []
-                if not is_final_hop:
-                    next_rel, next_dir = path[hop_idx + 1]
-                    next_key = next_rel.from_col if next_dir == "forward" else next_rel.to_col
-                    if next_key != dst_key:
-                        extra_hop_keys.append(next_key)
+                # Keep all outgoing hop keys required by ANY path traversing through dst_tbl
+                extra_hop_keys: List[str] = [
+                    k for k in required_hop_keys.get(dst_tbl, [])
+                    if k != dst_key
+                ]
 
                 left_key_col = col_alias.get((src_tbl, src_key), src_key)
                 left_schema = cur_lf.collect_schema()
@@ -1210,18 +1526,26 @@ class RelationshipModel:
                 # Case A: Filter-only final hop (no columns projected -> fast semi-join, zero fan-out!)
                 # Do NOT mark dst_tbl in joined_tables so a subsequent target needing columns
                 # or traversing through dst_tbl can still project/join it.
-                if is_final_hop and has_filter and not wanted_cols and not extra_hop_keys:
+                if (
+                    is_final_hop
+                    and has_filter
+                    and not wanted_cols
+                    and not extra_hop_keys
+                    and dst_tbl not in intermediate_tables
+                ):
                     if dst_tbl not in semi_joined_tables:
                         right_lf = dst_df.select([dst_key]).unique().lazy()
-                        cur_lf, right_lf = _cast_key_pair(
+                        cur_lf, right_lf, join_l, join_r, used_tmp = _cast_key_pair(
                             cur_lf, left_key_col, right_lf, dst_key, left_dtype, right_dtype
                         )
                         cur_lf = cur_lf.join(
                             right_lf,
-                            left_on=left_key_col,
-                            right_on=dst_key,
+                            left_on=join_l,
+                            right_on=join_r,
                             how="semi",
                         )
+                        if used_tmp:
+                            cur_lf = cur_lf.drop([join_l])
                         semi_joined_tables.add(dst_tbl)
                     continue
 
@@ -1241,6 +1565,9 @@ class RelationshipModel:
                         and int(dst_df[dst_key].n_unique()) < dst_df.height
                     )
                     if is_non_unique:
+                        self.last_dedup_warnings.append(
+                            f"Deduplicated '{dst_tbl}' on '{dst_key}' ({dst_df.height} rows -> {int(dst_df[dst_key].n_unique())} unique keys) to prevent fan-out"
+                        )
                         hop_key_set = set(extra_hop_keys)
                         agg_exprs = []
                         for c in non_key_cols:
@@ -1253,7 +1580,12 @@ class RelationshipModel:
                                     (hasattr(dt, "is_numeric") and dt.is_numeric())
                                     or str(dt) in ("Int8", "Int16", "Int32", "Int64", "UInt8", "UInt16", "UInt32", "UInt64", "Float32", "Float64")
                                 ):
-                                    agg_exprs.append(pl.col(c).mean().alias(c))
+                                    base_meta = self.tables.get(base_table)
+                                    dst_meta = self.tables.get(dst_tbl)
+                                    if (base_meta is not None and base_meta.role == "dim") or (dst_meta is not None and dst_meta.role == "fact"):
+                                        agg_exprs.append(pl.col(c).sum().alias(c))
+                                    else:
+                                        agg_exprs.append(pl.col(c).mean().alias(c))
                                 else:
                                     agg_exprs.append(pl.col(c).drop_nulls().first().alias(c))
                         right_lf = right_lf.group_by(dst_key).agg(agg_exprs)
@@ -1282,19 +1614,53 @@ class RelationshipModel:
                 if rename_map:
                     right_lf = right_lf.rename(rename_map)
 
-                cur_lf, right_lf = _cast_key_pair(
+                # Always preserve Calendar.Date (cast to pl.Date) when dst_tbl is a marked
+                # Date Table, or preserve dst_key when explicitly requested.
+                dst_meta_obj = self.tables.get(dst_tbl)
+                is_date_tbl = bool(dst_meta_obj is not None and dst_meta_obj.is_date_table)
+                dst_key_requested = dst_key in wanted_cols
+                if is_date_tbl:
+                    proj_key_name = f"{dst_tbl}.{dst_key}"
+                    if proj_key_name not in cur_cols:
+                        if right_dtype == pl.Date:
+                            date_expr = pl.col(right_join_col)
+                        elif isinstance(right_dtype, pl.Datetime) or right_dtype == pl.Datetime:
+                            date_expr = pl.col(right_join_col).dt.date()
+                        elif _dtype_family(right_dtype) == "string":
+                            date_expr = _parse_date_expr_polars(right_join_col)
+                        else:
+                            date_expr = pl.col(right_join_col).cast(pl.Date, strict=False)
+                        right_lf = right_lf.with_columns(date_expr.alias(proj_key_name))
+                        col_alias[(dst_tbl, dst_key)] = proj_key_name
+                        cur_cols.add(proj_key_name)
+                elif dst_key_requested:
+                    needs_qual_k = bool(qualify_linked_columns) or (dst_key in cur_cols) or (col_table_counts.get(dst_key, 0) > 1)
+                    proj_key_name = f"{dst_tbl}.{dst_key}" if needs_qual_k else dst_key
+                    if proj_key_name not in cur_cols:
+                        right_lf = right_lf.with_columns(pl.col(right_join_col).alias(proj_key_name))
+                        col_alias[(dst_tbl, dst_key)] = proj_key_name
+                        cur_cols.add(proj_key_name)
+
+                cur_lf, right_lf, join_l, join_r, used_tmp = _cast_key_pair(
                     cur_lf, left_key_col, right_lf, right_join_col, left_dtype, right_dtype
                 )
+                if used_tmp:
+                    # Drop the uncast right key column so it cannot collide with cur_cols
+                    right_lf = right_lf.drop([right_join_col])
+
                 join_how = "inner" if has_filter else "left"
                 cur_lf = cur_lf.join(
                     right_lf,
-                    left_on=left_key_col,
-                    right_on=right_join_col,
+                    left_on=join_l,
+                    right_on=join_r,
                     how=join_how,
                 )
-                if right_join_col.startswith("__rel_key_"):
+                if used_tmp:
+                    cur_lf = cur_lf.drop([join_l])
+                elif right_join_col.startswith("__rel_key_"):
                     cur_lf = cur_lf.drop(right_join_col)
-                col_alias[(dst_tbl, dst_key)] = left_key_col
+                if (dst_tbl, dst_key) not in col_alias:
+                    col_alias[(dst_tbl, dst_key)] = left_key_col
                 joined_tables.add(dst_tbl)
 
         # Final column selection when base_table explicitly listed required columns
@@ -1317,27 +1683,43 @@ class RelationshipModel:
     # ------------------------------------------------------------------
 
     def lookup_tables_for(self, base_table: str) -> List[str]:
-        """Return all transitively reachable linked tables for *base_table*'s grain.
+        """Return reachable lookup DIM tables along N:1 / 1:1 chains from *base_table*.
 
-        Uses shortest-path graph traversal across active relationships so every
-        connected table in a multi-table model (1-hop or multi-hop, DIM or FACT)
-        is consistently available. Fan-out is prevented downstream by deduplicated
-        per-hop left joins in ``resolve_query_frame(..., deduplicate_lookups=True)``.
+        Strictly traverses only N:1 / 1:1 lookup hops (or reverse 1:N / 1:1 hops)
+        into ``dim`` tables — NEVER traversing across 1:N / M:N edges into sibling
+        ``fact`` tables so multi-fact models cannot fan out. Cross-fact filtering
+        is handled by ``propagate_filters()`` and ``semantic_query_planner``.
         """
         if base_table not in self.tables:
             return []
-        out: List[Tuple[int, int, str]] = []
-        for other_name, meta in self.tables.items():
-            if other_name == base_table:
+
+        adj: Dict[str, List[str]] = {t: [] for t in self.tables}
+        for rel in self.active_relationships():
+            if rel.from_table not in self.tables or rel.to_table not in self.tables:
                 continue
-            path = self.shortest_path(base_table, other_name)
-            if not path:
-                continue
-            hops = len(path)
-            role_prio = 0 if meta.role == "dim" else 1
-            out.append((hops, role_prio, other_name))
-        out.sort(key=lambda tup: (tup[0], tup[1], tup[2]))
-        return [name for _, _, name in out]
+            to_meta = self.tables[rel.to_table]
+            from_meta = self.tables[rel.from_table]
+            # Forward N:1 or 1:1 into a DIM lookup table
+            if rel.cardinality in ("N:1", "1:1") and to_meta.role == "dim":
+                adj[rel.from_table].append(rel.to_table)
+            # Reverse 1:N (equivalent to N:1) or 1:1 into a DIM lookup table
+            if rel.cardinality in ("1:N", "1:1") and from_meta.role == "dim":
+                adj[rel.to_table].append(rel.from_table)
+
+        visited = {base_table}
+        q: deque[Tuple[str, int]] = deque([(base_table, 0)])
+        out: List[Tuple[int, str]] = []
+        while q:
+            cur, depth = q.popleft()
+            for nxt in adj.get(cur, []):
+                if nxt in visited:
+                    continue
+                visited.add(nxt)
+                out.append((depth + 1, nxt))
+                q.append((nxt, depth + 1))
+
+        out.sort(key=lambda tup: (tup[0], tup[1]))
+        return [name for _, name in out]
 
     def build_analysis_frame(
         self,
@@ -1859,7 +2241,17 @@ def auto_detect_relationships(
     *,
     default_table: str = "",
 ) -> Tuple[List[Relationship], Dict[str, str]]:
-    """Heuristically detect table roles (fact/dim) and relationship edges.
+    """Power BI-grade Star Schema auto-detection of table roles (FACT/DIM) and relationships.
+
+    1. Classifies Date/Calendar dimensions first and links every Fact table's
+       primary date column to ``Calendar.Date`` as ``N:1`` (verifying normalized
+       date overlap across ISO, US ``M/D/YYYY``, and EU ``D/M/YYYY`` formats).
+    2. Scores candidate key pairs across all tables by column name similarity,
+       key uniqueness, and actual sampled value overlap — always orienting
+       ``N:1`` so the unique (``1``) side is the ``to_table`` (``DIM``).
+    3. Avoids redundant ``M:N`` Fact↔Fact links when tables are already
+       connected through a shared conformed dimension, while still linking
+       otherwise isolated tables via their highest-overlap shared key.
 
     Returns ``(relationships, roles_map)``.
     """
@@ -1867,82 +2259,198 @@ def auto_detect_relationships(
 
     names = list(frames.keys())
     if len(names) < 2:
-        return [], {n: "fact" for n in names}
+        return [], {
+            n: ("dim" if _is_calendar_table_name(n, getattr(frames[n], "columns", [])) else "fact")
+            for n in names
+        }
 
-    # Estimate uniqueness per column to distinguish dimension (unique key) vs fact (larger / repeated keys)
     heights = {n: int(getattr(frames[n], "height", len(frames[n]))) for n in names}
     cols_map = {n: [str(c) for c in getattr(frames[n], "columns", [])] for n in names}
-
-    # Heuristic: tables with unique primary-key-like columns and smaller height are dims
-    # Start by picking the largest table (or explicit default_table) as primary fact
-    primary = default_table if default_table in frames else max(names, key=lambda n: heights[n])
-
-    rels: List[Relationship] = []
-    roles: Dict[str, str] = {n: "fact" for n in names}
-    linked_pairs: set[Tuple[str, str]] = set()
+    dtypes_map = {
+        n: {str(c): str(dt) for c, dt in getattr(frames[n], "schema", {}).items()}
+        for n in names
+    }
 
     def _is_unique_col(df: Any, col: str) -> bool:
-        if col not in df.columns or df.height == 0:
+        if col not in getattr(df, "columns", []) or int(getattr(df, "height", 0)) == 0:
             return False
         s = df[col].head(25_000).drop_nulls()
         return len(s) > 0 and int(s.n_unique()) == len(s)
 
-    # First pass: link every other table to primary (or any already-unique dim table)
-    # Sort candidate dims smallest-first so lookup dimensions are discovered cleanly
-    ordered = [n for n in sorted(names, key=lambda x: heights[x]) if n != primary]
-    dims: List[str] = []
+    def _sample_key_set(df: Any, col: str, *, as_date: bool = False) -> set:
+        if col not in getattr(df, "columns", []) or int(getattr(df, "height", 0)) == 0:
+            return set()
+        s = df[col].head(5_000).drop_nulls()
+        if len(s) == 0:
+            return set()
+        if as_date:
+            try:
+                s = _normalize_date_series_polars(s)
+            except Exception:
+                pass
+        try:
+            return set(s.drop_nulls().cast(str).unique().to_list())
+        except Exception:
+            return {str(v) for v in s.to_list() if v is not None}
 
-    for other in ordered:
-        fk, dk = suggest_join_keys(cols_map[primary], cols_map[other])
-        if not fk or not dk:
-            continue
-        # Only accept if exact match or strong id/key overlap (avoid random unrelated column pairing)
-        norm_fk = fk.lower().replace("_", "")
-        norm_dk = dk.lower().replace("_", "")
-        if norm_fk != norm_dk and not (
-            (norm_fk.endswith("id") and norm_dk.endswith("id"))
-            or (norm_fk in norm_dk or norm_dk in norm_fk)
-        ):
-            continue
+    def _overlap_ratio(t1: str, c1: str, t2: str, c2: str, *, as_date: bool = False) -> float:
+        s1 = _sample_key_set(frames[t1], c1, as_date=as_date)
+        s2 = _sample_key_set(frames[t2], c2, as_date=as_date)
+        if not s1 or not s2:
+            return 0.0
+        inter = len(s1 & s2)
+        denom = min(len(s1), len(s2))
+        return (inter / denom) if denom else 0.0
 
-        other_unique = _is_unique_col(frames[other], dk)
-        prim_unique = _is_unique_col(frames[primary], fk)
-        if other_unique and not prim_unique:
-            card = "N:1"
-            roles[other] = "dim"
-            dims.append(other)
-            rels.append(Relationship(from_table=primary, from_col=fk, to_table=other, to_col=dk, cardinality=card))
-        elif prim_unique and not other_unique:
-            card = "N:1"
-            roles[primary] = "dim"
-            dims.append(primary)
-            rels.append(Relationship(from_table=other, from_col=dk, to_table=primary, to_col=fk, cardinality=card))
-        elif prim_unique and other_unique:
-            card = "1:1"
-            roles[other] = "dim"
-            dims.append(other)
-            rels.append(Relationship(from_table=primary, from_col=fk, to_table=other, to_col=dk, cardinality=card))
-        else:
-            card = "M:N"
-            rels.append(Relationship(from_table=primary, from_col=fk, to_table=other, to_col=dk, cardinality=card))
-        linked_pairs.add(tuple(sorted((primary, other))))
+    # 1. Identify Date / Calendar dimension tables first
+    cal_tables = [n for n in names if _is_calendar_table_name(n, cols_map[n])]
+    roles: Dict[str, str] = {n: ("dim" if n in cal_tables else "fact") for n in names}
+    non_cal = [n for n in names if n not in cal_tables]
+    primary = (
+        default_table
+        if (default_table in frames and default_table not in cal_tables)
+        else (max(non_cal, key=lambda n: heights[n]) if non_cal else names[0])
+    )
 
-    # Second pass: link any remaining unlinked fact tables to discovered dimension tables (multi-fact star schema!)
-    linked_tables = {primary} | {r.from_table for r in rels} | {r.to_table for r in rels}
-    for other in names:
-        if other in linked_tables:
+    rels: List[Relationship] = []
+    linked_pairs: set[Tuple[str, str]] = set()
+    dims: List[str] = list(cal_tables)
+
+    # Pass 1: Link every non-calendar table's date column to Calendar.Date (N:1)
+    for cal_tbl in cal_tables:
+        cal_date_col = next(
+            (c for c in cols_map[cal_tbl] if c.lower() == "date"),
+            next((c for c in cols_map[cal_tbl] if _is_date_col_name(c, dtypes_map[cal_tbl].get(c, ""))), None),
+        )
+        if not cal_date_col:
             continue
-        for dim in dims:
-            fk, dk = suggest_join_keys(cols_map[other], cols_map[dim])
-            if not fk or not dk:
+        cal_unique = _is_unique_col(frames[cal_tbl], cal_date_col)
+        for tbl in non_cal:
+            best_col = None
+            best_ov = -1.0
+            for c in cols_map[tbl]:
+                if not _is_date_col_name(c, dtypes_map[tbl].get(c, "")):
+                    continue
+                ov = _overlap_ratio(tbl, c, cal_tbl, cal_date_col, as_date=True)
+                if ov > best_ov:
+                    best_ov = ov
+                    best_col = c
+            if best_col is not None and (best_ov > 0.0 or len(cal_tables) == 1):
+                tbl_unique = _is_unique_col(frames[tbl], best_col)
+                card = "1:1" if (tbl_unique and cal_unique) else ("N:1" if cal_unique else "M:N")
+                rels.append(Relationship(
+                    from_table=tbl, from_col=best_col,
+                    to_table=cal_tbl, to_col=cal_date_col,
+                    cardinality=card, active=True,
+                ))
+                linked_pairs.add(tuple(sorted((tbl, cal_tbl))))
+
+    # Helper to find the best matching key pair between two non-calendar tables
+    def _best_key_pair(t_a: str, t_b: str) -> Optional[Tuple[str, str, float]]:
+        candidates: List[Tuple[float, str, str, float]] = []
+        fk, dk = suggest_join_keys(cols_map[t_a], cols_map[t_b])
+        pair_pool: List[Tuple[str, str]] = []
+        if fk and dk:
+            pair_pool.append((fk, dk))
+        for ca in cols_map[t_a]:
+            na = ca.lower().replace("_", "")
+            for cb in cols_map[t_b]:
+                nb = cb.lower().replace("_", "")
+                if (ca, cb) in pair_pool:
+                    continue
+                if na == nb or (na.endswith("id") and nb.endswith("id") and (na in nb or nb in na)):
+                    pair_pool.append((ca, cb))
+        for ca, cb in pair_pool:
+            na = ca.lower().replace("_", "")
+            nb = cb.lower().replace("_", "")
+            if na != nb and not (
+                (na.endswith("id") and nb.endswith("id"))
+                or (na in nb or nb in na)
+            ):
                 continue
-            if fk.lower().replace("_", "") != dk.lower().replace("_", ""):
+            as_dt = _is_date_col_name(ca, dtypes_map[t_a].get(ca, "")) or _is_date_col_name(cb, dtypes_map[t_b].get(cb, ""))
+            ov = _overlap_ratio(t_a, ca, t_b, cb, as_date=as_dt)
+            if ov <= 0.0:
                 continue
-            if _is_unique_col(frames[dim], dk):
-                rels.append(Relationship(from_table=other, from_col=fk, to_table=dim, to_col=dk, cardinality="N:1"))
-                roles[other] = "fact"
-                linked_tables.add(other)
-                break
+            name_bonus = 0.25 if na == nb else 0.05
+            uniq_bonus = 0.20 if (_is_unique_col(frames[t_a], ca) or _is_unique_col(frames[t_b], cb)) else 0.0
+            candidates.append((ov + name_bonus + uniq_bonus, ca, cb, ov))
+        if not candidates:
+            return None
+        candidates.sort(key=lambda x: x[0], reverse=True)
+        _, best_ca, best_cb, best_ov = candidates[0]
+        return best_ca, best_cb, best_ov
+
+    # Pass 2: Discover true Lookup Dimensions (unique keys) and link to Fact tables (N:1 / 1:1)
+    ordered_non_cal = sorted(non_cal, key=lambda x: heights[x])
+    for i, t_a in enumerate(ordered_non_cal):
+        for t_b in ordered_non_cal[i + 1:]:
+            pair_key = tuple(sorted((t_a, t_b)))
+            if pair_key in linked_pairs:
+                continue
+            best = _best_key_pair(t_a, t_b)
+            if best is None:
+                continue
+            ca, cb, _ov = best
+            a_uniq = _is_unique_col(frames[t_a], ca)
+            b_uniq = _is_unique_col(frames[t_b], cb)
+            if a_uniq and not b_uniq:
+                roles[t_a] = "dim"
+                if t_a not in dims:
+                    dims.append(t_a)
+                rels.append(Relationship(from_table=t_b, from_col=cb, to_table=t_a, to_col=ca, cardinality="N:1"))
+                linked_pairs.add(pair_key)
+            elif b_uniq and not a_uniq:
+                roles[t_b] = "dim"
+                if t_b not in dims:
+                    dims.append(t_b)
+                rels.append(Relationship(from_table=t_a, from_col=ca, to_table=t_b, to_col=cb, cardinality="N:1"))
+                linked_pairs.add(pair_key)
+            elif a_uniq and b_uniq:
+                dim_side = t_a if heights[t_a] <= heights[t_b] else t_b
+                fact_side = t_b if dim_side == t_a else t_a
+                fc = cb if fact_side == t_b else ca
+                dc = ca if dim_side == t_a else cb
+                roles[dim_side] = "dim"
+                if dim_side not in dims:
+                    dims.append(dim_side)
+                rels.append(Relationship(from_table=fact_side, from_col=fc, to_table=dim_side, to_col=dc, cardinality="1:1"))
+                linked_pairs.add(pair_key)
+
+    # Pass 3: Connect any still-disconnected components (e.g. multi-fact tables without a shared dim) via best M:N key
+    def _connected_set(start: str) -> set[str]:
+        adj: Dict[str, List[str]] = {n: [] for n in names}
+        for r in rels:
+            adj[r.from_table].append(r.to_table)
+            adj[r.to_table].append(r.from_table)
+        seen = {start}
+        q = [start]
+        while q:
+            cur = q.pop(0)
+            for nxt in adj.get(cur, []):
+                if nxt not in seen:
+                    seen.add(nxt)
+                    q.append(nxt)
+        return seen
+
+    reached = _connected_set(primary)
+    for other in ordered_non_cal:
+        if other in reached:
+            continue
+        best_edge = None
+        for anchor in sorted(reached):
+            if anchor in cal_tables:
+                continue
+            best = _best_key_pair(anchor, other)
+            if best is not None:
+                ca, cb, ov = best
+                if best_edge is None or ov > best_edge[0]:
+                    best_edge = (ov, anchor, ca, other, cb)
+        if best_edge is not None:
+            _, anchor, ca, other_tbl, cb = best_edge
+            rels.append(Relationship(from_table=anchor, from_col=ca, to_table=other_tbl, to_col=cb, cardinality="M:N"))
+            linked_pairs.add(tuple(sorted((anchor, other_tbl))))
+            reached = _connected_set(primary)
 
     return rels, roles
 
@@ -1954,6 +2462,8 @@ def build_model_from_sources(
     default_table: str = "",
     roles: Optional[Dict[str, str]] = None,
     positions: Optional[Dict[str, Tuple[float, float]]] = None,
+    cloud_sources: Optional[Dict[str, dict]] = None,
+    preloaded_frames: Optional[Dict[str, Any]] = None,
     persist: bool = True,
 ) -> Tuple[RelationshipModel, List[str]]:
     """Load multiple ``ComposeSource`` inputs into a ``RelationshipModel``."""
@@ -1963,19 +2473,27 @@ def build_model_from_sources(
     log_lines: List[str] = []
     roles = dict(roles or {})
     positions = dict(positions or {})
+    cloud_sources = dict(cloud_sources or {})
+    preloaded_frames = dict(preloaded_frames or {})
 
     for raw_src in sources:
         src = coerce_source(raw_src)
-        df = load_source_lazy(src).collect()
+        if src.name in preloaded_frames and preloaded_frames[src.name] is not None:
+            df = preloaded_frames[src.name]
+        else:
+            df = load_source_lazy(src).collect()
         df = _strip_internal_cols(df)
         role = roles.get(src.name, "fact")
         pos = positions.get(src.name, (0.0, 0.0))
+        cref = cloud_sources.get(src.name)
         model.add_table(
             src.name,
             df,
             role=role,
             source_path=str(src.path or ""),
             sheet_name=src.sheet_name,
+            separator=getattr(src, "separator", None),
+            cloud_ref=dict(cref) if isinstance(cref, dict) else None,
             position=pos,
         )
         log_lines.append(
