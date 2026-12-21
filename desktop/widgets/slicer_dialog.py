@@ -320,10 +320,15 @@ class SlicerDialog(QDialog):
         style_lay.addWidget(_field_row("Text & Shape", typo_widget))
 
         try:
-            from font_bundle import PREFERRED_ORDER as _FONTS
+            from chart_display import available_fonts as _available_fonts
+            _FONTS = tuple(f["family"] for f in _available_fonts(prefer=("Inter",)))
         except Exception:
-            _FONTS = ("Inter", "Lato", "Roboto", "Open Sans", "Arial", "Georgia",
-                      "Times New Roman", "Verdana", "Courier New", "Consolas")
+            try:
+                from font_bundle import bundled_families as _bundled_families
+                _FONTS = tuple(_bundled_families())
+            except Exception:
+                _FONTS = ("Inter", "Lato", "Roboto", "Open Sans", "Arial", "Georgia",
+                          "Times New Roman", "Verdana", "Courier New", "Consolas")
 
         def _make_font_combo() -> QComboBox:
             cb = QComboBox()
@@ -875,13 +880,32 @@ class SlicerDialog(QDialog):
         lbl.setVisible(True)
 
     def _load_existing(self) -> None:
-        """Load existing."""
+        """Load existing slicer settings, preserving cross-table/missing columns safely."""
         s = self._existing
         if not s:
             return
         column = str(s.get("column") or "")
-        if column and column in self._columns:
-            self.cb_column.setCurrentText(column)
+        if column:
+            if column in self._columns:
+                self.cb_column.setCurrentText(column)
+            else:
+                # Try matching bare <-> table-qualified names across multi-table frames
+                bare = column.rsplit(".", 1)[-1]
+                matched = next(
+                    (c for c in self._columns if c.rsplit(".", 1)[-1] == bare),
+                    None,
+                )
+                if matched:
+                    self.cb_column.setCurrentText(matched)
+                else:
+                    # Keep the original column visible instead of silently resetting to index 0
+                    self.cb_column.addItem(column)
+                    self._columns.append(column)
+                    self.cb_column.setCurrentText(column)
+                    self.cb_column.setToolTip(
+                        f"Column '{column}' is not in the currently active table view; "
+                        "keep it or pick a replacement column."
+                    )
         self._on_column_changed(self.cb_column.currentText())
         widget = str(s.get("widget") or "")
         if widget:

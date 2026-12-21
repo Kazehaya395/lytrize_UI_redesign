@@ -17,7 +17,9 @@ One helper, one answer:
 """
 from __future__ import annotations
 
+import os
 import sys
+import tempfile
 from pathlib import Path
 
 
@@ -28,3 +30,79 @@ def assets_root() -> Path:
         return Path(meipass) / "backend" / "assets"
     # This file is <repo>/backend/modules/runtime_paths.py.
     return Path(__file__).resolve().parents[1] / "assets"
+
+
+def app_data_dir() -> Path:
+    """Return Lytrize's persistent user data directory with owner-only POSIX perms.
+
+    Honors ``LYTRIZE_DB_PATH`` parent when set. On Windows, uses
+    ``%LOCALAPPDATA%\\Lytrize`` unless a legacy ``~/.local/share/lytrize/lytrize.db``
+    already exists (preserving backward compatibility for existing installs).
+    """
+    env_db = os.environ.get("LYTRIZE_DB_PATH")
+    if env_db:
+        base = Path(env_db).expanduser().resolve().parent
+    elif sys.platform == "win32":
+        legacy = Path.home() / ".local" / "share" / "lytrize"
+        if (legacy / "lytrize.db").exists():
+            base = legacy
+        else:
+            local_app = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
+            base = (
+                Path(local_app) / "Lytrize"
+                if local_app
+                else Path.home() / "AppData" / "Local" / "Lytrize"
+            )
+    else:
+        xdg = os.environ.get("XDG_DATA_HOME")
+        base = Path(xdg) / "lytrize" if xdg else Path.home() / ".local" / "share" / "lytrize"
+    try:
+        base.mkdir(parents=True, exist_ok=True)
+        if os.name == "posix":
+            try:
+                os.chmod(base, 0o700)
+            except OSError:
+                pass
+        return base
+    except OSError:
+        uid_tag = f"_{os.getuid()}" if hasattr(os, "getuid") else ""
+        fallback = Path(tempfile.gettempdir()) / f"lytrize{uid_tag}"
+        fallback.mkdir(parents=True, exist_ok=True)
+        if os.name == "posix":
+            try:
+                os.chmod(fallback, 0o700)
+            except OSError:
+                pass
+        return fallback
+
+
+def app_cache_dir() -> Path:
+    """Return Lytrize's per-user cache/logs directory with owner-only POSIX perms."""
+    if sys.platform == "win32":
+        local_app = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
+        base = (
+            Path(local_app) / "Lytrize" / "cache"
+            if local_app
+            else Path.home() / "AppData" / "Local" / "Lytrize" / "cache"
+        )
+    else:
+        xdg = os.environ.get("XDG_CACHE_HOME")
+        base = Path(xdg) / "lytrize" if xdg else Path.home() / ".cache" / "lytrize"
+    try:
+        base.mkdir(parents=True, exist_ok=True)
+        if os.name == "posix":
+            try:
+                os.chmod(base, 0o700)
+            except OSError:
+                pass
+        return base
+    except OSError:
+        uid_tag = f"_{os.getuid()}" if hasattr(os, "getuid") else ""
+        fallback = Path(tempfile.gettempdir()) / f"lytrize_cache{uid_tag}"
+        fallback.mkdir(parents=True, exist_ok=True)
+        if os.name == "posix":
+            try:
+                os.chmod(fallback, 0o700)
+            except OSError:
+                pass
+        return fallback

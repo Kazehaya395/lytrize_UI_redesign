@@ -5,6 +5,7 @@ description = "Offline-first desktop BI and analytics application powered by Pol
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
+    "cryptography>=41.0.0",
     "duckdb>=1.2.0,<3.0.0",
     "fastexcel>=0.14.0",
     "msal>=1.31.0,<2.0.0",
@@ -14,6 +15,11 @@ dependencies = [
     "polars[rtcompat]==1.44.2",
     "pyarrow>=18.0.0",
     "pyside6>=6.11.0,<7.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=9.2.0",
 ]
 
 [project.scripts]

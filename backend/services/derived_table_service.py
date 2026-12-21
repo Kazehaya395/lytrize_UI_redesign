@@ -1,4 +1,4 @@
-"""services/derived_table_service.py -- Power BI-style Derived / Calculated Tables.
+"""services/derived_table_service.py -- executive Derived / Calculated Tables.
 
 Builds new tables from either a single imported dataset or multi-table
 ``RelationshipModel`` tables using lazy Polars pipelines and zero-``eval``

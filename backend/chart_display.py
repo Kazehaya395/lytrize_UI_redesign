@@ -63,48 +63,121 @@ _FONT_FALLBACKS = [
 
 _installed_families_cache: Optional[set] = None
 
+# Non-text symbol/dingbat/emoji faces excluded from text font pickers
+_PICKER_SYMBOL_EXCLUDES = {
+    "webdings", "wingdings", "wingdings 2", "wingdings 3", "symbol",
+    "marlett", "mt extra", "ms outlook", "ms reference specialty",
+    "noto emoji", "noto color emoji", "segoe ui emoji", "segoe ui symbol",
+    "segoe mdl2 assets", "segoe fluent icons", "hololens mdl2 assets",
+    "opensymbol", "standard symbols ps", "d050000l", "dingbats",
+}
+
+
+def invalidate_font_cache() -> None:
+    """Clear the cached installed-font set (call after registering new fonts)."""
+    global _installed_families_cache
+    _installed_families_cache = None
+
+
+def _windows_registry_font_families() -> set:
+    """Fallback Windows font family discovery from HKLM/HKCU Fonts registry keys."""
+    found: set = set()
+    if sys.platform != "win32":
+        return found
+    try:
+        import winreg
+        subkey = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts"
+        for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+            try:
+                with winreg.OpenKey(hive, subkey) as key:
+                    idx = 0
+                    while True:
+                        try:
+                            val_name, _val_data, _val_type = winreg.EnumValue(key, idx)
+                        except OSError:
+                            break
+                        idx += 1
+                        cleaned = re.sub(r"\s*\((?:TrueType|OpenType|All res)\)\s*$", "", str(val_name or ""), flags=re.I).strip()
+                        cleaned = re.sub(r"\s+(?:Regular|Bold|Italic|Bold Italic|Light|Medium|SemiBold|Black|Thin)$", "", cleaned, flags=re.I).strip()
+                        if cleaned and not cleaned.startswith("@"):
+                            found.add(cleaned)
+            except OSError:
+                continue
+    except Exception:
+        pass
+    return found
+
 
 def installed_font_families() -> set:
-    """Family names resolvable on this machine (QFontDatabase on Windows, fontconfig on Linux)."""
+    """Family names resolvable on this machine (Qt QFontDatabase + OS font registry/fontconfig + user-installed fonts)."""
     global _installed_families_cache
     if _installed_families_cache is not None:
         return _installed_families_cache
 
     families: set = set()
-    if sys.platform == "win32":
-        try:
-            from PySide6.QtGui import QFontDatabase
-            from PySide6.QtWidgets import QApplication
-            if QApplication.instance() is not None:
-                for name in QFontDatabase.families():
-                    cleaned = str(name or "").strip()
-                    if cleaned:
-                        families.add(cleaned)
-        except Exception:
-            pass
-        if families:
-            _installed_families_cache = families
-        return families
+    qt_ready = False
 
+    # 1. Qt's live font database (covers system + bundled + user-registered proprietary fonts on Windows & Linux)
     try:
-        import subprocess
-        out = subprocess.run(
-            ["fc-list", "--format", "%{family}\n"],
-            capture_output=True, timeout=10,
-        ).stdout.decode("utf-8", "replace")
-        for line in out.splitlines():
-            name = line.strip()
-            if name:
-                families.add(name)
+        from PySide6.QtGui import QFontDatabase
+        from PySide6.QtWidgets import QApplication
+        if QApplication.instance() is not None:
+            qt_ready = True
+            for name in QFontDatabase.families():
+                cleaned = str(name or "").strip()
+                if cleaned and not cleaned.startswith("@"):
+                    families.add(cleaned)
     except Exception:
         pass
-    _installed_families_cache = families
+
+    # 2. Explicitly registered user-installed proprietary fonts from font_bundle
+    try:
+        import font_bundle as _fb
+    except Exception:
+        try:
+            from backend import font_bundle as _fb
+        except Exception:
+            _fb = None
+    if _fb is not None and hasattr(_fb, "user_registered_families"):
+        try:
+            for name in _fb.user_registered_families():
+                cleaned = str(name or "").strip()
+                if cleaned:
+                    families.add(cleaned)
+        except Exception:
+            pass
+
+    # 3. OS-native discovery (Windows registry fallback when Qt isn't up yet; Linux fontconfig)
+    if sys.platform == "win32":
+        if not qt_ready:
+            families.update(_windows_registry_font_families())
+    else:
+        try:
+            import subprocess
+            out = subprocess.run(
+                ["fc-list", "--format", "%{family}\n"],
+                capture_output=True, timeout=10,
+            ).stdout.decode("utf-8", "replace")
+            for line in out.splitlines():
+                for part in line.split(","):
+                    name = part.strip()
+                    if name and not name.startswith("@"):
+                        families.add(name)
+        except Exception:
+            pass
+
+    # Only lock the cache once we have a non-empty discovery or Qt is initialized
+    if families or qt_ready:
+        _installed_families_cache = families
     return families
 
 
 def font_is_available(name: str) -> bool:
-    """True when *name* resolves via fontconfig."""
-    return name in installed_font_families()
+    """True when *name* resolves on this machine (QFontDatabase / fontconfig)."""
+    target = str(name or "").strip().lower()
+    if not target:
+        return False
+    return any(fam.lower() == target for fam in installed_font_families())
 
 
 def _bundled_family_choices() -> list:
@@ -151,6 +224,17 @@ def available_fonts(prefer: Optional[Iterable[str]] = None) -> list:
         seen.add(family.lower())
         if font_is_available(family):
             out.append({"family": family, "generic": generic})
+    # Also surface all other user-installed system & proprietary fonts
+    # (e.g. Segoe UI, Aptos, Helvetica Neue, Gotham, corporate brand fonts)
+    # so every installed font is immediately selectable in pickers.
+    for family in sorted(installed_font_families(), key=lambda s: s.lower()):
+        low = family.lower()
+        if low in seen or low in _PICKER_SYMBOL_EXCLUDES or family.startswith("@"):
+            continue
+        if any(tok in low for tok in ("emoji", "dingbat", "wingding", "webding", "mdl2", "symbol")):
+            continue
+        seen.add(low)
+        out.append({"family": family, "generic": _generic_for(family)})
     # Prefer requested fonts first, keeping the bundled preference order
     # for the rest.
     if prefer:
@@ -181,7 +265,7 @@ LEGEND_COLUMN_MAX_SHARE = 0.34
 LEGEND_BAND_MAX_SHARE = 0.30
 
 
-# Power BI-style type scaling: full-size at 640px and above (and for the
+# executive type scaling: full-size at 640px and above (and for the
 # headless export path, which passes no width), floored at 0.72 at 300px and
 # below, linear between. The on-screen ECharts renderer does not consume this
 # yet -- see apply_display_options for where it is applied -- so the anchors
@@ -319,12 +403,11 @@ def _title_band_px(header_size, default: int = 20) -> int:
 # ── Font helpers ───────────────────────────────────────────────────────────
 
 def _resolve_family(name: str) -> str:
-    """Map a requested family to the bundled face that actually renders.
+    """Map a requested family to a bundled, system-installed, or substitute face.
 
-    The chart shell is Chromium and cannot see fontconfig, so the page can
-    only draw bundled faces. The font bundle owns the substitution table
-    (Helvetica -> Carlito, etc.); fall back to the requested name when the
-    bundle is unavailable so a missing module never breaks rendering.
+    Bundled open fonts and system-installed fonts (via DirectWrite on Windows
+    or fontconfig on Linux) are kept as-is. Missing proprietary names fall back
+    to their metric-compatible bundled substitute from ``font_bundle``.
     """
     key = str(name or "").strip() or "Inter"
     try:
@@ -379,20 +462,20 @@ def _weight_style(font_style):
 
 CHART_THEME = {
     "dark": {
-        "canvas": "#0f172a",
-        "text": "#f8fafc",
-        "tick_text": "#94a3b8",
-        "card": "#1e293b",
-        "border": "#334155",
-        "accent": "#6163df",
+        "canvas": "#151517",
+        "text": "#e4e4e7",
+        "tick_text": "#a1a1aa",
+        "card": "#1a1a1d",
+        "border": "#34343a",
+        "accent": "#3d8ca8",
     },
     "light": {
-        "canvas": "#ffffff",
-        "text": "#334155",
-        "tick_text": "#64748b",
+        "canvas": "#f8fafc",
+        "text": "#1e293b",
+        "tick_text": "#526071",
         "card": "#f8fafc",
-        "border": "#e2e8f0",
-        "accent": "#6163df",
+        "border": "#d4dde6",
+        "accent": "#2563eb",
     },
 }
 
@@ -462,7 +545,7 @@ def apply_display_options(model: dict, layout_opts: dict, typo_opts: dict,
 
     if width_px:
         # A card below the full-size anchor gets proportionally smaller
-        # type (the "Power BI scales the type with the visual" rule). The
+        # type (the "Lytrize scales the type with the visual" rule). The
         # on-screen renderer does not call this yet -- it is wired here so
         # the contract holds for every caller and the tests can pin it.
         factor = _type_scale(width_px)

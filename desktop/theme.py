@@ -37,10 +37,10 @@ from __future__ import annotations
 from PySide6.QtGui import QColor, QFont, QPalette
 
 
-# Brand tokens (shared by both modes)
-ACCENT = "#4f46e5"
-ACCENT_HOVER = "#6366f1"
-ACCENT_LIGHT = "#818cf8"
+# Brand tokens (matched to Lytrize logo cerulean-teal, desaturated for eye comfort)
+ACCENT = "#3d8ca8"
+ACCENT_HOVER = "#4ea0bd"
+ACCENT_LIGHT = "#7ec2d8"
 
 # Page-level layout margins (left, top, right, bottom) shared by all five
 # pages so the content area starts at a consistent, compact rhythm below
@@ -50,9 +50,9 @@ PAGE_MARGINS = (16, 12, 16, 16)
 # Semi-transparent accent/danger/warning fills used in QSS. These work on both
 # dark and light backgrounds, so they can be hardcoded (same value for both
 # modes) and the QSS never needs to change between themes.
-ACCENT_RGBA_FILL = "rgba(99,102,241,0.12)"
-ACCENT_RGBA_HOVER = "rgba(99,102,241,0.08)"
-ACCENT_RGBA_SELECTED = "rgba(99,102,241,0.20)"
+ACCENT_RGBA_FILL = "rgba(61,140,168,0.14)"
+ACCENT_RGBA_HOVER = "rgba(61,140,168,0.09)"
+ACCENT_RGBA_SELECTED = "rgba(61,140,168,0.22)"
 DANGER_RGBA = "rgba(239,68,68,0.12)"
 DANGER_RGBA_BORDER = "rgba(239,68,68,0.30)"
 DANGER_RGBA_HOVER = "rgba(239,68,68,0.20)"
@@ -63,33 +63,33 @@ WARNING_RGBA_BORDER = "rgba(245,158,11,0.30)"
 # The ChartCard's surface has to equal the figure's paper/plot background
 # so the chart does not sit on a mismatched rectangle. See _cards_qss().
 CHART_CANVAS = {
-    "dark": "#0f172a",
-    "light": "#ffffff",
+    "dark": "#151517",
+    "light": "#f8fafc",
 }
 
 # Theme palettes. Keep the same KEYS in both dicts so a mode switch is a
 # pure value swap.
 THEMES = {
     "dark": {
-        "window_bg": "#0b1120",
-        "sidebar_bg": "#0f172a",
-        "sidebar_border": "#1e293b",
-        "card_bg": "#111c33",
-        "input_bg": "#1e2a44",
-        "border": "#334155",
-        "border_subtle": "#1e293b",
-        "text": "#e2e8f0",
-        "text_muted": "#94a3b8",
-        "text_faint": "#64748b",
-        "text_bright": "#a5b4fc",
-        "brand": "#94a3b8",
-        "header_bg": "#312e81",
-        "header_text": "#e0e7ff",
-        "accent_fill": "#1e1b4b",
-        "accent_hover_fill": "#1a1848",
-        "accent_selected_fill": "#2d2a5e",
-        "index_bg": "#1e1b4b",
-        "index_text": "#a5b4fc",
+        "window_bg": "#0f0f10",
+        "sidebar_bg": "#151517",
+        "sidebar_border": "#27272b",
+        "card_bg": "#1a1a1d",
+        "input_bg": "#242428",
+        "border": "#34343a",
+        "border_subtle": "#26262a",
+        "text": "#e4e4e7",
+        "text_muted": "#a1a1aa",
+        "text_faint": "#71717a",
+        "text_bright": "#7ec2d8",
+        "brand": "#a1a1aa",
+        "header_bg": "#26262a",
+        "header_text": "#e4e4e7",
+        "accent_fill": "#1c2a30",
+        "accent_hover_fill": "#202e35",
+        "accent_selected_fill": "#233840",
+        "index_bg": "#1c1c20",
+        "index_text": "#a1a1aa",
         "chart_canvas_key": "dark",
         "success": "#10b981",
         "success_hover": "#34d399",
@@ -98,49 +98,49 @@ THEMES = {
         "danger_border": "#5b2a2a",
         "danger_hover": "#4a2020",
         "danger_text": "#f87171",
-        "btn_bg": "#1e293b",
-        "btn_border": "#334155",
-        "btn_text": "#cbd5e1",
-        "btn_hover": "#334155",
-        "btn_disabled_bg": "#1e293b",
-        "btn_disabled_text": "#475569",
-        "tooltip_bg": "#1e293b",
-        "popup_bg": "#1e293b",
-        "status_text": "#cbd5e1",
-        "scrollbar_bg": "#1e293b",
-        "scrollbar_handle": "#334155",
+        "btn_bg": "#222226",
+        "btn_border": "#34343a",
+        "btn_text": "#d4d4d8",
+        "btn_hover": "#2d2d33",
+        "btn_disabled_bg": "#1c1c20",
+        "btn_disabled_text": "#52525b",
+        "tooltip_bg": "#202024",
+        "popup_bg": "#202024",
+        "status_text": "#d4d4d8",
+        "scrollbar_bg": "#18181b",
+        "scrollbar_handle": "#34343a",
         "warning_text": "#fbbf24",
         "warning_fill": "#2a1f0a",
         "warning_border": "#5c4214",
-        "hero_bg": "#111c33",
-        "hero_bg_end": "#172545",
-        "hero_border": "#2a3b63",
-        "hero_badge_bg": "#1e2a4a",
-        "resume_bg": "#1e1b4b",
-        "resume_border": "#4338ca",
-        "resume_text": "#e0e7ff",
-        "empty_border": "#334155",
+        "hero_bg": "#1a1a1d",
+        "hero_bg_end": "#202024",
+        "hero_border": "#323238",
+        "hero_badge_bg": "#232d32",
+        "resume_bg": "#1c2428",
+        "resume_border": "#3d8ca8",
+        "resume_text": "#e4e4e7",
+        "empty_border": "#34343a",
     },
     "light": {
-        "window_bg": "#f1f5f9",
-        "sidebar_bg": "#ffffff",
-        "sidebar_border": "#e2e8f0",
-        "card_bg": "#ffffff",
+        "window_bg": "#e6edf3",
+        "sidebar_bg": "#f4f7fa",
+        "sidebar_border": "#d6dfe8",
+        "card_bg": "#f8fafc",
         "input_bg": "#ffffff",
-        "border": "#cbd5e1",
-        "border_subtle": "#e2e8f0",
-        "text": "#0f172a",
-        "text_muted": "#475569",
-        "text_faint": "#64748b",
-        "text_bright": "#4f46e5",
-        "brand": "#475569",
-        "header_bg": "#4f46e5",
-        "header_text": "#ffffff",
-        "accent_fill": "#e8ebff",
-        "accent_hover_fill": "#e0e4fc",
-        "accent_selected_fill": "#d6daff",
-        "index_bg": "#e8ebff",
-        "index_text": "#4f46e5",
+        "border": "#cfd9e3",
+        "border_subtle": "#e0e7ef",
+        "text": "#1e293b",
+        "text_muted": "#526071",
+        "text_faint": "#7b8794",
+        "text_bright": "#2563eb",
+        "brand": "#526071",
+        "header_bg": "#e6eef8",
+        "header_text": "#1e3a5f",
+        "accent_fill": "#e8f0fe",
+        "accent_hover_fill": "#dce8fd",
+        "accent_selected_fill": "#cfe0fc",
+        "index_bg": "#eff4f9",
+        "index_text": "#486581",
         "chart_canvas_key": "light",
         "success": "#059669",
         "success_hover": "#10b981",
@@ -150,27 +150,27 @@ THEMES = {
         "danger_hover": "#f8d0d0",
         "danger_text": "#dc2626",
         "btn_bg": "#f8fafc",
-        "btn_border": "#cbd5e1",
+        "btn_border": "#cfd9e3",
         "btn_text": "#334155",
-        "btn_hover": "#eef2f7",
-        "btn_disabled_bg": "#f1f5f9",
+        "btn_hover": "#eaf0f6",
+        "btn_disabled_bg": "#edf2f7",
         "btn_disabled_text": "#94a3b8",
         "tooltip_bg": "#ffffff",
-        "popup_bg": "#ffffff",
+        "popup_bg": "#f8fafc",
         "status_text": "#334155",
-        "scrollbar_bg": "#e2e8f0",
-        "scrollbar_handle": "#94a3b8",
+        "scrollbar_bg": "#dde5ee",
+        "scrollbar_handle": "#b0bfce",
         "warning_text": "#b45309",
         "warning_fill": "#fef3c7",
         "warning_border": "#fcd34d",
-        "hero_bg": "#ffffff",
-        "hero_bg_end": "#f3f6ff",
-        "hero_border": "#dbe4ff",
-        "hero_badge_bg": "#eef2ff",
-        "resume_bg": "#eef2ff",
-        "resume_border": "#c7d2fe",
-        "resume_text": "#312e81",
-        "empty_border": "#cbd5e1",
+        "hero_bg": "#f8fafc",
+        "hero_bg_end": "#edf3fa",
+        "hero_border": "#d4e0ee",
+        "hero_badge_bg": "#e8f0fe",
+        "resume_bg": "#edf3fc",
+        "resume_border": "#bfdbfe",
+        "resume_text": "#1e3a5f",
+        "empty_border": "#cfd9e3",
     },
 }
 
@@ -311,7 +311,7 @@ QLabel[class="iconEmoji"] {{ font-size: 18px; }}
     qss += _statusbar_qss()
     qss += _buttons_qss(mode)
     qss += _inputs_qss()
-    qss += _tables_qss()
+    qss += _tables_qss(mode)
     qss += _lists_qss()
     qss += _tabs_qss(mode)
     qss += _groupbox_qss()
@@ -343,8 +343,8 @@ QPushButton:pressed {{ background: {ACCENT_RGBA_SELECTED}; border-color: {ACCENT
 QPushButton:focus {{ border-color: {ACCENT}; }}
 QPushButton:disabled {{ background: transparent; color: palette(mid); border: 1.5px solid palette(midlight); }}
 QPushButton[kind="primary"] {{ background: transparent; color: palette(window-text); border: 1.5px solid {ACCENT}; font-weight: 600; }}
-QPushButton[kind="primary"]:hover {{ background: rgba(99,102,241,0.12); border-color: {ACCENT_LIGHT}; color: palette(window-text); }}
-QPushButton[kind="primary"]:pressed {{ background: rgba(99,102,241,0.20); border-color: {ACCENT}; color: palette(window-text); }}
+QPushButton[kind="primary"]:hover {{ background: rgba(61,140,168,0.14); border-color: {ACCENT_LIGHT}; color: palette(window-text); }}
+QPushButton[kind="primary"]:pressed {{ background: rgba(61,140,168,0.22); border-color: {ACCENT}; color: palette(window-text); }}
 QPushButton[kind="primary"]:focus {{ border-color: {ACCENT_LIGHT}; }}
 QPushButton[kind="primary"]:disabled {{ background: transparent; color: palette(mid); border: 1.5px solid palette(midlight); }}
 QPushButton[kind="success"] {{ background: transparent; color: palette(window-text); border: 1.5px solid #10b981; }}
@@ -356,11 +356,11 @@ QPushButton[kind="danger"]:hover {{ background: rgba(239,68,68,0.12); border-col
 QPushButton[kind="danger"]:pressed {{ background: rgba(239,68,68,0.20); border-color: #ef4444; }}
 QPushButton[kind="danger"]:disabled {{ background: transparent; color: palette(mid); border: 1.5px solid palette(midlight); }}
 QPushButton[kind="ghost"] {{ background: transparent; color: palette(window-text); border: 1.5px solid transparent; padding: 6px 10px; border-radius: 6px; }}
-QPushButton[kind="ghost"]:hover {{ background: {ACCENT_RGBA_HOVER}; border-color: rgba(99,102,241,0.45); color: palette(window-text); }}
-QPushButton[kind="secondary"] {{ background: transparent; color: palette(window-text); border: 1.5px solid rgba(99,102,241,0.48); border-radius: 6px; padding: 7px 14px; font-weight: 600; }}
-QPushButton[kind="secondary"]:hover {{ background: rgba(99,102,241,0.10); border-color: {ACCENT_LIGHT}; color: palette(window-text); }}
+QPushButton[kind="ghost"]:hover {{ background: {ACCENT_RGBA_HOVER}; border-color: rgba(61,140,168,0.45); color: palette(window-text); }}
+QPushButton[kind="secondary"] {{ background: transparent; color: palette(window-text); border: 1.5px solid rgba(61,140,168,0.42); border-radius: 6px; padding: 7px 14px; font-weight: 600; }}
+QPushButton[kind="secondary"]:hover {{ background: rgba(61,140,168,0.12); border-color: {ACCENT_LIGHT}; color: palette(window-text); }}
 QPushButton[kind="secondary"]:pressed {{ background: {ACCENT_RGBA_SELECTED}; border-color: {ACCENT}; }}
-QPushButton[kind="secondary"]:checked {{ background: rgba(99,102,241,0.24); color: palette(window-text); border-color: {ACCENT_LIGHT}; }}
+QPushButton[kind="secondary"]:checked {{ background: rgba(61,140,168,0.24); color: palette(window-text); border-color: {ACCENT_LIGHT}; }}
 QPushButton[kind="secondary"]:disabled {{ background: transparent; color: palette(mid); border: 1.5px solid palette(midlight); }}
 QPushButton[kind="icon"] {{ background: transparent; color: palette(window-text); border: none; border-radius: 6px; font-size: 13px; padding: 2px; }}
 QPushButton[kind="icon"]:hover {{ background: {ACCENT_RGBA_HOVER}; color: palette(window-text); }}
@@ -384,15 +384,16 @@ QComboBox QAbstractItemView {{ background: palette(base); color: palette(window-
 """
 
 
-def _tables_qss():
+def _tables_qss(mode=None):
     """Perform tables qss."""
+    t = mode_tokens(mode)
     return f"""
 QTableView, QTableWidget {{ background: palette(window); color: palette(window-text); border: 1px solid palette(mid); border-radius: 8px; gridline-color: palette(mid); font-size: {BASE_FONT_PT}dpt; alternate-background-color: palette(alternate-base); }}
 QTableView::item, QTableWidget::item {{ padding: 4px 6px; }}
 QTableView::item:selected, QTableWidget::item:selected {{ background: {ACCENT_RGBA_SELECTED}; color: palette(window-text); }}
 QTableView::item:hover, QTableWidget::item:hover {{ background: {ACCENT_RGBA_HOVER}; }}
-QHeaderView::section {{ background: palette(highlight); color: palette(highlighted-text); border: none; padding: 7px 8px; font-weight: 700; font-size: {HEADER_FONT_PT}dpt; }}
-QTableCornerButton::section {{ background: palette(highlight); border: none; }}
+QHeaderView::section {{ background: {t["header_bg"]}; color: {t["header_text"]}; border: none; border-bottom: 1px solid {t["border"]}; padding: 7px 8px; font-weight: 700; font-size: {HEADER_FONT_PT}dpt; }}
+QTableCornerButton::section {{ background: {t["header_bg"]}; border: none; border-bottom: 1px solid {t["border"]}; }}
 """
 
 

@@ -108,7 +108,8 @@ def title_band_height(title_size, show_meta: bool = True) -> float:
     so the title card never reserves room for it.
     """
     size = max(8.0, _num(title_size, 28.0))
-    h = size * 1.35
+    # Include card vertical padding + border so heading text/descenders never clip.
+    h = size * 1.45 + 16.0
     return round(max(TITLE_MIN_H, min(h, 400.0)), 2)
 
 
@@ -274,6 +275,78 @@ def tidy(geom: dict, gap_px: float = GAP_PX, gap_frac: float = GAP_FRAC) -> dict
     return out
 
 
+
+
+def best_fit_title_size(
+    title_text: str = "",
+    title_size: float = 28.0,
+    ref_canvas_w: float = 1100.0,
+) -> tuple[float, float]:
+    """Return content-fit ``(w_frac, h_px)`` for a title card."""
+    est_size = max(8.0, _num(title_size, 28.0))
+    h_px = title_band_height(est_size, False)
+    clean_text = str(title_text or "").strip()
+    if not clean_text:
+        return 1.0, h_px
+    est_px = len(clean_text) * est_size * 0.60 + 52.0
+    w_frac = max(0.18, min(1.0, round(est_px / max(320.0, ref_canvas_w), 4)))
+    return w_frac, h_px
+
+
+def best_fit_kpi_size(
+    label: str = "",
+    value_text: str = "",
+    has_sparkline: bool = False,
+    ref_canvas_w: float = 1100.0,
+) -> tuple[float, float]:
+    """Return content-fit ``(w_frac, h_px)`` for a KPI card."""
+    lbl_px = len(str(label or "").strip()) * 7.8
+    val_px = len(str(value_text or "").strip()) * 14.0
+    min_px = 176.0 if has_sparkline else 124.0
+    est_px = max(lbl_px, val_px, min_px) + 40.0
+    w_frac = max(0.10, min(0.34, round(est_px / max(320.0, ref_canvas_w), 4)))
+    h_px = 108.0 if has_sparkline else 72.0
+    return w_frac, h_px
+
+
+def best_fit_slicer_size(
+    widget: str = "list",
+    label: str = "",
+    options: Optional[Iterable[str]] = None,
+    ref_canvas_w: float = 1100.0,
+) -> tuple[float, float]:
+    """Return content-fit ``(w_frac, h_px)`` for a slicer card."""
+    kind = str(widget or "list").strip().lower()
+    lbl_len = len(str(label or "").strip())
+    opts = [str(o).strip() for o in (options or []) if str(o).strip()]
+    max_opt_len = max((len(o) for o in opts), default=12)
+    ref_w = max(320.0, ref_canvas_w)
+
+    if kind == "date_range":
+        # Two <input type="date"> boxes plus arrow separator side-by-side (no wrap/scrollbar).
+        w_frac = max(0.27, min(0.34, round(max(lbl_len * 8.0 + 32.0, 297.0) / ref_w, 4)))
+        return w_frac, 84.0
+    if kind == "slider":
+        w_frac = max(0.20, min(0.28, round(max(lbl_len * 8.0 + 32.0, 224.0) / ref_w, 4)))
+        return w_frac, 98.0
+    if kind == "search":
+        w_frac = max(0.16, min(0.26, round(max(lbl_len * 8.0 + 32.0, 185.0) / ref_w, 4)))
+        return w_frac, 78.0
+    if kind == "top_n":
+        w_frac = max(0.15, min(0.24, round(max(lbl_len * 8.0 + 32.0, 168.0) / ref_w, 4)))
+        return w_frac, 78.0
+    if kind == "dropdown":
+        est_px = max(lbl_len * 8.0, max_opt_len * 7.5 + 38.0, 120.0) + 32.0
+        w_frac = max(0.13, min(0.28, round(est_px / ref_w, 4)))
+        return w_frac, 78.0
+    # list / checkbox / checklist / multiselect / multi
+    est_px = max(lbl_len * 8.0, max_opt_len * 7.6 + 44.0, 130.0) + 32.0
+    w_frac = max(0.14, min(0.28, round(est_px / ref_w, 4)))
+    visible_rows = max(1, min(len(opts) if opts else 4, 5))
+    h_px = max(SLICER_MIN_H, 44.0 + visible_rows * 26.0)
+    return w_frac, round(h_px, 2)
+
+
 def tidy_dashboard(
     *,
     title_map: Optional[dict] = None,
@@ -284,6 +357,13 @@ def tidy_dashboard(
     stamp_map: Optional[dict] = None,
     gap_px: float = GAP_PX,
     gap_frac: float = GAP_FRAC,
+    fit_sizes: bool = False,
+    title_h: Optional[float] = None,
+    title_text: Optional[str] = None,
+    title_size: Optional[float] = None,
+    slicer_widgets: Optional[dict] = None,
+    kpi_specs: Optional[dict] = None,
+    slicer_specs: Optional[dict] = None,
 ) -> dict:
     """Re-flow a single page's board in structured bands:
 
@@ -291,8 +371,9 @@ def tidy_dashboard(
     2. Top control/summary strip: KPI cards and Slicer cards tiled neatly side by side.
     3. Main content band: Chart cards and Story cards packed cleanly below.
 
-    Every card retains its user-configured width and height (clamped to its
-    kind-appropriate floor), and cards never overlap.
+    When ``fit_sizes=True`` (used by the UI's Tidy Layout action), Title, KPI,
+    and Slicer cards are also tightened to best-fit dimensions for their card
+    type and slicer widget kind while leaving Chart and Story sizes untouched.
     """
     out: dict = {}
     y_cursor = 0.0
@@ -300,6 +381,31 @@ def tidy_dashboard(
     # Band 1: Title & optional Timestamp header
     clean_title = clamp_all(title_map, min_h=TITLE_MIN_H) if title_map else {}
     clean_stamp = clamp_all(stamp_map) if stamp_map else {}
+    if fit_sizes and clean_title:
+        fitted_th = (
+            max(TITLE_MIN_H, _num(title_h, DEFAULT_TITLE_H))
+            if title_h is not None else None
+        )
+        stamp_w = sum(g["w"] for g in clean_stamp.values()) if clean_stamp else 0.0
+        max_tw = max(MIN_W, 1.0 - stamp_w - (gap_frac if clean_stamp else 0.0)) if clean_stamp else 1.0
+        clean_t_text = str(title_text or "").strip()
+        if clean_t_text:
+            fit_tw, fit_th = best_fit_title_size(clean_t_text, _num(title_size, 28.0))
+            target_tw = min(max_tw, fit_tw)
+            if fitted_th is None:
+                fitted_th = fit_th
+        else:
+            target_tw = max_tw
+        for u, g in clean_title.items():
+            clean_title[u] = clamp(
+                {
+                    "x": 0.0,
+                    "y": g["y"],
+                    "w": round(target_tw, 4),
+                    "h": round(fitted_th if fitted_th is not None else g["h"], 2),
+                },
+                min_h=TITLE_MIN_H,
+            )
     if clean_title or clean_stamp:
         header_items = (
             [(u, clean_title[u]) for u in visual_order(clean_title)]
@@ -312,6 +418,46 @@ def tidy_dashboard(
     # Band 2: Top strip -- KPIs first, then Slicers, packed together cleanly
     clean_kpis = clamp_all(kpi_map, min_h=KPI_MIN_H, min_w=KPI_MIN_W) if kpi_map else {}
     clean_slicers = clamp_all(slicer_map, min_h=SLICER_MIN_H) if slicer_map else {}
+    if fit_sizes and clean_kpis:
+        k_specs = kpi_specs or {}
+        n_kpi = len(clean_kpis)
+        fallback_w = round(max(KPI_MIN_W, min(0.24, (1.0 - gap_frac * max(0, n_kpi - 1)) / max(1, n_kpi))), 4)
+        for u, g in clean_kpis.items():
+            spec = k_specs.get(u)
+            if isinstance(spec, dict):
+                kw, kh = best_fit_kpi_size(
+                    label=str(spec.get("label") or ""),
+                    value_text=str(spec.get("value_text") or ""),
+                    has_sparkline=bool(spec.get("has_sparkline")),
+                )
+            else:
+                kw = fallback_w
+                kh = max(KPI_MIN_H, min(130.0, _num(g.get("h"), KPI_DEFAULT_H)))
+                if kh > 110.0:
+                    kh = KPI_DEFAULT_H
+            clean_kpis[u] = clamp(
+                {"x": g["x"], "y": g["y"], "w": kw, "h": round(kh, 2)},
+                min_h=KPI_MIN_H,
+                min_w=KPI_MIN_W,
+            )
+    if fit_sizes and clean_slicers:
+        sw_map = slicer_widgets or {}
+        s_specs = slicer_specs or {}
+        for u, g in clean_slicers.items():
+            spec = s_specs.get(u)
+            if isinstance(spec, dict):
+                sw, sh = best_fit_slicer_size(
+                    widget=str(spec.get("widget") or sw_map.get(u) or "list"),
+                    label=str(spec.get("label") or ""),
+                    options=spec.get("options"),
+                )
+            else:
+                kind = str(sw_map.get(u, "") or "").strip().lower()
+                sw, sh = best_fit_slicer_size(widget=kind)
+            clean_slicers[u] = clamp(
+                {"x": g["x"], "y": g["y"], "w": round(sw, 4), "h": round(sh, 2)},
+                min_h=SLICER_MIN_H,
+            )
     top_items = (
         [(u, clean_kpis[u]) for u in visual_order(clean_kpis)]
         + [(u, clean_slicers[u]) for u in visual_order(clean_slicers)]
@@ -419,7 +565,8 @@ def auto_place(uids: Iterable[str], existing: Optional[dict] = None,
 
 
 def ensure_title_band(geom: Optional[dict], height: float = DEFAULT_TITLE_H,
-                      gap_px: float = GAP_PX) -> tuple[dict, dict]:
+                      gap_px: float = GAP_PX,
+                      width: Optional[float] = None) -> tuple[dict, dict]:
     """Make sure the board has a title band, and return ``(geom, title)``.
 
     The report heading used to live in a ``.report-header`` block ABOVE the
@@ -456,7 +603,8 @@ def ensure_title_band(geom: Optional[dict], height: float = DEFAULT_TITLE_H,
         y = max(g["y"], shift)
         out[uid] = {"x": g["x"], "y": round(y, 2),
                     "w": g["w"], "h": g["h"]}
-    title = {"x": 0.0, "y": 0.0, "w": 1.0, "h": round(band_h, 2)}
+    band_w = 1.0 if width is None else max(MIN_W, min(1.0, _num(width, 1.0)))
+    title = {"x": 0.0, "y": 0.0, "w": round(band_w, 4), "h": round(band_h, 2)}
     out[TITLE_UID] = title
     return clamp_all(out), title
 

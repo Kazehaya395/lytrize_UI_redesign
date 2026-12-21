@@ -29,6 +29,8 @@ openpyxl>=3.1.0,<4.0.0
 # --- Optional Cloud Connectors -------------------------------------------------
 # Microsoft OneDrive & SharePoint PKCE OAuth (zero OS keyring dependency)
 msal>=1.31.0,<2.0.0
+# Local AES-256-GCM OAuth token encryption (auth_store.py)
+cryptography>=41.0.0
 
 # --- UI toolkit ----------------------------------------------------------------
 # The PySide6 meta package pulls in Essentials + Addons + WebEngine + Pdf

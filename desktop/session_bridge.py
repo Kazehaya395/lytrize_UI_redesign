@@ -668,7 +668,7 @@ class SessionBridge(QObject):
         return self._data_model
 
     def set_data_model(self, model) -> None:
-        """Attach or clear the session's Tableau-style ``RelationshipModel``."""
+        """Attach or clear the session's logical ``RelationshipModel``."""
         self._data_model = model
         self.data_model_changed.emit(model)
         self.semantic_catalog_changed.emit(self.semantic_catalog)
@@ -725,13 +725,26 @@ class SessionBridge(QObject):
             self._manager.set_note(uid, note)
         self.charts_changed.emit(charts)
 
-    def replace_chart(self, uid: str, new_fig: Any, new_title: Optional[str] = None, emit_signal: bool = True) -> None:
-        """Replace a chart's figure (and optionally title) in place."""
+    def replace_chart(self, uid: str, new_fig: Any, new_title: Optional[str] = None,
+                      emit_signal: bool = True, clear_theme: bool = True) -> None:
+        """Replace a chart's figure (and optionally title) in place.
+
+        When ``clear_theme`` is True (user explicitly edited/regenerated a chart
+        in Visual Lab), drop any canvas Quick Theme override stored for *uid* so
+        the user's manual colours take effect immediately on Board Canvas while
+        other charts stay on the active theme.
+        """
         charts = list(self._manager.get("charts", []))
         for i, (c_uid, c_title, c_fig) in enumerate(charts):
             if c_uid == uid:
                 charts[i] = (uid, new_title or c_title, new_fig)
                 self._manager.set("charts", charts)
+                if clear_theme:
+                    themes = self._manager.get("ex_chart_themes", None)
+                    if isinstance(themes, dict) and str(uid) in themes:
+                        updated = dict(themes)
+                        updated.pop(str(uid), None)
+                        self._manager.set("ex_chart_themes", updated)
                 if emit_signal:
                     self.charts_changed.emit(charts)
                 return
@@ -1019,6 +1032,10 @@ class SessionBridge(QObject):
         except Exception:
             sem_sig = {}
 
+        norm_geom = dict(self._manager.get("tile_geometry", {}) or {})
+        if norm_geom and "__mode__" not in norm_geom:
+            norm_geom["__mode__"] = "free"
+
         payload = {
             "file_name": self._manager.get("file_name") or "",
             "dataset_hash": self._manager.get("dataset_hash") or "",
@@ -1029,7 +1046,7 @@ class SessionBridge(QObject):
             "charts": charts_sig,
             "kpis": self._manager.get("kpis", []) or [],
             "slicers": self._manager.get("slicers", []) or [],
-            "tile_geometry": self._manager.get("tile_geometry", {}) or {},
+            "tile_geometry": norm_geom,
             "pages": pages_sig,
             "pipeline": pipeline_sig,
             "model": model_sig_str,

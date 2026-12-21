@@ -468,10 +468,15 @@ class KpiDialog(QDialog):
         self.cb_font = QComboBox()
         self.cb_font.addItem("Auto (board font)", "")
         try:
-            from font_bundle import PREFERRED_ORDER as _FONTS
+            from chart_display import available_fonts as _available_fonts
+            _FONTS = tuple(f["family"] for f in _available_fonts(prefer=("Inter",)))
         except Exception:                      # pragma: no cover - import shim
-            _FONTS = ("Inter", "Lato", "Roboto", "Open Sans", "Arial", "Georgia",
-                      "Times New Roman", "Verdana", "Courier New", "Consolas")
+            try:
+                from font_bundle import bundled_families as _bundled_families
+                _FONTS = tuple(_bundled_families())
+            except Exception:
+                _FONTS = ("Inter", "Lato", "Roboto", "Open Sans", "Arial", "Georgia",
+                          "Times New Roman", "Verdana", "Courier New", "Consolas")
         for _f in _FONTS:
             self.cb_font.addItem(_f, _f)
         self.cb_font.setToolTip(
@@ -994,12 +999,18 @@ class KpiDialog(QDialog):
                 self.cb_semantic_metric.setCurrentIndex(idx_m)
                 self.cb_semantic_metric.blockSignals(False)
         for le, key in ((self.le_formula, "formula"),
-                        (self.le_period, "baseline_period"),
-                        (self.le_label, "label")):
+                        (self.le_period, "baseline_period")):
             if r.get(key):
                 le.blockSignals(True)
                 le.setText(str(r[key]))
                 le.blockSignals(False)
+        saved_label = str(r.get("label") or "").strip()
+        if not saved_label and "label" not in r:
+            saved_label = str(self._existing.get("label") or "").strip()
+        if saved_label and not self.le_label.text().strip():
+            self.le_label.blockSignals(True)
+            self.le_label.setText(saved_label)
+            self.le_label.blockSignals(False)
 
     def _current_args(self) -> dict:
         """Perform current args."""
@@ -1046,8 +1057,11 @@ class KpiDialog(QDialog):
         if self._last_preview and self._last_preview[1]:
             revision, kpi = self._last_preview
             fresh = dict(kpi)
-            fresh["label"] = (self.le_label.text().strip()
-                              or str(kpi.get("label") or ""))
+            typed = self.le_label.text().strip()
+            fresh["label"] = typed or str(kpi.get("label") or "")
+            rec = dict(fresh.get("_recipe") or {})
+            rec["label"] = typed or None
+            fresh["_recipe"] = rec
             self._last_preview = (revision, fresh)
             self._ok_button.setEnabled(
                 not str(fresh.get("value", "")).startswith("Err:"))
@@ -1300,6 +1314,12 @@ class KpiDialog(QDialog):
                                    self.cb_type.currentText(),
                                    **self._current_args())
         out["uid"] = self._uid
+        typed_label = self.le_label.text().strip()
+        if typed_label:
+            out["label"] = typed_label
+        rec = dict(out.get("_recipe") or {})
+        rec["label"] = typed_label or None
+        out["_recipe"] = rec
 
         clean_style = {
             key: value for key, value in self._style_override.items()

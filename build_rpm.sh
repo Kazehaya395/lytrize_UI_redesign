@@ -77,6 +77,7 @@ find "$STAGING/opt/$APP" -type d -name '__pycache__' -exec rm -rf {} + 2>/dev/nu
 find "$STAGING/opt/$APP" -type f \( -name '*.pyc' -o -name '*.pyo' \) -delete 2>/dev/null || true
 find "$STAGING/opt/$APP" -name "* (copy*).py" -delete 2>/dev/null || true
 find "$STAGING/opt/$APP" -name "* (Copy*).py" -delete 2>/dev/null || true
+find "$STAGING/opt/$APP" -type f \( -name '*.tmp' -o -name '*.bak' -o -name '*.orig' -o -name '*.swp' \) -delete 2>/dev/null || true
 
 # Bake icon into staging tree
 ICON_SRC="backend/assets/lytrize.png"

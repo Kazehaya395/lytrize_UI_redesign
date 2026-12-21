@@ -1,4 +1,4 @@
-"""services/relationship_model.py -- Tableau-style Logical Relationship Model (Star Schema).
+"""services/relationship_model.py -- logical Logical Relationship Model (Star Schema).
 
 Keeps multiple related tables (fact tables + lookup dimensions) as independent
 Polars frames linked by declarative relationship edges, and resolves minimal
@@ -13,7 +13,7 @@ business intelligence cases:
   2. Multi-fact analysis: plotting ``Sales`` (daily/product/store) alongside
      ``Targets`` (monthly/store) with a shared ``Region`` or ``Date`` slicer.
 
-This module implements a lightweight logical layer inspired by Tableau's
+This module implements a lightweight logical layer inspired by the logical
 Relationships ("Noodles") on top of Polars LazyFrame:
   * Every table retains its own native grain and content-addressed Parquet
     snapshot (``session_bundle``).
@@ -1183,6 +1183,9 @@ class RelationshipModel:
             fanout_risk = False
             msg = f"{rate_from * 100:.1f}% keys matched · Safe {detected} lookup · 0 fan-out risk"
 
+        if _sampled:
+            msg = f"{msg} (sampled first {sample_limit:,} rows)"
+
         return RelationshipDiagnostics(
             relationship_id=rel.id,
             detected_cardinality=detected,
@@ -1289,7 +1292,7 @@ class RelationshipModel:
             "diagnostics": diagnostics,
         }
 
-    # -- Lazy Query-Time Resolution (Tableau "Noodles" Engine) --------------
+    # -- Lazy Query-Time Resolution (Lytrize "Noodles" Engine) --------------
 
     def resolve_query_frame(
         self,
@@ -1582,7 +1585,14 @@ class RelationshipModel:
                                 ):
                                     base_meta = self.tables.get(base_table)
                                     dst_meta = self.tables.get(dst_tbl)
-                                    if (base_meta is not None and base_meta.role == "dim") or (dst_meta is not None and dst_meta.role == "fact"):
+                                    _low_c = c.strip().lower()
+                                    _is_id_attr = (
+                                        _low_c in ("id", "year", "month", "day", "quarter", "zip", "zipcode", "postal", "postal_code", "code", "tier", "rank", "index", "key")
+                                        or _low_c.endswith(("_id", "_code", "_key", "_zip", "_postal", "_year", "_num", "_number", "_tier", "_rank", "_idx"))
+                                    )
+                                    if _is_id_attr:
+                                        agg_exprs.append(pl.col(c).drop_nulls().first().alias(c))
+                                    elif (base_meta is not None and base_meta.role == "dim") or (dst_meta is not None and dst_meta.role == "fact"):
                                         agg_exprs.append(pl.col(c).sum().alias(c))
                                     else:
                                         agg_exprs.append(pl.col(c).mean().alias(c))
@@ -2241,7 +2251,7 @@ def auto_detect_relationships(
     *,
     default_table: str = "",
 ) -> Tuple[List[Relationship], Dict[str, str]]:
-    """Power BI-grade Star Schema auto-detection of table roles (FACT/DIM) and relationships.
+    """executive Star Schema auto-detection of table roles (FACT/DIM) and relationships.
 
     1. Classifies Date/Calendar dimensions first and links every Fact table's
        primary date column to ``Calendar.Date`` as ``N:1`` (verifying normalized

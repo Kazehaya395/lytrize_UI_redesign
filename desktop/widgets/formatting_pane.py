@@ -29,7 +29,7 @@ from pathlib import Path
 from PySide6.QtCore import QRect, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import QFontMetrics, QIcon, QImage, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
-    QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton, QSizePolicy,
+    QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton, QScrollArea, QSizePolicy,
     QVBoxLayout, QWidget,
 )
 
@@ -216,6 +216,18 @@ _THEME_IMAGE_FILES: dict[str, str] = {
     "Citrus Glow": "Citrus Glow.png",
     "Blossom Pop": "Blossom Pop.png",
     "Mint Fresh": "Mint Fresh.png",
+    "Obsidian Gold": "Obsidian Gold.png",
+    "Espresso Roast": "Espresso Roast.png",
+    "Nordic Slate": "Nordic Slate.png",
+    "Velvet Plum": "Velvet Plum.png",
+    "Jade Abyss": "Jade Abyss.png",
+    "Crimson Ink": "Crimson Ink.png",
+    "Matcha Latte": "Matcha Latte.png",
+    "Terracotta Sand": "Terracotta Sand.png",
+    "Lavender Mist": "Lavender Mist.png",
+    "Paper & Ink": "Paper & Ink.png",
+    "Coastal Sage": "Coastal Sage.png",
+    "Honey Oat": "Honey Oat.png",
 }
 _THEME_PIXMAP_CACHE: dict[str, QPixmap] = {}
 
@@ -281,6 +293,8 @@ class PresetButton(QPushButton):
         self._artwork = _load_theme_artwork(self._label)
         self.setCheckable(True)
         self.setAutoExclusive(True)
+        self.setMinimumWidth(0)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.setFixedHeight(54)
         self.setCursor(Qt.PointingHandCursor)
         self.setProperty("kind", "preset")
@@ -362,17 +376,33 @@ class PresetGallery(QWidget):
         """Initialize the instance and its state."""
         super().__init__(parent)
         self.setObjectName("preset_gallery")
-        grid = QGridLayout(self)
-        grid.setContentsMargins(0, 0, 0, 0)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        scroll = QScrollArea(self)
+        scroll.setObjectName("preset_gallery_scroll")
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        scroll.setStyleSheet("QScrollArea#preset_gallery_scroll { background: transparent; border: none; }")
+        scroll.setFixedHeight(248)
+
+        inner = QWidget()
+        grid = QGridLayout(inner)
+        grid.setContentsMargins(0, 0, 4, 0)
         grid.setHorizontalSpacing(6)
         grid.setVerticalSpacing(6)
         self._buttons: dict[str, QPushButton] = {}
         for i, (name, colors) in enumerate(EXPORT_PRESETS.items()):
-            btn = PresetButton(name, colors, self)
+            btn = PresetButton(name, colors, inner)
             btn.clicked.connect(
                 lambda _checked=False, n=name: self.preset_selected.emit(n))
             grid.addWidget(btn, i // columns, i % columns)
             self._buttons[name] = btn
+        scroll.setWidget(inner)
+        outer.addWidget(scroll)
 
     @staticmethod
     def _swatch_css(colors: dict) -> str:

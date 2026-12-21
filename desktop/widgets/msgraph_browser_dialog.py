@@ -296,13 +296,12 @@ class MSGraphBrowserDialog(QDialog):
         try:
             if w.isRunning():
                 w.requestInterruption()
-                if not w.wait(2000):
-                    self._retired_workers.append(w)
-                    w.finished.connect(
-                        lambda wk=w: self._retired_workers.remove(wk) if wk in self._retired_workers else None
-                    )
-                    w.finished.connect(w.deleteLater)
-                    return
+                self._retired_workers.append(w)
+                w.finished.connect(
+                    lambda wk=w: self._retired_workers.remove(wk) if wk in self._retired_workers else None
+                )
+                w.finished.connect(w.deleteLater)
+                return
             w.deleteLater()
         except RuntimeError:
             pass
@@ -501,8 +500,13 @@ class MSGraphBrowserDialog(QDialog):
             if cancel and hasattr(w, "request_cancel"):
                 w.request_cancel()
             if w.isRunning():
-                w.wait(5000)
-            w.deleteLater()
+                self._retired_workers.append(w)
+                w.finished.connect(
+                    lambda wk=w: self._retired_workers.remove(wk) if wk in self._retired_workers else None
+                )
+                w.finished.connect(w.deleteLater)
+            else:
+                w.deleteLater()
         except RuntimeError:
             # Internal C++ QThread was already deleted by deleteLater()
             pass

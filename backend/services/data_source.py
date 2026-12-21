@@ -72,6 +72,7 @@ from urllib.parse import quote as _url_quote
 
 import hashlib
 import logging
+import math
 import re
 import sqlite3
 from pathlib import Path
@@ -266,6 +267,8 @@ def _sql_literal(value: Any) -> str:
     if isinstance(value, bool):
         return "1" if value else "0"
     if isinstance(value, (int, float)):
+        if isinstance(value, float) and not math.isfinite(value):
+            raise DataSourceError(f"Non-finite float literal not allowed in SQL filter: {value!r}")
         return str(value)
     return "'" + str(value).replace("'", "''") + "'"
 
@@ -380,6 +383,12 @@ class SqlSource:
             query = "SELECT * FROM " + ".".join(_quote_ident(p) for p in parts)
         if not query:
             raise DataSourceError("SqlSource needs a query or a table.")
+        _stripped_q = re.sub(r"'(?:''|[^'])*'", "''", query)
+        if (";" in _stripped_q or _DISALLOWED_SQL_RE.search(_stripped_q)):
+            raise DataSourceError(
+                "SqlSource query must be a single read-only SELECT/WITH statement "
+                "without stacked statements or DDL/DML keywords."
+            )
         self.connection = connection
         self.uri = str(uri or "")
         self.query = query
@@ -516,7 +525,7 @@ class SqlSource:
             else:
                 sqlite_path = self._resolve_sqlite_path()
                 if sqlite_path is not None:
-                    conn = sqlite3.connect(f"file:{_url_quote(str(sqlite_path.resolve()))}?mode=ro", uri=True)
+                    conn = sqlite3.connect(f"{sqlite_path.resolve().as_uri()}?mode=ro", uri=True)
                     try:
                         conn.execute("PRAGMA query_only = ON")
                         frame = pl.read_database(sql, conn)
@@ -549,7 +558,7 @@ class SqlSource:
             return []
         if schema and str(schema).lower() != "main":
             return []
-        conn = sqlite3.connect(f"file:{_url_quote(str(sqlite_path.resolve()))}?mode=ro", uri=True)
+        conn = sqlite3.connect(f"{sqlite_path.resolve().as_uri()}?mode=ro", uri=True)
         try:
             conn.execute("PRAGMA query_only = ON")
             rows = conn.execute(

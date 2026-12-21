@@ -35,13 +35,16 @@ def get_lytrize_system_dir() -> pathlib.Path:
     env_db = os.environ.get("LYTRIZE_DB_PATH")
     if env_db:
         base = pathlib.Path(env_db).expanduser().resolve().parent
-    else:
-        base = pathlib.Path.home() / ".local" / "share" / "lytrize"
+        try:
+            base.mkdir(parents=True, exist_ok=True)
+            _chmod_owner_only(base, is_dir=True)
+            return base
+        except OSError:
+            pass
     try:
-        base.mkdir(parents=True, exist_ok=True)
-        _chmod_owner_only(base, is_dir=True)
-        return base
-    except OSError:
+        from modules.runtime_paths import app_data_dir
+        return app_data_dir()
+    except Exception:
         uid_tag = f"_{os.getuid()}" if hasattr(os, "getuid") else ""
         fallback = pathlib.Path(tempfile.gettempdir()) / f"lytrize{uid_tag}"
         fallback.mkdir(parents=True, exist_ok=True)

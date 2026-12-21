@@ -658,6 +658,8 @@ class UploadPage(QWidget):
         """Cleanly stop any active Auto-Sync timer and background probe/sync worker."""
         if getattr(self, "_auto_sync_ctrl", None) is not None:
             self._auto_sync_ctrl.stop()
+            if hasattr(self._auto_sync_ctrl, "wait_retiring_workers"):
+                self._auto_sync_ctrl.wait_retiring_workers(1500)
         w = getattr(self, "_cloud_sync_worker", None)
         self._cloud_sync_worker = None
         if w is not None:
@@ -665,8 +667,15 @@ class UploadPage(QWidget):
                 if hasattr(w, "request_cancel"):
                     w.request_cancel()
                 if w.isRunning():
-                    w.wait(3000)
-                w.deleteLater()
+                    retiring = getattr(self, "_retiring_workers", None)
+                    if retiring is None:
+                        retiring = []
+                        self._retiring_workers = retiring
+                    retiring.append(w)
+                    w.finished.connect(lambda wk=w, lst=retiring: lst.remove(wk) if wk in lst else None)
+                    w.finished.connect(w.deleteLater)
+                else:
+                    w.deleteLater()
             except RuntimeError:
                 pass
 
@@ -843,8 +852,25 @@ class UploadPage(QWidget):
         if w is not None:
             try:
                 if w.isRunning():
-                    w.wait(3000)
-                w.deleteLater()
+                    retiring = getattr(self, "_retiring_cloud_workers", None)
+                    if retiring is None:
+                        retiring = []
+                        self._retiring_cloud_workers = retiring
+                    retiring.append(w)
+                    def _drop_w(tw=w) -> None:
+                        try:
+                            retiring.remove(tw)
+                        except ValueError:
+                            pass
+                        try:
+                            tw.deleteLater()
+                        except RuntimeError:
+                            pass
+                    w.finished.connect(_drop_w)
+                    if not w.isRunning():
+                        _drop_w()
+                else:
+                    w.deleteLater()
             except RuntimeError:
                 pass
 

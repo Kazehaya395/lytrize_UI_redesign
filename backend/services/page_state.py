@@ -14,10 +14,13 @@ already persists today and one new ``pages_json`` blob on the session row:
 * ``page_slicers``  ``{page_id: [local slicer dict, ...],
                        "__global__": [report-wide slicers]}`` -- slicer
                     dicts carry ``page`` (the owning page, or ``"__global__"``).
+* ``page_themes``   ``{page_id: {ex_*: value}}`` -- independent per-page theme
+                    overrides so each page (and its tab button) can carry its
+                    own theme.
 
 Design rule that keeps this safe: the bridge always holds the ACTIVE page in
-its legacy keys (``tile_geometry``, ``kpis``, ``slicers``) so every existing
-widget, handler and export path keeps working unchanged. ``assemble()``
+its legacy keys (``tile_geometry``, ``kpis``, ``slicers``, ``ex_*``) so every
+existing widget, handler and export path keeps working unchanged. ``assemble()``
 recomputes the persisted maps from the bridge at save/switch time, so the
 maps are never the source of drift -- the bridge is.
 
@@ -28,6 +31,7 @@ which is byte-for-byte the pre-pages behaviour.
 
 from __future__ import annotations
 
+import copy
 import json
 import uuid
 from typing import Optional
@@ -38,6 +42,25 @@ DEFAULT_PAGE_NAME = "Overview"
 GLOBAL_SLICER_KEY = "__global__"
 
 MAX_PAGE_NAME = 80
+
+# Theme keys persisted independently per page so each page can have its own
+# look (inheriting the previous page's theme when first created or duplicated).
+PAGE_THEME_KEYS: tuple[str, ...] = (
+    "ex_bg", "ex_bg_image", "ex_bg_image_opacity", "ex_bg_blend",
+    "ex_card", "ex_kpi", "ex_accent", "ex_border", "ex_text",
+    "ex_not_bg", "ex_not_bd",
+    "ex_title_color", "ex_notes_color",
+    "ex_kpi_text_color", "ex_kpi_val_color", "ex_kpi_pos_color", "ex_kpi_neg_color",
+    "ex_slicer_bg", "ex_slicer_bd", "ex_slicer_text", "ex_slicer_accent",
+    "ex_slicer_label_color", "ex_slicer_value_color",
+    # Strip placement/style/size/font/align stay universal across all pages;
+    # tab theme colors AND per-button background image/opacity follow each page.
+    "ex_tab_text", "ex_tab_active_text", "ex_tab_active_bg",
+    "ex_tab_image", "ex_tab_image_name", "ex_tab_image_opacity",
+    "ex_preset", "ex_chart_themes",
+)
+
+_PAGE_THEME_KEY_SET = frozenset(PAGE_THEME_KEYS)
 
 
 def new_page_id() -> str:
@@ -57,6 +80,37 @@ def _clean_name(value) -> str:
     return raw.strip()[:MAX_PAGE_NAME]
 
 
+def _copy_theme_dict(raw) -> dict:
+    """Return a clean shallow/deep copy containing only valid PAGE_THEME_KEYS."""
+    if not isinstance(raw, dict):
+        return {}
+    out: dict = {}
+    for k, v in raw.items():
+        if k in _PAGE_THEME_KEY_SET:
+            out[k] = copy.deepcopy(v)
+    return out
+
+
+def extract_theme_from_bridge(get) -> dict:
+    """Snapshot the active page's live theme keys from ``bridge.get``."""
+    out: dict = {}
+    _sentinel = object()
+    for k in PAGE_THEME_KEYS:
+        val = get(k, _sentinel)
+        if val is not _sentinel:
+            out[k] = copy.deepcopy(val)
+    return out
+
+
+def page_excludes_globals(pages: list[dict], pid: str) -> bool:
+    """True when *pid* was created as a blank page that opts out of global slicers."""
+    pid = str(pid)
+    for pg in pages or []:
+        if str(pg.get("id")) == pid:
+            return bool(pg.get("exclude_globals"))
+    return False
+
+
 def normalize_pages(raw) -> list[dict]:
     """Validate the ordered page list; always returns at least one page."""
     pages: list[dict] = []
@@ -72,9 +126,11 @@ def normalize_pages(raw) -> list[dict]:
             if pid in seen:
                 pid = new_page_id()
             seen.add(pid)
-            page_entry = {"id": pid, "name": _clean_name(entry.get("name"))}
+            page_entry: dict = {"id": pid, "name": _clean_name(entry.get("name"))}
             if entry.get("show_title") is False:
                 page_entry["show_title"] = False
+            if entry.get("exclude_globals") is True:
+                page_entry["exclude_globals"] = True
             pages.append(page_entry)
     if not pages:
         pages = [{"id": DEFAULT_PAGE_ID, "name": DEFAULT_PAGE_NAME}]
@@ -151,11 +207,19 @@ def normalize_page_state(raw) -> dict:
     page_kpis = _list_map(raw.get("page_kpis"))
     page_slicers = _list_map(raw.get("page_slicers"))
     page_cards = _list_map(raw.get("page_cards"))
+    page_themes: dict[str, dict] = {}
+    raw_themes = raw.get("page_themes")
+    if isinstance(raw_themes, dict):
+        for pid, blob in raw_themes.items():
+            pid = str(pid)
+            if pid in ids and isinstance(blob, dict):
+                page_themes[pid] = _copy_theme_dict(blob)
     for pid in [p["id"] for p in pages]:
         page_geometry.setdefault(pid, {})
         page_kpis.setdefault(pid, [])
         page_slicers.setdefault(pid, [])
         page_cards.setdefault(pid, [])
+        page_themes.setdefault(pid, {})
     page_slicers.setdefault(GLOBAL_SLICER_KEY, [])
 
     return {
@@ -167,6 +231,7 @@ def normalize_page_state(raw) -> dict:
         "page_kpis": page_kpis,
         "page_slicers": page_slicers,
         "page_cards": page_cards,
+        "page_themes": page_themes,
     }
 
 
@@ -214,7 +279,17 @@ def assemble_from_bridge(get) -> dict:
             if (pid in ids or pid == GLOBAL_SLICER_KEY) and isinstance(items, list):
                 page_slicers[pid] = [dict(i) for i in items if isinstance(i, dict)]
     live = [dict(s) for s in (get("slicers") or []) if isinstance(s, dict)]
-    page_slicers[GLOBAL_SLICER_KEY] = [s for s in live if slicer_page_id(s) is None]
+    # A blank page created with "+" opts out of legacy global slicers; when
+    # saving from such a page we must NOT overwrite stored globals with [].
+    if not page_excludes_globals(pages, active):
+        page_slicers[GLOBAL_SLICER_KEY] = [s for s in live if slicer_page_id(s) is None]
+    else:
+        page_slicers.setdefault(GLOBAL_SLICER_KEY, [])
+        # If the user explicitly added a new global slicer while on this page,
+        # keep it under GLOBAL_SLICER_KEY only if it wasn't empty.
+        live_globals = [s for s in live if slicer_page_id(s) is None]
+        if live_globals:
+            page_slicers[GLOBAL_SLICER_KEY] = live_globals
     active_locals = [s for s in live if slicer_page_id(s) == active]
     adopted = []
     for s in live:
@@ -233,6 +308,18 @@ def assemble_from_bridge(get) -> dict:
                 page_cards[str(pid)] = [dict(i) for i in items if isinstance(i, dict)]
     page_cards[active] = [dict(c) for c in (get("story_cards") or []) if isinstance(c, dict)]
 
+    page_themes: dict[str, dict] = {}
+    raw_themes = get("page_themes")
+    if isinstance(raw_themes, dict):
+        for pid, blob in raw_themes.items():
+            if str(pid) in ids and isinstance(blob, dict):
+                page_themes[str(pid)] = _copy_theme_dict(blob)
+    live_theme = extract_theme_from_bridge(get)
+    if live_theme:
+        page_themes[active] = live_theme
+    else:
+        page_themes.setdefault(active, {})
+
     return {
         "version": PAGES_VERSION,
         "active": active,
@@ -242,6 +329,7 @@ def assemble_from_bridge(get) -> dict:
         "page_kpis": page_kpis,
         "page_slicers": page_slicers,
         "page_cards": page_cards,
+        "page_themes": page_themes,
     }
 
 
@@ -264,6 +352,8 @@ def _informationless(st: dict) -> bool:
         return False
     if pages[0].get("show_title") is False:
         return False
+    if pages[0].get("exclude_globals") is True:
+        return False
     pid = pages[0]["id"]
     if st["chart_pages"]:
         return False
@@ -277,6 +367,9 @@ def _informationless(st: dict) -> bool:
             return False
     for items in st.get("page_cards", {}).values():
         if items:
+            return False
+    for blob in st.get("page_themes", {}).values():
+        if blob:
             return False
     return True
 
@@ -301,20 +394,30 @@ def apply_to_bridge(set_fn, state_raw) -> dict:
         set_fn("page_kpis", st["page_kpis"])
         set_fn("page_slicers", st["page_slicers"])
         set_fn("page_cards", st["page_cards"])
+        set_fn("page_themes", st["page_themes"])
         return st
     pid = st["active"]
     set_fn("page_geometry", st["page_geometry"])
     set_fn("page_kpis", st["page_kpis"])
     set_fn("page_slicers", st["page_slicers"])
     set_fn("page_cards", st["page_cards"])
+    set_fn("page_themes", st["page_themes"])
     set_fn("pages", st["pages"])
     set_fn("active_page", st["active"])
     set_fn("chart_pages", st["chart_pages"])
     set_fn("tile_geometry", st["page_geometry"].get(pid, {}))
     set_fn("kpis", st["page_kpis"].get(pid, []))
     set_fn("story_cards", st["page_cards"].get(pid, []))
-    set_fn("slicers", list(st["page_slicers"].get(GLOBAL_SLICER_KEY, []))
-                     + list(st["page_slicers"].get(pid, [])))
+    if page_excludes_globals(st["pages"], pid):
+        set_fn("slicers", list(st["page_slicers"].get(pid, [])))
+    else:
+        set_fn("slicers", list(st["page_slicers"].get(GLOBAL_SLICER_KEY, []))
+                         + list(st["page_slicers"].get(pid, [])))
+    theme = st["page_themes"].get(pid) or {}
+    if isinstance(theme, dict) and theme:
+        for k, v in theme.items():
+            if k in _PAGE_THEME_KEY_SET:
+                set_fn(k, copy.deepcopy(v))
     return st
 
 

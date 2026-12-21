@@ -627,8 +627,15 @@ class ImportSourceDialog(QDialog):
             if cancel:
                 w.request_cancel()
             if w.isRunning():
-                w.wait(5000)
-            w.deleteLater()
+                retiring = getattr(self, "_retiring_workers", None)
+                if retiring is None:
+                    retiring = []
+                    self._retiring_workers = retiring
+                retiring.append(w)
+                w.finished.connect(lambda wk=w, lst=retiring: lst.remove(wk) if wk in lst else None)
+                w.finished.connect(w.deleteLater)
+            else:
+                w.deleteLater()
         except RuntimeError:
             pass
 
@@ -661,7 +668,24 @@ class ImportSourceDialog(QDialog):
             return
         self.reject()
 
+    def _wait_retiring_workers(self) -> None:
+        """Wait briefly for retiring workers before dialog destruction."""
+        for _w in list(getattr(self, "_retiring_workers", []) or []):
+            try:
+                if _w.isRunning():
+                    if hasattr(_w, "request_cancel"):
+                        _w.request_cancel()
+                    elif hasattr(_w, "requestInterruption"):
+                        _w.requestInterruption()
+                    _w.wait(3000)
+                _w.deleteLater()
+            except RuntimeError:
+                pass
+        if hasattr(self, "_retiring_workers"):
+            self._retiring_workers.clear()
+
     def closeEvent(self, event) -> None:  # noqa: N802
         """Handle widget close cleanup."""
         self._finish_worker(cancel=True)
+        self._wait_retiring_workers()
         super().closeEvent(event)

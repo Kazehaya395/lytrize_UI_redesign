@@ -31,6 +31,9 @@ from __future__ import annotations
 
 import base64
 import logging
+import os
+import re
+import sys
 from pathlib import Path
 from typing import Dict, List
 
@@ -45,14 +48,14 @@ try:
 except Exception:  # pragma: no cover - never brick the shell over fonts
     FONT_DIR = Path(__file__).resolve().parent / "assets" / "fonts"
 
-# Open, metric-compatible stand-ins for proprietary names the app does NOT
-# ship. The app bundles the Microsoft core fonts themselves, so Arial,
-# Calibri, Georgia, Times New Roman, Verdana, Trebuchet MS, Consolas,
-# Courier New, Comic Sans MS, Impact, Cambria, Candara, Corbel and Constantia
-# resolve to their real bundled faces (see bundled_families()). Only the
-# names below have no shipped counterpart and still need a stand-in.
+# Open, metric-compatible stand-ins for proprietary names when they are NOT
+# installed on the user's system. System-installed fonts (Windows DirectWrite
+# or Linux fontconfig) are kept as-is by resolve(); these substitutes only
+# apply when the requested family is neither bundled nor installed locally.
 SUBSTITUTES: Dict[str, str] = {
     "Helvetica": "Carlito",
+    "Calibri": "Carlito",
+    "Cambria": "Caladea",
     "Palatino Linotype": "EB Garamond",
     "Lucida Console": "JetBrains Mono",
 }
@@ -72,6 +75,9 @@ PREFERRED_ORDER: List[str] = [
 
 _qt_loaded = False
 _registered: Dict[str, int] = {}
+_user_qt_loaded = False
+_user_registered: Dict[str, int] = {}
+_user_family_files: Dict[str, List[Path]] = {}
 
 # File-name stem -> displayed family, for the Google Fonts files that are
 # shipped without spaces in the name.
@@ -160,13 +166,25 @@ _PICKER_EXCLUDE = {"Webdings", "Noto Emoji"}
 
 
 def font_files() -> List[Path]:
-    """Every bundled font file, in a stable order."""
+    """Every bundled font file, deduplicated by filename stem in a stable order."""
     if not FONT_DIR.is_dir():
         return []
     # Keep supporting the original flat font bundle and discover newer
     # family packs stored in named subdirectories under assets/fonts.
-    return sorted(p for p in FONT_DIR.rglob("*")
-                  if p.suffix.lower() in (".ttf", ".otf") and p.is_file())
+    candidates = sorted(
+        (p for p in FONT_DIR.rglob("*")
+         if p.suffix.lower() in (".ttf", ".otf") and p.is_file()),
+        key=lambda p: (len(p.parts), str(p).lower()),
+    )
+    seen_names: set[str] = set()
+    unique: List[Path] = []
+    for p in candidates:
+        key = p.name.lower()
+        if key in seen_names:
+            continue
+        seen_names.add(key)
+        unique.append(p)
+    return sorted(unique)
 
 
 def family_of(path: Path) -> str:
@@ -231,6 +249,127 @@ def register_qt_fonts() -> Dict[str, int]:
     return dict(_registered)
 
 
+def user_font_dirs() -> List[Path]:
+    r"""Return existing per-user (and local) font directories for this OS.
+
+    Windows 10/11 installs per-user proprietary fonts into
+    ``%LOCALAPPDATA%\Microsoft\Windows\Fonts``; Linux desktops install them
+    into ``$XDG_DATA_HOME/fonts`` (``~/.local/share/fonts``), ``~/.fonts``,
+    or ``/usr/local/share/fonts``.
+    """
+    candidates: List[Path] = []
+    if sys.platform == "win32":
+        local_app = os.environ.get("LOCALAPPDATA", "")
+        if local_app:
+            candidates.append(Path(local_app) / "Microsoft" / "Windows" / "Fonts")
+        roaming_app = os.environ.get("APPDATA", "")
+        if roaming_app:
+            candidates.append(Path(roaming_app) / "Microsoft" / "Windows" / "Fonts")
+    else:
+        xdg_data = os.environ.get("XDG_DATA_HOME", "")
+        if xdg_data:
+            candidates.append(Path(xdg_data) / "fonts")
+        home = Path.home()
+        candidates.append(home / ".local" / "share" / "fonts")
+        candidates.append(home / ".fonts")
+        candidates.append(Path("/usr/local/share/fonts"))
+
+    out: List[Path] = []
+    seen = set()
+    for d in candidates:
+        try:
+            resolved = d.expanduser().resolve()
+        except Exception:
+            continue
+        key = str(resolved).lower() if sys.platform == "win32" else str(resolved)
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            if resolved.is_dir():
+                out.append(resolved)
+        except OSError:
+            continue
+    return out
+
+
+def user_font_files() -> List[Path]:
+    """Discover user-installed ``.ttf`` / ``.otf`` / ``.ttc`` font files."""
+    files: List[Path] = []
+    seen = set()
+    for root in user_font_dirs():
+        try:
+            for item in root.rglob("*"):
+                try:
+                    if not item.is_file():
+                        continue
+                except OSError:
+                    continue
+                if item.suffix.lower() not in (".ttf", ".otf", ".ttc"):
+                    continue
+                key = str(item).lower() if sys.platform == "win32" else str(item)
+                if key not in seen:
+                    seen.add(key)
+                    files.append(item)
+        except OSError:
+            continue
+    return sorted(files)
+
+
+def register_user_installed_fonts() -> Dict[str, int]:
+    r"""Register user-installed proprietary fonts with Qt on first launch.
+
+    Idempotent. Ensures per-user fonts (Windows ``%LOCALAPPDATA%\Microsoft\
+    Windows\Fonts``, Linux ``~/.local/share/fonts`` and ``~/.fonts``) are
+    immediately visible in Qt font pickers, previews, and chart exports on
+    first launch even before OS font caches are rebuilt.
+    """
+    global _user_qt_loaded
+    if _user_qt_loaded:
+        return dict(_user_registered)
+
+    try:
+        from PySide6.QtGui import QFontDatabase
+    except Exception:
+        log.debug("QFontDatabase unavailable; user-installed fonts not registered")
+        return {}
+
+    try:
+        existing_lower = {str(f).strip().lower() for f in QFontDatabase.families() if str(f).strip()}
+    except Exception:
+        existing_lower = set()
+
+    for path in user_font_files():
+        try:
+            fid = QFontDatabase.addApplicationFont(str(path))
+        except Exception:
+            log.debug("could not register user font %s", path, exc_info=True)
+            continue
+        if fid < 0:
+            continue
+        try:
+            families = QFontDatabase.applicationFontFamilies(fid)
+        except Exception:
+            families = []
+        for fam in families or [family_of(path)]:
+            cleaned = str(fam or "").strip()
+            if not cleaned:
+                continue
+            _user_registered.setdefault(cleaned, fid)
+            _user_family_files.setdefault(cleaned.lower(), []).append(path)
+            existing_lower.add(cleaned.lower())
+
+    _user_qt_loaded = True
+    log.info("Registered %d user-installed font families from %d user directories",
+             len(_user_registered), len(user_font_dirs()))
+    return dict(_user_registered)
+
+
+def user_registered_families() -> List[str]:
+    """Return user-installed font families registered during startup."""
+    return sorted(_user_registered.keys())
+
+
 def bundled_families() -> List[str]:
     """Family names the app ships, ordered by preference then alphabetically.
 
@@ -243,14 +382,30 @@ def bundled_families() -> List[str]:
     return ordered
 
 
+def _is_system_font_available(name: str) -> bool:
+    """Check whether *name* is installed on the host OS without hard coupling."""
+    try:
+        import chart_display as _cd
+    except Exception:
+        try:
+            from backend import chart_display as _cd
+        except Exception:
+            return False
+    try:
+        return bool(_cd.font_is_available(name))
+    except Exception:
+        return False
+
+
 def resolve(name: str) -> str:
     """Map a requested family to one the app can actually render.
 
-    A bundled family is returned as-is. A proprietary name the picker still
-    shows is mapped to its metric-compatible stand-in, so the familiar label
-    keeps working. Anything unknown falls through unchanged -- Qt/Chromium
-    substitutes, which is the old behaviour, but now only for names we do not
-    recognise at all.
+    1. A bundled family is returned as-is.
+    2. A system-installed family (Windows DirectWrite / Linux fontconfig) is
+       returned as-is so real Microsoft, Ubuntu, or other OS fonts are used.
+    3. Otherwise, a known proprietary name falls back to its bundled
+       metric-compatible stand-in (e.g. Calibri -> Carlito, Cambria -> Caladea).
+    4. Anything unknown falls through unchanged to the OS/Chromium font stack.
     """
     key = str(name or "").strip()
     if not key:
@@ -258,7 +413,9 @@ def resolve(name: str) -> str:
     have = {f.lower(): f for f in bundled_families()}
     if key.lower() in have:
         return have[key.lower()]
-    substitutes = {name.lower(): value for name, value in SUBSTITUTES.items()}
+    if _is_system_font_available(key):
+        return key
+    substitutes = {k.lower(): value for k, value in SUBSTITUTES.items()}
     sub = substitutes.get(key.lower())
     if sub and sub.lower() in have:
         return have[sub.lower()]
@@ -296,29 +453,28 @@ def font_face_css(*, embed: bool = False, families=None) -> str:
 
 def _font_face_css_uncached(*, embed: bool = False, families=None) -> str:
     """Perform font face css uncached."""
-    if not FONT_DIR.is_dir():
-        return ""
     wanted = None
     if families is not None:
         requested = {str(name).strip() for name in families if str(name).strip()}
         wanted = {name.lower() for name in requested}
         wanted.update(resolve(name).lower() for name in requested)
     rules: List[str] = []
-    for path in font_files():
-        family = family_of(path)
-        if wanted is not None and family.lower() not in wanted:
-            continue
+    emitted_families: set = set()
+
+    def _append_rule(path: Path, family: str) -> None:
+        ext = path.suffix.lower()
+        if ext not in (".ttf", ".otf"):
+            return
+        mime = "font/otf" if ext == ".otf" else "font/ttf"
+        fmt = "opentype" if ext == ".otf" else "truetype"
         try:
             if embed:
                 encoded = base64.b64encode(path.read_bytes()).decode("ascii")
-                url = f"data:font/ttf;base64,{encoded}"
+                url = f"data:{mime};base64,{encoded}"
             else:
                 url = path.as_uri()
         except Exception:
-            continue
-        # One rule per file, all sharing the family name: the browser picks
-        # the closest weight it has. The variable fonts cover the full range;
-        # the static Lato/Carlito/Caladea files add plain Regular/Bold/Italic.
+            return
         stem = path.stem.lower()
         ms = _MS_FONT_FILES.get(stem)
         if ms is not None:
@@ -332,9 +488,38 @@ def _font_face_css_uncached(*, embed: bool = False, families=None) -> str:
                       "500" if "medium" in stem else
                       "300" if "light" in stem else "400")
             style = "italic" if "italic" in stem else "normal"
-        rules.append("@font-face{font-family:'%s';src:url('%s') format('truetype');"
+        safe_fam = re.sub(r"[\x00-\x1f\x7f'\"\\{};<>]", "", str(family or "")).strip()
+        if not safe_fam:
+            return
+        rules.append("@font-face{font-family:'%s';src:url('%s') format('%s');"
                      "font-weight:%s;font-style:%s;font-display:swap;}"
-                     % (family, url, weight, style))
+                     % (safe_fam, url, fmt, weight, style))
+        emitted_families.add(family.lower())
+
+    if FONT_DIR.is_dir():
+        for path in font_files():
+            family = family_of(path)
+            if wanted is not None and family.lower() not in wanted:
+                continue
+            _append_rule(path, family)
+
+    # Also emit @font-face for explicitly requested user-installed proprietary
+    # fonts in local QWebEngineView (embed=False). Never base64-embed
+    # user-installed proprietary font files into exported standalone HTML
+    # (embed=True) to respect font licensing and avoid multi-MB bloat.
+    if wanted is not None and not embed:
+        for fam_key in sorted(wanted):
+            if fam_key in emitted_families:
+                continue
+            paths = _user_family_files.get(fam_key)
+            if not paths:
+                continue
+            display_name = next(
+                (k for k in _user_registered if k.lower() == fam_key),
+                fam_key,
+            )
+            for upath in paths:
+                _append_rule(upath, display_name)
     if not rules:
         return ""
     return "\n".join(rules) + "\n"

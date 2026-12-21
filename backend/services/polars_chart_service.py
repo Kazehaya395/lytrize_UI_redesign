@@ -505,6 +505,17 @@ def build_pie_chart(dataset: PolarsDataset, config: dict, *,
                         "typography": dict(typography or {})}
     result["display"] = _display(layout, typography, palette)
     result["display"]["center_total_agg"] = operation
+    if metric is not None and operation in ("mean", "median"):
+        try:
+            _expr = pl.col(metric).cast(pl.Float64, strict=False)
+            if schema.get(metric) is not None and schema[metric].is_float():
+                _expr = _expr.fill_nan(None)
+            _agg_expr = _expr.mean() if operation == "mean" else _expr.median()
+            _overall = dataset.frame.select(_agg_expr.alias("__ly_cv")).collect().item()
+            if _overall is not None and math.isfinite(float(_overall)):
+                result["display"]["center_total_value"] = float(_overall)
+        except Exception:
+            pass
     return validate_chart_model(result)
 
 
@@ -518,6 +529,7 @@ def apply_pie_display_options(model: dict, layout: dict,
                else list((model.get("display") or {}).get("palette") or []))
     prev_display = model.get("display") or {}
     center_agg = prev_display.get("center_total_agg")
+    center_val = prev_display.get("center_total_value")
     if not center_agg:
         prev_cfg = (model.get("recipe") or {}).get("config") or {}
         if prev_cfg:
@@ -533,6 +545,8 @@ def apply_pie_display_options(model: dict, layout: dict,
     result["display"] = _display(layout, typography, palette)
     if center_agg:
         result["display"]["center_total_agg"] = center_agg
+    if center_val is not None:
+        result["display"]["center_total_value"] = center_val
     title = str((layout or {}).get("title") or "").strip()
     if title:
         result["title"] = title
@@ -1227,7 +1241,7 @@ def build_matrix_table_chart(dataset: PolarsDataset, config: dict, *,
         totals = {}
 
     # Compute column-wise summary totals and the overall Grand Total for the
-    # pinned bottom summary row (Power BI Matrix / Tableau Grand Totals).
+    # pinned bottom summary row (Matrix Grand Totals).
     col_totals_map = {}
     grand_total = None
     try:
@@ -1379,6 +1393,8 @@ def build_matrix_table_chart(dataset: PolarsDataset, config: dict, *,
         "table_header_font_size": int(layout.get("table_header_font_size", 12)),
         "table_row_height": int(layout.get("table_row_height", 28)),
         "table_header_height": int(layout.get("table_header_height", 32)),
+        "table_header_labels": dict(layout.get("table_header_labels") or {}) if isinstance(layout.get("table_header_labels"), dict) else {},
+        "show_border": bool(layout.get("show_border", False)),
         "table_index_align": str(layout.get("table_index_align", "left")),
         "table_data_align": str(layout.get("table_data_align", "right")),
         "table_number_format": str(layout.get("table_number_format", ",.2f")),
@@ -1427,7 +1443,7 @@ def build_data_table_chart(dataset: PolarsDataset, config: dict, *,
     Unlike ``build_matrix_table_chart`` (which builds a 2D cross-tab), this
     builder renders arbitrary selected columns side-by-side — mixing text,
     formatted numeric scores, dates, and status/badge strings — ideal for
-    Power BI-style scorecard and summary tables built from raw or derived tables.
+    executive scorecard and summary tables built from raw or derived tables.
     """
     if not isinstance(dataset, PolarsDataset):
         raise TypeError("build_data_table_chart requires a PolarsDataset")
@@ -1493,6 +1509,8 @@ def build_data_table_chart(dataset: PolarsDataset, config: dict, *,
         "table_header_font_size": int(layout.get("table_header_font_size", 12)),
         "table_row_height": int(layout.get("table_row_height", 30)),
         "table_header_height": int(layout.get("table_header_height", 34)),
+        "table_header_labels": dict(layout.get("table_header_labels") or {}) if isinstance(layout.get("table_header_labels"), dict) else {},
+        "show_border": bool(layout.get("show_border", False)),
         "table_index_align": str(layout.get("table_index_align", "left")),
         "table_data_align": str(layout.get("table_data_align", "right")),
         "table_number_format": str(layout.get("table_number_format", ",.2f")),
@@ -3072,6 +3090,12 @@ def apply_chart_model_display_options(model: dict, layout: dict,
             "table_header_font_size": int(layout.get("table_header_font_size", previous.get("table_header_font_size", 12))),
             "table_row_height": int(layout.get("table_row_height", previous.get("table_row_height", 28))),
             "table_header_height": int(layout.get("table_header_height", previous.get("table_header_height", 32))),
+            "table_header_labels": (
+                dict(layout.get("table_header_labels") or {})
+                if "table_header_labels" in layout and isinstance(layout.get("table_header_labels"), dict)
+                else dict(previous.get("table_header_labels") or {})
+            ),
+            "show_border": bool(layout.get("show_border", previous.get("show_border", False))),
             "table_index_align": str(layout.get("table_index_align", previous.get("table_index_align", "left"))),
             "table_data_align": str(layout.get("table_data_align", previous.get("table_data_align", "right"))),
             "table_number_format": str(layout.get("table_number_format", previous.get("table_number_format", ",.2f"))),

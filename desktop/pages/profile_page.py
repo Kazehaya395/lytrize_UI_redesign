@@ -73,27 +73,47 @@ class _BackupTask(QRunnable):
     """Run archive compression, hashing, or extraction away from the UI."""
 
     def __init__(self, operation: str, signals: _BackupSignals, *,
-                 path: Path, sessions: list[dict] | None = None) -> None:
+                 path: Path, sessions: list[dict] | None = None,
+                 user_id: int | None = None, username: str = "guest") -> None:
         """Initialize the instance and its state."""
         super().__init__()
         self.operation = operation
         self.signals = signals
         self.path = path
         self.sessions = sessions
+        self.user_id = user_id
+        self.username = username
 
     def run(self) -> None:
         """Run the widget."""
         try:
             if self.operation == "export":
-                sessions = self.sessions or []
+                sessions = self.sessions
+                if sessions is None:
+                    sessions = export_sessions_to_dict(self.user_id, self.username)
+                if not sessions:
+                    try:
+                        self.signals.exported.emit(str(self.path), 0, [])
+                    except RuntimeError:
+                        pass
+                    return
                 missing = _package_backup(self.path, sessions)
-                self.signals.exported.emit(str(self.path), len(sessions), missing)
+                try:
+                    self.signals.exported.emit(str(self.path), len(sessions), missing)
+                except RuntimeError:
+                    pass
             else:
                 sessions, warnings, staged = _stage_backup(self.path)
-                self.signals.restored.emit(sessions, warnings, staged)
+                try:
+                    self.signals.restored.emit(sessions, warnings, staged)
+                except RuntimeError:
+                    pass
         except Exception as exc:
             log.exception("Backup %s failed", self.operation)
-            self.signals.failed.emit(self.operation, str(exc))
+            try:
+                self.signals.failed.emit(self.operation, str(exc))
+            except RuntimeError:
+                pass
 
 
 def _package_backup(path: Path, sessions: list[dict]) -> list[str]:
@@ -1409,9 +1429,18 @@ class ProfilePage(QWidget):
         self._cloud_sync_worker = None
         if w is not None:
             try:
+                if hasattr(w, "request_cancel"):
+                    w.request_cancel()
                 if w.isRunning():
-                    w.wait(2000)
-                w.deleteLater()
+                    retiring = getattr(self, "_retiring_workers", None)
+                    if retiring is None:
+                        retiring = []
+                        self._retiring_workers = retiring
+                    retiring.append(w)
+                    w.finished.connect(lambda wk=w, lst=retiring: lst.remove(wk) if wk in lst else None)
+                    w.finished.connect(w.deleteLater)
+                else:
+                    w.deleteLater()
             except RuntimeError:
                 pass
 
@@ -1617,12 +1646,6 @@ class ProfilePage(QWidget):
 
         username = self.bridge.get("username", "guest")
         try:
-            sessions = export_sessions_to_dict(user_id, username)
-            if not sessions:
-                QMessageBox.information(self, "No Sessions",
-                                        "No saved sessions to export.")
-                return
-
             file_path, _ = QFileDialog.getSaveFileName(
                 self, "Export Backup", str(Path.home() / "lytrize_backup.lybackup"),
                 "Lytrize Backup Package (*.lybackup)",
@@ -1634,7 +1657,8 @@ class ProfilePage(QWidget):
                 target = target.with_suffix(".lybackup")
             self._set_backup_busy(True)
             task = _BackupTask("export", self._backup_signals,
-                               path=target, sessions=sessions)
+                               path=target, sessions=None,
+                               user_id=user_id, username=username)
             QThreadPool.globalInstance().start(task)
         except Exception as exc:
             log.error("Backup failed: %s", exc)
@@ -1644,6 +1668,10 @@ class ProfilePage(QWidget):
     def _on_backup_exported(self, path: str, count: int, missing) -> None:
         """Handle the backup exported event."""
         self._set_backup_busy(False)
+        if count == 0:
+            QMessageBox.information(self, "No Sessions",
+                                    "No saved sessions to export.")
+            return
         note = (f"\n{len(missing)} dataset reference(s) were unavailable "
                 "and could not be included." if missing else "")
         QMessageBox.information(self, "Backup Complete",

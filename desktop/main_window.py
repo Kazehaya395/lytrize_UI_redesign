@@ -648,16 +648,74 @@ class MainWindow(QMainWindow):
                         _pg.cancel_workers()
                     except Exception:
                         pass
-                for _w_attr in ("_worker", "_active_worker", "_chart_worker", "_export_worker"):
+                for _w_attr in (
+                    "_worker",
+                    "_active_worker",
+                    "_chart_worker",
+                    "_export_worker",
+                    "_gen_worker",
+                    "_descriptive_worker",
+                    "_inputs_worker",
+                    "_preview_worker",
+                    "_pushdown_worker",
+                    "_export_inputs_worker",
+                    "_autoload_worker",
+                    "_dash_cloud_worker",
+                    "_import_worker",
+                    "_cloud_sync_worker",
+                    "_cloud_read_worker",
+                    "_compose_worker",
+                    "_db_worker",
+                    "_refresh_load_worker",
+                    "_refresh_apply_worker",
+                    "_cloud_compose_worker",
+                    "_cloud_validate_worker",
+                ):
                     _w = getattr(_pg, _w_attr, None)
-                    if _w is not None and hasattr(_w, "isRunning") and _w.isRunning():
+                    if _w is None:
+                        continue
+                    try:
                         try:
+                            import shiboken6 as _shb
+                            if not _shb.isValid(_w):
+                                continue
+                        except Exception:
+                            pass
+                        if hasattr(_w, "isRunning") and _w.isRunning():
                             if hasattr(_w, "requestInterruption"):
                                 _w.requestInterruption()
                             _w.quit()
                             _w.wait(1500)
-                        except Exception:
-                            pass
+                    except RuntimeError:
+                        # Underlying C++ QThread was already deleted via deleteLater().
+                        pass
+                    except Exception:
+                        pass
+                for _list_attr in ("_retiring_workers", "_retired_workers"):
+                    _wlist = getattr(_pg, _list_attr, None)
+                    if isinstance(_wlist, list):
+                        for _w in list(_wlist):
+                            if _w is None:
+                                continue
+                            try:
+                                try:
+                                    import shiboken6 as _shb
+                                    if not _shb.isValid(_w):
+                                        continue
+                                except Exception:
+                                    pass
+                                if hasattr(_w, "isRunning") and _w.isRunning():
+                                    if hasattr(_w, "request_cancel"):
+                                        _w.request_cancel()
+                                    elif hasattr(_w, "requestInterruption"):
+                                        _w.requestInterruption()
+                                    _w.quit()
+                                    _w.wait(1500)
+                            except RuntimeError:
+                                pass
+                            except Exception:
+                                pass
+                        _wlist.clear()
             user_id = self.bridge.get("user_id")
             if user_id and getattr(self.bridge, "is_dirty", False):
                 self.bridge.save_draft(flush_df=True)

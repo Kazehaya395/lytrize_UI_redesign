@@ -99,8 +99,18 @@ def _app_data_dir() -> Path:
         base.mkdir(parents=True, exist_ok=True)
         return base
     except OSError:
-        fallback = Path(tempfile.gettempdir()) / "lytrize"
+        if hasattr(os, "getuid"):
+            uid_tag = f"_{os.getuid()}"
+        else:
+            import getpass
+            uid_tag = "_" + re.sub(r"[^A-Za-z0-9_-]", "_", getpass.getuser() or "user")
+        fallback = Path(tempfile.gettempdir()) / f"lytrize{uid_tag}"
         fallback.mkdir(parents=True, exist_ok=True)
+        if os.name == "posix":
+            try:
+                os.chmod(fallback, 0o700)
+            except OSError:
+                pass
         return fallback
 
 
@@ -574,8 +584,7 @@ def configure_gpu_environment() -> Dict[str, Any]:
     if use_software:
         desired_flags = [
             "--disable-gpu",
-            "--use-gl=angle",
-            "--use-angle=swiftshader",
+            "--disable-gpu-compositing",
         ]
         state["boot_pending"] = False
     else:

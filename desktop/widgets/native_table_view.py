@@ -1,9 +1,9 @@
 """Virtualized Qt table renderer for native Pivot & Data Table ChartModels.
 
-Designed for Power BI Matrix and Tableau Pivot Table parity:
-- Three conditional-formatting modes: ``clean`` (default Power BI executive grid),
-  ``heat`` (Tableau luminance-safe sequential heat scale on numeric body cells
-  only), and ``data_bars`` (Power BI inline proportional horizontal bars).
+Designed for Executive Matrix and Pivot Table parity:
+- Three conditional-formatting modes: ``clean`` (default Lytrize executive grid),
+  ``heat`` (Lytrize luminance-safe sequential heat scale on numeric body cells
+  only), and ``data_bars`` (Lytrize inline proportional horizontal bars).
 - ``Show values as`` calculations: Actual Values, % of Row Total, % of Column
   Total, and % of Grand Total.
 - Pinned bottom Grand Total / Overall summary row with crisp 2px top divider
@@ -204,7 +204,7 @@ def _build_cell_tooltip_html(
     col_sum: float | None = None,
     grand_sum: float | None = None,
 ) -> str:
-    """Build a rich Power BI / Tableau–style HTML tooltip for a table cell."""
+    """Build a rich Executive Matrix–style HTML tooltip for a table cell."""
     tip_cfg = display.get("tooltip") if isinstance(display.get("tooltip"), dict) else {}
     labels = tip_cfg.get("labels") if isinstance(tip_cfg.get("labels"), dict) else {}
     mode = str(display.get("theme_mode", "light")).lower()
@@ -430,7 +430,19 @@ class _TableModel(QAbstractTableModel):
         """Return header labels (with sort indicator) for the table model."""
         if orientation == Qt.Orientation.Horizontal and 0 <= section < len(self.headers):
             if role == Qt.ItemDataRole.DisplayRole:
-                label = self.headers[section]
+                raw_label = str(self.headers[section])
+                hl_map = self.display.get("table_header_labels")
+                label = (
+                    str(hl_map.get(raw_label) or "")
+                    if isinstance(hl_map, dict)
+                    else ""
+                )
+                if not label and section == 0:
+                    tip = self.display.get("tooltip") if isinstance(self.display.get("tooltip"), dict) else {}
+                    t_labels = tip.get("labels") if isinstance(tip.get("labels"), dict) else {}
+                    label = str(t_labels.get("__row__") or t_labels.get("__header__") or "").strip()
+                if not label:
+                    label = raw_label
                 if section == self._sort_col and self._sort_order is not None:
                     arrow = " ▲" if self._sort_order == Qt.SortOrder.AscendingOrder else " ▼"
                     return f"{label}{arrow}"
@@ -558,7 +570,7 @@ class _TableModel(QAbstractTableModel):
                 low, high = self.global_range
                 if high > low:
                     ratio = max(0.0, min(1.0, (float(value) - low) / (high - low)))
-                    # Smooth Tableau-style tint (0.08 to 0.72 alpha over surface)
+                    # Smooth logical tint (0.08 to 0.72 alpha over surface)
                     alpha = 0.08 + ratio * 0.64
                     accent = QColor(str(self.display.get("table_heat_color", "#3b82f6")))
                     if transparent_surface:
@@ -661,7 +673,7 @@ class _TableModel(QAbstractTableModel):
 
 
 class _PivotCellDelegate(QStyledItemDelegate):
-    """Paints Power BI data bars, crisp totals dividers, and high-contrast hover."""
+    """Paints Lytrize data bars, crisp totals dividers, and high-contrast hover."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -690,7 +702,7 @@ class _PivotCellDelegate(QStyledItemDelegate):
         painter.save()
         rect = option.rect
 
-        # 1. Power BI proportional inline Data Bar behind text
+        # 1. Lytrize proportional inline Data Bar behind text
         bar_ratio = index.data(_DATA_BAR_RATIO_ROLE)
         if isinstance(bar_ratio, (int, float)) and bar_ratio > 0.0:
             pad_y = max(3, int(rect.height() * 0.18))
@@ -719,7 +731,7 @@ class _PivotCellDelegate(QStyledItemDelegate):
             wash.setAlpha(36 if is_selected else 22)
             painter.fillRect(rect, wash)
 
-        # 3. Executive Power BI / Tableau structural borders (Index divider, Row Total divider, Grand Total top rule)
+        # 3. Executive Executive Matrix structural borders (Index divider, Row Total divider, Grand Total top rule)
         if index.data(_IS_INDEX_COL_ROLE):
             painter.setPen(QPen(self._divider, 1))
             painter.drawLine(rect.right(), rect.top(), rect.right(), rect.bottom())
@@ -812,7 +824,7 @@ class NativeTableView(QWidget):
         self._table.horizontalHeader().viewport().update()
 
     def _apply_styles(self, display: dict, model: dict) -> None:
-        """Apply executive Power BI / Tableau styling and exact font-metrics sizing."""
+        """Apply executive Executive Matrix styling and exact font-metrics sizing."""
         try:
             from desktop.theme import current_mode as _cm
             mode = str(display.get("theme_mode") or _cm()).lower()
@@ -876,7 +888,9 @@ class NativeTableView(QWidget):
             hc = QColor(header_color)
             header_text = _luminance_contrast_ink(hc.red(), hc.green(), hc.blue()) if hc.isValid() else "#ffffff"
 
-        border_outer = "#cbd5e1" if mode != "dark" else "#334155"
+        show_border = bool(display.get("show_border", False))
+        border_outer = "#475569" if mode != "dark" else "#94a3b8"
+        table_border_css = f"2px solid {border_outer}" if show_border else "none"
         header.setStyleSheet(
             "QHeaderView { background: transparent; border: none; }"
             f"QHeaderView::section {{ background: {header_bg}; color: {header_text}; "
@@ -887,7 +901,7 @@ class NativeTableView(QWidget):
         )
         self._table.setStyleSheet(
             f"QTableView {{ background: transparent; gridline-color: {grid_color}; "
-            f"border: 1px solid {border_outer}; border-radius: 6px; outline: none; }}"
+            f"border: {table_border_css}; border-radius: 6px; outline: none; }}"
             "QTableView::viewport { background: transparent; }"
             "QTableView::item { padding: 0 8px; }"
             "QTableView::item:hover { background: transparent; }"
@@ -908,8 +922,9 @@ class NativeTableView(QWidget):
         num_fmt = str(display.get("table_number_format", ",.2f"))
         nf = display.get("number_format")
         for column, label in enumerate(self._model.headers):
+            shown_lbl = str(self._model.headerData(column, Qt.Orientation.Horizontal, Qt.ItemDataRole.DisplayRole) or label)
             # Include extra room for sort arrow " ▲" in header width
-            need = fm_hdr.horizontalAdvance(f"{label} ▲") + 26
+            need = fm_hdr.horizontalAdvance(f"{shown_lbl} ▲") + 26
             fm_use = fm_bold if (column == 0 or column == len(self._model.headers) - 1) else fm_body
             for row in sample_rows:
                 if column < len(row):

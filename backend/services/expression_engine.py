@@ -1221,7 +1221,7 @@ def formula_to_node(formula: str, columns: list[str]) -> dict[str, Any]:
         aliases[a] = c
         return a
 
-    # Support Power BI Table[Column] references (e.g. RELATED(Products[UnitPrice]))
+    # Support Lytrize Table[Column] references (e.g. RELATED(Products[UnitPrice]))
     def _repl_bracket_col(match: re.Match) -> str:
         cand = f"{match.group(1)}.{match.group(2).strip()}"
         if cand in col_set:
@@ -1230,7 +1230,7 @@ def formula_to_node(formula: str, columns: list[str]) -> dict[str, Any]:
             return a
         return match.group(0)
 
-    # Support Power BI / DAX standalone [Column Name] references (skipping string literals)
+    # Support Lytrize / DAX standalone [Column Name] references (skipping string literals)
     def _repl_standalone_bracket(match: re.Match) -> str:
         inner = match.group(2)
         if inner is None:

@@ -510,11 +510,11 @@ function filterIdx(payload, slicers, sel, uid, cache, page) {
 }
 function aggr(payload, idx, dim, met, op) {
   op = String(op || (met ? "mean" : "count")).toLowerCase();
-  var ci = {};
+  var ci = Object.create(null);
   payload.columns.forEach(function (c, i) { ci[c] = i; });
   var dC = dim && ci[dim] !== undefined ? payload.rows[ci[dim]] : null;
   var mC = met && ci[met] !== undefined ? payload.rows[ci[met]] : null;
-  var g = {}, order = [];
+  var g = Object.create(null), order = [];
   idx.forEach(function (r) {
     var raw = dC ? dC[r] : "(all)";
     if (raw === null || raw === undefined || raw === "") return;
@@ -949,6 +949,13 @@ function rebuild(model, payload, idx, rootPayloadArg, idxByTableArg, nonDateIdxB
       pairs = sortP(aggr(payload, idx, dim, hasM ? met : null, hasM ? op : "count"), sort, topN, soPie);
       var s0 = (model.data.series || [])[0] || {};
       out.data.series = [{id: s0.id || "main", name: s0.name || "value", type: "pie", values: pairs}];
+      if (hasM && (op === "mean" || op === "median")) {
+        var ovPie = aggr(payload, idx, null, met, op);
+        out.display = Object.assign({}, out.display || {}, {
+          center_total_agg: op,
+          center_total_value: (ovPie && ovPie.length) ? ovPie[0][1] : null
+        });
+      }
       return out;
     }
     if (ct === "statistical") {
@@ -3225,9 +3232,10 @@ function recomputeKpi(recipe, payload, idx, rootPayloadArg, idxByTableArg, nonDa
       result.delta = "";
     } else if (result.delta !== null && result.delta !== undefined && String(result.delta) !== "") {
       var dStr = String(result.delta).trim();
-      var dNum = parseFloat(dStr.replace(/[^0-9.+-]/g, ""));
+      var dMatch = dStr.match(/[+-]?\d+(?:\.\d+)?(?=%|\s*$)/);
+      var dNum = dMatch ? parseFloat(dMatch[0]) : NaN;
       var dFlat = isFinite(dNum) && Math.abs(dNum) < 1e-6;
-      var dNeg = dStr.indexOf("-") === 0 || dStr.indexOf("\u25bc") === 0;
+      var dNeg = dStr.indexOf("-") === 0 || dStr.indexOf("\u25bc") === 0 || (dMatch && dMatch[0].indexOf("-") === 0);
       if (dFlat) {
         result.delta = "\u2014 0.0%";
         result.trend_polarity = "neutral";
@@ -3258,12 +3266,120 @@ function recomputeKpi(recipe, payload, idx, rootPayloadArg, idxByTableArg, nonDa
   }
   return result;
 }
+function _deepCloneJson(v) {
+  return v === undefined ? undefined : JSON.parse(JSON.stringify(v));
+}
+function snapshotThemeStyle(model) {
+  if (!model || typeof model !== "object") return null;
+  var series = (model.data && Array.isArray(model.data.series)) ? model.data.series : [];
+  return {
+    display: _deepCloneJson(model.display || {}),
+    recipe_typography: (model.recipe && model.recipe.typography && typeof model.recipe.typography === "object")
+      ? _deepCloneJson(model.recipe.typography)
+      : null,
+    series_styles: series.map(function (s) {
+      return (s && typeof s === "object" && s.style && typeof s.style === "object")
+        ? _deepCloneJson(s.style)
+        : null;
+    })
+  };
+}
+function restoreThemeStyle(model, snap) {
+  if (!model || typeof model !== "object" || !snap) return model;
+  model.display = _deepCloneJson(snap.display || {});
+  if (model.recipe && typeof model.recipe === "object") {
+    if (snap.recipe_typography !== null && snap.recipe_typography !== undefined) {
+      model.recipe.typography = _deepCloneJson(snap.recipe_typography);
+    } else {
+      delete model.recipe.typography;
+    }
+  }
+  if (model.data && Array.isArray(model.data.series) && Array.isArray(snap.series_styles)) {
+    model.data.series.forEach(function (s, idx) {
+      if (!s || typeof s !== "object" || idx >= snap.series_styles.length) return;
+      var st = snap.series_styles[idx];
+      if (st !== null && st !== undefined) s.style = _deepCloneJson(st);
+      else delete s.style;
+    });
+  }
+  return model;
+}
+function applyThemeProfile(model, prof) {
+  if (!model || typeof model !== "object" || !prof || typeof prof !== "object") return model;
+  var disp = model.display = Object.assign({}, model.display || {});
+  var typo = disp.typography = Object.assign({}, disp.typography || {});
+  var labels = disp.labels = Object.assign({}, disp.labels || {});
+  var legend = disp.legend = Object.assign({}, disp.legend || {});
+  var tooltip = disp.tooltip = Object.assign({}, disp.tooltip || {});
+  var pal = Array.isArray(prof.series_palette) ? prof.series_palette.slice() : [];
+  var mode = String(prof.theme_mode || "dark");
+  var text = String(prof.text || "#f8fafc");
+  var muted = String(prof.muted || "#94a3b8");
+  var accent = String(prof.accent || "#38bdf8");
+  var inkPatch = {
+    header_color: text,
+    axis_tick_color: muted,
+    axis_title_color: text,
+    legend_color: text,
+    legend_item_color: text,
+    legend_title_color: text,
+    value_label_color: text,
+    tooltip_color: text,
+    donut_center_color: text
+  };
+  Object.assign(typo, inkPatch);
+  labels.color = text;
+  legend.color = text;
+  legend.item_color = text;
+  legend.title_color = text;
+  tooltip.color = text;
+  Object.assign(disp, {
+    theme_mode: mode,
+    map_theme: mode,
+    chart_background: "transparent",
+    text_color: text,
+    title_color: text,
+    grid_color: String(prof.grid || ""),
+    palette: pal,
+    colors: pal,
+    heatmap_colors: Array.isArray(prof.heatmap_colors) ? prof.heatmap_colors.slice() : [],
+    colorbar_tick_color: muted,
+    colorbar_title_color: text,
+    gauge_value_color: accent,
+    gauge_target_color: pal.length > 2 ? pal[2] : accent,
+    table_header_color: String(prof.table_header_bg || ""),
+    table_font_color: String(prof.table_text || ""),
+    table_stripe_even_color: String(prof.table_even_bg || ""),
+    table_stripe_odd_color: String(prof.table_odd_bg || ""),
+    table_heat_color: String(prof.table_accent || "")
+  });
+  if (model.recipe && typeof model.recipe === "object") {
+    model.recipe.typography = Object.assign({}, model.recipe.typography || {}, inkPatch);
+  }
+  if (model.data && Array.isArray(model.data.series) && pal.length) {
+    var colorIdx = 0;
+    model.data.series.forEach(function (s) {
+      if (!s || typeof s !== "object") return;
+      var role = String(s.role || "").toLowerCase();
+      var sid = String(s.id || "").toLowerCase();
+      var isTrend = role === "trend" || sid.slice(-6) === "-trend";
+      if (isTrend) return;
+      var st = String(s.type || "").toLowerCase();
+      if (st !== "pie" && st !== "table" && st !== "heatmap") {
+        s.style = Object.assign({}, s.style || {}, {color: pal[colorIdx % pal.length]});
+      }
+      colorIdx += 1;
+    });
+  }
+  return model;
+}
 global.LytrizeLiveFilter = {filterRowIndexes: filterIdx, activeSlicersForChart: activeFor,
   hasActiveSlicers: hasActive, aggregate: aggr, sortPairs: sortP, rebuildModel: rebuild,
   recomputeKpi: recomputeKpi, distinctSlicerOptions: distinctSlicerOptions,
   cascadingSlicerOptions: cascadingSlicerOptions, matchSearchSuggestions: matchSearchSuggestions,
   compileSearchMatcher: compileSearchMatcher, hydratePayload: hydratePayload,
-  resolveTablePayload: resolveTablePayload};
+  resolveTablePayload: resolveTablePayload, snapshotThemeStyle: snapshotThemeStyle,
+  restoreThemeStyle: restoreThemeStyle, applyThemeProfile: applyThemeProfile};
 
 if (typeof window !== "undefined") {
   window.__lytrizeEvalSemanticMetric = evalSemanticMetric;

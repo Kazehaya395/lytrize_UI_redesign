@@ -16,7 +16,7 @@ log = logging.getLogger(__name__)
 
 _HOST_HTML = r"""<!doctype html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'self' file: qrc:; script-src 'self' file: qrc: 'unsafe-inline'; worker-src 'self' blob:; connect-src 'self' file: blob: data: https://services.arcgisonline.com; style-src 'self' 'unsafe-inline' file:; img-src file: data: blob: https://services.arcgisonline.com; font-src file: data:;">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self' file: qrc:; script-src 'self' file: qrc: 'unsafe-inline'; worker-src 'self' blob:; connect-src 'self' file: blob: data:<!--LYTRIZE_SAT_SRC-->; style-src 'self' 'unsafe-inline' file:; img-src file: data: blob:<!--LYTRIZE_SAT_SRC-->; font-src file: data:;">
 <style><!--LYTRIZE_FONT_FACES-->
 html,body,#lytrize-chart{width:100%;height:100%;margin:0;overflow:hidden;background:transparent}
 body{font-family:Inter,'Noto Sans','Noto Emoji',sans-serif}
@@ -38,7 +38,7 @@ body{font-family:Inter,'Noto Sans','Noto Emoji',sans-serif}
   function structSigOf(m){
     const d=(m&&m.display)||{}, dt=(m&&m.data)||{}, mp=(dt.map)||{};
     const ser=(dt.series||[]).map(function(s){return String(s.type||'')+':'+String(s.axis||0);}).join(',');
-    return [m&&m.chart_type||'',d.orientation||'',d.dual_axis?1:0,d.dual_axis_orientation||'',d.map_visualization||'',mp.id||'',d.map_basemap||'',d.map_theme||'',d.map_projection||'',d.map_scope||'',d.donut?1:0,d.donut_center_total?1:0,d.center_total_agg||'',legendClickModeOf(m),ser].join('|');
+    return [m&&m.chart_type||'',d.orientation||'',d.dual_axis?1:0,d.dual_axis_orientation||'',d.map_visualization||'',mp.id||'',d.map_basemap||'',d.map_theme||'',d.map_projection||'',d.map_scope||'',d.donut?1:0,d.donut_center_total?1:0,d.center_total_agg||'',d.colorbar_position||'',d.colorbar_orientation||'',d.colorbar_title||'',legendClickModeOf(m),ser].join('|');
   }
   let mapLoadFailed=false;
   const pendingMaps={};
@@ -351,8 +351,10 @@ class EChartsWebView(QWidget):
                 self._view.loadFinished.connect(self._on_loaded)
                 layout.addWidget(self._view)
                 base = QUrl.fromLocalFile(str(asset_dir.resolve()) + "/")
-                self._view.setHtml(_HOST_HTML.replace("<!--LYTRIZE_FONT_FACES-->",
-                                                       font_css), base)
+                self._font_css = font_css
+                self._base_url = base
+                self._allow_satellite = False
+                self._view.setHtml(self._build_host_html(False), base)
 
         self._registered_assets = set()
         if self._view is None:
@@ -383,7 +385,22 @@ class EChartsWebView(QWidget):
                 )
             except Exception:
                 log.debug("could not update online map permission", exc_info=True)
+            if bool(online_imagery) != bool(getattr(self, "_allow_satellite", False)):
+                self._allow_satellite = bool(online_imagery)
+                self._loaded = False
+                self._registered_assets.clear()
+                self._view.setHtml(self._build_host_html(self._allow_satellite), self._base_url)
+                return
         self._push_model()
+
+    def _build_host_html(self, allow_satellite: bool = False) -> str:
+        """Build the Visual Lab host HTML with strict offline CSP unless satellite imagery is active."""
+        sat_src = " https://services.arcgisonline.com" if allow_satellite else ""
+        return (
+            _HOST_HTML
+            .replace("<!--LYTRIZE_FONT_FACES-->", getattr(self, "_font_css", ""))
+            .replace("<!--LYTRIZE_SAT_SRC-->", sat_src)
+        )
 
     def clear(self) -> None:
         """Clear the widget."""

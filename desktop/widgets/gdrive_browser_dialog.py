@@ -259,8 +259,15 @@ class GDriveBrowserDialog(QDialog):
             if cancel and hasattr(w, "request_cancel"):
                 w.request_cancel()
             if w.isRunning():
-                w.wait(5000)
-            w.deleteLater()
+                retiring = getattr(self, "_retiring_workers", None)
+                if retiring is None:
+                    retiring = []
+                    self._retiring_workers = retiring
+                retiring.append(w)
+                w.finished.connect(lambda wk=w, lst=retiring: lst.remove(wk) if wk in lst else None)
+                w.finished.connect(w.deleteLater)
+            else:
+                w.deleteLater()
         except RuntimeError:
             pass
 
@@ -451,11 +458,28 @@ class GDriveBrowserDialog(QDialog):
         self._set_loading(False, error)
         QMessageBox.warning(self, "Google Drive Download", error)
 
+    def _wait_retiring_workers(self) -> None:
+        """Wait briefly for retiring workers before dialog destruction."""
+        for _w in list(getattr(self, "_retiring_workers", []) or []):
+            try:
+                if _w.isRunning():
+                    if hasattr(_w, "request_cancel"):
+                        _w.request_cancel()
+                    elif hasattr(_w, "requestInterruption"):
+                        _w.requestInterruption()
+                    _w.wait(3000)
+                _w.deleteLater()
+            except RuntimeError:
+                pass
+        if hasattr(self, "_retiring_workers"):
+            self._retiring_workers.clear()
+
     def reject(self) -> None:
         """Cancel and close the dialog."""
         self._finish_worker("_dl_worker", cancel=True)
         self._finish_worker("_pick_worker", cancel=True)
         self._finish_worker("_list_worker", cancel=False)
+        self._wait_retiring_workers()
         super().reject()
 
     def closeEvent(self, event) -> None:  # noqa: N802
@@ -463,4 +487,5 @@ class GDriveBrowserDialog(QDialog):
         self._finish_worker("_dl_worker", cancel=True)
         self._finish_worker("_pick_worker", cancel=True)
         self._finish_worker("_list_worker", cancel=False)
+        self._wait_retiring_workers()
         super().closeEvent(event)

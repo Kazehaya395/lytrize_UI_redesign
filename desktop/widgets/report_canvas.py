@@ -6,11 +6,11 @@ QWebEngineView. Every control on the page already writes into the HTML, so
 there is nothing to wire per-setting and, more importantly, no second renderer
 that could disagree with the file the user eventually gets.
 
-Why this is shaped like Power BI / Tableau / Looker Studio
+Why this is shaped like Executive Matrix / web BI tools
 ---------------------------------------------------------
 All three keep exactly one canvas and never swap the renderer; what they toggle
-is the editing CHROME. Power BI's "View" button hides selection outlines and
-handles over an unchanged canvas. Looker Studio has no preview mode at all --
+is the editing CHROME. the model-filter "View" button hides selection outlines and
+handles over an unchanged canvas. web BI tools has no preview mode at all --
 its canvas is always the real report. That is the model here:
 
 * **Edit board** adds the ``.ly-editing`` class to ``<body>`` (grips, handles,
@@ -62,23 +62,17 @@ log = logging.getLogger(__name__)
 # HTML and the browser still sees a genuinely new URL (a reload to the SAME url
 # is served from cache and silently shows the previous report).
 def _resolve_report_dir() -> Path:
-    """Return a user-private staging directory (0o700 on POSIX) for live canvas files."""
-    uid_tag = ""
+    """Return an unpredictable, owner-only (0o700 on POSIX) staging directory cleaned on exit."""
+    import atexit
+    import shutil
+
+    path = Path(tempfile.mkdtemp(prefix="lytrize_canvas_"))
     try:
-        if hasattr(os, "getuid"):
-            uid_tag = f"_{os.getuid()}"
-        else:
-            user = re.sub(r"[^A-Za-z0-9_-]", "_", os.environ.get("USERNAME", "user"))
-            uid_tag = f"_{user}"
-    except Exception:
-        uid_tag = ""
-    path = Path(tempfile.gettempdir()) / f"lytrize_report_canvas{uid_tag}"
-    try:
-        path.mkdir(parents=True, exist_ok=True)
         if os.name != "nt":
             os.chmod(path, 0o700)
     except OSError:
         pass
+    atexit.register(shutil.rmtree, str(path), True)
     return path
 
 
@@ -431,14 +425,17 @@ class ReportCanvas(QWidget):
         except Exception:
             pass
 
-    def run_js(self, script: str) -> None:
+    def run_js(self, script: str, callback=None) -> None:
         """Evaluate JS in the report document, if there is one.
 
         A no-op without a webview, so callers do not each have to guard.
         """
         if self._view is not None:
             self._ensure_page_active()
-            self._view.page().runJavaScript(script)
+            if callable(callback):
+                self._view.page().runJavaScript(script, callback)
+            else:
+                self._view.page().runJavaScript(script)
 
     def set_report(self, html: str, payload_text: str = "") -> None:
         """Show *html* as the dashboard.

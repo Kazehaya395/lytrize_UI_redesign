@@ -196,9 +196,9 @@ class MSGraphProvider(CloudProvider):
         """Initialize the instance and its state."""
         self.provider_id = "sharepoint" if provider_id == "sharepoint" else "onedrive"
         self.display_name = "SharePoint" if self.provider_id == "sharepoint" else "Microsoft OneDrive"
-        self._store = token_store
+        self._store = token_store or LocalTokenStore()
         self._auth_lock = threading.RLock()
-        self._auth_epoch = 0 or LocalTokenStore()
+        self._auth_epoch = 0
         self._client_id = client_id if client_id is not None else creds.get_ms_client_id()
 
     def _require_configured(self) -> None:

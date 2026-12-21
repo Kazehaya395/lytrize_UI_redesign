@@ -16,7 +16,7 @@ if [ -z "$PKG_NAME" ] || [ -z "$VERSION" ]; then
 fi
 ARCH=amd64
 PKG_DIR=packaging/deb
-OUT_DEB="build/${PKG_NAME}_${VERSION}_${ARCH}.deb"
+OUT_DEB="build/${DEB_PKG_NAME}_${VERSION}_${ARCH}.deb"
 VENV_TARGET=/opt/$APP/venv
 
 # Stage on a POSIX filesystem (/tmp) so chmod (DEBIAN 0755, QtWebEngineProcess)
@@ -61,6 +61,7 @@ find "$BUILD/opt/$APP" -type d -name '__pycache__' -exec rm -rf {} + 2>/dev/null
 find "$BUILD/opt/$APP" -type f \( -name '*.pyc' -o -name '*.pyo' \) -delete 2>/dev/null || true
 find "$BUILD/opt/$APP" -name "* (copy*).py" -delete 2>/dev/null || true
 find "$BUILD/opt/$APP" -name "* (Copy*).py" -delete 2>/dev/null || true
+find "$BUILD/opt/$APP" -type f \( -name '*.tmp' -o -name '*.bak' -o -name '*.orig' -o -name '*.swp' \) -delete 2>/dev/null || true
 
 # ── [3/7] Create virtual environment ─────────────────────────────────────────
 echo "[3/7] Creating virtual environment..."
@@ -93,8 +94,11 @@ find "$VENV_BUILD" -type l ! -exec test -e {} \; -delete 2>/dev/null || true
 echo "[7/7] Building .deb package..."
 
 cp -r "$PKG_DIR/DEBIAN" "$BUILD/"
+PY_MINOR="$(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"
+PY_NEXT="$(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor + 1}")')"
 sed -i "s/^Package:.*/Package: ${DEB_PKG_NAME}/" "$BUILD/DEBIAN/control"
 sed -i "s/^Version:.*/Version: ${VERSION}/" "$BUILD/DEBIAN/control"
+sed -i "s/python3 (>= 3\.11)/python3 (>= ${PY_MINOR}), python3 (<< ${PY_NEXT})/" "$BUILD/DEBIAN/control"
 cp -r "$PKG_DIR/usr"    "$BUILD/"
 
 ICON_SRC="backend/assets/lytrize.png"

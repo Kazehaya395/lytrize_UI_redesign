@@ -37,7 +37,8 @@ Lytrize is a local-first Linux desktop analytics app.
 Analyse CSV and Excel files locally with interactive Apache ECharts charts,
 saved dashboards, KPI cards, and export to PDF/image.
 
-Fully offline — no internet, no cloud account, no telemetry.
+Offline-first — 100% local by default; optional Google Drive, OneDrive,
+SharePoint, and satellite basemaps when explicitly enabled.
 
 %install
 cp -rp %{staging_dir}/. %{buildroot}/
@@ -89,8 +90,7 @@ if [ -n "$PYTHON_BIN" ]; then
         VENV_LIB="$VENV/lib"
         BUILD_PYVER="$(ls "$VENV_LIB" 2>/dev/null | grep -E '^python[0-9]+\.[0-9]+$' | head -1 | sed 's/^python//')"
         if [ -n "$BUILD_PYVER" ] && [ "$BUILD_PYVER" != "$PYTHON_VER" ]; then
-            echo "  Note: built with Python $BUILD_PYVER, target is $PYTHON_VER — creating compat link."
-            ln -sfn "$VENV_LIB/python${BUILD_PYVER}" "$VENV_LIB/python${PYTHON_VER}" 2>/dev/null || true
+            echo "WARNING: Lytrize venv was built with Python $BUILD_PYVER, but system python3 is $PYTHON_VER; binary extensions require matching minor version." >&2
         fi
     fi
 fi
@@ -107,45 +107,30 @@ find "$VENV" -type f \( -name 'QtWebEngineProcess' -o -path '*/Qt/libexec/*' -o 
 TARGET_USER="${SUDO_USER:-}"
 if [ -n "$TARGET_USER" ] && [ "$TARGET_USER" != "root" ]; then
     USER_HOME="$(getent passwd "$TARGET_USER" 2>/dev/null | cut -d: -f6)"
-    if [ -n "$USER_HOME" ] && [ -d "$USER_HOME" ]; then
+    if [ -n "$USER_HOME" ] && [ -d "$USER_HOME" ] && [ ! -L "$USER_HOME/.local" ] && [ ! -L "$USER_HOME/.local/share" ] && [ ! -L "$USER_HOME/.local/share/lytrize" ]; then
         mkdir -p "$USER_HOME/.local/share/lytrize"
         chown "$TARGET_USER" "$USER_HOME/.local/share/lytrize" 2>/dev/null || true
     fi
 fi
 
-# Refresh icon and desktop caches
+# Refresh icon, desktop, and system + user fontconfig caches
 gtk-update-icon-cache -f -t /usr/share/icons/hicolor 2>/dev/null || true
 update-desktop-database /usr/share/applications      2>/dev/null || true
+if command -v fc-cache >/dev/null 2>&1; then
+    fc-cache -f >/dev/null 2>&1 || true
+    if [ -n "${TARGET_USER:-}" ] && [ "$TARGET_USER" != "root" ]; then
+        su - "$TARGET_USER" -c 'fc-cache -f' >/dev/null 2>&1 || true
+    fi
+fi
 
 echo "Lytrize installed successfully."
 
 %preun
 if [ "$1" -eq 0 ]; then
     # ── 1. Terminate any active running instances to prevent file locks ──
-    pkill -x "lytrize" 2>/dev/null || pkill -f "/opt/lytrize/launcher.py" 2>/dev/null || true
+    pkill -x "lytrize" 2>/dev/null || pkill -f "/opt/lytrize/desktop/launcher.py" 2>/dev/null || true
 
-    # ── 2. Stop and disable systemd user services for the active launcher ──
-    TARGET_USER="${SUDO_USER:-$USER}"
-    if [ -n "$TARGET_USER" ] && [ "$TARGET_USER" != "root" ]; then
-        _UID=$(id -u "$TARGET_USER" 2>/dev/null || echo "")
-        _RUNTIME="/run/user/${_UID}"
-        if [ -n "$_UID" ] && [ -d "$_RUNTIME" ]; then
-            su "$TARGET_USER" -c "
-                export XDG_RUNTIME_DIR='${_RUNTIME}'
-                export DBUS_SESSION_BUS_ADDRESS='unix:path=${_RUNTIME}/bus'
-                systemctl --user stop    lytrize 2>/dev/null || true
-                systemctl --user disable lytrize 2>/dev/null || true
-                systemctl --user daemon-reload   2>/dev/null || true
-            " 2>/dev/null || true
-        fi
-    fi
-
-    # ── 3. Remove user service configuration files across all users ──────
-    for homedir in /home/* /root; do
-        [ -d "$homedir" ] || continue
-        [ "$homedir" = "/home/*" ] && continue
-        rm -f "$homedir/.config/systemd/user/lytrize.service" 2>/dev/null || true
-    done
+    # ── 2. Skip deleting per-user home files as root (symlink safety) ──
 fi
 
 %postun
@@ -159,13 +144,8 @@ if [ "$1" -eq 0 ]; then
     rm -f /usr/share/icons/hicolor/scalable/apps/lytrize.png 2>/dev/null || true
     rm -f /usr/share/pixmaps/lytrize.png                     2>/dev/null || true
 
-    # ── 2. Clean transient caches for all users (preserve saved sessions in ~/.local/share/lytrize) ──
-    for homedir in /home/* /root; do
-        [ -d "$homedir" ] || continue
-        [ "$homedir" = "/home/*" ] && continue
-
-        rm -rf "$homedir/.cache/lytrize"       2>/dev/null || true
-    done
+    # ── 2. Leave per-user data/cache untouched (symlink safety as root) ──
+    # Users may safely remove ~/.cache/lytrize themselves if desired.
 
     # ── 3. Rebuild desktop application and icon system caches ────────────
     gtk-update-icon-cache -f -t /usr/share/icons/hicolor 2>/dev/null || true

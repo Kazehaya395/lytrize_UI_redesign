@@ -173,7 +173,20 @@
     return null;
   }
 
+  function cardHostTheme(root) {
+    var node = root;
+    while (node && typeof node.getAttribute === "function") {
+      var t = node.getAttribute("data-ly-card-theme") || node.getAttribute("data-ly-theme-mode");
+      if (t === "light" || t === "dark") return t;
+      node = node.parentElement;
+    }
+    return "";
+  }
+
   function contrastColor(root, fallback, themeMode) {
+    var hostTheme = cardHostTheme(root);
+    if (hostTheme === "light") return "#111827";
+    if (hostTheme === "dark") return "#f8fafc";
     if (themeMode === "dark") return "#f8fafc";
     if (themeMode === "light") return "#111827";
     var node = root;
@@ -326,7 +339,7 @@
     var labels = display.labels || {};
     var titleText = model.title || "";
     var topTitle = display.title_position !== "bottom";
-    // Power BI-style responsive tiers (enabled by default unless display.responsive === false):
+    // executive responsive tiers (enabled by default unless display.responsive === false):
     // Progressive element hiding protects the main plot area when 3-4 charts share a row.
     var responsiveOn = display.responsive !== false;
     var isCompact = responsiveOn && (width < 400 || height < 245);
@@ -411,16 +424,27 @@
     var satellite = isMap && String(display.map_basemap || "").toLowerCase() === "satellite";
     var isDarkMap = isMap && (satellite || String(display.map_theme || "").toLowerCase() === "dark");
     var autoValueColor = contrastColor(root, display.text_color || "#111827", display.theme_mode);
-    var axisInk = isDarkMap ? "#e2e8f0" : configuredColor(typography.axis_tick_color,
-      contrastColor(root, display.text_color || "#111827", display.theme_mode));
-    var axisTitleInk = configuredColor(typography.axis_title_color, axisInk);
-    var headerInk = configuredColor(typography.header_color,
+    var _lightCardDarkDefaults = {"#f8fafc": "#111827", "#f1f5f9": "#111827", "#e2e8f0": "#334155",
+      "#cbd5e1": "#475569", "#f8fbff": "#0f172a", "#ecfeff": "#0f172a", "#fff7ff": "#0f172a",
+      "#fff7ed": "#0f172a", "#eff6ff": "#0f172a", "#effaf3": "#0f172a", "#ffffff": "#111827", "#fff": "#111827"};
+    var _safeLightInk = function (c, fallback) {
+      var resolved = configuredColor(c, fallback);
+      if (autoValueColor === "#111827" && !isDarkMap) {
+        var mapped = _lightCardDarkDefaults[String(resolved || "").toLowerCase()];
+        if (mapped) return mapped;
+      }
+      return resolved;
+    };
+    var axisInk = isDarkMap ? "#e2e8f0" : _safeLightInk(typography.axis_tick_color,
+      autoValueColor);
+    var axisTitleInk = _safeLightInk(typography.axis_title_color, axisInk);
+    var headerInk = _safeLightInk(typography.header_color,
       isDarkMap ? "#f8fafc" : axisInk);
-    var oldDefaultLabelColor = ["#fff", "#ffffff", "#e2e8f0"].indexOf(
+    var oldDefaultLabelColor = ["#fff", "#ffffff", "#e2e8f0", "#f8fafc"].indexOf(
       String((labels || {}).color || "").toLowerCase()) >= 0;
-    var valueLabelColor = configuredColor(typography.value_label_color,
-      oldDefaultLabelColor ? autoValueColor : configuredColor((labels || {}).color, autoValueColor));
-    var tooltipColor = configuredColor(typography.tooltip_color, autoValueColor);
+    var valueLabelColor = _safeLightInk(typography.value_label_color,
+      oldDefaultLabelColor ? autoValueColor : _safeLightInk((labels || {}).color, autoValueColor));
+    var tooltipColor = _safeLightInk(typography.tooltip_color, autoValueColor);
     // One formatter instance for the chart's tooltip rows; the format itself is
     // resolved from layout/display so the settings panel can drop in values.
     var tooltipNumberFormat = lyNumberFormat(display, layout, "tooltip");
@@ -596,6 +620,10 @@
             var sIdx = typeof item.seriesIndex === "number" ? item.seriesIndex : i;
             var rawKey = isPie ? (item.seriesName || "__value__") : (item.seriesName || item.name || "");
             var label = resolveTooltipLabel(rawKey, rawKey || "Value", sIdx);
+            if (isPie && customTooltipMap.__value__ && String(customTooltipMap.__value__).trim()
+                && !customTooltipMap[rawKey] && !customTooltipMap[stripTablePrefix(rawKey)]) {
+              label = String(customTooltipMap.__value__).trim();
+            }
             var rawVal = Array.isArray(item.value) ? item.value[item.value.length - 1] : item.value;
             if (!isPie && !isMap) {
               if (rawVal === null || rawVal === undefined || rawVal === "") continue;
@@ -700,7 +728,8 @@
         var valTxt = val !== null ? escHtml(tooltipValueFormatter(val)) : "0";
         var parentNode = path.length >= 2 ? path[path.length - 2] : null;
         var parentVal = parentNode ? cleanNumber(parentNode.value) : rootTotal;
-        var parts = ["<b>" + crumb + "</b>", "Value: " + valTxt];
+        var sbValLbl = resolveTooltipLabel("__value__", display.value_title || "Value", 0);
+        var parts = ["<b>" + escHtml(customHeaderPrefix()) + crumb + "</b>", escHtml(sbValLbl) + ": " + valTxt];
         if (val !== null && parentVal > 0 && path.length > 1) {
           parts.push("Share of parent: " + (val * 100 / parentVal).toFixed(1) + "%");
         }
@@ -734,9 +763,9 @@
         var pctTxt = (val !== null && totalFlow > 0) ? (" (" + (val * 100 / totalFlow).toFixed(1) + "% of visible flow)") : "";
         var skValLbl = resolveTooltipLabel("__value__", display.value_title || (params.dataType === "edge" ? "Flow" : "Total"), 0);
         if (params.dataType === "edge" && params.data) {
-          return "<b>" + escHtml(params.data.source) + " &rarr; " + escHtml(params.data.target) + "</b><br/>" + escHtml(skValLbl) + ": " + valTxt + pctTxt;
+          return "<b>" + escHtml(customHeaderPrefix() + params.data.source) + " &rarr; " + escHtml(params.data.target) + "</b><br/>" + escHtml(skValLbl) + ": " + valTxt + pctTxt;
         }
-        return "<b>" + escHtml(params.name) + "</b><br/>" + escHtml(skValLbl) + ": " + valTxt + pctTxt;
+        return "<b>" + escHtml(customHeaderPrefix() + params.name) + "</b><br/>" + escHtml(skValLbl) + ": " + valTxt + pctTxt;
       };
       var skPal = Array.isArray(color) && color.length ? color : null;
       var skNodes = (flow.nodes || []).map(function (node, idx) {
@@ -777,18 +806,22 @@
       };
       var calLabelSize = Number(typography.value_label_size || typography.axis_tick_size || 11);
       var calLabelColor = configuredColor(typography.value_label_color, axisInk);
+      var calHdrLbl = (customTooltipMap.__header__ && String(customTooltipMap.__header__).trim())
+        ? String(customTooltipMap.__header__).trim() : "";
+      var calValLbl = resolveTooltipLabel("__value__", display.value_title || "", 0);
       option.calendar = {top: (topTitle ? titleBand : 12) + 8,
         left: 48, right: 24, bottom: showBar ? 38 : 20, range: calendar.range || [],
         cellSize: display.calendar_cell_size || ["auto", 18],
         orient: display.calendar_orient || "horizontal",
         yearLabel: Object.assign(fontStyle(typography, "body", Math.max(calLabelSize + 3, 14), calLabelColor),
-          {show: display.calendar_year_label !== false}),
+          {show: display.calendar_year_label !== false},
+          calHdrLbl ? {formatter: function () { return calHdrLbl; }} : {}),
         monthLabel: fontStyle(typography, "body", calLabelSize, calLabelColor),
         dayLabel: Object.assign(fontStyle(typography, "body", Math.max(8, calLabelSize - 1), calLabelColor),
           {firstDay: firstDay})};
       option.visualMap = {min: dateMin, max: dateMax, calculable: false,
         orient: "horizontal", left: "center", bottom: 4,
-        text: [formatLyValue(dateMax, axisNumberFormat), formatLyValue(dateMin, axisNumberFormat)],
+        text: [formatLyValue(dateMax, axisNumberFormat) + (calValLbl ? " " + calValLbl : ""), formatLyValue(dateMin, axisNumberFormat)],
         inRange: {color: display.heatmap_colors || ["#e2e8f0", "#2563eb"]},
         show: showBar,
         textStyle: fontStyle(typography, "body", calLabelSize, valueLabelColor)};
@@ -880,9 +913,10 @@
         if (!hit) return "";
         var badge = String(hit.step_type || "delta").toUpperCase();
         var deltaTxt = (!hit.is_total && hit.value > 0 ? "+" : "") + formatLyValue(hit.value, tooltipNumberFormat);
+        var wfValLbl = resolveTooltipLabel("__value__", hit.is_total ? "Balance" : "Change", 0);
         var lines = [
-          "<b>" + escHtml(hit.name) + "</b> <span style='opacity:0.75'>[" + escHtml(badge) + "]</span>",
-          (hit.is_total ? "Balance: " : "Change: ") + escHtml(deltaTxt),
+          "<b>" + escHtml(customHeaderPrefix() + hit.name) + "</b> <span style='opacity:0.75'>[" + escHtml(badge) + "]</span>",
+          escHtml(wfValLbl) + ": " + escHtml(deltaTxt),
           "Running total: " + escHtml(formatLyValue(hit.end, tooltipNumberFormat))
         ];
         if (!hit.is_total) {
@@ -977,7 +1011,7 @@
         var st = params && params.data && params.data.funnelStage;
         if (!st) return "";
         var lines = [
-          "<b>" + escHtml(st.name) + "</b>",
+          "<b>" + escHtml(customHeaderPrefix() + st.name) + "</b>",
           escHtml(resolveTooltipLabel("__value__", display.value_title || "Value", 0)) + ": " + escHtml(tooltipValueFormatter(st.value))
         ];
         if (st.overall_conversion != null) lines.push("Overall conversion: " + Number(st.overall_conversion).toFixed(1) + "%");
@@ -1330,8 +1364,9 @@
             :
             (colorbarPosition === "top" ? Math.max(4, titleBand) : undefined),
           bottom: !colorbarVertical && colorbarPosition !== "top" ? 6 : undefined,
-          itemWidth: colorbarVertical ? 12 : undefined,
-          itemHeight: colorbarVertical ? Math.max(70, height * 0.58) : 10,
+          itemWidth: colorbarVertical ? 12 : 10,
+          itemHeight: colorbarVertical ? Math.max(70, height * 0.58) : Math.min(Math.max(160, Math.round(width * 0.36)), 340),
+          padding: 0,
           // Top label says "and above" when outliers were folded into the top
           // colour, so the bar cannot be misread as the absolute maximum.
           text: [formatLyValue(rampMax, axisNumberFormat) +
@@ -1696,10 +1731,10 @@
               } else if (colorbarPosition === "top") {
                 var mapCbTopH = Math.max(4, titleBand);
                 mapCbTitleItem.style.x = width / 2;
-                mapCbTitleItem.style.y = mapCbTopH + 10 + 3 + mapCbSize / 2;
+                mapCbTitleItem.style.y = mapCbTopH + 10 + 6 + mapCbSize / 2;
               } else {
                 mapCbTitleItem.style.x = width / 2;
-                mapCbTitleItem.style.y = height - 6 - 10 - 4 - mapCbSize / 2;
+                mapCbTitleItem.style.y = height - 6 - 10 - 6 - mapCbSize / 2;
               }
               mapCbTitleItem.id = "lytrize-cb-title";
               pushGraphic(option, mapCbTitleItem);
@@ -1835,18 +1870,27 @@
         if (normAgg === "avg" || normAgg === "average") normAgg = "mean";
         var centerVal = 0;
         var centerLabel = "Total";
-        if (finiteVals.length > 0) {
+        var hasExactCenter = (display.center_total_value !== null && display.center_total_value !== undefined && display.center_total_value !== "" && Number.isFinite(Number(display.center_total_value)));
+        var hideNonAssocCenter = false;
+        if (hasExactCenter) {
+          centerVal = Number(display.center_total_value);
+          centerLabel = (normAgg === "mean") ? "Average"
+            : (normAgg === "median") ? "Median"
+            : (normAgg === "min") ? "Min"
+            : (normAgg === "max") ? "Max"
+            : (normAgg === "count") ? "Count"
+            : "Total";
+        } else if (finiteVals.length > 0) {
           var sumVal = 0;
           for (var si = 0; si < finiteVals.length; si++) sumVal += finiteVals[si];
           if (normAgg === "mean") {
-            centerVal = sumVal / finiteVals.length;
+            // Do not compute unweighted mean of per-slice averages (Simpson's paradox)
+            // when exact dataset-level center_total_value was not supplied.
+            hideNonAssocCenter = true;
             centerLabel = "Average";
           } else if (normAgg === "median") {
-            var sortedVals = finiteVals.slice().sort(function (a, b) { return a - b; });
-            var midIdx = Math.floor(sortedVals.length / 2);
-            centerVal = (sortedVals.length % 2 === 1)
-              ? sortedVals[midIdx]
-              : (sortedVals[midIdx - 1] + sortedVals[midIdx]) / 2;
+            // Do not compute median of per-slice medians without raw observations.
+            hideNonAssocCenter = true;
             centerLabel = "Median";
           } else if (normAgg === "min") {
             centerVal = finiteVals[0];
@@ -1884,6 +1928,7 @@
         // ignored and left-anchored the total beside the donut. Placing
         // style.x/style.y on the pie centre pins it to the absolute centre
         // no matter where a side legend moved the pie.
+        if (!hideNonAssocCenter) {
         option.graphic = (option.graphic || []).concat([{
           id: "ly-donut-center-total",
           type: "text", z: 20, silent: true,
@@ -1900,6 +1945,9 @@
               return italic + weight + centerSz + "px \"" + fam.replace(/"/g, "") + "\"";
             }())}
         }]);
+        } else {
+          option.graphic = option.graphic || [];
+        }
       } else {
         // Keep option.graphic as an explicit array so replaceMerge:['graphic']
         // clears any prior center graphic without emitting $action:"remove"
@@ -1983,12 +2031,34 @@
       var colorbarAtTop = colorbarPosition === "top";
       var colorbarAtLeft = colorbarPosition === "left";
       var colorbarAtRight = colorbarPosition === "right";
-      var colorbarSpace = display.show_colorbar === false ? 8 : 54;
+      var colorbarTitle = String(display.colorbar_title || "").trim();
+      var cbTickSz = Number(display.colorbar_tick_size || 10);
+      var cbTitleSize = Number(display.colorbar_title_size || 11);
+      var cbTitleBlock = (display.show_colorbar !== false && colorbarTitle) ? (cbTitleSize + 8) : 0;
+      var colorbarBarThickness = colorbarVertical ? 14 : 12;
+      var colorbarBarLength = colorbarVertical
+        ? Math.max(80, Math.round(height * (colorbarTitle ? 0.52 : 0.62)))
+        : Math.min(Math.max(160, Math.round(width * 0.36)), 340);
       var heatValues = (series[0] && series[0].values) || [];
       var numericValues = heatValues.map(function (point) { return cleanNumber(point[2]); })
         .filter(function (v) { return v !== null; });
       var minValue = numericValues.length ? Math.min.apply(null, numericValues) : 0;
       var maxValue = numericValues.length ? Math.max.apply(null, numericValues) : 1;
+      var colorbarMin = display.heatmap_min == null ? minValue : display.heatmap_min;
+      var colorbarMax = display.heatmap_max == null ? maxValue : display.heatmap_max;
+      var cbMaxLbl = formatLyValue(colorbarMax, axisNumberFormat);
+      var cbMinLbl = formatLyValue(colorbarMin, axisNumberFormat);
+      var cbEstTickW = Math.max(String(cbMaxLbl).length, String(cbMinLbl).length) * cbTickSz * 0.62;
+      var cbEstTitleW = colorbarTitle ? (colorbarTitle.length * cbTitleSize * 0.62) : 0;
+      var cbSidePad = 12;
+      var cbCoreW = Math.max(colorbarBarThickness, cbEstTickW);
+      var cbBandW = Math.max(cbCoreW, cbEstTitleW);
+      var cbVertOffset = Math.round(cbSidePad + Math.max(0, (cbBandW - cbCoreW) / 2));
+      var cbHorizTopY = topTitle ? (titleBand + 6) : 10;
+      var cbHorizBotPad = 8;
+      var colorbarSpace = display.show_colorbar === false ? 8
+        : (colorbarVertical ? Math.ceil(cbSidePad + cbBandW + 14)
+          : (cbHorizBotPad + colorbarBarThickness + cbTitleBlock + 10));
       // Typography "Value colour" is the general ink for chart values. A
       // heatmap keeps its data ink inside the cells -- the Layout "Ann
       // color" control owns those -- so Value colour carries the matrix's
@@ -2002,8 +2072,8 @@
       // chart values); an explicitly set axis-title colour still wins.
       var heatAxisTitleInk = configuredColor(typography.axis_title_color, heatTickInk);
       option.grid = {
-        left: 76 + (colorbarVertical && colorbarAtLeft ? 54 : 0),
-        right: 20 + (colorbarVertical && colorbarAtRight ? 54 : 0),
+        left: (colorbarVertical && colorbarAtLeft) ? colorbarSpace : 76,
+        right: (colorbarVertical && !colorbarAtLeft) ? colorbarSpace : 20,
         top: (topTitle ? titleBand : 12) + 4 +
           (display.show_colorbar !== false && colorbarAtTop && !colorbarVertical ? colorbarSpace : 0),
         bottom: (!topTitle ? titleBand : 8) +
@@ -2017,8 +2087,6 @@
         splitArea: {show: true}, axisLabel: Object.assign(fontStyle(typography, "body",
           typography.axis_tick_size, heatTickInk), {hideOverlap: true}),
         nameTextStyle: fontStyle(typography, "body", typography.axis_title_size, heatAxisTitleInk)};
-      var colorbarMin = display.heatmap_min == null ? minValue : display.heatmap_min;
-      var colorbarMax = display.heatmap_max == null ? maxValue : display.heatmap_max;
       var colorbarTickInk = configuredColor(display.colorbar_tick_color || display.text_color,
         autoValueColor);
       var colorbarTitleInk = configuredColor(display.colorbar_title_color || display.text_color,
@@ -2026,12 +2094,10 @@
       // The continuous visualMap draws NO tick labels unless calculable:true
       // (which would add draggable data-filtering handles -- not a display
       // colorbar) or an explicit text pair is given. Supply one.
-      // Geometry semantics: vertical -> itemWidth = bar WIDTH,
-      // itemHeight = bar LENGTH; horizontal -> itemWidth = bar LENGTH
-      // (defaulting to a nearly invisible 20px), itemHeight = thickness.
-      var colorbarBarLength = colorbarVertical ? Math.max(90, Math.round(height * 0.62))
-        : Math.min(Math.max(160, Math.round(width * 0.36)), 340);
-      var colorbarBarThickness = colorbarVertical ? 14 : 12;
+      // ECharts continuous visualMap ALWAYS keeps itemWidth = bar THICKNESS
+      // and itemHeight = bar LENGTH, rotating the bar 90deg when
+      // orient === "horizontal" (swapping them draws a vertical bar through
+      // the middle of the heatmap!).
       option.visualMap = {
         show: display.show_colorbar !== false,
         type: "continuous",
@@ -2039,50 +2105,48 @@
         min: colorbarMin,
         max: colorbarMax,
         calculable: false,
+        padding: 0,
         orient: colorbarVertical ? "vertical" : "horizontal",
-        left: colorbarVertical ? (colorbarAtLeft ? 4 : undefined) : "center",
-        right: colorbarVertical && colorbarAtRight ? 4 : undefined,
-        top: colorbarVertical ? "middle" : (colorbarAtTop ? (topTitle ? titleBand + 4 : 8) : undefined),
-        bottom: !colorbarVertical && !colorbarAtTop ? 6 : undefined,
-        itemWidth: colorbarVertical ? colorbarBarThickness : colorbarBarLength,
-        itemHeight: colorbarVertical ? colorbarBarLength : colorbarBarThickness,
-        text: [formatLyValue(colorbarMax, axisNumberFormat), formatLyValue(colorbarMin, axisNumberFormat)],
+        left: colorbarVertical ? (colorbarAtLeft ? cbVertOffset : undefined) : "center",
+        right: colorbarVertical && !colorbarAtLeft ? cbVertOffset : undefined,
+        top: colorbarVertical ? "middle" : (colorbarAtTop ? cbHorizTopY : undefined),
+        bottom: !colorbarVertical && !colorbarAtTop ? cbHorizBotPad : undefined,
+        itemWidth: colorbarBarThickness,
+        itemHeight: colorbarBarLength,
+        text: [cbMaxLbl, cbMinLbl],
         textGap: 6,
         inRange: display.heatmap_colors ? {color: display.heatmap_colors} : undefined,
         borderColor: display.colorbar_border ? "#94a3b8" : "transparent",
         borderWidth: display.colorbar_border ? 1 : 0,
-        textStyle: fontStyle(typography, "body", display.colorbar_tick_size || 10,
+        textStyle: fontStyle(typography, "body", cbTickSz,
           colorbarTickInk)};
       // The colour-bar title is drawn by the host, not by visualMap: the
       // continuous visualMap silently drops its `name` on some builds, which
       // is why a custom title never appeared.
-      var colorbarTitle = String(display.colorbar_title || "").trim();
       if (display.show_colorbar !== false && colorbarTitle) {
-        var cbTitleSize = Number(display.colorbar_title_size || 11);
         var cbTitleFont = (String(typography.font_style || "Normal").toLowerCase().indexOf("italic") >= 0 ? "italic " : "") +
           (String(typography.font_style || "Normal").toLowerCase().indexOf("bold") >= 0 ? "700 " : "400 ") +
           cbTitleSize + "px \"" + String(typography.family || "Inter") + "\"";
         // ECharts graphic text only honours textAlign/textVerticalAlign via
-        // style.x/style.y; style.align with left/right/top clips the title
-        // past the canvas edge. Anchor deterministically instead.
+        // style.x/style.y; anchor deterministically on the bar's exact center.
         var cbTitleItem = {type: "text", silent: true, style: {
           text: colorbarTitle,
           fill: colorbarTitleInk, font: cbTitleFont,
           textAlign: "center", textVerticalAlign: "middle"}};
         if (colorbarVertical) {
           var barTop = Math.round((height - colorbarBarLength) / 2);
-          cbTitleItem.style.y = Math.max(2, barTop - cbTitleSize - 4) + cbTitleSize / 2;
-          if (colorbarAtRight) { cbTitleItem.style.x = width - 2; cbTitleItem.style.textAlign = "right"; }
-          else if (colorbarAtLeft) { cbTitleItem.style.x = 2; cbTitleItem.style.textAlign = "start"; }
-          else { cbTitleItem.style.x = width / 2; }
+          cbTitleItem.style.y = Math.max(cbTitleSize / 2 + 4, barTop - 6 - cbTickSz - 6 - cbTitleSize / 2);
+          cbTitleItem.style.x = colorbarAtLeft
+            ? (cbSidePad + cbBandW / 2)
+            : (width - cbSidePad - cbBandW / 2);
         } else if (colorbarAtTop) {
-          // Just below the bar, inside the reserved colour-bar space.
+          // Just below the horizontal bar, inside the reserved top space.
           cbTitleItem.style.x = width / 2;
-          cbTitleItem.style.y = (topTitle ? titleBand + 4 : 8) + colorbarBarThickness + 3 + cbTitleSize / 2;
+          cbTitleItem.style.y = cbHorizTopY + colorbarBarThickness + 6 + cbTitleSize / 2;
         } else {
-          // Just above the bottom bar, inside the reserved colour-bar space.
+          // Just above the horizontal bar, inside the reserved bottom space.
           cbTitleItem.style.x = width / 2;
-          cbTitleItem.style.y = height - 6 - colorbarBarThickness - 4 - cbTitleSize / 2;
+          cbTitleItem.style.y = height - cbHorizBotPad - colorbarBarThickness - 6 - cbTitleSize / 2;
         }
         cbTitleItem.id = "lytrize-cb-title";
         pushGraphic(option, cbTitleItem);
@@ -2379,7 +2443,7 @@
           areaStyle: lineAreaStyle,
           stack: !isLine && (display.bar_mode === "stack" || display.bar_mode === "relative") ?
             "lytrize-bars" : (isLine && isStackedArea && !isSecondaryAxis ? "lytrize-area" : undefined),
-          // Bar Gap Compression (Power BI-style): narrow the empty space between
+          // Bar Gap Compression (executive): narrow the empty space between
           // bars before shrinking bars themselves when categories are dense.
           barCategoryGap: (isCategorical || model.chart_type === "distribution") ?
             (function () {

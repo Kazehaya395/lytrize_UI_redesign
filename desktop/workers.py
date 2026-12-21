@@ -1101,8 +1101,14 @@ class ReportInputsWorker(QThread):
                 return
             meta_map = self._snapshot.get("meta_map") or {}
             notes = self._snapshot.get("notes") or {}
+            chart_themes = (
+                self._snapshot.get("chart_themes")
+                or (self._snapshot.get("state") or {}).get("ex_chart_themes")
+                or {}
+            )
             export_charts = build_export_charts(
-                charts, meta_map=meta_map, notes=notes)
+                charts, meta_map=meta_map, notes=notes,
+                chart_themes=chart_themes)
 
             slicer_values: dict = {}
             if dataset is not None or has_df:

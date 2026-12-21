@@ -27,7 +27,23 @@ import polars as pl
 
 log = logging.getLogger(__name__)
 
-_WORK_PARQUET_DIR = Path(tempfile.gettempdir()) / "lytrize_work_parquet"
+def _private_work_parquet_dir() -> Path:
+    try:
+        from modules.runtime_paths import app_cache_dir
+        base = app_cache_dir() / "work_parquet"
+    except Exception:
+        uid_tag = f"_{os.getuid()}" if hasattr(os, "getuid") else ""
+        base = Path(tempfile.gettempdir()) / f"lytrize_work_parquet{uid_tag}"
+    try:
+        base.mkdir(parents=True, exist_ok=True)
+        if os.name == "posix":
+            os.chmod(base, 0o700)
+    except OSError:
+        pass
+    return base
+
+
+_WORK_PARQUET_DIR = _private_work_parquet_dir()
 _PARQUET_STREAM_THRESHOLD_BYTES = 150 * 1024 * 1024  # 150 MiB CSVs spill to Parquet
 _MAX_WORK_PARQUET_FILES = 6
 
@@ -290,6 +306,7 @@ def import_csv_lazy(
         _WORK_PARQUET_DIR.mkdir(parents=True, exist_ok=True)
         pq_path = _WORK_PARQUET_DIR / f"csv_{sig[:20]}.parquet"
         if not pq_path.exists():
+            from services.polars_engine import ensure_utf8_csv
             lazy_csv = scan_csv_resilient(
                 file_path,
                 separator=separator,
@@ -300,7 +317,25 @@ def import_csv_lazy(
                 low_memory=True,
             )
             tmp_pq = pq_path.with_suffix(".parquet.tmp")
-            lazy_csv.sink_parquet(tmp_pq, compression="lz4")
+            try:
+                lazy_csv.sink_parquet(tmp_pq, compression="lz4")
+            except Exception as exc:
+                low_err = str(exc).lower()
+                if "utf-8" not in low_err and "utf8" not in low_err:
+                    tmp_pq.unlink(missing_ok=True)
+                    raise
+                safe_path = ensure_utf8_csv(file_path, force_full_scan=True)
+                lazy_retry = pl.scan_csv(
+                    safe_path,
+                    separator=separator,
+                    has_header=True,
+                    try_parse_dates=True,
+                    infer_schema_length=10_000,
+                    schema_overrides=schema_overrides,
+                    low_memory=True,
+                    encoding="utf8" if safe_path != file_path else "utf8-lossy",
+                )
+                lazy_retry.sink_parquet(tmp_pq, compression="lz4")
             tmp_pq.replace(pq_path)
             _prune_work_parquet(pq_path)
         scan = pl.scan_parquet(pq_path)

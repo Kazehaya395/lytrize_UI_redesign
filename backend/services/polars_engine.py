@@ -16,6 +16,7 @@ import math
 import operator
 import logging
 import re
+import os
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -425,7 +426,23 @@ def compute_file_signature(path: str | Path) -> str:
 
 
 
-_UTF8_CACHE_DIR = Path(tempfile.gettempdir()) / "lytrize_work_parquet"
+def _private_utf8_cache_dir() -> Path:
+    try:
+        from modules.runtime_paths import app_cache_dir
+        base = app_cache_dir() / "work_parquet"
+    except Exception:
+        uid_tag = f"_{os.getuid()}" if hasattr(os, "getuid") else ""
+        base = Path(tempfile.gettempdir()) / f"lytrize_work_parquet{uid_tag}"
+    try:
+        base.mkdir(parents=True, exist_ok=True)
+        if os.name == "posix":
+            os.chmod(base, 0o700)
+    except OSError:
+        pass
+    return base
+
+
+_UTF8_CACHE_DIR = _private_utf8_cache_dir()
 _MAX_UTF8_CACHE_FILES = 16
 
 
@@ -485,6 +502,7 @@ def _detect_csv_non_utf8_encoding(file_path: Path, *, force_full_scan: bool = Fa
         return val
 
     head_bytes = 1024 * 1024
+    full_scan_limit = 16 * 1024 * 1024
     probe_bytes = 64 * 1024
     bad_chunk: Optional[bytes] = None
 
@@ -494,7 +512,7 @@ def _detect_csv_non_utf8_encoding(file_path: Path, *, force_full_scan: bool = Fa
             return _remember("utf-16")
         fh.seek(0)
 
-        if force_full_scan or file_size < 0 or file_size <= head_bytes:
+        if force_full_scan or file_size < 0 or file_size <= full_scan_limit:
             decoder = codecs.getincrementaldecoder("utf-8")("strict")
             while True:
                 chunk = fh.read(head_bytes)
@@ -890,7 +908,7 @@ def calc_polars_kpi(dataset: PolarsDataset, kpi_type: str, col: Optional[str] = 
             # source column name, and select() rejects duplicate output names.
             low, high = dataset.frame.select(
                 dates.min().alias("__min"), dates.max().alias("__max")).collect().row(0)
-            rendered = (f"{low.strftime('%d %b %y')} → {high.strftime('%d %b %y')}"
+            rendered = (f"{low.strftime('%d %b %Y')} → {high.strftime('%d %b %Y')}"
                         if low is not None and high is not None else "--")
             result = (rendered, label or f"Range of {name}", "", "", None)
         elif key in {"share", "vs_mean"}:

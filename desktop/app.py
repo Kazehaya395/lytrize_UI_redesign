@@ -25,6 +25,7 @@ if str(BASE) not in sys.path:
     sys.path.insert(0, str(BASE))
 
 log = logging.getLogger(__name__)
+_FAULT_LOG_FH = None
 
 
 def _find_icon() -> str:
@@ -104,20 +105,61 @@ def _guard_crasher_emoji_fonts() -> bool:
         return False
 
 
+def _redact_crash_text(text: str) -> str:
+    """Redact common token/credential patterns before writing crash logs."""
+    import re
+    return re.sub(
+        r"(?i)((?:access_token|refresh_token|client_secret|password|authorization|api[_-]?key|bearer)\s*[:=]\s*['\"]?)([^\s'\",;}]+)",
+        r"\1<REDACTED>",
+        str(text or ""),
+    )
+
+
 def _install_crash_hooks() -> None:
-    """Install faulthandler and uncaught exception hooks for desktop diagnostics."""
+    """Install faulthandler and rotating, redacted uncaught exception hooks."""
     import faulthandler
     import threading
     import traceback
+    from logging.handlers import RotatingFileHandler
 
-    crash_dir = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "lytrize"
+    try:
+        from modules.runtime_paths import app_cache_dir
+        crash_dir = app_cache_dir()
+    except Exception:
+        crash_dir = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "lytrize"
+    crash_log = crash_dir / "crash.log"
     try:
         crash_dir.mkdir(parents=True, exist_ok=True)
         if os.name == "posix":
             os.chmod(crash_dir, 0o700)
-        fh = open(crash_dir / "crash.log", "a", encoding="utf-8")
-        faulthandler.enable(file=fh, all_threads=True)
+        rot = RotatingFileHandler(
+            crash_log, maxBytes=2 * 1024 * 1024, backupCount=3, encoding="utf-8"
+        )
+        rot.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+        crash_logger = logging.getLogger("lytrize.crash")
+        crash_logger.setLevel(logging.ERROR)
+        crash_logger.propagate = False
+        if not crash_logger.handlers:
+            crash_logger.addHandler(rot)
+        if os.name == "posix" and crash_log.exists():
+            os.chmod(crash_log, 0o600)
+        # Bind faulthandler to a dedicated module-retained descriptor so GC never closes it
+        # and RotatingFileHandler owns crash.log exclusively.
+        global _FAULT_LOG_FH
+        fault_log = crash_dir / "fault.log"
+        if fault_log.exists() and fault_log.stat().st_size > 2 * 1024 * 1024:
+            fault_log.write_text("", encoding="utf-8")
+        if _FAULT_LOG_FH is not None:
+            try:
+                _FAULT_LOG_FH.close()
+            except OSError:
+                pass
+        _FAULT_LOG_FH = open(fault_log, "a", encoding="utf-8")
+        faulthandler.enable(file=_FAULT_LOG_FH, all_threads=True)
+        if os.name == "posix":
+            os.chmod(fault_log, 0o600)
     except OSError:
+        crash_logger = log
         try:
             faulthandler.enable(all_threads=True)
         except Exception:
@@ -127,7 +169,8 @@ def _install_crash_hooks() -> None:
         if issubclass(exc_type, KeyboardInterrupt):
             sys.__excepthook__(exc_type, exc_value, exc_tb)
             return
-        tb_txt = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
+        tb_txt = _redact_crash_text("".join(traceback.format_exception(exc_type, exc_value, exc_tb)))
+        crash_logger.critical("Unhandled exception:\n%s", tb_txt)
         log.critical("Unhandled exception:\n%s", tb_txt)
 
     sys.excepthook = _log_exc
@@ -139,8 +182,13 @@ def _acquire_single_instance(app):
     """Acquire a per-user QLocalServer single-instance lock; return server or None if already running."""
     try:
         from PySide6.QtNetwork import QLocalServer, QLocalSocket
-        uid_tag = f"_{os.getuid()}" if hasattr(os, "getuid") else ""
-        server_name = f"lytrize_desktop_instance{uid_tag}"
+        if hasattr(os, "getuid"):
+            user_tag = str(os.getuid())
+        else:
+            import getpass
+            import re as _re
+            user_tag = _re.sub(r"[^A-Za-z0-9_-]", "_", getpass.getuser() or "user")
+        server_name = f"lytrize_desktop_instance_{user_tag}"
         probe = QLocalSocket()
         probe.connectToServer(server_name)
         if probe.waitForConnected(200):
@@ -151,6 +199,10 @@ def _acquire_single_instance(app):
             return None
         QLocalServer.removeServer(server_name)
         server = QLocalServer(app)
+        try:
+            server.setSocketOptions(QLocalServer.SocketOption.UserAccessOption)
+        except Exception:
+            pass
         if server.listen(server_name):
             return server
     except Exception as exc:
@@ -216,10 +268,17 @@ def main() -> int:
     # settings panel's font preview and the combo boxes cannot see the bundled
     # families at all. Idempotent, and a no-op if the directory is missing.
     try:
-        from font_bundle import register_qt_fonts
+        from font_bundle import register_qt_fonts, register_user_installed_fonts
         register_qt_fonts()
+        register_user_installed_fonts()
     except Exception as exc:
-        log.debug("bundled font registration skipped: %s", exc)
+        log.debug("font registration skipped: %s", exc)
+    try:
+        import chart_display as _cd
+        _cd.invalidate_font_cache()
+        _cd.installed_font_families()
+    except Exception as exc:
+        log.debug("font catalog warmup skipped: %s", exc)
 
     icon_path = _find_icon()
     if icon_path:
@@ -249,10 +308,9 @@ def main() -> int:
         _instance_server.newConnection.connect(_on_second_instance)
     window.show()
 
-    # Clear the GPU crash-loop sentinel once the window survives initial paint
-    # (or when WebEngine completes first load); avoid marking healthy on abrupt crash.
+    # Clear the GPU crash-loop sentinel only after surviving initial paint;
+    # do NOT clear it on aboutToQuit (an abrupt early exit may itself be a GPU failure).
     QTimer.singleShot(5000, mark_boot_healthy)
-    app.aboutToQuit.connect(mark_boot_healthy)
 
     return app.exec()
 

@@ -401,7 +401,8 @@ class StatisticalSettings(AnalysisSettingsBase):
             ed = QLineEdit(cur_val)
             ed.setPlaceholderText(f"Auto ({dflt})")
             ed.setToolTip(
-                f"Tooltip label for {role}: {fkey}\n"
+                f"Legend & tooltip label for {role}: {fkey}\n"
+                f"Applies to both hover tooltips and aggregated series legends.\n"
                 f"Leave blank to display '{dflt}'."
             )
             ed.textChanged.connect(lambda txt, k=fkey: self._on_tooltip_field_edited(k, txt))
@@ -889,7 +890,11 @@ class StatisticalSettings(AnalysisSettingsBase):
         tooltip_color_row, self._ck_tipauto, self._sw_tipcol = self._auto_color_control(
             'tooltip_color', 'Tooltip color', label_w)
         al.addWidget(tooltip_color_row)
-        tip_hdr = section_label('Tooltip text')
+        tip_hdr = section_label('Legend & tooltip labels')
+        tip_hdr.setToolTip(
+            "Rename aggregated metric/series labels (e.g. sum(col), avg(col), custom metrics)\n"
+            "for both chart legends and hover tooltips."
+        )
         tip_hdr.setToolTip(
             "Custom labels for each field shown in hover tooltips. "
             "Leave any box blank to use the auto-cleaned column name."

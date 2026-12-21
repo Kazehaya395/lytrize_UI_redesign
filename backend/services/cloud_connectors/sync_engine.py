@@ -63,6 +63,15 @@ class _MetadataProbeWorker(QThread):
         """Initialize the instance and its state."""
         super().__init__(parent=None)
         self._ref = cloud_ref
+        self._cancelled = False
+
+    def request_cancel(self) -> None:
+        """Mark this metadata probe as cancelled."""
+        self._cancelled = True
+        try:
+            self.requestInterruption()
+        except Exception:
+            pass
 
     def run(self) -> None:
         """Run the widget."""
@@ -142,12 +151,32 @@ class CloudAutoSyncController(QObject):
             self._schedule_next(self._interval_sec)
 
     def stop(self) -> None:
-        """Stop polling and cleanly wait on any in-flight metadata probe."""
+        """Stop polling and retire any in-flight metadata probe."""
         self._timer.stop()
         self._cloud_ref = None
         self._interval_sec = 0
         self._consecutive_failures = 0
         self._cleanup_probe()
+
+    def wait_retiring_workers(self, timeout_ms: int = 1500) -> None:
+        """Bounded wait for retiring probe workers during app teardown."""
+        retiring = getattr(self, "_retiring_workers", None)
+        if not isinstance(retiring, list):
+            return
+        for wk in list(retiring):
+            if wk is None:
+                continue
+            try:
+                if hasattr(wk, "request_cancel"):
+                    wk.request_cancel()
+                if wk.isRunning():
+                    wk.quit()
+                    wk.wait(timeout_ms)
+            except RuntimeError:
+                pass
+            except Exception:
+                pass
+        retiring.clear()
 
     def _cleanup_probe(self) -> None:
         """Perform cleanup probe."""
@@ -156,9 +185,18 @@ class CloudAutoSyncController(QObject):
         if w is None:
             return
         try:
+            if hasattr(w, "request_cancel"):
+                w.request_cancel()
             if w.isRunning():
-                w.wait(3000)
-            w.deleteLater()
+                retiring = getattr(self, "_retiring_workers", None)
+                if retiring is None:
+                    retiring = []
+                    self._retiring_workers = retiring
+                retiring.append(w)
+                w.finished.connect(lambda wk=w, lst=retiring: lst.remove(wk) if wk in lst else None)
+                w.finished.connect(w.deleteLater)
+            else:
+                w.deleteLater()
         except RuntimeError:
             pass
 

@@ -324,30 +324,80 @@ def category_columns(df):
     return out
 
 
+def _fmt_eu_date(value: Any) -> str:
+    """Format a date/datetime value in unambiguous European DD Mon YYYY form."""
+    if value is None:
+        return "--"
+    if hasattr(value, "strftime"):
+        try:
+            return value.strftime("%d %b %Y")
+        except Exception:
+            pass
+    raw = str(value).strip()
+    if len(raw) >= 10 and raw[4] == "-" and raw[7] == "-":
+        try:
+            from datetime import datetime as _dt
+            return _dt.strptime(raw[:10], "%Y-%m-%d").strftime("%d %b %Y")
+        except Exception:
+            pass
+    return raw
+
+
+def _is_time_only_column(frame: Any, col: str) -> bool:
+    """True when *col* stores only clock times (pl.Time or Excel 1899-12-31 sentinel)."""
+    try:
+        dtype = frame[col].dtype
+        if getattr(pl, "Time", None) is not None and dtype == pl.Time:
+            return True
+        if _is_date_or_datetime(dtype):
+            min_v, max_v = frame.select(
+                pl.col(col).min().alias("__min"),
+                pl.col(col).max().alias("__max"),
+            ).row(0)
+            if min_v is not None and max_v is not None:
+                min_yr = getattr(min_v, "year", None)
+                max_yr = getattr(max_v, "year", None)
+                if min_yr is not None and max_yr is not None and min_yr <= 1900 and max_yr <= 1900:
+                    return True
+    except Exception:
+        pass
+    low = str(col).strip().lower()
+    if (low == "time" or low.endswith("_time") or low.endswith(" time")) and "date" not in low:
+        return True
+    return False
+
+
 def date_columns(df):
-    """Perform date columns."""
+    """Return real date/datetime columns, excluding clock-time-only columns."""
     frame = _as_frame(df)
     if frame is None:
         try:
             cols = getattr(df, "columns", None)
             if cols is not None:
-                return [str(c) for c in cols]
+                return [
+                    str(c) for c in cols
+                    if not (
+                        str(c).strip().lower() == "time"
+                        or str(c).strip().lower().endswith("_time")
+                        or str(c).strip().lower().endswith(" time")
+                    )
+                ]
         except Exception:
             return []
         return []
     out = []
     for c in frame.columns:
         try:
-            if _is_date_or_datetime(frame[c].dtype):
+            if _is_date_or_datetime(frame[c].dtype) and not _is_time_only_column(frame, c):
                 out.append(str(c))
         except Exception:
             continue
     for c in frame.columns:
         c = str(c)
-        if c in out:
+        if c in out or _is_time_only_column(frame, c):
             continue
         low = c.lower()
-        if any(k in low for k in ("date", "time", "dt", "day", "month", "year", "period", "week")):
+        if any(k in low for k in ("date", "dt", "day", "month", "year", "period", "week")):
             out.append(c)
     return out
 
@@ -429,7 +479,9 @@ def _kpi_date_range(df: pl.DataFrame, col: str) -> Any:
     if _is_date_or_datetime(df[col].dtype):
         min_v = df.select(pl.col(col).min()).item()
         max_v = df.select(pl.col(col).max()).item()
-        return f"{min_v} to {max_v}"
+        if min_v is None or max_v is None:
+            return "--"
+        return f"{_fmt_eu_date(min_v)} → {_fmt_eu_date(max_v)}"
     return "--"
 
 
@@ -688,11 +740,14 @@ def _attach_trend(result: dict, data, kpi_type: str, kwargs: dict) -> dict:
     if isinstance(recipe_ref, dict):
         if kwargs.get("trend_date_col") or spark_cfg.get("date_col"):
             recipe_ref["trend_date_col"] = spark_cfg.get("date_col") or kwargs.get("trend_date_col")
+        gran_val = spark_cfg.get("granularity") or kwargs.get("trend_granularity")
+        if gran_val and str(gran_val).strip().lower() != "auto":
+            recipe_ref["trend_granularity"] = str(gran_val).strip().lower()
         if spark_cfg:
             recipe_ref["sparkline"] = dict(spark_cfg)
 
     key = kpi_spec(kpi_type)["key"]
-    if spark_cfg.get("enabled") is False or key == "date_range":
+    if spark_cfg.get("enabled") is False:
         result.pop("trend", None)
         if spark_cfg.get("show_delta") is False:
             result.pop("delta", None)
@@ -716,12 +771,13 @@ def _attach_trend(result: dict, data, kpi_type: str, kwargs: dict) -> dict:
 
     preferred_date = (spark_cfg.get("date_col")
                       or kwargs.get("trend_date_col")
-                      or kwargs.get("filter_col"))
+                      or kwargs.get("filter_col")
+                      or (kwargs.get("col") if key == "date_range" else None))
     date_col = _infer_date_col(frame, schema, preferred_date)
     if not date_col or date_col not in schema:
         return result
 
-    gran = str(spark_cfg.get("granularity") or "auto").strip().lower()
+    gran = str(spark_cfg.get("granularity") or kwargs.get("trend_granularity") or "auto").strip().lower()
     if gran == "auto":
         gran = "year" if key == "yoy" else "month"
     interval, tail_cap = _GRANULARITY_BUCKET.get(gran, ("1mo", 24))
@@ -730,7 +786,7 @@ def _attach_trend(result: dict, data, kpi_type: str, kwargs: dict) -> dict:
     group_col = kwargs.get("group_col")
     filter_val = kwargs.get("filter_val")
 
-    if key != "count" and (not measure or measure not in schema):
+    if key not in ("count", "date_range") and (not measure or measure not in schema):
         if key == "custom":
             formula = str(kwargs.get("formula") or "").strip()
             if not formula:
@@ -796,7 +852,7 @@ def _attach_trend(result: dict, data, kpi_type: str, kwargs: dict) -> dict:
                 if math.isfinite(rel):
                     trend.append([str(period), rel])
     else:
-        if key == "count":
+        if key in ("count", "date_range"):
             agg_expr = pl.len().cast(pl.Float64).alias("__value")
         elif key == "count_nonnull":
             agg_expr = pl.col(measure).is_not_null().sum().cast(pl.Float64).alias("__value")
@@ -1199,7 +1255,7 @@ def _evaluate(df: pl.DataFrame, key: str, col, group_col, metric_col,
                               pl.col(name).max().alias("__max")).row(0)
         if low is None or high is None:
             return "--", label or f"Range of {name}", "", "", None
-        return (f"{low} \u2192 {high}", label or f"Range of {name}", "", "", None)
+        return (f"{_fmt_eu_date(low)} \u2192 {_fmt_eu_date(high)}", label or f"Range of {name}", "", "", None)
 
     # -- Share of a total --------------------------------------------------
     if key == "share":

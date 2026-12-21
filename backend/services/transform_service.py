@@ -276,10 +276,9 @@ def _parse_datetime_robust(series: Any) -> pl.Series:
     dayfirst = _detect_dayfirst(s)
 
     result = pl.Series([None] * len(s), dtype=pl.Datetime)
-    # First pass: an explicit format, in the detected order. Explicit formats
-    # are unambiguous, so they are tried before the loose parser.
-    date_fmts = (("%d/%m/%Y", "%m/%d/%Y") if dayfirst
-                 else ("%m/%d/%Y", "%d/%m/%Y"))
+    # First pass: an explicit format, strictly in the column-detected order
+    # so US and EU date orders are never mixed row-by-row within one column.
+    date_fmts = (("%d/%m/%Y",) if dayfirst else ("%m/%d/%Y",))
     for fmt in date_fmts:
         try:
             parsed = s.str.to_datetime(fmt, strict=False)
@@ -292,9 +291,14 @@ def _parse_datetime_robust(series: Any) -> pl.Series:
             return result
 
     # Second pass: the loose parser (handles "2019-04-22 16:02:01" and
-    # ISO-8601 with a T).
+    # ISO-8601 with a T). Exclude plain DD/MM/YYYY or MM/DD/YYYY slash dates
+    # so the loose parser cannot re-introduce the opposite dayfirst order.
     try:
-        loose = s.str.to_datetime(strict=False)
+        is_plain_slash = s.str.contains(r"^\d{1,2}/\d{1,2}/\d{4}$").fill_null(False)
+        s_loose = pl.DataFrame({"_s": s, "_sl": is_plain_slash}).select(
+            pl.when(pl.col("_sl")).then(None).otherwise(pl.col("_s")).alias("_out")
+        ).get_column("_out")
+        loose = s_loose.str.to_datetime(strict=False)
     except Exception:
         # The loose parser raises ComputeError when nothing can be parsed at
         # all; a column of garbage must yield all-null, never an exception.
@@ -304,13 +308,17 @@ def _parse_datetime_robust(series: Any) -> pl.Series:
         if result.null_count() == 0:
             return result
 
-    # Third pass: the time-oriented formats.
+    # Third pass: the time-oriented formats (respecting column-level dayfirst).
     normalised = (s.str.to_uppercase()
                   .str.replace(r"([AP]M)$", r" \1")
                   .str.replace(r"\s{2,}", " "))
+    _slash_dt_fmts = (
+        ("%d/%m/%Y %I:%M %p", "%d/%m/%Y %H:%M")
+        if dayfirst
+        else ("%m/%d/%Y %I:%M %p", "%m/%d/%Y %H:%M")
+    )
     for fmt in ("%I:%M %p", "%I:%M:%S %p", "%I:%M%p", "%I:%M:%S%p", "%I %p",
-                "%m/%d/%Y %I:%M %p", "%d/%m/%Y %I:%M %p",
-                "%m/%d/%Y %H:%M", "%d/%m/%Y %H:%M"):
+                *_slash_dt_fmts):
         try:
             parsed = normalised.str.to_datetime(fmt, strict=False)
         except Exception:
@@ -521,7 +529,7 @@ def preview_dtype_conversion(series: pl.Series, new_dtype: str) -> dict:
             if series.dtype in (pl.Utf8, pl.String, pl.Categorical):
                 from services.expression_engine import _to_numeric_expr
                 cleaned_f = pl.DataFrame({"_v": series}).select(
-                    _to_numeric_expr(pl.col("_v")).alias("out")
+                    _to_numeric_expr(pl.col("_v"), series.dtype, pl.Float64).alias("out")
                 ).get_column("out")
                 converted = cleaned_f.cast(pl.Int64, strict=False) if new_dtype == "int64" else cleaned_f
             elif new_dtype == "int64":

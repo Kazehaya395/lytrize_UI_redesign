@@ -49,19 +49,22 @@ class _ResizableTabButton(QToolButton):
         self.setMouseTracking(True)
         self.setCursor(Qt.PointingHandCursor)
         self._tab_style: dict = {}
-        self._accent: str = "#6163df"
+        self._accent: str = "#3d8ca8"
         self._pixmap_provider = None
         self._preview_mode: bool = False
+        self._seg_pos: str = "single"
         self._hovered: bool = False
         self._dragging: bool = False
         self._drag_origin = None
         self._drag_start_size = None
 
-    def set_visual_config(self, accent: str, tab_style: dict, pixmap_provider, preview: bool = False) -> None:
-        self._accent = str(accent or "#6163df").strip() or "#6163df"
+    def set_visual_config(self, accent: str, tab_style: dict, pixmap_provider,
+                          preview: bool = False, seg_pos: str = "single") -> None:
+        self._accent = str(accent or "#3d8ca8").strip() or "#3d8ca8"
         self._tab_style = dict(tab_style or {})
         self._pixmap_provider = pixmap_provider
         self._preview_mode = bool(preview)
+        self._seg_pos = str(seg_pos or "single")
         self._apply_dimensions()
         self.update()
 
@@ -160,38 +163,85 @@ class _ResizableTabButton(QToolButton):
         p.setRenderHint(QPainter.SmoothPixmapTransform, True)
 
         ts = self._tab_style
-        rect = QRectF(1.0, 1.0, max(1.0, self.width() - 2.0), max(1.0, self.height() - 2.0))
         style_kind = str(ts.get("ex_tab_style") or "pills").lower()
+        is_segmented = (style_kind == "segmented")
+        if is_segmented:
+            rect = QRectF(0.0, 1.0, max(1.0, float(self.width())), max(1.0, float(self.height()) - 2.0))
+        else:
+            rect = QRectF(1.0, 1.0, max(1.0, self.width() - 2.0), max(1.0, self.height() - 2.0))
         radius = 0.0 if style_kind == "underline" else min(10.0, rect.height() / 2.0)
 
+        def _segmented_path(r: QRectF, rad: float, pos: str) -> QPainterPath:
+            sp = QPainterPath()
+            if pos == "single" or rad <= 0.0:
+                sp.addRoundedRect(r, rad, rad)
+                return sp
+            left_round = pos == "first"
+            right_round = pos == "last"
+            l, t, ri, b = r.left(), r.top(), r.right(), r.bottom()
+            d = min(rad, r.height() / 2.0, r.width() / 2.0)
+            if left_round:
+                sp.moveTo(l + d, t)
+            else:
+                sp.moveTo(l, t)
+            if right_round:
+                sp.lineTo(ri - d, t)
+                sp.quadTo(ri, t, ri, t + d)
+                sp.lineTo(ri, b - d)
+                sp.quadTo(ri, b, ri - d, b)
+            else:
+                sp.lineTo(ri, t)
+                sp.lineTo(ri, b)
+            if left_round:
+                sp.lineTo(l + d, b)
+                sp.quadTo(l, b, l, b - d)
+                sp.lineTo(l, t + d)
+                sp.quadTo(l, t, l + d, t)
+            else:
+                sp.lineTo(l, b)
+                sp.closeSubpath()
+            sp.closeSubpath()
+            return sp
+
         path = QPainterPath()
-        if radius > 0:
+        if is_segmented:
+            path = _segmented_path(rect, min(8.0, rect.height() / 2.0), self._seg_pos)
+        elif radius > 0:
             path.addRoundedRect(rect, radius, radius)
         else:
             path.addRect(rect)
 
-        accent_hex = str(ts.get("ex_tab_active_bg") or self._accent or "#6163df").strip() or "#6163df"
+        accent_hex = str(ts.get("ex_tab_active_bg") or self._accent or "#3d8ca8").strip() or "#3d8ca8"
         accent_col = QColor(accent_hex)
         if not accent_col.isValid():
-            accent_col = QColor("#6163df")
+            accent_col = QColor("#3d8ca8")
 
+        bar_is_light = self.palette().window().color().lightness() > 140
         pixmap = self._pixmap_provider() if callable(self._pixmap_provider) else None
         has_img = pixmap is not None and not pixmap.isNull()
 
-        # 1. Background fill (only when no image is set, avoiding Active Fill vs Image conflict)
-        if not has_img:
-            if self.isChecked() and style_kind != "underline":
-                fill_col = QColor(str(ts.get("ex_tab_active_bg") or "").strip())
-                if fill_col.isValid():
-                    p.fillPath(path, fill_col)
-                else:
-                    glow = QColor(accent_col)
-                    glow.setAlpha(42)
-                    p.fillPath(path, glow)
-            elif self._hovered:
+        # 1. Always paint base surface fill so translucent background images/GIFs
+        # sit ON TOP of the theme surface instead of floating over empty space.
+        if self.isChecked() and style_kind != "underline":
+            fill_col = QColor(str(ts.get("ex_tab_active_bg") or "").strip())
+            if fill_col.isValid():
+                p.fillPath(path, fill_col)
+            else:
+                p.fillPath(path, accent_col)
+        elif is_segmented:
+            track_col = QColor(15, 23, 42, 16) if bar_is_light else QColor(255, 255, 255, 18)
+            p.fillPath(path, track_col)
+            if self._hovered:
                 hov = QColor(accent_col)
-                hov.setAlpha(28)
+                hov.setAlpha(34)
                 p.fillPath(path, hov)
+        elif self._hovered:
+            hov = QColor(accent_col)
+            hov.setAlpha(28)
+            p.fillPath(path, hov)
+        elif has_img:
+            base_col = QColor(255, 255, 255, 170) if bar_is_light else QColor(15, 23, 42, 185)
+            p.fillPath(path, base_col)
 
         # 2. Background image / GIF clipped to button shape at Image Opacity
         if has_img:
@@ -213,11 +263,19 @@ class _ResizableTabButton(QToolButton):
             p.drawPixmap(rect.topLeft(), scaled, QRectF(sx, sy, rect.width(), rect.height()))
             p.restore()
 
-        # 3. Border / underline highlight
+        # 3. Border / divider / underline highlight
         if style_kind == "underline":
             if self.isChecked():
                 p.setPen(QPen(accent_col, 2.5))
                 p.drawLine(int(rect.left()), int(rect.bottom()), int(rect.right()), int(rect.bottom()))
+        elif is_segmented:
+            bd = QColor(128, 128, 128, 115) if not self.isChecked() else accent_col
+            p.setPen(QPen(bd, 1.8 if self.isChecked() else 1.0))
+            p.drawPath(path)
+            if self._seg_pos in ("middle", "last") and not self.isChecked():
+                div = QColor(128, 128, 128, 120)
+                p.setPen(QPen(div, 1.0))
+                p.drawLine(int(rect.left()), int(rect.top() + 5), int(rect.left()), int(rect.bottom() - 5))
         else:
             if self.isChecked():
                 p.setPen(QPen(accent_col, 2.2))
@@ -249,19 +307,24 @@ class _ResizableTabButton(QToolButton):
                 raw_active_tc = str(ts.get("ex_tab_active_text") or "").strip()
                 raw_active_bg = str(ts.get("ex_tab_active_bg") or "").strip()
                 tc = QColor(raw_active_tc)
-                # Guard against legacy dark-mode default ("#ffffff") on a light
-                # translucent pill (no solid active fill) or light solid fill.
-                bg_col = QColor(raw_active_bg) if raw_active_bg else QColor()
+                bg_col = QColor(raw_active_bg) if raw_active_bg else accent_col
+                # Always evaluate effective surface lightness (base fill sits behind any translucent image).
                 is_light_surface = (
-                    (bg_col.isValid() and bg_col.lightness() > 155)
-                    or (not bg_col.isValid() and not has_img and self.palette().window().color().lightness() > 140)
+                    (style_kind == "underline" and bar_is_light)
+                    or (style_kind != "underline" and bg_col.isValid() and bg_col.lightness() > 155)
                 )
                 if not tc.isValid():
-                    tc = QColor("#0f172a") if is_light_surface else QColor("#ffffff")
-                elif is_light_surface and raw_active_tc.lower() in ("#fff", "#ffffff", "white"):
-                    tc = QColor("#0f172a")
+                    tc = accent_col if (style_kind == "underline" and is_light_surface and accent_col.lightness() < 190) else (QColor("#0f172a") if is_light_surface else QColor("#ffffff"))
+                elif is_light_surface and tc.lightness() > 195:
+                    tc = accent_col if (style_kind == "underline" and accent_col.lightness() < 190) else QColor("#0f172a")
+                elif (not is_light_surface) and tc.lightness() < 80:
+                    tc = accent_col if (style_kind == "underline" and accent_col.lightness() > 80) else QColor("#f8fafc")
             else:
                 tc = QColor(str(ts.get("ex_tab_text") or "").strip())
+                if tc.isValid() and bar_is_light and tc.lightness() > 195:
+                    tc = QColor("#1e293b")
+                elif tc.isValid() and (not bar_is_light) and tc.lightness() < 75:
+                    tc = QColor("#e2e8f0")
             if not tc.isValid():
                 tc = self.palette().windowText().color()
             p.setPen(tc)
@@ -297,7 +360,7 @@ class _PageTabBar(QFrame):
     page_duplicated = Signal(str)  # pid
     tab_resized = Signal(int, int) # width, height
 
-    _DEFAULT_ACCENT = "#6163df"
+    _DEFAULT_ACCENT = "#3d8ca8"
 
     @staticmethod
     def _accent_rgba(accent: str, alpha: float) -> str:
@@ -334,11 +397,8 @@ class _PageTabBar(QFrame):
         self._tab_style: dict = {}
         self._hpos: str = "left"
         self._preview_mode: bool = False
-        self._bg_uri: str = ""
-        self._bg_pixmap: Optional[QPixmap] = None
-        self._bg_movie: Optional[QMovie] = None
-        self._bg_buffer: Optional[QBuffer] = None
-        self._bg_bytes: Optional[QByteArray] = None
+        # Per-URI media cache so each page tab button can hold its own image/GIF independently.
+        self._media_cache: dict[str, dict] = {}
         self.setStyleSheet(self._qss(self._accent))
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.setContextMenuPolicy(Qt.CustomContextMenu)
@@ -357,70 +417,123 @@ class _PageTabBar(QFrame):
         self._tab_buttons = {}
         self._pages = []
         self._active_pid = ""
+        self._page_themes: dict[str, dict] = {}
 
-    def _current_bg_pixmap(self) -> Optional[QPixmap]:
-        if self._bg_movie is not None:
-            pm = self._bg_movie.currentPixmap()
-            if not pm.isNull():
-                return pm
-        return self._bg_pixmap
-
-    def _load_bg_media(self, uri: str) -> None:
+    def _ensure_bg_media(self, uri: str) -> Optional[dict]:
         uri = str(uri or "").strip()
-        if uri == self._bg_uri:
-            return
-        self._bg_uri = uri
-        if self._bg_movie is not None:
-            try:
-                self._bg_movie.stop()
-                self._bg_movie.deleteLater()
-            except Exception:
-                pass
-            self._bg_movie = None
-        if self._bg_buffer is not None:
-            try:
-                self._bg_buffer.close()
-            except Exception:
-                pass
-            self._bg_buffer = None
-        self._bg_bytes = None
-        self._bg_pixmap = None
         if not uri or "," not in uri:
-            return
+            return None
+        cached = self._media_cache.get(uri)
+        if cached is not None:
+            return cached
+        entry: dict = {"pixmap": None, "movie": None, "buffer": None, "bytes": None}
         try:
             import base64
             header, b64 = uri.split(",", 1)
             raw = base64.b64decode(b64)
             if "image/gif" in header.lower():
-                self._bg_bytes = QByteArray(raw)
-                self._bg_buffer = QBuffer(self._bg_bytes, self)
-                self._bg_buffer.open(QIODevice.ReadOnly)
-                movie = QMovie(self._bg_buffer, b"gif", self)
+                qbytes = QByteArray(raw)
+                qbuf = QBuffer(qbytes, self)
+                qbuf.open(QIODevice.ReadOnly)
+                movie = QMovie(qbuf, b"gif", self)
                 if movie.isValid():
                     movie.frameChanged.connect(self._on_gif_frame)
                     movie.start()
-                    self._bg_movie = movie
-                    return
+                    entry["bytes"] = qbytes
+                    entry["buffer"] = qbuf
+                    entry["movie"] = movie
+                    self._media_cache[uri] = entry
+                    return entry
             pm = QPixmap()
             if pm.loadFromData(raw):
-                self._bg_pixmap = pm
+                entry["pixmap"] = pm
         except Exception:
             log.debug("tab background media decode failed", exc_info=True)
+        self._media_cache[uri] = entry
+        return entry
+
+    def _pixmap_provider_for(self, uri: str):
+        clean_uri = str(uri or "").strip()
+        if not clean_uri:
+            return lambda: None
+        self._ensure_bg_media(clean_uri)
+        def _provide() -> Optional[QPixmap]:
+            entry = self._media_cache.get(clean_uri)
+            if not entry:
+                return None
+            mv = entry.get("movie")
+            if mv is not None:
+                pm = mv.currentPixmap()
+                if not pm.isNull():
+                    return pm
+            return entry.get("pixmap")
+        return _provide
+
+    def _load_bg_media(self, uri: str) -> None:
+        self._ensure_bg_media(uri)
 
     def _on_gif_frame(self, _frame: int) -> None:
         for btn in self._tab_buttons.values():
             btn.update()
 
-    def set_accent(self, accent: str, tab_style: dict | None = None) -> None:
+    def _button_config_for(self, pid: str) -> tuple[str, dict]:
+        """Resolve (accent, tab_style) for a specific page tab button."""
+        pt = self._page_themes.get(str(pid))
+        if not isinstance(pt, dict) or not pt:
+            return self._accent, self._tab_style
+        btn_accent = str(pt.get("ex_accent") or "").strip() or self._accent
+        btn_style = dict(self._tab_style)
+        for k in ("ex_tab_text", "ex_tab_active_text", "ex_tab_active_bg", "ex_tab_image_opacity"):
+            val = pt.get(k)
+            if val is not None and (not isinstance(val, str) or val.strip() != ""):
+                btn_style[k] = val
+        # Respect explicit per-page image value (including "" when cleared on that page)
+        # so buttons never accidentally share another page's background image.
+        for k in ("ex_tab_image", "ex_tab_image_name"):
+            if k in pt:
+                btn_style[k] = "" if pt.get(k) is None else str(pt.get(k))
+        return btn_accent, btn_style
+
+    def set_page_themes(self, page_themes: dict | None) -> None:
+        """Supply per-page theme dicts so each tab button follows its own page theme."""
+        cleaned: dict[str, dict] = {}
+        if isinstance(page_themes, dict):
+            for pid, blob in page_themes.items():
+                if isinstance(blob, dict):
+                    cleaned[str(pid)] = dict(blob)
+        self._page_themes = cleaned
+        n_pages = len(self._pages)
+        order = [str(pg.get("id")) for pg in self._pages]
+        for pid, btn in self._tab_buttons.items():
+            btn_accent, btn_style = self._button_config_for(pid)
+            idx = order.index(pid) if pid in order else 0
+            seg_pos = "single" if n_pages <= 1 else ("first" if idx == 0 else ("last" if idx == n_pages - 1 else "middle"))
+            btn.set_visual_config(btn_accent, btn_style, self._pixmap_provider_for(btn_style.get('ex_tab_image', '')), self._preview_mode, seg_pos=seg_pos)
+
+    def set_accent(self, accent: str, tab_style: dict | None = None,
+                   page_themes: dict | None = None) -> None:
         """Re-skin the strip to the dashboard's accent and tab style."""
         accent = str(accent or self._DEFAULT_ACCENT).strip() or self._DEFAULT_ACCENT
         self._accent = accent
         if tab_style is not None:
             self._tab_style = dict(tab_style)
             self._load_bg_media(self._tab_style.get("ex_tab_image", ""))
+        if page_themes is not None:
+            self._page_themes = {
+                str(pid): dict(blob)
+                for pid, blob in page_themes.items()
+                if isinstance(blob, dict)
+            }
+        style_kind = str(self._tab_style.get("ex_tab_style") or "pills").lower()
+        self._row.setSpacing(0 if style_kind == "segmented" else 6)
         self.setStyleSheet(self._qss(accent))
-        for btn in self._tab_buttons.values():
-            btn.set_visual_config(self._accent, self._tab_style, self._current_bg_pixmap, self._preview_mode)
+        n_pages = len(self._pages)
+        order = [str(pg.get("id")) for pg in self._pages]
+        for pid, btn in self._tab_buttons.items():
+            btn_accent, btn_style = self._button_config_for(pid)
+            idx = order.index(pid) if pid in order else 0
+            seg_pos = "single" if n_pages <= 1 else ("first" if idx == 0 else ("last" if idx == n_pages - 1 else "middle"))
+            btn.set_visual_config(btn_accent, btn_style, self._pixmap_provider_for(btn_style.get('ex_tab_image', '')), self._preview_mode, seg_pos=seg_pos)
 
     def set_position(self, position: str, preview: bool = False) -> None:
         """Update horizontal alignment (left/center/right) and preview visibility."""
@@ -454,9 +567,12 @@ class _PageTabBar(QFrame):
         self._pages = list(pages or [])
         self._active_pid = str(active or "")
         self._clear()
+        style_kind = str(self._tab_style.get("ex_tab_style") or "pills").lower()
+        self._row.setSpacing(0 if style_kind == "segmented" else 6)
         if self._hpos in ("center", "right"):
             self._row.addStretch(1)
-        for page in self._pages:
+        n_pages = len(self._pages)
+        for idx, page in enumerate(self._pages):
             pid = str(page.get("id"))
             btn = _ResizableTabButton(self)
             raw_name = page.get("name")
@@ -466,7 +582,9 @@ class _PageTabBar(QFrame):
             btn.setToolTip(
                 "Double-click to rename | right-click for page actions | "
                 "drag bottom-right corner to resize")
-            btn.set_visual_config(self._accent, self._tab_style, self._current_bg_pixmap, self._preview_mode)
+            btn_accent, btn_style = self._button_config_for(pid)
+            seg_pos = "single" if n_pages <= 1 else ("first" if idx == 0 else ("last" if idx == n_pages - 1 else "middle"))
+            btn.set_visual_config(btn_accent, btn_style, self._pixmap_provider_for(btn_style.get('ex_tab_image', '')), self._preview_mode, seg_pos=seg_pos)
             btn.clicked.connect(lambda _checked=False, p=pid: self.page_selected.emit(p))
             btn.resized.connect(self.tab_resized.emit)
             btn.installEventFilter(self)

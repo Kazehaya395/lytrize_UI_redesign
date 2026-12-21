@@ -9,7 +9,7 @@ A slicer is a small, self-describing object::
 Scope
 -----
 ``report``   UNIVERSAL -- once any report-scoped slicer is active, every chart
-             is re-run against the filtered rows (Power BI's model-filter
+             is re-run against the filtered rows (the model-filter model-filter
              behaviour), even charts that never plot the slicer's column.
 ``chart``    only ``target`` (one chart's uid) is filtered
 
@@ -389,7 +389,7 @@ def affected_charts(recipes: dict, slicers: Optional[list],
 
     * A ``report``-scoped slicer is UNIVERSAL -- once one is active, every
       chart is re-run against the filtered rows, even charts that never plot
-      the slicer's column. This is Power BI's model-filter behaviour: a
+      the slicer's column. This is the model-filter model-filter behaviour: a
       ``store_location`` selection must also narrow a chart of Mean qty by
       product_category, because the rows behind it changed.
     * A ``chart``-scoped slicer reaches only its ``target``.

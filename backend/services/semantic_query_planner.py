@@ -551,16 +551,21 @@ def _apply_grouped_time_intel(
         out_df = df_sorted.with_columns(pl.col(alias).fill_null(0.0).cum_sum().over(over_keys).alias(alias))
         return out_df.drop("__ly_ti_ym") if "__ly_ti_ym" in out_df.columns else out_df
     if kind == "qtd":
-        dim_dtype = df_sorted.schema.get(dim_col)
         if dim_dtype is not None and (dim_dtype == pl.Date or isinstance(dim_dtype, pl.Datetime)):
             grp_expr = (pl.col(dim_col).dt.year().cast(pl.Utf8) + pl.lit("-Q") + pl.col(dim_col).dt.quarter().cast(pl.Utf8))
+        elif _parsed_dim is not None:
+            df_sorted = df_sorted.with_columns(
+                (_parsed_dim.dt.year().cast(pl.Utf8) + pl.lit("-Q") + _parsed_dim.dt.quarter().cast(pl.Utf8)).alias("__ly_ti_yq")
+            )
+            grp_expr = pl.col("__ly_ti_yq")
         else:
             parsed = pl.col(dim_col).cast(pl.Utf8).str.slice(0, 10).str.to_date("%Y-%m-%d", strict=False)
             grp_expr = pl.when(parsed.is_not_null()).then(
                 parsed.dt.year().cast(pl.Utf8) + pl.lit("-Q") + parsed.dt.quarter().cast(pl.Utf8)
             ).otherwise(pl.col(dim_col).cast(pl.Utf8).str.slice(0, 7))
         over_keys = [pl.col(p) for p in part_cols] + [grp_expr]
-        return df_sorted.with_columns(pl.col(alias).fill_null(0.0).cum_sum().over(over_keys).alias(alias))
+        out_df = df_sorted.with_columns(pl.col(alias).fill_null(0.0).cum_sum().over(over_keys).alias(alias))
+        return out_df.drop("__ly_ti_yq") if "__ly_ti_yq" in out_df.columns else out_df
     if kind in ("prev_year", "prev_month", "prev_quarter"):
         delta_m = {"prev_year": -12, "prev_quarter": -3, "prev_month": -1}[kind]
         dim_vals = df_sorted[dim_col].to_list()

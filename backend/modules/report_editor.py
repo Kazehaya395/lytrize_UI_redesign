@@ -755,7 +755,7 @@ EDITOR_JS = r"""
 
   /* Arrow keys nudge the selected card; Shift crosses a whole row. A layout
    * tool with no keyboard path is not a finished one -- this is the same
-   * affordance Power BI and Tableau both provide for aligned placement. */
+   * affordance Executive Matrix both provide for aligned placement. */
   function keyNav(ev) {
     var el = document.activeElement;
     if (!el || !el.classList || !el.classList.contains('ly-selected')) return;
@@ -1519,7 +1519,7 @@ EDITOR_JS = r"""
         loL.setAttribute('data-ly-role', 'low');
         var hiL = document.createElement('output');
         hiL.setAttribute('data-ly-role', 'high');
-        /* ONE BOX PER END, ABOVE THE TRACK (Power BI's component). The single
+        /* ONE BOX PER END, ABOVE THE TRACK (the model-filter component). The single
          * "low -> high" echo underneath told you the two dates but not which
          * handle owned which, and it could not be edited. Each end now has its
          * own box sitting over the handle it belongs to, and both are real
@@ -1578,7 +1578,7 @@ EDITOR_JS = r"""
         dates.className = 'ly-range-dates';
         dates.setAttribute('data-ly-range-dates', uidStr);
         dates.style.display = 'none';
-        /* Stack the body: date boxes above, track below (Power BI's order).
+        /* Stack the body: date boxes above, track below (the model-filter order).
          *
          * The canvas wraps a control in .slicer-controls, NOT .slicer-body
          * (that is the exporter's name). Looking only for .slicer-body found
@@ -1662,7 +1662,7 @@ EDITOR_JS = r"""
         rangeBox.__lyPaintFill = lyPaintFill;
         lySync();
         lyPaintFill();
-        /* Power BI's order: the two date boxes ABOVE the track. */
+        /* the model-filter order: the two date boxes ABOVE the track. */
         body.appendChild(ends);
         body.appendChild(rangeBox);
         body.appendChild(dates);
@@ -2036,17 +2036,20 @@ EDITOR_JS = r"""
             }
           });
           try {
-            bridge.slicerChanged(String(idx), JSON.stringify(payload));
+            var encoded = JSON.stringify(payload);
+            var lastMap = window.__lyLastSlicerPayload || (window.__lyLastSlicerPayload = Object.create(null));
+            if (lastMap[String(idx)] === encoded) return;
+            lastMap[String(idx)] = encoded;
+            bridge.slicerChanged(String(idx), encoded);
           } catch (e) {}
         }
-        /* A search box fires per keystroke: debouncing keeps one regen per
-         * word rather than one per letter. Every other control reports
-         * immediately -- change events are already discrete. */
+        /* Debounce both typing (350ms) and discrete changes (60ms) so rapid
+         * multi-slicer interactions never stall QtWebChannel synchronously. */
+        if (timer) clearTimeout(timer);
         if (ctrl.type === 'text' || ctrl.type === 'search' || ctrl.type === undefined) {
-          if (timer) clearTimeout(timer);
           timer = setTimeout(send, 350);
         } else {
-          send();
+          timer = setTimeout(send, 60);
         }
       });
     });
@@ -2513,11 +2516,12 @@ def injection_js(fragments) -> str:
         "      board.appendChild(card);\n"
         "      added.push(card);\n"
         "      if(f.model){\n"
-        "        if(window.__lytrizeRegisterModel) window.__lytrizeRegisterModel(f.key, f.model);\n"
+        "        if(window.__lytrizeRegisterModel) window.__lytrizeRegisterModel(f.key, f.model, true);\n"
         "        if(window.__lytrizeAddModel) window.__lytrizeAddModel(f.key, f.model);\n"
         "        if(window.__lytrizeDrawChart) window.__lytrizeDrawChart(f.key);\n"
         "      }\n"
         "    });\n"
+        "    if(window.__lytrizeCommitModels) window.__lytrizeCommitModels();\n"
         "    added.forEach(function(card){\n"
         "      if(window.__lytrizeDecorateCard) window.__lytrizeDecorateCard(card);\n"
         "    });\n"
@@ -2658,7 +2662,7 @@ def update_charts_js(fragments: list[dict]) -> str:
         "        if(existing.style.top) nextCard.style.top=existing.style.top;\n"
         "        if(existing.style.width) nextCard.style.width=existing.style.width;\n"
         "        if(existing.style.height) nextCard.style.height=existing.style.height;\n"
-        "        var oldCh=existing.querySelector('.chart[id^=\"chart-\"], .table-wrap[id^=\"table-\"]');\n"
+        "        var oldCh=existing.querySelector('.chart[id^=\"chart-\"], .table-model[id^=\"table-\"], .table-wrap[id^=\"table-\"]');\n"
         "        if(oldCh && oldCh.id){\n"
         "          var ok=oldCh.id.replace(/^(chart-|table-)/, '');\n"
         "          if(ok){\n"
@@ -2670,13 +2674,19 @@ def update_charts_js(fragments: list[dict]) -> str:
         "      } else {\n"
         "        board.appendChild(nextCard);\n"
         "      }\n"
+        "      Array.prototype.slice.call(nextCard.querySelectorAll('script')).forEach(function(sc){\n"
+        "        var ns=document.createElement('script');\n"
+        "        ns.textContent=sc.textContent||'';\n"
+        "        if(sc.parentNode) sc.parentNode.replaceChild(ns, sc);\n"
+        "      });\n"
         "      updatedCards.push(nextCard);\n"
         "      if(f.model){\n"
-        "        if(window.__lytrizeRegisterModel) window.__lytrizeRegisterModel(f.key, f.model);\n"
+        "        if(window.__lytrizeRegisterModel) window.__lytrizeRegisterModel(f.key, f.model, true);\n"
         "        if(window.__lytrizeAddModel) window.__lytrizeAddModel(f.key, f.model);\n"
         "        if(window.__lytrizeDrawChart) window.__lytrizeDrawChart(f.key);\n"
         "      }\n"
         "    });\n"
+        "    if(window.__lytrizeCommitModels) window.__lytrizeCommitModels();\n"
         "    if(oldKeys.length && window.__lytrizeRemoveWorkerModels){\n"
         "      window.__lytrizeRemoveWorkerModels(oldKeys);\n"
         "    }\n"

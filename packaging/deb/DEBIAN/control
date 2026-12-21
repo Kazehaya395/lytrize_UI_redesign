@@ -13,5 +13,5 @@ Description: Lytrize — Offline Desktop Analytics
  Features: distribution analysis, time series, correlation, outlier
  detection, categorical charts, map plots, and more.
  .
- Fully offline — no internet connection, no cloud account, and no
- telemetry. All data stays on this device.
+ Offline-first — 100% local by default; optional Google Drive,
+ OneDrive, SharePoint, and satellite basemaps when explicitly enabled.

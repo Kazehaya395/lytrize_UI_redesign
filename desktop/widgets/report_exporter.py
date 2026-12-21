@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import logging
 import re
+import os
 import tempfile
 import time
 from pathlib import Path
@@ -168,8 +169,18 @@ class OffscreenPdfExporter:
         self._safe_file = safe_file or "dashboard"
         self._finished = False
 
-        tmp_dir = Path(tempfile.gettempdir()) / "lytrize_pdf_export"
+        try:
+            from modules.runtime_paths import app_cache_dir
+            tmp_dir = app_cache_dir() / "pdf_export"
+        except Exception:
+            uid_tag = f"_{os.getuid()}" if hasattr(os, "getuid") else ""
+            tmp_dir = Path(tempfile.gettempdir()) / f"lytrize_pdf_export{uid_tag}"
         tmp_dir.mkdir(parents=True, exist_ok=True)
+        if os.name == "posix":
+            try:
+                os.chmod(tmp_dir, 0o700)
+            except OSError:
+                pass
         html_path = tmp_dir / f"{self._safe_file}_print.html"
         html_export = _inject_export_mode_flag(html)
         html_path.write_text(html_export, encoding="utf-8")
@@ -332,8 +343,18 @@ class OffscreenPngExporter:
         self._page_idx = 0
         self._captures = []
 
-        tmp_dir = Path(tempfile.gettempdir()) / "lytrize_png_export"
+        try:
+            from modules.runtime_paths import app_cache_dir
+            tmp_dir = app_cache_dir() / "png_export"
+        except Exception:
+            uid_tag = f"_{os.getuid()}" if hasattr(os, "getuid") else ""
+            tmp_dir = Path(tempfile.gettempdir()) / f"lytrize_png_export{uid_tag}"
         tmp_dir.mkdir(parents=True, exist_ok=True)
+        if os.name == "posix":
+            try:
+                os.chmod(tmp_dir, 0o700)
+            except OSError:
+                pass
         html_path = tmp_dir / f"{self._safe_file}_render.html"
         html_export = _inject_export_mode_flag(html)
         html_path.write_text(html_export, encoding="utf-8")

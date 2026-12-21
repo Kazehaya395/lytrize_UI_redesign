@@ -36,16 +36,13 @@ else
         sed -i "s|^version = .*|version = $FULL_VER|" "$VENV/pyvenv.cfg" 2>/dev/null || true
     fi
 
-    # If the venv was built with a different Python minor version, create a
-    # lib/python3.Y → lib/python3.X symlink so packages are found.
+    # Warn loudly instead of creating an ABI-breaking Python minor-version symlink.
     if [ -n "$PYTHON_VER" ]; then
         VENV_LIB="$VENV/lib"
         BUILD_PYVER="$(ls "$VENV_LIB" 2>/dev/null \
             | grep -E '^python[0-9]+\.[0-9]+$' | head -1 | sed 's/^python//')"
         if [ -n "$BUILD_PYVER" ] && [ "$BUILD_PYVER" != "$PYTHON_VER" ]; then
-            echo "  Note: built with Python $BUILD_PYVER, target is $PYTHON_VER — creating compat link."
-            ln -sfn "$VENV_LIB/python${BUILD_PYVER}" \
-                    "$VENV_LIB/python${PYTHON_VER}" 2>/dev/null || true
+            echo "WARNING: Lytrize venv was built with Python $BUILD_PYVER, but system python3 is $PYTHON_VER; binary extensions require matching minor version." >&2
         fi
     fi
 fi
@@ -65,7 +62,7 @@ find "$VENV" -type f \( -name 'QtWebEngineProcess' -o -path '*/Qt/libexec/*' -o 
 TARGET_USER="${SUDO_USER:-}"
 if [ -n "$TARGET_USER" ] && [ "$TARGET_USER" != "root" ]; then
     USER_HOME="$(getent passwd "$TARGET_USER" 2>/dev/null | cut -d: -f6)"
-    if [ -n "$USER_HOME" ] && [ -d "$USER_HOME" ]; then
+    if [ -n "$USER_HOME" ] && [ -d "$USER_HOME" ] && [ ! -L "$USER_HOME/.local" ] && [ ! -L "$USER_HOME/.local/share" ] && [ ! -L "$USER_HOME/.local/share/lytrize" ]; then
         mkdir -p "$USER_HOME/.local/share/lytrize"
         chown "$TARGET_USER" "$USER_HOME/.local/share/lytrize" 2>/dev/null || true
     fi
@@ -91,10 +88,16 @@ if [ -f "$ICON_SRC" ]; then
     cp "$ICON_SRC" /usr/share/pixmaps/lytrize.png                     2>/dev/null || true
 fi
 
-# ── 6. Refresh caches ─────────────────────────────────────────────────────────
+# ── 6. Refresh caches (icons, desktop entries, and system + user fonts) ───────
 gtk-update-icon-cache -f -t /usr/share/icons/hicolor 2>/dev/null || true
 update-desktop-database /usr/share/applications      2>/dev/null || true
 xdg-desktop-menu forceupdate                         2>/dev/null || true
+if command -v fc-cache >/dev/null 2>&1; then
+    fc-cache -f >/dev/null 2>&1 || true
+    if [ -n "${TARGET_USER:-}" ] && [ "$TARGET_USER" != "root" ]; then
+        su - "$TARGET_USER" -c 'fc-cache -f' >/dev/null 2>&1 || true
+    fi
+fi
 
 echo "Lytrize installed successfully."
 echo "Launch from your application menu or run: lytrize"

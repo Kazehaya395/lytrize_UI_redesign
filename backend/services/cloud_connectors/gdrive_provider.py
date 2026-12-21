@@ -192,9 +192,9 @@ class GoogleDriveProvider(CloudProvider):
         picker_api_key: Optional[str] = None,
     ) -> None:
         """Initialize the instance and its state."""
-        self._store = token_store
+        self._store = token_store or LocalTokenStore()
         self._auth_lock = threading.RLock()
-        self._auth_epoch = 0 or LocalTokenStore()
+        self._auth_epoch = 0
         self._client_id = client_id if client_id is not None else creds.get_google_client_id()
         self._client_secret = client_secret if client_secret is not None else creds.get_google_client_secret()
         self._picker_api_key = picker_api_key if picker_api_key is not None else creds.get_google_picker_api_key()

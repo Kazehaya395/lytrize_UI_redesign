@@ -99,9 +99,9 @@ METRIC_FUNCTION_DOCS: Dict[str, str] = {
     "AVERAGEX": "AVERAGEX(Table, expr) — row-level expression average across Table",
     "MINX": "MINX(Table, expr) — row-level expression minimum across Table",
     "MAXX": "MAXX(Table, expr) — row-level expression maximum across Table",
-    "CALCULATE": "CALCULATE(expr, cond1[, cond2...]) — Power BI alias for FILTER(expr, cond1 AND cond2)",
-    "DISTINCTCOUNT": "DISTINCTCOUNT(col) — Power BI alias for COUNT_DISTINCT(col)",
-    "COUNTROWS": "COUNTROWS(Table) — Power BI alias for COUNT_ROWS(Table)",
+    "CALCULATE": "CALCULATE(expr, cond1[, cond2...]) — Alias for FILTER(expr, cond1 AND cond2)",
+    "DISTINCTCOUNT": "DISTINCTCOUNT(col) — Alias for COUNT_DISTINCT(col)",
+    "COUNTROWS": "COUNTROWS(Table) — Alias for COUNT_ROWS(Table)",
     "RELATED": "RELATED(Table.Col) — reference a linked lookup table column inside a row-level expression or filter",
     "ALLSELECTED": "ALLSELECTED(expr) — ignore chart grouping while keeping active report slicers (% of Filtered Total)",
     "KEEPFILTERS": "KEEPFILTERS(cond) — inside CALCULATE(), intersect with active slicers instead of overriding them",
@@ -1050,7 +1050,7 @@ def compile_metric(
                         raise MetricSyntaxError("COUNT_IF(condition) or COUNT_IF(Table, condition) requires 1 or 2 arguments.")
                     return _add_leaf("count_rows", tbl, None, _and_conditions(extra_cond, cond_ast), ignore_all, ignore_dims, ignore_grouping_only=ignore_grouping_only, override_dims=override_dims, time_intel=time_intel, use_relationship=use_relationship)
 
-                # Explicit Power BI-style iterators: SUMX/AVERAGEX/AVGX/MINX/MAXX(Table, row_expr)
+                # Explicit table iterators: SUMX/AVERAGEX/AVGX/MINX/MAXX(Table, row_expr)
                 if agg_key in ("sumx", "avgx", "minx", "maxx"):
                     if len(args) != 2:
                         raise MetricSyntaxError(f"{fn}(Table, expression) requires exactly 2 arguments.")

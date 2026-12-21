@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 from services.connector_plugins import ConnectorSpec
 from services.data_source import DataSourceError, SqlSource
@@ -141,12 +141,15 @@ class DuckDBSource(SqlSource):
         agg: str,
         metric_col: str = "",
         where: Optional[str] = None,
+        filters: Optional[list[tuple[str, str, Any]]] = None,
     ):
         """Execute a validated GROUP BY pushdown directly in DuckDB."""
         import duckdb
 
         db_path = self._resolve_duckdb_path()
-        sql = self.aggregate_query(group_col, agg, metric_col=metric_col, where=where)
+        sql = self.aggregate_query(
+            group_col, agg, metric_col=metric_col, where=where, filters=filters
+        )
         con = duckdb.connect(str(db_path), read_only=True)
         try:
             return con.execute(sql).pl()

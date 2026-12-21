@@ -60,15 +60,9 @@ def _resolve_db_path() -> str:
     env_path = os.environ.get("LYTRIZE_DB_PATH")
     if env_path:
         return env_path
-    home_dir = _pathlib.Path.home() / ".local" / "share" / "lytrize"
     try:
-        home_dir.mkdir(parents=True, exist_ok=True)
-        if os.name == "posix":
-            try:
-                os.chmod(home_dir, 0o700)
-            except OSError:
-                pass
-        return str(home_dir / "lytrize.db")
+        from modules.runtime_paths import app_data_dir
+        return str(app_data_dir() / "lytrize.db")
     except Exception:
         uid_tag = f"_{os.getuid()}" if hasattr(os, "getuid") else ""
         fallback = _pathlib.Path(_tempfile.gettempdir()) / f"lytrize{uid_tag}"

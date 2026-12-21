@@ -884,17 +884,22 @@ class DataCleanerPanel(QWidget):
         replace = self.txt_replace.text()
         use_regex = self.chk_find_regex.isChecked()
         ci = self.chk_find_ci.isChecked()
+        df_snap = self._df
+        self._retire_active_worker()
         self._set_processing(True, "find")
-        self._worker = TransformWorker(self._compute_find_replace, col, find, replace, use_regex, ci)
+        self._worker = TransformWorker(self._compute_find_replace, col, find, replace, use_regex, ci, df_snap)
         self._worker.finished_ok.connect(self._on_find_replace_finished)
         self._worker.failed.connect(self._on_worker_failed)
+        self._worker.finished.connect(self._worker.deleteLater)
         self._worker.start()
 
-    def _compute_find_replace(self, col: str, find: str, replace: str, use_regex: bool, ci: bool):
-        """Compute find/replace (runs in worker thread)."""
-        src_series = self._df[col].cast(pl.String)
+    def _compute_find_replace(self, col: str, find: str, replace: str, use_regex: bool, ci: bool,
+                              df: Optional[pl.DataFrame] = None):
+        """Compute find/replace using a main-thread DataFrame snapshot."""
+        base_df = self._df if df is None else df
+        src_series = base_df[col].cast(pl.String)
         result = find_replace_preview(src_series, find, replace, use_regex, ci)
-        return apply_column_update(self._df, col, result)
+        return apply_column_update(base_df, col, result)
 
     def _on_find_replace_finished(self, new_df: pl.DataFrame) -> None:
         """Handle successful find/replace."""
@@ -1396,6 +1401,7 @@ class DataCleanerPanel(QWidget):
                 self._worker = TransformWorker(self._compute_str_op, col, op, spec, df_snap)
                 self._worker.finished_ok.connect(self._on_str_op_finished)
                 self._worker.failed.connect(self._on_worker_failed)
+                self._worker.finished.connect(self._worker.deleteLater)
                 self._worker.start()
                 return
         elif op == OP_CONCAT:
@@ -1436,6 +1442,7 @@ class DataCleanerPanel(QWidget):
         self._worker = TransformWorker(self._compute_str_op, col, op, spec, df_snap)
         self._worker.finished_ok.connect(self._on_str_op_finished)
         self._worker.failed.connect(self._on_worker_failed)
+        self._worker.finished.connect(self._worker.deleteLater)
         self._worker.start()
 
     def _on_split_part_changed(self, part_text: str) -> None:
@@ -1766,6 +1773,7 @@ class DataCleanerPanel(QWidget):
         self._worker = TransformWorker(self._compute_numeric_clean, col, op_key, kwargs, df_snap)
         self._worker.finished_ok.connect(self._on_numeric_clean_finished)
         self._worker.failed.connect(self._on_worker_failed)
+        self._worker.finished.connect(self._worker.deleteLater)
         self._worker.start()
 
     def _compute_numeric_clean(self, col: str, op_key: str,
@@ -2107,9 +2115,25 @@ class DataCleanerPanel(QWidget):
             try:
                 prev.requestInterruption()
                 prev.quit()
-                prev.wait(1000)
             except Exception:
                 pass
+            if prev.isRunning():
+                retiring = getattr(self, "_retiring_workers", None)
+                if retiring is None:
+                    retiring = []
+                    self._retiring_workers = retiring
+                retiring.append(prev)
+                def _drop_retired(w=prev) -> None:
+                    try:
+                        retiring.remove(w)
+                    except ValueError:
+                        pass
+                try:
+                    prev.finished.connect(_drop_retired)
+                    if not prev.isRunning():
+                        _drop_retired()
+                except Exception:
+                    pass
         self._worker = None
 
     def cancel_workers(self) -> None:

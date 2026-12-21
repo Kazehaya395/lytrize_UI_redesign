@@ -7,7 +7,7 @@ mkdir -p "$LOG_DIR" 2>/dev/null || true
 if [ -d "$LOG_DIR" ] && [ -w "$LOG_DIR" ]; then
     LOG="$LOG_DIR/launch.log"
 else
-    LOG="/tmp/lytrize-launch-${UID:-$(id -u)}.log"
+    LOG="$(mktemp -t lytrize-launch.XXXXXX.log 2>/dev/null || echo /dev/null)"
 fi
 
 # ── Sanity checks ─────────────────────────────────────────────────────────────
@@ -22,10 +22,9 @@ if [ ! -x "$VENV/bin/python" ] && [ ! -L "$VENV/bin/python" ]; then
     exit 1
 fi
 
-# ── PYTHONPATH — guarantee packages are found regardless of Python version ────
-# The venv packages live in lib/python3.X/site-packages where 3.X is the build
-# version.  Setting PYTHONPATH explicitly bypasses venv autodiscovery entirely,
-# so the app works even when the target Python minor version differs.
+# ── PYTHONPATH — ensure venv site-packages resolve cleanly ───────────────────
+# Note: binary extensions (Polars, PyArrow, DuckDB, PySide6) require a matching
+# Python minor version with the build environment.
 SITE_PKG="$(find "$VENV/lib" -maxdepth 2 -name site-packages -type d 2>/dev/null | head -1)"
 if [ -n "$SITE_PKG" ]; then
     export PYTHONPATH="$SITE_PKG${PYTHONPATH:+:$PYTHONPATH}"

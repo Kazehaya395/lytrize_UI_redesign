@@ -1370,7 +1370,7 @@ class AnalysisPage(QWidget):
         # enabled (looking like unsaved changes) right after a Re-Generate.
         self.config_panel.reset_dirty()
         self._update_regen_state()
-        self.bridge.save_draft()
+        QTimer.singleShot(0, self.bridge.save_draft)
 
     def _on_generate_failed(self, error: str) -> None:
         """Handle chart generation failure from the worker."""

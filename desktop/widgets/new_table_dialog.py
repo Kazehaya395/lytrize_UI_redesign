@@ -1,4 +1,4 @@
-"""desktop/widgets/new_table_dialog.py -- Power BI-style New / Derived Table Builder.
+"""desktop/widgets/new_table_dialog.py -- executive New / Derived Table Builder.
 
 Supports creating (or editing) derived tables from either a single imported
 dataset or multi-table ``RelationshipModel`` tables across 6 modes:

@@ -322,7 +322,7 @@ class CombineDatasetsDialog(QDialog):
         j_lay.addWidget(self._join_scroll, stretch=1)
         self.tabs.addTab(join_tab, get_icon("unify.join"), "Merge Columns (Join)")
 
-        # Tab 2: Tableau-style Relationship Model (Star Schema)
+        # Tab 2: logical Relationship Model (Star Schema)
         model_tab = self._build_relationship_tab()
         self.tabs.addTab(model_tab, get_icon("unify.model"), "Relationship Model (Star Schema)")
 
@@ -456,7 +456,7 @@ class CombineDatasetsDialog(QDialog):
         bar.addStretch(1)
         lay.addLayout(bar)
 
-        # Interactive Power BI-style Star Schema Canvas (drag column-to-column to link)
+        # Interactive executive Star Schema Canvas (drag column-to-column to link)
         self.rel_canvas = RelationshipCanvas(tab)
         self.rel_canvas.relationship_selected.connect(self._on_canvas_rel_selected)
         self.rel_canvas.link_requested.connect(self._on_canvas_link_requested)
@@ -1414,7 +1414,7 @@ class CombineDatasetsDialog(QDialog):
         self._load_selected_rel_into_editor()
 
     def _redraw_relationship_canvas(self, saved_positions=None) -> None:
-        """Render current tables, roles, and real relationships on the Power BI Model View canvas."""
+        """Render current tables, roles, and real relationships on the Lytrize Model View canvas."""
         tables = [
             {
                 "name": s["name"],
@@ -1527,7 +1527,7 @@ class CombineDatasetsDialog(QDialog):
         self._redraw_relationship_canvas()
 
     def _on_canvas_link_requested(self, ft: str, fc: str, tt: str, tc: str) -> None:
-        """Handle Power BI-style column-to-column drag-and-drop link creation on the canvas."""
+        """Handle executive column-to-column drag-and-drop link creation on the canvas."""
         self._create_link_with_diagnostics(ft, fc, tt, tc)
 
     def _on_canvas_toggle_table_role(self, table_name: str) -> None:
@@ -1573,7 +1573,7 @@ class CombineDatasetsDialog(QDialog):
         self._on_remove_relationship()
 
     def _on_auto_detect_relationships(self) -> None:
-        """Run Power BI-grade Star Schema auto-detection across all loaded tables."""
+        """Run executive Star Schema auto-detection across all loaded tables."""
         if len(self._sources) < 2:
             self.lbl_rel_diag.setText("Add at least 2 tables first to auto-detect relationships.")
             return
@@ -1640,7 +1640,7 @@ class CombineDatasetsDialog(QDialog):
         self._open_create_relationship_dialog()
 
     def _open_create_relationship_dialog(self, default_from: str = "") -> None:
-        """Modal Power BI-style Create Relationship dialog with live cardinality preview."""
+        """Modal executive Create Relationship dialog with live cardinality preview."""
         if len(self._sources) < 2:
             self.lbl_rel_diag.setText("Add at least 2 tables before creating a relationship.")
             return

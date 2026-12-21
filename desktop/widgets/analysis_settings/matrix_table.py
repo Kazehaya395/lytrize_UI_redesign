@@ -1,4 +1,4 @@
-"""Pivot Table settings -- Power BI & Tableau grade Matrix layout controls.
+"""Pivot Table settings -- Executive Matrix & Pivot layout controls.
 
 Why it subclasses ``MatrixHeatmapSettings``
 -----------------------------------------
@@ -10,7 +10,7 @@ here.
 """
 from __future__ import annotations
 
-from PySide6.QtWidgets import QCheckBox, QComboBox
+from PySide6.QtWidgets import QCheckBox, QComboBox, QLineEdit
 
 from .base import cap_widget, color_swatch, grid_row, slider_with_readout
 from .matrix_heatmap import MatrixHeatmapSettings
@@ -18,16 +18,16 @@ from .matrix_heatmap import MatrixHeatmapSettings
 TABLE_ALIGNS = ["left", "center", "right"]
 TABLE_NUM_FORMATS = [",.2f", ",.1f", ",.0f", ".2f", ".1f", ".0f"]
 
-# Power BI / Tableau conditional formatting modes (label, internal key)
+# Conditional formatting modes (label, internal key)
 TABLE_STYLE_MODES = [
-    ("Clean (Power BI)", "clean"),
-    ("Heat Scale (Tableau)", "heat"),
-    ("Data Bars (Power BI)", "data_bars"),
+    ("Clean Grid", "clean"),
+    ("Heat Scale", "heat"),
+    ("Data Bars", "data_bars"),
 ]
 _STYLE_LABEL_TO_KEY = {lbl: key for lbl, key in TABLE_STYLE_MODES}
 _STYLE_KEY_TO_LABEL = {key: lbl for lbl, key in TABLE_STYLE_MODES}
 
-# Power BI / Tableau "Show Values As" calculation modes (label, internal key)
+# "Show Values As" calculation modes (label, internal key)
 TABLE_SHOW_VALUES_MODES = [
     ("Actual Values", "actual"),
     ("% of Row Total", "pct_row"),
@@ -100,7 +100,7 @@ class MatrixTableSettings(MatrixHeatmapSettings):
             setattr(self, attr, sw)
             self._add_option_row(root, grid_row(label, sw), column_index=0)
 
-        # -- Right column: Header height, alignment, format, Power BI/Tableau options
+        # -- Right column: Header height, alignment, format, Matrix options
         thh = slider_with_readout(
             20, 60, int(self._layout_opts.get("table_header_height", 32)),
         )
@@ -126,12 +126,38 @@ class MatrixTableSettings(MatrixHeatmapSettings):
             setattr(self, attr, cb)
             self._add_option_row(root, grid_row(label, cb))
 
+        _hdr_lbl_map = self._layout_opts.get("table_header_labels")
+        _hdr_lbl_txt = (
+            ", ".join(f"{k}={v}" for k, v in _hdr_lbl_map.items())
+            if isinstance(_hdr_lbl_map, dict)
+            else str(_hdr_lbl_map or "")
+        )
+        self._le_hdr_labels = QLineEdit(_hdr_lbl_txt)
+        cap_widget(self._le_hdr_labels, 260)
+        self._le_hdr_labels.setPlaceholderText("old=new, Overall Average=Total")
+        self._le_hdr_labels.setToolTip(
+            "Rename table header values using comma-separated pairs:\n"
+            "old=new, old2=new2 (e.g. Astoria=NYC, Overall Average=Total)"
+        )
+        def _on_hdr_labels_changed(raw: str) -> None:
+            parsed: dict[str, str] = {}
+            for chunk in str(raw or "").split(","):
+                if "=" in chunk:
+                    old_k, new_v = chunk.split("=", 1)
+                    old_k = old_k.strip()
+                    new_v = new_v.strip()
+                    if old_k and new_v:
+                        parsed[old_k] = new_v
+            self._set_layout(table_header_labels=parsed)
+        self._le_hdr_labels.textChanged.connect(_on_hdr_labels_changed)
+        self._add_option_row(root, grid_row("Header labels", self._le_hdr_labels))
+
         # -- Cell conditional formatting mode (Clean / Heat Scale / Data Bars)
         style_cb = QComboBox()
         cap_widget(style_cb, 200)
         style_cb.addItems([lbl for lbl, _ in TABLE_STYLE_MODES])
         init_mode = _resolve_style_mode(self._layout_opts)
-        style_cb.setCurrentText(_STYLE_KEY_TO_LABEL.get(init_mode, "Clean (Power BI)"))
+        style_cb.setCurrentText(_STYLE_KEY_TO_LABEL.get(init_mode, "Clean Grid"))
 
         def _on_style_mode(text: str) -> None:
             mode_key = _STYLE_LABEL_TO_KEY.get(str(text), "clean")
@@ -151,7 +177,7 @@ class MatrixTableSettings(MatrixHeatmapSettings):
         self._sw_heat = heat_sw
         self._add_option_row(root, grid_row("Accent color", heat_sw))
 
-        # -- Pivot-specific Power BI / Tableau features -----------------------
+        # -- Pivot-specific Matrix features -----------------------------------
         if self.supports_row_hierarchy:
             val_cb = QComboBox()
             cap_widget(val_cb, 200)
@@ -248,7 +274,7 @@ class MatrixTableSettings(MatrixHeatmapSettings):
             try:
                 mode_key = _resolve_style_mode(opts)
                 style_cb.blockSignals(True)
-                style_cb.setCurrentText(_STYLE_KEY_TO_LABEL.get(mode_key, "Clean (Power BI)"))
+                style_cb.setCurrentText(_STYLE_KEY_TO_LABEL.get(mode_key, "Clean Grid"))
                 style_cb.blockSignals(False)
             except Exception:
                 pass
@@ -273,6 +299,17 @@ class MatrixTableSettings(MatrixHeatmapSettings):
                     ck.blockSignals(False)
                 except Exception:
                     pass
+        le_hl = getattr(self, "_le_hdr_labels", None)
+        if le_hl is not None:
+            raw_hl = opts.get("table_header_labels")
+            txt_hl = (
+                ", ".join(f"{k}={v}" for k, v in raw_hl.items())
+                if isinstance(raw_hl, dict)
+                else str(raw_hl or "")
+            )
+            le_hl.blockSignals(True)
+            le_hl.setText(txt_hl)
+            le_hl.blockSignals(False)
 
     def collect_layout(self):
         """Collect all table & Pivot Matrix styling controls."""
@@ -325,6 +362,19 @@ class MatrixTableSettings(MatrixHeatmapSettings):
         if val_cb is not None:
             try:
                 opts["table_show_values_as"] = _VALUES_LABEL_TO_KEY.get(str(val_cb.currentText()), "actual")
+            except Exception:
+                pass
+        le_hl = getattr(self, "_le_hdr_labels", None)
+        if le_hl is not None:
+            try:
+                parsed_hl: dict[str, str] = {}
+                for chunk in str(le_hl.text() or "").split(","):
+                    if "=" in chunk:
+                        old_k, new_v = chunk.split("=", 1)
+                        old_k, new_v = old_k.strip(), new_v.strip()
+                        if old_k and new_v:
+                            parsed_hl[old_k] = new_v
+                opts["table_header_labels"] = parsed_hl
             except Exception:
                 pass
         for attr, key in (

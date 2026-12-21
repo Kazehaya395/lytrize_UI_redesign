@@ -1,10 +1,10 @@
-"""desktop/widgets/relationship_canvas.py -- Power BI-style Interactive Star Schema Canvas.
+"""desktop/widgets/relationship_canvas.py -- executive Interactive Star Schema Canvas.
 
 Renders logical tables as draggable rounded cards connected by curved cubic
 Bezier relationship lines displaying join keys, ``1`` / ``*`` endpoint badges,
 and filter direction. Supports:
   - Dragging a column row from one table card onto another table's column to
-    create a relationship directly on the canvas (Power BI Model View UX).
+    create a relationship directly on the canvas (Lytrize Model View UX).
   - Dragging table headers to reposition cards.
   - Right-click context menus on tables (toggle FACT/DIM, set primary, create
     link, delete table) and on relationship lines (toggle active, delete).
@@ -105,7 +105,7 @@ def _canvas_palette(dark: Optional[bool] = None) -> dict[str, str]:
 
 
 def _card_endpoints(cardinality: str) -> Tuple[str, str]:
-    """Return Power BI endpoint markers ``(from_marker, to_marker)`` for a cardinality code."""
+    """Return Lytrize endpoint markers ``(from_marker, to_marker)`` for a cardinality code."""
     c = str(cardinality or "N:1").strip().upper()
     if c in ("N:1", "MANY_TO_ONE"):
         return ("*", "1")
@@ -293,7 +293,7 @@ class _TableNode(QGraphicsObject):
         super().mouseReleaseEvent(event)
 
     def contextMenuEvent(self, event) -> None:
-        """Show Power BI-style table card context menu."""
+        """Show executive table card context menu."""
         if self._canvas is None:
             return
         menu = QMenu()
@@ -460,7 +460,7 @@ class _TableNode(QGraphicsObject):
 
 
 class _NoodleEdge(QGraphicsPathItem):
-    """Curved Power BI-style relationship line with ``1``/``*`` endpoints and midpoint pill."""
+    """Curved executive relationship line with ``1``/``*`` endpoints and midpoint pill."""
 
     def __init__(
         self,
@@ -596,7 +596,7 @@ class _NoodleEdge(QGraphicsPathItem):
         event.accept()
 
     def contextMenuEvent(self, event) -> None:
-        """Show Power BI-style relationship context menu."""
+        """Show executive relationship context menu."""
         if self._canvas is None:
             return
         if callable(self._on_select):
@@ -635,7 +635,7 @@ class _NoodleEdge(QGraphicsPathItem):
         painter.setBrush(Qt.NoBrush)
         painter.drawPath(self.path())
 
-        # Power BI endpoint cardinality badges ("1" / "*")
+        # Lytrize endpoint cardinality badges ("1" / "*")
         m_from, m_to = _card_endpoints(self.cardinality)
         badge_font = QFont()
         badge_font.setPointSize(7)
@@ -682,7 +682,7 @@ class _NoodleEdge(QGraphicsPathItem):
 
 
 class RelationshipCanvas(QGraphicsView):
-    """Interactive Power BI-style Star Schema Model View canvas."""
+    """Interactive executive Star Schema Model View canvas."""
 
     relationship_selected = Signal(str)
     link_requested = Signal(str, str, str, str)  # from_table, from_col, to_table, to_col
@@ -753,7 +753,7 @@ class RelationshipCanvas(QGraphicsView):
         dims: List[str],
         facts: List[str],
     ) -> Dict[str, Tuple[float, float]]:
-        """Compute clean Power BI Star Schema positions: DIMs centered in top row, FACTs in bottom row."""
+        """Compute clean Lytrize Star Schema positions: DIMs centered in top row, FACTs in bottom row."""
         pitch_x = 270.0
         card_w = _TableNode.WIDTH
         pos: Dict[str, Tuple[float, float]] = {}
@@ -775,7 +775,7 @@ class RelationshipCanvas(QGraphicsView):
         return pos
 
     def auto_arrange(self) -> None:
-        """Recompute clean Power BI Star Schema positions (DIMs top row, FACTs bottom row)."""
+        """Recompute clean Lytrize Star Schema positions (DIMs top row, FACTs bottom row)."""
         self._saved_positions.clear()
         dims = [name for name, n in self._nodes.items() if n.role == "dim"]
         facts = [name for name, n in self._nodes.items() if n.role == "fact"]

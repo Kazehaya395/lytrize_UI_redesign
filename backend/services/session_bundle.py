@@ -54,6 +54,11 @@ def _bundle_dir() -> Path:
     from modules.database import DB_PATH
     root = Path(DB_PATH).resolve().parent / _SUBDIR
     root.mkdir(parents=True, exist_ok=True)
+    if os.name == "posix":
+        try:
+            os.chmod(root, 0o700)
+        except OSError:
+            pass
     return root
 
 
@@ -180,6 +185,11 @@ def save_dataset(df: Optional[pd.DataFrame]) -> tuple[str, str]:
             if target.exists():
                 tmp.unlink(missing_ok=True)
             else:
+                if os.name == "posix":
+                    try:
+                        os.chmod(tmp, 0o600)
+                    except OSError:
+                        pass
                 tmp.replace(target)
             _last_save_store(df, key, frame_hash, uri)
             return frame_hash, uri
@@ -189,15 +199,25 @@ def save_dataset(df: Optional[pd.DataFrame]) -> tuple[str, str]:
     try:
         if len(df) == 0:
             return "", ""
-        frame_hash = _frame_hash(df)
+        import uuid as _uuid
+        root = _bundle_dir()
+        tmp = root / f".pandas-{os.getpid()}-{_uuid.uuid4().hex[:10]}.parquet.tmp"
+        df.to_parquet(tmp, index=False)
+        digest = hashlib.sha256()
+        with tmp.open("rb") as saved:
+            for chunk in iter(lambda: saved.read(1024 * 1024), b""):
+                digest.update(chunk)
+        frame_hash = digest.hexdigest()
         uri = f"{frame_hash}.parquet"
-        path = _bundle_dir() / uri
-        if not path.exists():
-            # Write to a temp file then atomically replace, so an interrupted
-            # save cannot leave a half-written parquet that a later open reads
-            # as corrupt.
-            tmp = path.with_suffix(".parquet.tmp")
-            df.to_parquet(tmp, index=False)
+        path = root / uri
+        if path.exists():
+            tmp.unlink(missing_ok=True)
+        else:
+            if os.name == "posix":
+                try:
+                    os.chmod(tmp, 0o600)
+                except OSError:
+                    pass
             tmp.replace(path)
         return frame_hash, uri
     except Exception as exc:
@@ -229,9 +249,10 @@ def save_polars_dataset(dataset) -> tuple[str, str]:
         if hit is not None:
             log.debug("session_bundle: dataset unchanged, reusing %s", hit[1])
             return hit
-        temporary = root / (".polars-" + hashlib.sha256(
-            (dataset.source + dataset.revision).encode("utf-8")).hexdigest()[:16]
-            + ".parquet.tmp")
+        import uuid as _uuid
+        temporary = root / (
+            f".polars-{os.getpid()}-{_uuid.uuid4().hex[:10]}.parquet.tmp"
+        )
         dataset.frame.sink_parquet(temporary)
         digest = hashlib.sha256()
         with temporary.open("rb") as saved:
@@ -243,6 +264,11 @@ def save_polars_dataset(dataset) -> tuple[str, str]:
         if target.exists():
             temporary.unlink(missing_ok=True)
         else:
+            if os.name == "posix":
+                try:
+                    os.chmod(temporary, 0o600)
+                except OSError:
+                    pass
             temporary.replace(target)
         _last_save_store(dataset, key, frame_hash, uri)
         return frame_hash, uri
