@@ -235,3 +235,9 @@ Always verify `tests/test_packaging_and_contracts.py` passes before cutting a re
 | Unreadable Light/Dark `QToolTip` backgrounds | Remove bare `background: transparent;` on parent containers; scope QSS by class or `#objectName`. |
 | `QWebEngineView` fails in headless Linux CI | Export `QT_QPA_PLATFORM=offscreen` and `QTWEBENGINE_CHROMIUM_FLAGS="--no-sandbox"`. |
 | Platform-scope documentation contract test fails | Keep all docs and README focused strictly on Windows and Linux. |
+
+---
+
+## 11. AI-Assisted Development Disclosure
+
+For transparency: Lytrize was developed at **zero paid token cost** using only free and lower-tier AI assistants alongside extensive manual debugging, bug fixing, architecture review, and hands-on testing. No paid flagship models were used, and **no Claude Code or Codex** was used at any point in development. Every change is verified locally against the live checkout, tests, and desktop UI before shipping.

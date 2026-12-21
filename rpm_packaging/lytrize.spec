@@ -4,7 +4,7 @@ Release:        1%{?dist}
 Summary:        Offline desktop analytics — CSV and Excel to interactive dashboards
 BuildArch:      x86_64
 
-License:        MIT
+License:        LicenseRef-MITNC-1.0
 URL:            https://github.com/lytrize/lytrize-desktop
 
 # ── QA overrides ─────────────────────────────────────────────────────────────

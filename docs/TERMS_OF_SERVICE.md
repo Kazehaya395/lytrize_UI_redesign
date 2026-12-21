@@ -16,7 +16,7 @@ By downloading, installing, or using **Lytrize Analytics Desktop** ("Lytrize"), 
 
 ## 2. License & Open-Source Software
 
-Lytrize is distributed under the **MIT License** (see the `LICENSE` file in the repository). Subject to the terms of that license, you may use, copy, modify, and distribute the software on your devices for personal, educational, or commercial analytics workflows.
+Lytrize is distributed under the **MIT + NO CLAUDE License (MITNC-1.0)** (`LicenseRef-MITNC-1.0`; see the `LICENSE` file in the repository). Subject to the terms and exclusions of that license, you may use, copy, modify, and distribute the software on your devices for personal, educational, or commercial analytics workflows.
 
 ---
 

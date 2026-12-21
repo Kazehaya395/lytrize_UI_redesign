@@ -58,6 +58,13 @@ SUBSTITUTES: Dict[str, str] = {
     "Cambria": "Caladea",
     "Palatino Linotype": "EB Garamond",
     "Lucida Console": "JetBrains Mono",
+    "Comic Sans MS": "Comic Neue",
+}
+
+# Ordered fallback chains when a proprietary font is missing and the primary
+# substitute is unavailable (first bundled or system-installed match wins).
+SUBSTITUTE_CHAINS: Dict[str, tuple[str, ...]] = {
+    "Comic Sans MS": ("Comic Neue", "Comic Relief"),
 }
 
 # Families shown in the picker, in display order. Every one is either bundled
@@ -91,6 +98,8 @@ _SPACED_FAMILIES = {
     "NotoSans": "Noto Sans",
     "NotoSerif": "Noto Serif",
     "NotoEmoji": "Noto Emoji",
+    "ComicNeue": "Comic Neue",
+    "ComicRelief": "Comic Relief",
 }
 
 # The bundled Microsoft core fonts ship under their classic 8.3 file names
@@ -171,10 +180,13 @@ def font_files() -> List[Path]:
         return []
     # Keep supporting the original flat font bundle and discover newer
     # family packs stored in named subdirectories under assets/fonts.
+    # Prefer subdirectory family packs (e.g. assets/fonts/fonts/Inter-Variable.ttf,
+    # which registers as 'Inter') over older flat copies (which register as
+    # 'Inter Variable' and miss desktop/theme.py's setFamilies(['Inter', ...])).
     candidates = sorted(
         (p for p in FONT_DIR.rglob("*")
          if p.suffix.lower() in (".ttf", ".otf") and p.is_file()),
-        key=lambda p: (len(p.parts), str(p).lower()),
+        key=lambda p: (-len(p.parts), str(p).lower()),
     )
     seen_names: set[str] = set()
     unique: List[Path] = []
@@ -200,8 +212,8 @@ def family_of(path: Path) -> str:
     ms = _MS_FONT_FILES.get(stem.lower())
     if ms is not None:
         return ms[0]
-    for suffix in ("-Variable", "-Regular", "-Bold", "-Italic",
-                   "-BoldItalic", "-Light", "-Medium", "-SemiBold"):
+    for suffix in ("-Variable", "-Regular", "-BoldItalic", "-LightItalic",
+                   "-Bold", "-Italic", "-Light", "-Medium", "-SemiBold"):
         if stem.endswith(suffix):
             stem = stem[: -len(suffix)]
             break
@@ -415,10 +427,18 @@ def resolve(name: str) -> str:
         return have[key.lower()]
     if _is_system_font_available(key):
         return key
+    chains = {k.lower(): vals for k, vals in SUBSTITUTE_CHAINS.items()}
+    for cand in chains.get(key.lower(), ()):
+        if cand.lower() in have:
+            return have[cand.lower()]
+        if _is_system_font_available(cand):
+            return cand
     substitutes = {k.lower(): value for k, value in SUBSTITUTES.items()}
     sub = substitutes.get(key.lower())
     if sub and sub.lower() in have:
         return have[sub.lower()]
+    if sub and _is_system_font_available(sub):
+        return sub
     return key
 
 

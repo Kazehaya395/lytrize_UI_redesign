@@ -36,7 +36,7 @@ WizardStyle=modern
 DisableProgramGroupPage=yes
 CloseApplications=yes
 
-; Display the root MIT LICENSE file contents during installation
+; Display the root MIT + NO CLAUDE (MITNC-1.0) LICENSE file contents during installation
 #if FileExists("LICENSE")
 LicenseFile=LICENSE
 #endif

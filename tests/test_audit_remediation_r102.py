@@ -51,6 +51,12 @@ class TestAuditRemediationR102(unittest.TestCase):
         files = font_bundle.font_files()
         names = [p.name.lower() for p in files]
         self.assertEqual(len(names), len(set(names)), "font_files() returned duplicate filenames")
+        inter_files = [str(p) for p in files if p.name.lower() == "inter-variable.ttf"]
+        self.assertEqual(len(inter_files), 1)
+        self.assertTrue(
+            inter_files[0].endswith("assets/fonts/fonts/Inter-Variable.ttf"),
+            f"Expected assets/fonts/fonts/Inter-Variable.ttf (family 'Inter'), got {inter_files[0]}",
+        )
 
         with tempfile.TemporaryDirectory() as td:
             fake = Path(td) / "CorpBrand-Regular.ttf"
