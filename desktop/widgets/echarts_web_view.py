@@ -38,7 +38,7 @@ body{font-family:Inter,'Noto Sans','Noto Emoji',sans-serif}
   function structSigOf(m){
     const d=(m&&m.display)||{}, dt=(m&&m.data)||{}, mp=(dt.map)||{};
     const ser=(dt.series||[]).map(function(s){return String(s.type||'')+':'+String(s.axis||0);}).join(',');
-    return [m&&m.chart_type||'',d.orientation||'',d.dual_axis?1:0,d.dual_axis_orientation||'',d.map_visualization||'',mp.id||'',d.map_basemap||'',d.map_theme||'',d.map_projection||'',d.map_scope||'',d.donut?1:0,d.donut_center_total?1:0,d.center_total_agg||'',d.colorbar_position||'',d.colorbar_orientation||'',d.colorbar_title||'',legendClickModeOf(m),ser].join('|');
+    return [m&&m.chart_type||'',d.orientation||'',d.dual_axis?1:0,d.dual_axis_orientation||'',d.x_title||'',d.y_title||'',d.x2_title||'',d.y2_title||'',d.map_visualization||'',mp.id||'',d.map_basemap||'',d.map_theme||'',d.map_projection||'',d.map_scope||'',d.donut?1:0,d.donut_center_total?1:0,d.center_total_agg||'',d.colorbar_position||'',d.colorbar_orientation||'',d.colorbar_title||'',legendClickModeOf(m),ser].join('|');
   }
   let mapLoadFailed=false;
   const pendingMaps={};

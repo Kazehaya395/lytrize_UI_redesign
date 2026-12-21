@@ -1782,6 +1782,11 @@ class AnalysisPage(QWidget):
             # it as the form error it is rather than swallowing it.
             QMessageBox.warning(self, "Slicer", str(exc))
             return
+        if isinstance(slicer, dict) and not slicer.get("page"):
+            from services import page_state as _ps
+            chart_pages = dict(self.bridge.get("chart_pages", {}) or {})
+            owner_page = str(chart_pages.get(str(uid)) or "")
+            slicer["page"] = owner_page or str(self.bridge.get("active_page") or _ps.DEFAULT_PAGE_ID)
         slicers = list(self.bridge.get("slicers", []) or [])
         slicers.append(slicer)
         self.bridge.set("slicers", slicers)

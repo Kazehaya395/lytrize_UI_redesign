@@ -1818,7 +1818,7 @@ function structSigOf(model){
     var data=(model&&model.data)||{};
     var map=(data.map)||{};
     var ser=(data.series||[]).map(function(s){return String(s.type||'')+':'+String(s.axis||0);}).join(',');
-    return [model&&model.chart_type||'',disp.theme_mode||'',disp.orientation||'',disp.dual_axis?1:0,disp.dual_axis_orientation||'',disp.map_visualization||'',map.id||'',disp.map_basemap||'',disp.map_theme||'',disp.map_projection||'',disp.map_scope||'',disp.donut?1:0,disp.donut_center_total?1:0,disp.center_total_agg||'',disp.colorbar_position||'',disp.colorbar_orientation||'',disp.colorbar_title||'',ser].join('|');
+    return [model&&model.chart_type||'',disp.theme_mode||'',disp.orientation||'',disp.dual_axis?1:0,disp.dual_axis_orientation||'',disp.x_title||'',disp.y_title||'',disp.x2_title||'',disp.y2_title||'',disp.map_visualization||'',map.id||'',disp.map_basemap||'',disp.map_theme||'',disp.map_projection||'',disp.map_scope||'',disp.donut?1:0,disp.donut_center_total?1:0,disp.center_total_agg||'',disp.colorbar_position||'',disp.colorbar_orientation||'',disp.colorbar_title||'',ser].join('|');
 }
 function drawOne(key,nextModel,forceFresh){
     var root=document.getElementById('chart-'+key);if(!root)return;

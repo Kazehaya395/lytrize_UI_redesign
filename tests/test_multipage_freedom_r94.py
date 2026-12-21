@@ -460,6 +460,45 @@ class TestMultiPageFreedomR94(unittest.TestCase):
         self.assertIn('kwargs.get("trend_granularity")', kpi_src)
         self.assertIn('recipe_ref["trend_granularity"]', kpi_src)
 
+    def test_r103_chart_slicer_scoped_to_owning_page(self) -> None:
+        for rel in (
+            "desktop/pages/dashboard_page.py",
+            "desktop/pages/analysis_page.py",
+        ):
+            src = (ROOT / rel).read_text(encoding="utf-8")
+            idx = src.index("def _on_add_chart_slicer(")
+            chunk = src[idx:idx + 3600]
+            self.assertIn('slicer["page"] =', chunk, f"{rel} missing slicer['page'] scoping")
+            self.assertIn('chart_pages.get(str(uid))', chunk, f"{rel} missing chart_pages owner lookup")
+            self.assertIn('self.bridge.get("active_page")', chunk, f"{rel} missing active_page fallback")
+
+    def test_r106_page_scoped_report_slicer_runs_on_inapp_canvas(self) -> None:
+        import json, subprocess
+        js = r"""
+const fs = require("fs"), vm = require("vm");
+global.window = global; global.self = global;
+vm.runInThisContext(fs.readFileSync("backend/assets/echarts/lytrize_live_filter.js", "utf8"));
+const slicers = [{
+  uid: "s_year", column: "Year", kind: "range", scope: "report",
+  page: "page2", widget: "slider", low: 1980, high: 2004,
+  spec: { kind: "range", column: "Year", low: 1980, high: 2004, bounds_min: 1980, bounds_max: 2020 },
+}];
+const sel = { s_year: { low: 1980, high: 2004 } };
+const singlePageHit = global.LytrizeLiveFilter.activeSlicersForChart(slicers, sel, "c_genre", null);
+const samePageHit = global.LytrizeLiveFilter.activeSlicersForChart(slicers, sel, "c_genre", "page2");
+const otherPageHit = global.LytrizeLiveFilter.activeSlicersForChart(slicers, sel, "c_other", "page1");
+console.log(JSON.stringify({
+  single: singlePageHit.length,
+  same: samePageHit.length,
+  other: otherPageHit.length,
+}));
+"""
+        proc = subprocess.run(["node", "-e", js], cwd=str(ROOT), capture_output=True, text=True, check=True)
+        out = json.loads(proc.stdout.strip())
+        self.assertEqual(out["single"], 1)
+        self.assertEqual(out["same"], 1)
+        self.assertEqual(out["other"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

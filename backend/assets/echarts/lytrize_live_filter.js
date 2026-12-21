@@ -264,7 +264,7 @@ function activeFor(slicers, sel, uid, page) {
   (slicers || []).forEach(function (s) {
     if (!s || !s.column) return;
     var sp = slicerPage(s);
-    if (sp && page !== sp) return;
+    if (sp && page && page !== sp) return;
     if (!appliesTo(s, uid)) return;
     if (isActive(s, sel)) o.push(s);
   });

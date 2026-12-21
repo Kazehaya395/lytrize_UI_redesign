@@ -2270,15 +2270,15 @@
         catYLabelStyle.width = Math.max(54, Math.round(width * 0.28));
         catYLabelStyle.overflow = "truncate";
       }
-      var primaryXAxis = horizontal ? {type: "value", name: effXTitle, axisLabel: valXLabelStyle} :
-        {type: "category", data: categories, name: effXTitle, axisLabel: catXLabelStyle};
+      var primaryXAxis = horizontal ? {type: "value", position: "bottom", name: effXTitle, axisLabel: valXLabelStyle} :
+        {type: "category", position: "bottom", data: categories, name: effXTitle, axisLabel: catXLabelStyle};
       var secondaryXAxis = {type: "value", name: effX2Title,
         position: "top", scale: true, axisLabel: Object.assign({}, axisLabelStyle),
         splitLine: {show: false}};
       option.xAxis = dualXAxis ? [primaryXAxis, secondaryXAxis] : primaryXAxis;
-      var primaryYAxis = horizontal ? {type: "category", data: categories, inverse: true,
+      var primaryYAxis = horizontal ? {type: "category", position: "left", data: categories, inverse: true,
         name: effYTitle, axisLabel: catYLabelStyle} :
-        {type: "value", name: effYTitle, scale: true, axisLabel: Object.assign({}, axisLabelStyle)};
+        {type: "value", position: "left", name: effYTitle, scale: true, axisLabel: Object.assign({}, axisLabelStyle)};
       var secondaryYAxis = {type: "value", name: effY2Title,
         position: "right", scale: true, alignTicks: true, axisLabel: Object.assign({}, axisLabelStyle),
         splitLine: {show: false}};
@@ -2586,9 +2586,11 @@
     var xAxisTitleSize = Number(typography && typography.axis_title_size || 12);
     [].concat(option.xAxis || []).forEach(function (axis) {
       if (axis && axis.name && !axis.nameLocation) {
+        var xRot = Number((axis.axisLabel && axis.axisLabel.rotate) || 0);
+        var rotExtra = xRot >= 45 ? 24 : (xRot >= 30 ? 16 : 0);
         axis.nameLocation = "middle";
-        axis.nameGap = Number(axis.nameGap || 24);
-        var xPad = Math.min(28, xAxisTitleSize + 10);
+        axis.nameGap = Number(axis.nameGap || (Math.max(28, xAxisTitleSize + 16) + rotExtra));
+        var xPad = Math.min(48, xAxisTitleSize + 18 + rotExtra);
         if (option.grid && typeof option.grid === "object") {
           if (axis.position === "top") {
             if (typeof option.grid.top === "number") option.grid.top += xPad;
@@ -2601,12 +2603,15 @@
     var yAxisTitleSize = Number(typography && typography.axis_title_size || 12);
     [].concat(option.yAxis || []).forEach(function (axis) {
       if (axis && axis.name && !axis.nameLocation) {
+        var isRightY = (axis.position || "left") === "right";
         axis.nameLocation = "middle";
-        if (axis.nameRotate === undefined || axis.nameRotate === null) axis.nameRotate = 90;
-        axis.nameGap = Number(axis.nameGap || 38);
+        if (axis.nameRotate === undefined || axis.nameRotate === null) {
+          axis.nameRotate = isRightY ? -90 : 90;
+        }
+        axis.nameGap = Number(axis.nameGap || Math.max(46, yAxisTitleSize + 34));
         if (option.grid && typeof option.grid === "object") {
-          var pad = Math.min(28, yAxisTitleSize + 10);
-          if ((axis.position || "left") === "right") {
+          var pad = Math.min(36, yAxisTitleSize + 18);
+          if (isRightY) {
             if (typeof option.grid.right === "number") option.grid.right += pad;
           } else if (typeof option.grid.left === "number") {
             option.grid.left += pad;

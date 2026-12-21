@@ -392,22 +392,34 @@ class CategoricalSettings(StatisticalSettings):
                 pass
             lay_r.insertWidget(lay_r.indexOf(row_bm) + 1,
                                grid_row('Line width', lw))
-        self._ck_primary_values = QCheckBox('Primary Y-axis labels')
-        self._ck_primary_values.setChecked(bool(self._layout_opts.get(
-            'primary_show_value_labels', self._layout_opts.get('show_value_labels', False))))
-        self._ck_primary_values.toggled.connect(lambda value: self._set_layout(
-            primary_show_value_labels=bool(value), show_value_labels=bool(value)))
+        # Single Value labels toggle drives BOTH primary bars and secondary line/axis overlay
+        self._ck_primary_values = QCheckBox('Show value labels')
+        _init_vl = bool(self._layout_opts.get(
+            'show_value_labels',
+            self._layout_opts.get('primary_show_value_labels', False)))
+        self._ck_primary_values.setChecked(_init_vl)
         self._ck_secondary_values = QCheckBox('Secondary Y-axis labels')
-        self._ck_secondary_values.setChecked(bool(self._layout_opts.get(
-            'secondary_show_value_labels', self._layout_opts.get('show_value_labels', False))))
-        self._ck_secondary_values.setVisible(bool(self._pending.get('dual_y')))
+        self._ck_secondary_values.setChecked(_init_vl)
+        self._ck_secondary_values.setVisible(False)
+        def _on_values_toggled(value: bool) -> None:
+            flag = bool(value)
+            self._ck_secondary_values.blockSignals(True)
+            self._ck_secondary_values.setChecked(flag)
+            self._ck_secondary_values.blockSignals(False)
+            self._set_layout(
+                show_value_labels=flag,
+                primary_show_value_labels=flag,
+                secondary_show_value_labels=flag,
+            )
+        self._ck_primary_values.toggled.connect(_on_values_toggled)
         self._ck_secondary_values.toggled.connect(lambda value: self._set_layout(
             secondary_show_value_labels=bool(value)))
         self._add_option_row(root, grid_row('Value labels', self._ck_primary_values), column_index=1)
 
         # Units & Decimals are inherited from StatisticalSettings.build_layout().
+        # Kept hidden so a single Value labels toggle governs both single and dual-axis charts.
         self._row_secondary_labels = grid_row('Secondary labels', self._ck_secondary_values)
-        self._row_secondary_labels.setVisible(bool(self._pending.get('dual_y')))
+        self._row_secondary_labels.setVisible(False)
         self._add_option_row(root, self._row_secondary_labels, column_index=1)
         # Legend title / Legend position / Show border are deliberately NOT
         # masked here. The categorical runner draws a second series (the
@@ -420,29 +432,29 @@ class CategoricalSettings(StatisticalSettings):
     def prefill_layout(self, values):
         """Perform prefill layout."""
         super().prefill_layout(values)
-        # Prefill blocks signals on the Generate combo, so synchronize the
-        # secondary-label row explicitly when switching between saved charts.
+        # Prefill blocks signals on the Generate combo; keep the hidden
+        # secondary-label row hidden so one toggle governs both axes.
         row = getattr(self, '_row_secondary_labels', None)
         if row is not None:
             try:
-                row.setVisible(bool(self._pending.get('dual_y')))
+                row.setVisible(False)
             except RuntimeError:
                 # A rebuilt settings page may leave Python's reference to the
                 # prior Qt widget alive after its C++ object has been deleted.
                 pass
+        _vl = self._layout_opts.get('show_value_labels')
+        if _vl is None:
+            _vl = self._layout_opts.get('primary_show_value_labels', False)
         for attr, key, fallback_key in (
             ('_ck_primary_values', 'primary_show_value_labels', 'show_value_labels'),
-            ('_ck_secondary_values', 'secondary_show_value_labels', None),
+            ('_ck_secondary_values', 'secondary_show_value_labels', 'show_value_labels'),
         ):
             try:
                 w = getattr(self, attr, None)
                 if w is None:
                     continue
-                val = self._layout_opts.get(key)
-                if val is None and fallback_key is not None:
-                    val = self._layout_opts.get(fallback_key, False)
                 w.blockSignals(True)
-                w.setChecked(bool(val))
+                w.setChecked(bool(_vl))
                 w.blockSignals(False)
             except RuntimeError:
                 pass
@@ -487,12 +499,14 @@ class CategoricalSettings(StatisticalSettings):
         secondary = getattr(self, '_ck_secondary_values', None)
         try:
             if primary is not None:
-                opts['primary_show_value_labels'] = bool(primary.isChecked())
-                opts['show_value_labels'] = bool(primary.isChecked())
+                flag = bool(primary.isChecked())
+                opts['show_value_labels'] = flag
+                opts['primary_show_value_labels'] = flag
+                opts['secondary_show_value_labels'] = flag
         except RuntimeError:
             pass
         try:
-            if secondary is not None:
+            if secondary is not None and primary is None:
                 opts['secondary_show_value_labels'] = bool(secondary.isChecked())
         except RuntimeError:
             pass

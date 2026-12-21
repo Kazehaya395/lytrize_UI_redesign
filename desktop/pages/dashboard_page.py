@@ -5175,6 +5175,7 @@ class DashboardPage(QWidget):
                     layout[lk] = style[sk]
             if "show_value_labels" in style and style["show_value_labels"] is not None:
                 layout["primary_show_value_labels"] = style["show_value_labels"]
+                layout["secondary_show_value_labels"] = style["show_value_labels"]
             for sk, tk in (("font_family", "family"), ("title_size", "header_size"),
                            ("title_font_size", "header_size"), ("axis_size", "axis_tick_size"),
                            ("font_size", "axis_tick_size"),
@@ -5815,6 +5816,11 @@ class DashboardPage(QWidget):
             # slicer looks exactly like a dead button.
             QMessageBox.warning(self, "Slicer", str(exc))
             return
+        if isinstance(slicer, dict) and not slicer.get("page"):
+            from services import page_state as _ps
+            chart_pages = dict(self.bridge.get("chart_pages", {}) or {})
+            owner_page = str(chart_pages.get(str(uid)) or "")
+            slicer["page"] = owner_page or str(self.bridge.get("active_page") or _ps.DEFAULT_PAGE_ID)
         slicers = list(self.bridge.get("slicers", []) or [])
         new_index = len(slicers)
         slicers.append(slicer)
