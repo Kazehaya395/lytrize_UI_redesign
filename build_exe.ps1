@@ -230,7 +230,7 @@ Write-Host "  Entry stub: $Entry"
 # --- Assemble PyInstaller arguments ----------------------------------------------
 $pyiArgs = @(
     '-m', 'PyInstaller',
-    '--noconfirm', '--clean',
+    '--noconfirm', '--clean', '--noupx',
     '--name', $AppName,
     '--log-level', 'INFO',
     # Repo root + backend/ on the analysis path so both `desktop.*` and the

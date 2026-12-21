@@ -252,6 +252,16 @@ _DISALLOWED_SQL_RE = re.compile(
     r"\b(?:DROP|DELETE|INSERT|UPDATE|ALTER|ATTACH|DETACH|PRAGMA|UNION|EXEC|EXECUTE|CREATE|REPLACE|GRANT|REVOKE|TRUNCATE|COPY|CALL)\b",
     re.IGNORECASE,
 )
+_DISALLOWED_SQL_QUERY_RE = re.compile(
+    r"\b(?:DROP|DELETE|INSERT|UPDATE|ALTER|ATTACH|DETACH|PRAGMA|EXEC|EXECUTE|CREATE|REPLACE|GRANT|REVOKE|TRUNCATE|COPY|CALL|VACUUM|MERGE)\b",
+    re.IGNORECASE,
+)
+_SQL_STRING_OR_COMMENT_RE = re.compile(
+    r"'(?:''|[^'])*'"
+    r'|"(?:""|[^"])*"'
+    r'|--[^\n]*|/\*.*?\*/',
+    re.DOTALL,
+)
 _ALLOWED_FILTER_OPS = ("=", "!=", "<", "<=", ">", ">=", "IN", "IS NULL", "IS NOT NULL")
 
 
@@ -383,12 +393,21 @@ class SqlSource:
             query = "SELECT * FROM " + ".".join(_quote_ident(p) for p in parts)
         if not query:
             raise DataSourceError("SqlSource needs a query or a table.")
-        _stripped_q = re.sub(r"'(?:''|[^'])*'", "''", query)
-        if (";" in _stripped_q or _DISALLOWED_SQL_RE.search(_stripped_q)):
+        _q_body = str(query).strip().rstrip(";").strip()
+        _stripped_q = _SQL_STRING_OR_COMMENT_RE.sub(
+            lambda m: "''" if m.group(0).startswith(("'", '"')) else " ",
+            _q_body,
+        ).strip()
+        if (
+            ";" in _stripped_q
+            or not re.match(r"^(?:SELECT|WITH)\b", _stripped_q, re.IGNORECASE)
+            or _DISALLOWED_SQL_QUERY_RE.search(_stripped_q)
+        ):
             raise DataSourceError(
                 "SqlSource query must be a single read-only SELECT/WITH statement "
                 "without stacked statements or DDL/DML keywords."
             )
+        query = _q_body
         self.connection = connection
         self.uri = str(uri or "")
         self.query = query

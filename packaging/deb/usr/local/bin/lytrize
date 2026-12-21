@@ -37,6 +37,9 @@ PYSIDE6_DIR="$(find "$VENV/lib" -maxdepth 4 -type d -name PySide6 2>/dev/null | 
 if [ -n "$PYSIDE6_DIR" ]; then
     export QT_PLUGIN_PATH="$PYSIDE6_DIR/Qt/plugins"
     export QT_QPA_PLATFORM_PLUGIN_PATH="$PYSIDE6_DIR/Qt/plugins/platforms"
+    # Preserve pre-PySide6 LD_LIBRARY_PATH so external browsers (OAuth) can restore it
+    export LYTRIZE_ORIG_LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}"
+    export LYTRIZE_ORIG_LD_LIBRARY_PATH_SET="${LD_LIBRARY_PATH+1}"
     # Add PySide6 shared libs to LD_LIBRARY_PATH so xcb plugin links resolve
     export LD_LIBRARY_PATH="$PYSIDE6_DIR:$PYSIDE6_DIR/Qt/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 fi

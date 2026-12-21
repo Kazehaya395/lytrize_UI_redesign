@@ -5,7 +5,7 @@ Summary:        Offline desktop analytics — CSV and Excel to interactive dashb
 BuildArch:      x86_64
 
 License:        LicenseRef-MITNC-1.0
-URL:            https://github.com/lytrize/lytrize-desktop
+URL:            https://github.com/Kazehaya395/lytrize_desktop
 
 # ── QA overrides ─────────────────────────────────────────────────────────────
 %global __brp_check_rpaths %{nil}
@@ -13,7 +13,8 @@ URL:            https://github.com/lytrize/lytrize-desktop
 %global __provides_exclude_from ^/opt/lytrize/venv/.*$
 
 # ── Runtime dependencies ──────────────────────────────────────────────────────
-Requires:       python3 >= 3.11
+Requires:       python3 >= %{?py_minor}%{!?py_minor:3.11}
+%{?py_next:Requires:       python3 < %{py_next}}
 Requires:       mesa-libGL
 Requires:       mesa-libEGL
 Requires:       glib2

@@ -241,12 +241,12 @@ def _map_register_script(assets: dict) -> str:
            "admin1-50m": ("lytrize_ne_admin1_10m", "lytrize_ne_admin1_50m")}
     parts = []
     for asset, raw_or_obj in assets.items():
-        raw_json = raw_or_obj if isinstance(raw_or_obj, str) else _script_safe(
+        raw_json = _script_safe(raw_or_obj) if isinstance(raw_or_obj, str) else _script_safe(
             json.dumps(raw_or_obj, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
         )
         parts.append(json.dumps(asset) + ":" + raw_json)
     payload = "{" + ",".join(parts) + "}"
-    return ("const lytrizeMapAssets=JSON.parse(" + json.dumps(payload) + ");" +
+    return ("const lytrizeMapAssets=JSON.parse(" + _script_safe(json.dumps(payload)) + ");" +
             "Object.keys(lytrizeMapAssets).forEach(function(asset){" +
             "const ids=(" + json.dumps(ids) + ")[asset];" +
             "ids.forEach(function(id){echarts.registerMap(id,{geoJSON:lytrizeMapAssets[asset]});});"

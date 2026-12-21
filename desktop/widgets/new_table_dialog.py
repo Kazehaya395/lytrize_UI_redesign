@@ -1006,12 +1006,8 @@ class NewTableDialog(QDialog):
                 w.preview_failed.disconnect()
             except Exception:
                 pass
-            try:
-                if w.isRunning():
-                    w.setParent(None)
-                    w.wait(250)
-            except RuntimeError:
-                pass
+            from desktop.workers import retire_worker
+            retire_worker(w)
 
     def done(self, result: int) -> None:
         self._detach_preview_worker()

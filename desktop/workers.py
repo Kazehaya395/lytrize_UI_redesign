@@ -1641,3 +1641,67 @@ class SlicerPushdownWorker(QThread):
             self.failed.emit(self._token, str(exc))
 
 
+
+
+# ---------------------------------------------------------------------------
+# App-level non-blocking worker retirement (avoids UI-thread wait() on dialog close)
+# ---------------------------------------------------------------------------
+
+_APP_RETIRING_WORKERS: list = []
+
+
+def retire_worker(worker) -> None:
+    """Cancel and retire a running QThread without blocking the Qt main thread."""
+    if worker is None:
+        return
+    try:
+        if hasattr(worker, "request_cancel"):
+            worker.request_cancel()
+        elif hasattr(worker, "requestInterruption"):
+            worker.requestInterruption()
+        if hasattr(worker, "isRunning") and worker.isRunning():
+            try:
+                worker.setParent(None)
+            except Exception:
+                pass
+            if worker not in _APP_RETIRING_WORKERS:
+                _APP_RETIRING_WORKERS.append(worker)
+            try:
+                worker.finished.connect(
+                    lambda wk=worker: _APP_RETIRING_WORKERS.remove(wk)
+                    if wk in _APP_RETIRING_WORKERS
+                    else None
+                )
+                worker.finished.connect(worker.deleteLater)
+            except Exception:
+                pass
+        else:
+            worker.deleteLater()
+    except RuntimeError:
+        pass
+
+
+def drain_retiring_workers(timeout_ms: int = 1500) -> None:
+    """Bounded drain for app-level retired workers during MainWindow.closeEvent."""
+    for wk in list(_APP_RETIRING_WORKERS):
+        if wk is None:
+            continue
+        try:
+            try:
+                import shiboken6 as _shb
+                if not _shb.isValid(wk):
+                    continue
+            except Exception:
+                pass
+            if hasattr(wk, "isRunning") and wk.isRunning():
+                if hasattr(wk, "request_cancel"):
+                    wk.request_cancel()
+                elif hasattr(wk, "requestInterruption"):
+                    wk.requestInterruption()
+                wk.quit()
+                wk.wait(timeout_ms)
+        except RuntimeError:
+            pass
+        except Exception:
+            pass
+    _APP_RETIRING_WORKERS.clear()

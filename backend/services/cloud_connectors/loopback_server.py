@@ -67,6 +67,38 @@ def _render_status_page(title: str, body: str) -> bytes:
     )
 
 
+
+def _open_system_browser(url: str) -> bool:
+    """Open *url* in the OS browser without leaking PySide6's LD_LIBRARY_PATH on Linux."""
+    import os as _os
+    if _os.name != "posix":
+        return bool(webbrowser.open(url, new=2))
+    had_ld = "LD_LIBRARY_PATH" in _os.environ
+    prev_ld = _os.environ.get("LD_LIBRARY_PATH")
+    try:
+        if _os.environ.get("LYTRIZE_ORIG_LD_LIBRARY_PATH_SET") == "1":
+            orig = _os.environ.get("LYTRIZE_ORIG_LD_LIBRARY_PATH", "")
+            if orig:
+                _os.environ["LD_LIBRARY_PATH"] = orig
+            else:
+                _os.environ.pop("LD_LIBRARY_PATH", None)
+        elif prev_ld and ("/opt/lytrize/venv" in prev_ld or "PySide6" in prev_ld):
+            cleaned = [
+                seg for seg in prev_ld.split(":")
+                if seg and "/opt/lytrize/venv" not in seg and "PySide6" not in seg
+            ]
+            if cleaned:
+                _os.environ["LD_LIBRARY_PATH"] = ":".join(cleaned)
+            else:
+                _os.environ.pop("LD_LIBRARY_PATH", None)
+        return bool(webbrowser.open(url, new=2))
+    finally:
+        if had_ld and prev_ld is not None:
+            _os.environ["LD_LIBRARY_PATH"] = prev_ld
+        else:
+            _os.environ.pop("LD_LIBRARY_PATH", None)
+
+
 def run_oauth_loopback(
     build_auth_url: Callable[[str], str],
     *,
@@ -166,7 +198,7 @@ def run_oauth_loopback(
     try:
         auth_url = build_auth_url(redirect_uri)
         if open_browser:
-            webbrowser.open(auth_url, new=2)
+            _open_system_browser(auth_url)
         elapsed = 0.0
         step = 0.2
         while not done.is_set() and elapsed < timeout:
@@ -404,13 +436,13 @@ def run_google_picker_loopback(
     server.timeout = 0.5
     port = server.server_address[1]
     allowed_hosts.update({f"localhost:{port}", f"127.0.0.1:{port}"})
-    picker_url = f"http://localhost:{port}/picker"
+    picker_url = f"http://127.0.0.1:{port}/picker"
 
     serve_thread = threading.Thread(target=server.serve_forever, daemon=True)
     serve_thread.start()
     try:
         if open_browser:
-            webbrowser.open(picker_url, new=2)
+            _open_system_browser(picker_url)
         elapsed = 0.0
         step = 0.2
         while not done.is_set() and elapsed < timeout:

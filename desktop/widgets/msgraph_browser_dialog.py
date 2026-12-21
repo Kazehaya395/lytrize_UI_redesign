@@ -512,14 +512,10 @@ class MSGraphBrowserDialog(QDialog):
             pass
 
     def _wait_retired_workers(self) -> None:
-        """Wait briefly for any retired listing workers before dialog teardown."""
+        """Hand off retired listing workers to app-level retirement without blocking the UI thread."""
+        from desktop.workers import retire_worker
         for w in list(self._retired_workers):
-            try:
-                if w.isRunning():
-                    w.wait(3000)
-                w.deleteLater()
-            except RuntimeError:
-                pass
+            retire_worker(w)
         self._retired_workers.clear()
 
     def _on_download_done(self, ref, local_path: str) -> None:

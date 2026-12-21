@@ -35,7 +35,7 @@ case "$1" in
         update-desktop-database /usr/share/applications      2>/dev/null || true
 
         if [ "$1" = "purge" ]; then
-            echo "Lytrize purged, including user data."
+            echo "Lytrize purged (per-user data in ~/.local/share/lytrize preserved)."
         else
             echo "Lytrize removed (user data preserved in ~/.local/share/lytrize)."
         fi

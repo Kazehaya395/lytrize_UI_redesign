@@ -23,7 +23,7 @@ If you choose to connect an optional cloud storage account (**Google Drive / Goo
 
 - **Google Drive & Google Sheets (`https://www.googleapis.com/auth/drive.file`):**
   - Access is strictly limited to the specific files and folders you explicitly choose for Lytrize through Google's file picker.
-  - Lytrize reads file metadata (name, size, modified timestamp, checksum) to detect remote updates and downloads or exports selected datasets (`.csv`, `.xlsx`, `.xls`, or Google Sheets exported to `.xlsx`) directly to your local machine.
+  - Lytrize reads file metadata (name, size, modified timestamp, checksum) to detect remote updates and downloads or exports selected datasets (`.csv`, `.tsv`, `.xlsx`, `.xls`, `.parquet`, `.pq`, or Google Sheets exported to `.xlsx`) directly to your local machine.
   - Lytrize reads your signed-in Google account email via `drive/v3/about` (or `oauth2/v2/userinfo` fallback) solely to display which account is connected in-app.
   - When using the legacy Google Drive Picker flow, your local system browser loads Google's official Picker script (`apis.google.com/js/api.js`).
   - Lytrize cannot browse, modify, or delete other files in your Google Drive that you have not explicitly granted.

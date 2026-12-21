@@ -459,18 +459,10 @@ class GDriveBrowserDialog(QDialog):
         QMessageBox.warning(self, "Google Drive Download", error)
 
     def _wait_retiring_workers(self) -> None:
-        """Wait briefly for retiring workers before dialog destruction."""
+        """Hand off retiring workers to app-level retirement without blocking the UI thread."""
+        from desktop.workers import retire_worker
         for _w in list(getattr(self, "_retiring_workers", []) or []):
-            try:
-                if _w.isRunning():
-                    if hasattr(_w, "request_cancel"):
-                        _w.request_cancel()
-                    elif hasattr(_w, "requestInterruption"):
-                        _w.requestInterruption()
-                    _w.wait(3000)
-                _w.deleteLater()
-            except RuntimeError:
-                pass
+            retire_worker(_w)
         if hasattr(self, "_retiring_workers"):
             self._retiring_workers.clear()
 

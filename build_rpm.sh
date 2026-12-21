@@ -50,10 +50,8 @@ done
 
 # ── [1/7] Clean ───────────────────────────────────────────────────────────────
 echo "[1/7] Cleaning old build..."
-mkdir -p "$SCRIPT_DIR/build" "$STAGING/opt/$APP"
+mkdir -p "$SCRIPT_DIR/build" "$STAGING/opt/$APP" "$STAGING/usr/local/bin" "$STAGING/usr/share/applications"
 rm -f "$SCRIPT_DIR/$FINAL_RPM" \
-         "$STAGING/usr/local/bin" \
-         "$STAGING/usr/share/applications" \
          "$RPMBUILD_ROOT/"{BUILD,RPMS,SOURCES,SPECS,SRPMS,BUILDROOT}
 
 # ── [2/7] Copy Qt app files ───────────────────────────────────────────────────
@@ -141,12 +139,17 @@ cp "$SPEC" "$RPMBUILD_ROOT/SPECS/lytrize.spec"
 # Suppresses rpaths check for bundled venv .so files
 export QA_RPATHS=$(( 0x0001|0x0002|0x0010 ))
 
+PY_MINOR="$(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"
+PY_NEXT="$(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor + 1}")')"
+
 rpmbuild -bb \
     --define "_topdir        $RPMBUILD_ROOT" \
     --define "_rpmdir        $RPMBUILD_ROOT/RPMS" \
     --define "staging_dir    $STAGING" \
     --define "app_name       $PKG_NAME" \
     --define "app_version    $VERSION" \
+    --define "py_minor       $PY_MINOR" \
+    --define "py_next        $PY_NEXT" \
     --define "__brp_check_rpaths %{nil}" \
     --define "_build_name_fmt %%{NAME}-%%{VERSION}-%%{RELEASE}.%%{ARCH}.rpm" \
     "$RPMBUILD_ROOT/SPECS/lytrize.spec"

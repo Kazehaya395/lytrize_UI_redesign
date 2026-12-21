@@ -553,13 +553,19 @@
       html += '</div>';
     } else if (disp.show_colorbar !== false && (disp.map_numeric_color || ((model.data && model.data.map && model.data.map.mode) || "") === "choropleth" || ((model.data && model.data.map && model.data.map.mode) || "") === "hexbin" || ((model.data && model.data.map && model.data.map.mode) || "") === "kde") && disp.map_colour_constant !== true) {
       showColorbar = true;
-      var pal = disp.heatmap_colors || ["#eff6ff", "#1d4ed8"];
+      var _safeCssColor = function (val) {
+        var s = String(val || "").trim();
+        return /^(#[0-9a-fA-F]{3,8}|(?:rgb|hsl)a?\([0-9.,\s/%+-]+\))$/.test(s) ? s : "";
+      };
+      var rawPal = Array.isArray(disp.heatmap_colors) ? disp.heatmap_colors : ["#eff6ff", "#1d4ed8"];
+      var pal = rawPal.map(_safeCssColor).filter(Boolean);
+      if (pal.length < 2) pal = ["#eff6ff", "#1d4ed8"];
       var lo = disp.heatmap_color_min != null ? disp.heatmap_color_min : (disp.heatmap_min || 0);
       var hi = disp.heatmap_color_max != null ? disp.heatmap_color_max : (disp.heatmap_max || 1);
       var grad = "linear-gradient(90deg," + pal.join(",") + ")";
       html += '<div style="position:absolute;bottom:26px;right:10px;padding:5px 8px;border-radius:6px;background:' + pillBg + ';color:' + ink + ';font-size:10px;min-width:130px;">';
       if (disp.colorbar_title) html += '<div style="font-weight:600;margin-bottom:3px;">' + esc(disp.colorbar_title) + '</div>';
-      html += '<div style="height:7px;border-radius:4px;background:' + grad + ';"></div>';
+      html += '<div style="height:7px;border-radius:4px;background:' + esc(grad) + ';"></div>';
       html += '<div style="display:flex;justify-content:space-between;margin-top:2px;"><span>' + esc(fmtVal(lo)) + '</span><span>' + esc(fmtVal(hi)) + (Number(disp.heatmap_outliers || 0) > 0 ? "+" : "") + '</span></div></div>';
     }
     // Compact bubble-size legend when Size is mapped to a numeric measure

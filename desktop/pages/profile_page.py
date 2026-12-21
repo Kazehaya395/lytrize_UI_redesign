@@ -291,8 +291,12 @@ def _stage_backup(path: Path) -> tuple[list[dict], list[str], Optional[dict]]:
                     pass
         return sessions, ["Legacy JSON backup: dataset files were not included."], None
 
+    import stat as _stat
     with zipfile.ZipFile(path, "r") as archive:
         infos = archive.infolist()
+        for info in infos:
+            if _stat.S_ISLNK((info.external_attr or 0) >> 16):
+                raise ValueError("Backup package contains a disallowed symlink entry.")
         if sum(max(0, info.file_size) for info in infos) > _MAX_BACKUP_UNPACKED:
             raise ValueError("Backup exceeds the 8 GiB expanded-size limit.")
         names = [info.filename for info in infos]

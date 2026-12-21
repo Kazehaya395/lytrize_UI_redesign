@@ -268,17 +268,10 @@ def main() -> int:
     # settings panel's font preview and the combo boxes cannot see the bundled
     # families at all. Idempotent, and a no-op if the directory is missing.
     try:
-        from font_bundle import register_qt_fonts, register_user_installed_fonts
+        from font_bundle import register_qt_fonts
         register_qt_fonts()
-        register_user_installed_fonts()
     except Exception as exc:
-        log.debug("font registration skipped: %s", exc)
-    try:
-        import chart_display as _cd
-        _cd.invalidate_font_cache()
-        _cd.installed_font_families()
-    except Exception as exc:
-        log.debug("font catalog warmup skipped: %s", exc)
+        log.debug("bundled font registration skipped: %s", exc)
 
     icon_path = _find_icon()
     if icon_path:
@@ -307,6 +300,18 @@ def main() -> int:
             window.activateWindow()
         _instance_server.newConnection.connect(_on_second_instance)
     window.show()
+
+    def _register_user_fonts_deferred() -> None:
+        try:
+            from font_bundle import register_user_installed_fonts
+            register_user_installed_fonts()
+            import chart_display as _cd
+            _cd.invalidate_font_cache()
+            _cd.installed_font_families()
+        except Exception as exc:
+            log.debug("deferred user font registration skipped: %s", exc)
+
+    QTimer.singleShot(0, _register_user_fonts_deferred)
 
     # Clear the GPU crash-loop sentinel only after surviving initial paint;
     # do NOT clear it on aboutToQuit (an abrupt early exit may itself be a GPU failure).

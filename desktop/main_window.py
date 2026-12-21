@@ -716,6 +716,11 @@ class MainWindow(QMainWindow):
                             except Exception:
                                 pass
                         _wlist.clear()
+            try:
+                from desktop.workers import drain_retiring_workers
+                drain_retiring_workers(1500)
+            except Exception:
+                pass
             user_id = self.bridge.get("user_id")
             if user_id and getattr(self.bridge, "is_dirty", False):
                 self.bridge.save_draft(flush_df=True)

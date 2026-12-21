@@ -152,7 +152,7 @@ class DuckDBSource(SqlSource):
         )
         con = duckdb.connect(str(db_path), read_only=True)
         try:
-            return con.execute(sql).pl()
+            return con.execute(sql).pl().lazy()
         except Exception as exc:
             raise DataSourceError(
                 f"DuckDB pushdown query failed on {db_path}: {exc}"
