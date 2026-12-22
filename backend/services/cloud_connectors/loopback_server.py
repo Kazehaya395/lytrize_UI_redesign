@@ -403,6 +403,7 @@ def run_google_picker_loopback(
                 self.end_headers()
                 return
             origin = (self.headers.get("Origin") or "").strip().lower()
+            # Origin is validated when present; non-browser loopback callers remain gated by Host + X-Lytrize-Nonce.
             if origin and origin not in {f"http://{h}" for h in allowed_hosts}:
                 self.send_response(403)
                 self.end_headers()

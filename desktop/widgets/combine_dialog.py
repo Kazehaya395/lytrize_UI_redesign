@@ -1,5 +1,6 @@
 """desktop/widgets/combine_dialog.py -- Multi-Dataset Union, Join & Relationship Model dialog."""
 from __future__ import annotations
+from desktop.widgets import block_signals
 
 import logging
 import uuid
@@ -80,6 +81,8 @@ class _ModelTableLoadWorker(QThread):
         frames: dict[str, Any] = {}
         try:
             for s in self._pending_sources:
+                if self.isInterruptionRequested():
+                    return
                 name = s["name"]
                 src = ComposeSource(
                     name=name,
@@ -87,6 +90,8 @@ class _ModelTableLoadWorker(QThread):
                     sheet_name=s.get("sheet_name"),
                 )
                 frames[name] = load_source_lazy(src).collect()
+            if self.isInterruptionRequested():
+                return
             self.loaded.emit(frames)
         except Exception as exc:
             log.debug("background model table load failed", exc_info=True)
@@ -712,9 +717,8 @@ class CombineDatasetsDialog(QDialog):
 
         self._auto_calendar_enabled = has_cal
         if hasattr(self, "_act_auto_cal"):
-            self._act_auto_cal.blockSignals(True)
-            self._act_auto_cal.setChecked(has_cal)
-            self._act_auto_cal.blockSignals(False)
+            with block_signals(self._act_auto_cal):
+                self._act_auto_cal.setChecked(has_cal)
         if hasattr(self, "_act_del_cal"):
             self._act_del_cal.setEnabled(has_cal)
 
@@ -829,7 +833,13 @@ class CombineDatasetsDialog(QDialog):
             else:
                 df = self._preloaded_frames.get(name)
                 if df is None and s.get("path"):
-                    src = ComposeSource(name=name, path=Path(s["path"]), sheet_name=s.get("sheet_name"))
+                    log.warning("apply_to_model: table '%s' missing from preloaded frames; loading synchronously", name)
+                    src = ComposeSource(
+                        name=name,
+                        path=Path(s["path"]),
+                        sheet_name=s.get("sheet_name"),
+                        separator=str(s.get("separator") or ""),
+                    )
                     df = load_source_lazy(src).collect()
                 if df is not None:
                     new_tables[name] = ModelTable(
@@ -1014,9 +1024,8 @@ class CombineDatasetsDialog(QDialog):
         """Explicitly delete the Calendar Date Table and all of its relationships."""
         self._auto_calendar_enabled = False
         if hasattr(self, "_act_auto_cal"):
-            self._act_auto_cal.blockSignals(True)
-            self._act_auto_cal.setChecked(False)
-            self._act_auto_cal.blockSignals(False)
+            with block_signals(self._act_auto_cal):
+                self._act_auto_cal.setChecked(False)
         self._remove_calendar_table_from_state()
         if hasattr(self, "_act_del_cal"):
             self._act_del_cal.setEnabled(False)
@@ -1103,16 +1112,13 @@ class CombineDatasetsDialog(QDialog):
                 if s["name"] == tname:
                     cols = list(s.get("columns") or [])
                     break
-            cmb_col.blockSignals(True)
-            cmb_sort.blockSignals(True)
-            cmb_col.clear()
-            cmb_sort.clear()
-            cmb_sort.addItem("(Default alphabetical / natural)", "")
-            for c in cols:
-                cmb_col.addItem(c)
-                cmb_sort.addItem(c, c)
-            cmb_col.blockSignals(False)
-            cmb_sort.blockSignals(False)
+            with block_signals(cmb_col, cmb_sort):
+                cmb_col.clear()
+                cmb_sort.clear()
+                cmb_sort.addItem("(Default alphabetical / natural)", "")
+                for c in cols:
+                    cmb_col.addItem(c)
+                    cmb_sort.addItem(c, c)
             if cols:
                 _sync_existing(cmb_col.currentText())
 
@@ -1307,9 +1313,8 @@ class CombineDatasetsDialog(QDialog):
                 self._existing_date_table = None
                 self._existing_date_col = None
             if hasattr(self, "_act_auto_cal"):
-                self._act_auto_cal.blockSignals(True)
-                self._act_auto_cal.setChecked(False)
-                self._act_auto_cal.blockSignals(False)
+                with block_signals(self._act_auto_cal):
+                    self._act_auto_cal.setChecked(False)
             if hasattr(self, "_act_del_cal"):
                 self._act_del_cal.setEnabled(False)
         if not any(r.get("id") == self._selected_rel_id for r in self._model_rels):
@@ -1319,48 +1324,45 @@ class CombineDatasetsDialog(QDialog):
     def _refresh_source_widgets(self) -> None:
         """Refresh source widgets with clean labels (no raw parquet hashes or emojis)."""
         self.list_files.clear()
-        self.cmb_fact.blockSignals(True)
-        self.cmb_model_default.blockSignals(True)
-        cur_fact = self.cmb_fact.currentIndex()
-        cur_def = self.cmb_model_default.currentText()
-        self.cmb_fact.clear()
-        self.cmb_model_default.clear()
+        with block_signals(self.cmb_fact, self.cmb_model_default):
+            cur_fact = self.cmb_fact.currentIndex()
+            cur_def = self.cmb_model_default.currentText()
+            self.cmb_fact.clear()
+            self.cmb_model_default.clear()
 
-        _prov_names = {
-            "gdrive": "Google Drive",
-            "onedrive": "OneDrive",
-            "sharepoint": "SharePoint",
-        }
-        for s in self._sources:
-            cref = s.get("cloud_ref")
-            role_tag = self._model_roles.get(s["name"], "fact").upper()
-            raw_fname = Path(s["path"]).name if s.get("path") else ""
-            is_hash_parquet = (
-                raw_fname.endswith(".parquet")
-                and len(raw_fname) >= 40
-                and all(ch in "0123456789abcdef" for ch in raw_fname[:-8].lower())
-            )
-            if isinstance(cref, dict) and cref.get("file_id"):
-                prov = _prov_names.get(str(cref.get("provider") or ""), "Cloud")
-                orig = str(cref.get("name") or raw_fname)
-                label_txt = f"{s['name']} — {len(s['columns'])} cols ({prov}: {orig})"
-            elif s.get("is_calendar") or s["name"].lower() == "calendar":
-                label_txt = f"{s['name']} — {len(s['columns'])} cols (Date Dimension · DIM)"
-            elif is_hash_parquet or not raw_fname:
-                label_txt = f"{s['name']} — {len(s['columns'])} cols (Model table · {role_tag})"
-            else:
-                label_txt = f"{s['name']} — {len(s['columns'])} cols ({raw_fname})"
-            self.list_files.addItem(QListWidgetItem(label_txt))
-            self.cmb_fact.addItem(f"{s['name']} ({len(s['columns'])} cols)")
-            self.cmb_model_default.addItem(s["name"])
+            _prov_names = {
+                "gdrive": "Google Drive",
+                "onedrive": "OneDrive",
+                "sharepoint": "SharePoint",
+            }
+            for s in self._sources:
+                cref = s.get("cloud_ref")
+                role_tag = self._model_roles.get(s["name"], "fact").upper()
+                raw_fname = Path(s["path"]).name if s.get("path") else ""
+                is_hash_parquet = (
+                    raw_fname.endswith(".parquet")
+                    and len(raw_fname) >= 40
+                    and all(ch in "0123456789abcdef" for ch in raw_fname[:-8].lower())
+                )
+                if isinstance(cref, dict) and cref.get("file_id"):
+                    prov = _prov_names.get(str(cref.get("provider") or ""), "Cloud")
+                    orig = str(cref.get("name") or raw_fname)
+                    label_txt = f"{s['name']} — {len(s['columns'])} cols ({prov}: {orig})"
+                elif s.get("is_calendar") or s["name"].lower() == "calendar":
+                    label_txt = f"{s['name']} — {len(s['columns'])} cols (Date Dimension · DIM)"
+                elif is_hash_parquet or not raw_fname:
+                    label_txt = f"{s['name']} — {len(s['columns'])} cols (Model table · {role_tag})"
+                else:
+                    label_txt = f"{s['name']} — {len(s['columns'])} cols ({raw_fname})"
+                self.list_files.addItem(QListWidgetItem(label_txt))
+                self.cmb_fact.addItem(f"{s['name']} ({len(s['columns'])} cols)")
+                self.cmb_model_default.addItem(s["name"])
 
-        if 0 <= cur_fact < self.cmb_fact.count():
-            self.cmb_fact.setCurrentIndex(cur_fact)
-        if cur_def and self.cmb_model_default.findText(cur_def) >= 0:
-            self.cmb_model_default.setCurrentText(cur_def)
+            if 0 <= cur_fact < self.cmb_fact.count():
+                self.cmb_fact.setCurrentIndex(cur_fact)
+            if cur_def and self.cmb_model_default.findText(cur_def) >= 0:
+                self.cmb_model_default.setCurrentText(cur_def)
 
-        self.cmb_fact.blockSignals(False)
-        self.cmb_model_default.blockSignals(False)
         self._rebuild_join_configs()
         self._sync_rel_table_combos()
         self._redraw_relationship_canvas()
@@ -1726,25 +1728,22 @@ class CombineDatasetsDialog(QDialog):
             c2s = list(st["columns"]) if st else []
             prev1 = cmb_fc.currentText()
             prev2 = cmb_tc.currentText()
-            cmb_fc.blockSignals(True)
-            cmb_tc.blockSignals(True)
-            cmb_fc.clear()
-            cmb_tc.clear()
-            cmb_fc.addItems(c1s)
-            cmb_tc.addItems(c2s)
-            if suggest and c1s and c2s:
-                fk, dk = suggest_join_keys(c1s, c2s)
-                if fk and fk in c1s:
-                    cmb_fc.setCurrentText(fk)
-                if dk and dk in c2s:
-                    cmb_tc.setCurrentText(dk)
-            else:
-                if prev1 in c1s:
-                    cmb_fc.setCurrentText(prev1)
-                if prev2 in c2s:
-                    cmb_tc.setCurrentText(prev2)
-            cmb_fc.blockSignals(False)
-            cmb_tc.blockSignals(False)
+            with block_signals(cmb_fc, cmb_tc):
+                cmb_fc.clear()
+                cmb_tc.clear()
+                cmb_fc.addItems(c1s)
+                cmb_tc.addItems(c2s)
+                if suggest and c1s and c2s:
+                    fk, dk = suggest_join_keys(c1s, c2s)
+                    if fk and fk in c1s:
+                        cmb_fc.setCurrentText(fk)
+                    if dk and dk in c2s:
+                        cmb_tc.setCurrentText(dk)
+                else:
+                    if prev1 in c1s:
+                        cmb_fc.setCurrentText(prev1)
+                    if prev2 in c2s:
+                        cmb_tc.setCurrentText(prev2)
             _refresh_modal_card()
 
         cmb_ft.currentTextChanged.connect(lambda _: _sync_cols(suggest=True))
@@ -2161,6 +2160,28 @@ class CombineDatasetsDialog(QDialog):
                 return
         self.accept()
 
+    def _retire_model_load_worker(self) -> None:
+        """Detach and retire any in-flight model table loader before closing."""
+        w = getattr(self, "_model_load_worker", None)
+        self._model_load_worker = None
+        if w is None:
+            return
+        for sig, slot in (
+            (w.loaded, self._on_model_tables_loaded),
+            (w.failed, self._on_model_tables_failed),
+        ):
+            try:
+                sig.disconnect(slot)
+            except Exception:
+                pass
+        from desktop.workers import retire_worker
+        retire_worker(w)
+
+    def done(self, result: int) -> None:
+        """Retire any active model table loader before dialog destruction."""
+        self._retire_model_load_worker()
+        super().done(result)
+
     def _start_model_table_load(self, pending: list[dict]) -> None:
         """Load newly added model tables on a background QThread before accepting."""
         if self._model_load_worker is not None and self._model_load_worker.isRunning():
@@ -2169,7 +2190,7 @@ class CombineDatasetsDialog(QDialog):
         lbl = getattr(self, "lbl_preview", None)
         if lbl is not None:
             lbl.setText(f"Loading {len(pending)} new table(s)...")
-        worker = _ModelTableLoadWorker(pending, self)
+        worker = _ModelTableLoadWorker(pending, parent=None)
         self._model_load_worker = worker
         worker.loaded.connect(self._on_model_tables_loaded)
         worker.failed.connect(self._on_model_tables_failed)

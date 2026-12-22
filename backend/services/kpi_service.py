@@ -10,6 +10,8 @@ and the export path can both use it.
 """
 from __future__ import annotations
 
+import re
+
 import logging
 import math
 import uuid
@@ -505,7 +507,10 @@ def _kpi_share(df: pl.DataFrame, col: str, group_col: str, filter_val: Any) -> A
         if total == 0 or total is None:
             return 0.0
         if filter_val is not None:
-            sub = _filtered(df, group_col, filter_val)
+            if filter_val == "":
+                sub = df.filter(pl.col(group_col).cast(pl.Utf8) == "")
+            else:
+                sub = _filtered(df, group_col, filter_val)
             sub_sum = sub.select(_numeric_expr(col, sub).sum()).item()
         else:
             sub_sum = 0.0
@@ -609,21 +614,51 @@ def _kpi_period_change(df: pl.DataFrame, filter_col: str, col: str, *,
         return None
 
 
+def _detect_column_dayfirst(frame: Any, column: str, sample_size: int = 200) -> bool:
+    """Infer column-level DD/MM vs MM/DD slash order so day<=12 rows are never swapped."""
+    if frame is None or not column:
+        return False
+    try:
+        if isinstance(frame, pl.LazyFrame):
+            s = frame.select(pl.col(column)).drop_nulls().head(sample_size).collect().to_series()
+        else:
+            s = frame[column].drop_nulls().head(sample_size)
+        vals = [str(v).strip() for v in s.to_list() if v is not None]
+    except Exception:
+        return False
+    for raw in vals:
+        m = re.match(r"^(\d{1,2})/(\d{1,2})/(\d{2,4})(?:[\sT].*)?$", raw)
+        if not m:
+            continue
+        first, second = int(m.group(1)), int(m.group(2))
+        if first > 12 and 1 <= second <= 12:
+            return True
+        if second > 12 and 1 <= first <= 12:
+            return False
+    return False
+
+
 def _date_expr(df: pl.DataFrame, column: str) -> pl.Expr:
     """An expression parsing *column* as a datetime (best effort).
 
-    A column that already IS a datetime is used as-is; a text column is
-    parsed leniently, so a stray value costs that one row rather than the
-    whole calculation.
+    A column that already IS a datetime is used as-is; a text column detects
+    column-level DD/MM vs MM/DD ordering so slash dates never swap day<=12 rows.
     """
     dtype = df[column].dtype
     if _is_date_or_datetime(dtype):
         return pl.col(column).cast(pl.Datetime)
-    if dtype == pl.Utf8:
+    if dtype in (pl.Utf8, pl.String):
+        dayfirst = _detect_column_dayfirst(df, column)
+        slash_fmt = "%d/%m/%Y" if dayfirst else "%m/%d/%Y"
+        slash_dt_fmt = "%d/%m/%Y %H:%M:%S" if dayfirst else "%m/%d/%Y %H:%M:%S"
+        stripped = pl.col(column).str.strip_chars()
         return pl.coalesce(
-            pl.col(column).str.strip_chars().str.to_datetime(strict=False),
-            pl.col(column).str.strip_chars().str.to_datetime("%m/%d/%Y", strict=False),
-            pl.col(column).str.strip_chars().str.to_datetime("%d/%m/%Y", strict=False),
+            stripped.str.to_datetime("%Y-%m-%d %H:%M:%S", strict=False),
+            stripped.str.to_datetime("%Y-%m-%dT%H:%M:%S", strict=False),
+            stripped.str.to_datetime("%Y-%m-%d", strict=False),
+            stripped.str.to_datetime(slash_dt_fmt, strict=False),
+            stripped.str.to_datetime(slash_fmt, strict=False),
+            stripped.str.to_datetime(strict=False),
         )
     return pl.col(column).cast(pl.Datetime, strict=False)
 
@@ -687,17 +722,28 @@ _GRANULARITY_BUCKET = {
 }
 
 
-def _date_col_expr_for_schema(date_col: str, dtype: Any) -> pl.Expr:
-    """Perform date col expr for schema."""
+def _date_col_expr_for_schema(
+    date_col: str,
+    dtype: Any,
+    *,
+    dayfirst: Optional[bool] = None,
+    frame: Any = None,
+) -> pl.Expr:
+    """Perform date col expr for schema with consistent column-level slash ordering."""
     if dtype == pl.Date:
         return pl.col(date_col).cast(pl.Datetime)
     if dtype in (pl.Utf8, pl.String):
+        is_df = _detect_column_dayfirst(frame, date_col) if dayfirst is None else bool(dayfirst)
+        slash_fmt = "%d/%m/%Y" if is_df else "%m/%d/%Y"
+        slash_dt_fmt = "%d/%m/%Y %H:%M:%S" if is_df else "%m/%d/%Y %H:%M:%S"
+        stripped = pl.col(date_col).str.strip_chars()
         return pl.coalesce(
-            pl.col(date_col).str.strip_chars().str.to_datetime(strict=False),
-            pl.col(date_col).str.strip_chars().str.to_datetime("%Y-%m-%d %H:%M:%S", strict=False),
-            pl.col(date_col).str.strip_chars().str.to_datetime("%Y-%m-%d", strict=False),
-            pl.col(date_col).str.strip_chars().str.to_datetime("%m/%d/%Y", strict=False),
-            pl.col(date_col).str.strip_chars().str.to_datetime("%d/%m/%Y", strict=False),
+            stripped.str.to_datetime("%Y-%m-%d %H:%M:%S", strict=False),
+            stripped.str.to_datetime("%Y-%m-%dT%H:%M:%S", strict=False),
+            stripped.str.to_datetime("%Y-%m-%d", strict=False),
+            stripped.str.to_datetime(slash_dt_fmt, strict=False),
+            stripped.str.to_datetime(slash_fmt, strict=False),
+            stripped.str.to_datetime(strict=False),
         )
     return pl.col(date_col).cast(pl.Datetime, strict=False)
 
@@ -794,7 +840,7 @@ def _attach_trend(result: dict, data, kpi_type: str, kwargs: dict) -> dict:
         else:
             return result
 
-    date_expr = _date_col_expr_for_schema(date_col, schema[date_col])
+    date_expr = _date_col_expr_for_schema(date_col, schema[date_col], frame=frame)
     scoped = frame.with_columns(date_expr.alias("__trend_date")).filter(
         pl.col("__trend_date").is_not_null())
 

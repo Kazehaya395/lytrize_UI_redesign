@@ -8,6 +8,7 @@ Replaces the Streamlit ``page_dashboard()`` with a native Qt page that:
 """
 
 from __future__ import annotations
+from desktop.widgets import block_signals
 
 import copy
 import json
@@ -1405,18 +1406,17 @@ class DashboardPage(QWidget):
             return
         selected = self.card_image_target.currentData()
         charts = self.bridge.get("charts", []) or []
-        self.card_image_target.blockSignals(True)
-        self.card_image_target.clear()
-        self.card_image_target.addItem("All chart cards", "*")
-        for item in charts:
-            try:
-                uid, title = str(item[0]), str(item[1])
-            except (TypeError, IndexError):
-                continue
-            self.card_image_target.addItem(title or uid, uid)
-        index = self.card_image_target.findData(selected)
-        self.card_image_target.setCurrentIndex(index if index >= 0 else 0)
-        self.card_image_target.blockSignals(False)
+        with block_signals(self.card_image_target):
+            self.card_image_target.clear()
+            self.card_image_target.addItem("All chart cards", "*")
+            for item in charts:
+                try:
+                    uid, title = str(item[0]), str(item[1])
+                except (TypeError, IndexError):
+                    continue
+                self.card_image_target.addItem(title or uid, uid)
+            index = self.card_image_target.findData(selected)
+            self.card_image_target.setCurrentIndex(index if index >= 0 else 0)
 
     def _selected_card_image_config(self) -> dict:
         """Perform selected card image config."""
@@ -1472,27 +1472,20 @@ class DashboardPage(QWidget):
         _group, prefix = self._selected_card_image_group()
         self.card_image_target_row.setVisible(_group == "charts")
         config = self._selected_card_image_config()
-        self.ex_card_image_opacity.blockSignals(True)
-        self.ex_card_blend.blockSignals(True)
-        self.ex_card_image_fit.blockSignals(True)
-        self.ex_card_image_position.blockSignals(True)
-        self.ex_card_image_opacity.setValue(int(config.get("opacity", 35) or 0))
-        blend = str(config.get("blend", "normal") or "normal").lower()
-        blend_labels = {"normal": "Normal", "multiply": "Multiply",
-                        "screen": "Screen", "overlay": "Overlay",
-                        "soft-light": "Soft light", "luminosity": "Luminosity",
-                        "darken": "Darken", "lighten": "Lighten"}
-        index = self.ex_card_blend.findText(blend_labels.get(blend, "Normal"))
-        self.ex_card_blend.setCurrentIndex(max(0, index))
-        fit = str(config.get("fit", "cover") or "cover")
-        self.ex_card_image_fit.setCurrentText({"cover": "Cover", "contain": "Contain",
-                                               "tile": "Tile"}.get(fit, "Cover"))
-        position = str(config.get("position", "center") or "center")
-        self.ex_card_image_position.setCurrentText(position.replace("-", " "))
-        self.ex_card_image_opacity.blockSignals(False)
-        self.ex_card_blend.blockSignals(False)
-        self.ex_card_image_fit.blockSignals(False)
-        self.ex_card_image_position.blockSignals(False)
+        with block_signals(self.ex_card_image_opacity, self.ex_card_blend, self.ex_card_image_fit, self.ex_card_image_position):
+            self.ex_card_image_opacity.setValue(int(config.get("opacity", 35) or 0))
+            blend = str(config.get("blend", "normal") or "normal").lower()
+            blend_labels = {"normal": "Normal", "multiply": "Multiply",
+                            "screen": "Screen", "overlay": "Overlay",
+                            "soft-light": "Soft light", "luminosity": "Luminosity",
+                            "darken": "Darken", "lighten": "Lighten"}
+            index = self.ex_card_blend.findText(blend_labels.get(blend, "Normal"))
+            self.ex_card_blend.setCurrentIndex(max(0, index))
+            fit = str(config.get("fit", "cover") or "cover")
+            self.ex_card_image_fit.setCurrentText({"cover": "Cover", "contain": "Contain",
+                                                   "tile": "Tile"}.get(fit, "Cover"))
+            position = str(config.get("position", "center") or "center")
+            self.ex_card_image_position.setCurrentText(position.replace("-", " "))
         self._refresh_card_image_label()
 
     def _on_card_image_appearance_changed(self) -> None:
@@ -3681,11 +3674,21 @@ class DashboardPage(QWidget):
         cache = getattr(self, "_row_count_cache", None)
         if cache is not None and cache[0] == rev:
             return int(cache[1])
-        try:
-            import polars as pl
-            n = int(dataset.frame.select(pl.len()).collect().item())
-        except Exception:
-            n = 0
+        cached_n = getattr(dataset, "_row_count", None)
+        if cached_n is None:
+            cached_n = getattr(dataset, "n_rows", None)
+        if isinstance(cached_n, int) and cached_n >= 0:
+            n = cached_n
+        else:
+            try:
+                import polars as pl
+                n = int(dataset.frame.select(pl.len()).collect(engine="streaming").item())
+            except Exception:
+                try:
+                    import polars as pl
+                    n = int(dataset.frame.select(pl.len()).collect().item())
+                except Exception:
+                    n = 0
         self._row_count_cache = (rev, n)
         return n
 
@@ -4676,17 +4679,16 @@ class DashboardPage(QWidget):
             return
         kpis = list(self.bridge.get("kpis", []) or [])
         current = combo.currentData()
-        combo.blockSignals(True)
-        combo.clear()
-        for index, kpi in enumerate(kpis):
-            label = str(kpi.get("label") or kpi.get("name") or f"KPI {index + 1}")
-            value = str(kpi.get("value", "--"))
-            combo.addItem(f"{label}: {value}", index)
-        if current is not None:
-            pos = combo.findData(current)
-            if pos >= 0:
-                combo.setCurrentIndex(pos)
-        combo.blockSignals(False)
+        with block_signals(combo):
+            combo.clear()
+            for index, kpi in enumerate(kpis):
+                label = str(kpi.get("label") or kpi.get("name") or f"KPI {index + 1}")
+                value = str(kpi.get("value", "--"))
+                combo.addItem(f"{label}: {value}", index)
+            if current is not None:
+                pos = combo.findData(current)
+                if pos >= 0:
+                    combo.setCurrentIndex(pos)
         btn = getattr(self, "btn_edit_kpi", None)
         if btn is not None:
             btn.setEnabled(combo.count() > 0)
@@ -5587,19 +5589,18 @@ class DashboardPage(QWidget):
         if combo is None:
             return
         prev = combo.currentData()
-        combo.blockSignals(True)
-        combo.clear()
-        for idx, c in enumerate(cards):
-            title = str(c.get("title") or "").strip()
-            body = str(c.get("text") or "").strip().splitlines()[0] if str(c.get("text") or "").strip() else ""
-            has_img = bool(c.get("image_uri") or c.get("data_uri"))
-            tag = title or (body[:28] if body else ("Image Card" if has_img else f"Card {idx + 1}"))
-            combo.addItem(tag, str(c["uid"]))
-        if prev:
-            pos = combo.findData(prev)
-            if pos >= 0:
-                combo.setCurrentIndex(pos)
-        combo.blockSignals(False)
+        with block_signals(combo):
+            combo.clear()
+            for idx, c in enumerate(cards):
+                title = str(c.get("title") or "").strip()
+                body = str(c.get("text") or "").strip().splitlines()[0] if str(c.get("text") or "").strip() else ""
+                has_img = bool(c.get("image_uri") or c.get("data_uri"))
+                tag = title or (body[:28] if body else ("Image Card" if has_img else f"Card {idx + 1}"))
+                combo.addItem(tag, str(c["uid"]))
+            if prev:
+                pos = combo.findData(prev)
+                if pos >= 0:
+                    combo.setCurrentIndex(pos)
         for btn_attr in ("btn_edit_story", "btn_rm_story"):
             btn = getattr(self, btn_attr, None)
             if btn is not None:

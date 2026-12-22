@@ -76,6 +76,46 @@ POST_AGG_FUNCTIONS = {
     "MIN", "MAX", "POWER", "SQRT", "AND", "OR", "NOT",
 }
 
+POST_AGG_ARITY: Dict[str, Tuple[int, Optional[int]]] = {
+    "DIVIDE": (2, 3),
+    "IF": (2, 3),
+    "COALESCE": (1, None),
+    "ABS": (1, 1),
+    "ROUND": (1, 2),
+    "CEIL": (1, 1),
+    "FLOOR": (1, 1),
+    "MIN": (1, None),
+    "MAX": (1, None),
+    "POWER": (2, 2),
+    "SQRT": (1, 1),
+    "AND": (1, None),
+    "OR": (1, None),
+    "NOT": (1, 1),
+}
+
+
+def _validate_post_agg_call(fn: str, args: List[dict]) -> None:
+    """Validate argument count and literal bounds for POST_AGG_FUNCTIONS at compile time."""
+    bounds = POST_AGG_ARITY.get(fn)
+    if bounds is not None:
+        min_a, max_a = bounds
+        n = len(args)
+        if n < min_a or (max_a is not None and n > max_a):
+            if max_a is None:
+                exp = f"at least {min_a}"
+            elif min_a == max_a:
+                exp = f"exactly {min_a}"
+            else:
+                exp = f"{min_a} to {max_a}"
+            raise MetricSyntaxError(f"{fn}() expects {exp} argument(s), got {n}.")
+    if fn == "ROUND" and len(args) == 2:
+        dec_node = args[1]
+        if dec_node.get("op") != "lit":
+            raise MetricSyntaxError("ROUND() second argument (decimals) must be a non-negative integer literal.")
+        val = dec_node.get("value")
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or int(val) != val or int(val) < 0:
+            raise MetricSyntaxError("ROUND() decimals must be a non-negative integer literal.")
+
 METRIC_FUNCTION_DOCS: Dict[str, str] = {
     "SUM": "SUM(col) — total of a numeric column",
     "AVG": "AVG(col) — average (mean) of a numeric column",
@@ -631,10 +671,12 @@ def _rewrite_condition_ast(
             tbl, col = _resolve_table_column(raw_r, table_cols, alias_map, grain_table or default_table)
             return {"op": "col", "table": tbl, "column": col}
         if fn in POST_AGG_FUNCTIONS:
+            rewritten = [_rewrite_condition_ast(a, grain_table, table_cols, alias_map, default_table) for a in args]
+            _validate_post_agg_call(fn, rewritten)
             return {
                 "op": "call",
                 "func": fn,
-                "args": [_rewrite_condition_ast(a, grain_table, table_cols, alias_map, default_table) for a in args],
+                "args": rewritten,
             }
         raise MetricSyntaxError(f"Unsupported function '{fn}()' inside row-level expression.")
     raise MetricSyntaxError(f"Unsupported expression '{op}' inside row-level expression.")
@@ -1106,6 +1148,7 @@ def compile_metric(
                     _compile_node(a, **ctx_kw)
                     for a in args
                 ]
+                _validate_post_agg_call(fn, compiled_args)
                 return {"op": "call", "func": fn, "args": compiled_args}
 
             raise MetricSyntaxError(

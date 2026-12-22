@@ -536,37 +536,97 @@
       state.hiddenSeries = Object.create(null);
     }
     var hiddenSeries = state.hiddenSeries || (state.hiddenSeries = Object.create(null));
+    var _safeCssColor = function (val) {
+      var s = String(val || "").trim();
+      return /^(#[0-9a-fA-F]{3,8}|(?:rgb|hsl)a?\([0-9.,\s/%+-]+\))$/.test(s) ? s : "";
+    };
+    var _resolveInk = function (raw, fallback) {
+      var s = String(raw || "").trim();
+      if (!s || s.toLowerCase() === "auto") return fallback;
+      return _safeCssColor(s) || fallback;
+    };
     var showColorbar = false;
+    var cbAtBottomRight = false;
     if (legend.show && series.length > 1 && series.length <= 25) {
-      var lpos = String(legend.position || "bottom left");
-      var lStyle = (lpos.indexOf("top") >= 0 ? "top:38px;" : "bottom:28px;") + (lpos.indexOf("right") >= 0 ? "right:10px;" : "left:10px;");
+      var lpos = String(legend.position || "bottom left").trim().toLowerCase();
+      var lLayout = String(legend.layout || "auto").trim().toLowerCase();
+      var lVert = lLayout === "vertical" || (lLayout === "auto" && (lpos === "left" || lpos === "right"));
+      var lStyle = "";
+      if (lpos === "top" || lpos === "top center") {
+        lStyle = "top:38px;left:50%;transform:translateX(-50%);";
+      } else if (lpos === "bottom" || lpos === "bottom center") {
+        lStyle = "bottom:28px;left:50%;transform:translateX(-50%);";
+      } else if (lpos === "left") {
+        lStyle = "top:50%;left:10px;transform:translateY(-50%);";
+      } else if (lpos === "right") {
+        lStyle = "top:50%;right:10px;transform:translateY(-50%);";
+      } else {
+        lStyle = (lpos.indexOf("top") >= 0 ? "top:38px;" : "bottom:28px;") + (lpos.indexOf("right") >= 0 ? "right:10px;" : "left:10px;");
+      }
       var legSz = Math.max(8, Math.min(24, Number(typ.legend_item_size || legend.font_size || 11)));
-      var legRawClr = String(typ.legend_item_color || "").trim();
-      var legInk = (legRawClr && legRawClr.toLowerCase() !== "auto") ? legRawClr : ink;
-      html += '<div class="ly-gl-legend" style="position:absolute;' + lStyle + 'display:flex;flex-wrap:wrap;gap:8px;max-width:60%;padding:4px 9px;border-radius:6px;background:' + pillBg + ';color:' + esc(legInk) + ';font-size:' + legSz + 'px;pointer-events:auto;user-select:none;box-shadow:0 1px 4px rgba(15,23,42,0.12);">';
+      var legInk = _resolveInk(typ.legend_item_color, ink);
+      var legDir = lVert ? "flex-direction:column;align-items:flex-start;max-height:68%;overflow-y:auto;" : "flex-direction:row;flex-wrap:wrap;max-width:65%;";
+      html += '<div class="ly-gl-legend" style="position:absolute;' + lStyle + 'display:flex;' + legDir + 'gap:6px 10px;padding:5px 10px;border-radius:6px;background:' + pillBg + ';color:' + esc(legInk) + ';font-size:' + legSz + 'px;pointer-events:auto;user-select:none;box-shadow:0 1px 4px rgba(15,23,42,0.12);">';
       series.forEach(function (s) {
         var sName = String(s.name || "Locations");
         var isHidden = !!hiddenSeries[sName];
         var c = ((s.values && s.values[0] && s.values[0].itemColor) || "#6366f1");
-        html += '<span class="ly-gl-leg-item" data-series="' + esc(sName) + '" title="Click to toggle ' + esc(sName) + '" style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;opacity:' + (isHidden ? "0.38" : "1") + ';text-decoration:' + (isHidden ? "line-through" : "none") + ';"><span style="width:9px;height:9px;border-radius:50%;background:' + esc(c) + ';display:inline-block;"></span>' + esc(sName) + '</span>';
+        html += '<span class="ly-gl-leg-item" data-series="' + esc(sName) + '" title="Click to toggle ' + esc(sName) + '" style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;opacity:' + (isHidden ? "0.38" : "1") + ';text-decoration:' + (isHidden ? "line-through" : "none") + ';"><span style="width:9px;height:9px;border-radius:50%;background:' + esc(c) + ';display:inline-block;flex-shrink:0;"></span>' + esc(sName) + '</span>';
       });
       html += '</div>';
-    } else if (disp.show_colorbar !== false && (disp.map_numeric_color || ((model.data && model.data.map && model.data.map.mode) || "") === "choropleth" || ((model.data && model.data.map && model.data.map.mode) || "") === "hexbin" || ((model.data && model.data.map && model.data.map.mode) || "") === "kde") && disp.map_colour_constant !== true) {
+    } else if (disp.show_colorbar !== false && (disp.map_numeric_color || ((model.data && model.data.map && model.data.map.mode) || "") === "choropleth" || ((model.data && model.data.map && model.data.map.mode) || "") === "hexbin" || ((model.data && model.data.map && model.data.map.mode) || "") === "kde" || ((model.data && model.data.map && model.data.map.mode) || "") === "flow" || ((model.data && model.data.map && model.data.map.mode) || "") === "route") && disp.map_colour_constant !== true) {
       showColorbar = true;
-      var _safeCssColor = function (val) {
-        var s = String(val || "").trim();
-        return /^(#[0-9a-fA-F]{3,8}|(?:rgb|hsl)a?\([0-9.,\s/%+-]+\))$/.test(s) ? s : "";
-      };
       var rawPal = Array.isArray(disp.heatmap_colors) ? disp.heatmap_colors : ["#eff6ff", "#1d4ed8"];
       var pal = rawPal.map(_safeCssColor).filter(Boolean);
       if (pal.length < 2) pal = ["#eff6ff", "#1d4ed8"];
       var lo = disp.heatmap_color_min != null ? disp.heatmap_color_min : (disp.heatmap_min || 0);
       var hi = disp.heatmap_color_max != null ? disp.heatmap_color_max : (disp.heatmap_max || 1);
-      var grad = "linear-gradient(90deg," + pal.join(",") + ")";
-      html += '<div style="position:absolute;bottom:26px;right:10px;padding:5px 8px;border-radius:6px;background:' + pillBg + ';color:' + ink + ';font-size:10px;min-width:130px;">';
-      if (disp.colorbar_title) html += '<div style="font-weight:600;margin-bottom:3px;">' + esc(disp.colorbar_title) + '</div>';
-      html += '<div style="height:7px;border-radius:4px;background:' + esc(grad) + ';"></div>';
-      html += '<div style="display:flex;justify-content:space-between;margin-top:2px;"><span>' + esc(fmtVal(lo)) + '</span><span>' + esc(fmtVal(hi)) + (Number(disp.heatmap_outliers || 0) > 0 ? "+" : "") + '</span></div></div>';
+      var cbPos = String(disp.colorbar_position || "right").trim().toLowerCase();
+      var cbOrient = String(disp.colorbar_orientation || "auto").trim().toLowerCase();
+      var cbVert = cbOrient === "vertical" || (cbOrient === "auto" && (cbPos === "left" || cbPos === "right"));
+      var cbTitleSz = Math.max(8, Math.min(36, Number(disp.colorbar_title_size || 11)));
+      var cbTickSz = Math.max(8, Math.min(28, Number(disp.colorbar_tick_size || 10)));
+      var cbTitleClr = _resolveInk(disp.colorbar_title_color, ink);
+      var cbTickClr = _resolveInk(disp.colorbar_tick_color, ink);
+      var cbBorder = disp.colorbar_border ? "border:1px solid rgba(100,116,139,0.55);" : "";
+      var cbPosCss = "";
+      if (cbPos === "top" || cbPos === "top center") {
+        cbPosCss = "top:38px;left:50%;transform:translateX(-50%);";
+      } else if (cbPos === "bottom" || cbPos === "bottom center") {
+        cbPosCss = "bottom:26px;left:50%;transform:translateX(-50%);";
+      } else if (cbPos === "left") {
+        cbPosCss = "top:50%;left:10px;transform:translateY(-50%);";
+      } else if (cbPos === "right") {
+        cbPosCss = "top:50%;right:10px;transform:translateY(-50%);";
+      } else if (cbPos.indexOf("top") >= 0 && cbPos.indexOf("left") >= 0) {
+        cbPosCss = "top:38px;left:10px;";
+      } else if (cbPos.indexOf("top") >= 0 && cbPos.indexOf("right") >= 0) {
+        cbPosCss = "top:38px;right:10px;";
+      } else if (cbPos.indexOf("bottom") >= 0 && cbPos.indexOf("left") >= 0) {
+        cbPosCss = "bottom:26px;left:10px;";
+      } else {
+        cbPosCss = "bottom:26px;right:10px;";
+        cbAtBottomRight = true;
+      }
+      var hiTxt = fmtVal(hi) + (Number(disp.heatmap_outliers || 0) > 0 ? "+" : "");
+      var loTxt = fmtVal(lo);
+      html += '<div class="ly-gl-colorbar" style="position:absolute;' + cbPosCss + 'padding:6px 9px;border-radius:6px;background:' + pillBg + ';' + cbBorder + 'box-shadow:0 1px 4px rgba(15,23,42,0.12);">';
+      var cbTitleText = String(disp.colorbar_title || disp.map_value_title || "").trim();
+      if (cbTitleText) {
+        html += '<div style="font-weight:600;line-height:1.2;margin-bottom:5px;color:' + esc(cbTitleClr) + ';font-size:' + cbTitleSz + 'px;">' + esc(cbTitleText) + '</div>';
+      }
+      if (cbVert) {
+        var vGrad = "linear-gradient(0deg," + pal.join(",") + ")";
+        html += '<div style="display:flex;align-items:stretch;gap:7px;">';
+        html += '<div style="width:12px;height:110px;border-radius:4px;background:' + esc(vGrad) + ';flex-shrink:0;"></div>';
+        html += '<div style="display:flex;flex-direction:column;justify-content:space-between;line-height:1.1;color:' + esc(cbTickClr) + ';font-size:' + cbTickSz + 'px;"><span>' + esc(hiTxt) + '</span><span>' + esc(loTxt) + '</span></div>';
+        html += '</div>';
+      } else {
+        var hGrad = "linear-gradient(90deg," + pal.join(",") + ")";
+        html += '<div style="min-width:140px;height:9px;border-radius:4px;background:' + esc(hGrad) + ';"></div>';
+        html += '<div style="display:flex;justify-content:space-between;gap:12px;margin-top:4px;line-height:1.1;color:' + esc(cbTickClr) + ';font-size:' + cbTickSz + 'px;"><span>' + esc(loTxt) + '</span><span>' + esc(hiTxt) + '</span></div>';
+      }
+      html += '</div>';
     }
     // Compact bubble-size legend when Size is mapped to a numeric measure
     if (disp.map_size_by_value === true && disp.map_size_title &&
@@ -574,7 +634,7 @@
         Number(disp.map_size_max_val) > Number(disp.map_size_min_val)) {
       var sLo = Number(disp.map_size_min_val), sHi = Number(disp.map_size_max_val);
       var sMid = (sLo + sHi) * 0.5;
-      var szBottom = showColorbar ? "74px" : "26px";
+      var szBottom = cbAtBottomRight ? "78px" : "26px";
       var strokeCol = (dark || !cardLight) ? "rgba(226,232,240,0.75)" : "rgba(51,65,85,0.65)";
       html += '<div style="position:absolute;bottom:' + szBottom + ';right:10px;padding:4px 8px;border-radius:6px;background:' + pillBg + ';color:' + ink + ';font-size:10px;">';
       html += '<div style="font-weight:600;margin-bottom:3px;">Size: ' + esc(disp.map_size_title) + '</div>';

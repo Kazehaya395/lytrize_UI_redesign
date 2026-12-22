@@ -36,6 +36,10 @@ jobs:
         if: runner.os != 'Windows'
         run: python3 -m compileall -q backend desktop plugins tests
 
+      - name: Shell script syntax check (Linux)
+        if: runner.os != 'Windows'
+        run: bash -n build_deb.sh build_rpm.sh scripts/clean_generated.sh scripts/update_map_boundaries.sh
+
       - name: Python syntax compilation check (Windows)
         if: runner.os == 'Windows'
         run: python -m compileall -q backend desktop plugins tests

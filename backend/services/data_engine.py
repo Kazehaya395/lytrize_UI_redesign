@@ -15,9 +15,11 @@ accelerator encounters an unsupported legacy file quirk.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import re
+import shutil
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
@@ -172,12 +174,14 @@ def duckdb_connection(
     memory_limit: Optional[str] = None,
     temp_dir: Optional[Path] = None,
     threads: Optional[int] = None,
+    allow_external_access: bool = False,
 ) -> Iterator[Any]:
     """Open an ephemeral in-process DuckDB connection with bounded memory + spill."""
     import duckdb
 
-    spill = Path(temp_dir) if temp_dir else (_WORK_PARQUET_DIR / "duckdb_spill")
-    spill.mkdir(parents=True, exist_ok=True)
+    base_spill = Path(temp_dir) if temp_dir else (_WORK_PARQUET_DIR / "duckdb_spill")
+    base_spill.mkdir(parents=True, exist_ok=True)
+    spill = Path(tempfile.mkdtemp(prefix="duckdb_", dir=str(base_spill)))
     con = duckdb.connect(":memory:")
     try:
         default_mem = _default_duckdb_memory_limit()
@@ -189,17 +193,15 @@ def duckdb_connection(
         con.execute(f"SET temp_directory = '{escaped_spill}'")
         n_threads = threads or max(1, min(4, (os.cpu_count() or 2)))
         con.execute(f"SET threads = {int(n_threads)}")
+        if not allow_external_access:
+            con.execute("SET enable_external_access = false")
         yield con
     finally:
         try:
             con.close()
         except Exception:
             pass
-        try:
-            for sp_file in spill.glob("duckdb_temp_*"):
-                sp_file.unlink(missing_ok=True)
-        except Exception:
-            pass
+        shutil.rmtree(spill, ignore_errors=True)
 
 
 def register_duckdb_sources(con: Any, sources: dict[str, Any]) -> None:
@@ -282,6 +284,18 @@ def _collect_streaming(lf: pl.LazyFrame) -> pl.DataFrame:
         return lf.collect()
 
 
+
+def _csv_parquet_cache_path(sig: str, separator: str, schema_overrides: Any) -> Path:
+    """Build a collision-free Parquet cache path incorporating delimiter and schema overrides."""
+    ov_key = ""
+    if isinstance(schema_overrides, dict) and schema_overrides:
+        ov_key = "|".join(f"{k}={v}" for k, v in sorted((str(k), str(v)) for k, v in schema_overrides.items()))
+    elif schema_overrides:
+        ov_key = str(schema_overrides)
+    digest = hashlib.sha256(f"{sig}|{separator}|{ov_key}".encode("utf-8")).hexdigest()[:20]
+    return _WORK_PARQUET_DIR / f"csv_{digest}.parquet"
+
+
 def import_csv_lazy(
     path: str | Path,
     *,
@@ -304,7 +318,7 @@ def import_csv_lazy(
 
     if file_size > _PARQUET_STREAM_THRESHOLD_BYTES:
         _WORK_PARQUET_DIR.mkdir(parents=True, exist_ok=True)
-        pq_path = _WORK_PARQUET_DIR / f"csv_{sig[:20]}.parquet"
+        pq_path = _csv_parquet_cache_path(sig, separator, schema_overrides)
         if not pq_path.exists():
             from services.polars_engine import ensure_utf8_csv
             lazy_csv = scan_csv_resilient(
@@ -335,7 +349,11 @@ def import_csv_lazy(
                     low_memory=True,
                     encoding="utf8" if safe_path != file_path else "utf8-lossy",
                 )
-                lazy_retry.sink_parquet(tmp_pq, compression="lz4")
+                try:
+                    lazy_retry.sink_parquet(tmp_pq, compression="lz4")
+                except Exception:
+                    tmp_pq.unlink(missing_ok=True)
+                    raise
             tmp_pq.replace(pq_path)
             _prune_work_parquet(pq_path)
         scan = pl.scan_parquet(pq_path)
@@ -368,6 +386,7 @@ def import_csv_fast(
     separator: str = ",",
     schema_overrides: Optional[dict] = None,
     lazy: bool = False,
+    preview_rows: Optional[int] = None,
 ) -> tuple[Any, Any]:
     """Import CSV once and produce both eager UI frame and scan-fast PolarsDataset.
 
@@ -398,7 +417,7 @@ def import_csv_fast(
 
     if file_size > _PARQUET_STREAM_THRESHOLD_BYTES:
         _WORK_PARQUET_DIR.mkdir(parents=True, exist_ok=True)
-        pq_path = _WORK_PARQUET_DIR / f"csv_{sig[:20]}.parquet"
+        pq_path = _csv_parquet_cache_path(sig, separator, schema_overrides)
         if not pq_path.exists():
             lazy_csv = scan_csv_resilient(
                 file_path,
@@ -409,8 +428,31 @@ def import_csv_fast(
                 schema_overrides=schema_overrides,
                 low_memory=True,
             )
+            from services.polars_engine import ensure_utf8_csv
             tmp_pq = pq_path.with_suffix(".parquet.tmp")
-            lazy_csv.sink_parquet(tmp_pq, compression="lz4")
+            try:
+                lazy_csv.sink_parquet(tmp_pq, compression="lz4")
+            except Exception as exc:
+                low_err = str(exc).lower()
+                if "utf-8" not in low_err and "utf8" not in low_err:
+                    tmp_pq.unlink(missing_ok=True)
+                    raise
+                safe_path = ensure_utf8_csv(file_path, force_full_scan=True)
+                lazy_retry = pl.scan_csv(
+                    safe_path,
+                    separator=separator,
+                    has_header=True,
+                    try_parse_dates=True,
+                    infer_schema_length=10_000,
+                    schema_overrides=schema_overrides,
+                    low_memory=True,
+                    encoding="utf8" if safe_path != file_path else "utf8-lossy",
+                )
+                try:
+                    lazy_retry.sink_parquet(tmp_pq, compression="lz4")
+                except Exception:
+                    tmp_pq.unlink(missing_ok=True)
+                    raise
             tmp_pq.replace(pq_path)
             _prune_work_parquet(pq_path)
 
@@ -425,7 +467,8 @@ def import_csv_fast(
             sig,
             row_id,
         )
-        df_user = _collect_streaming(scan)
+        target_scan = scan.head(int(preview_rows)) if (preview_rows is not None and preview_rows > 0) else scan
+        df_user = _collect_streaming(target_scan)
         return df_user, dataset
 
     lazy_csv = scan_csv_resilient(

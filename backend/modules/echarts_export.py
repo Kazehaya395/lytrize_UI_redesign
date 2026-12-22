@@ -72,7 +72,7 @@ def _script_source(path):
     text = _cached_file_text(path)
     if text is None:
         return None
-    prepared = text.replace("</script", "<\\/script")
+    prepared = re.sub(r"</script", r"<\/script", text, flags=re.IGNORECASE)
     with _CACHE_LOCK:
         _SCRIPT_CACHE[key] = prepared
         while len(_SCRIPT_CACHE) > _SCRIPT_CACHE_MAX:
@@ -814,9 +814,12 @@ def _table_model_fragment(model: dict, *, key: Optional[str] = None) -> str:
         'head.setAttribute("aria-sort",dir);var mark=head.querySelector(".sort-indicator");'
         'if(mark)mark.textContent=dir==="ascending"?"▲":"▼";'
         'var body=table.tBodies[0];if(!body)return;var rows=Array.prototype.slice.call(body.rows);'
+        'function _isEmpty(v){return v===""||v==="—";}'
+        r'function _toNum(v){var s=v.replace(/^\((.*)\)$/,"-$1").replace(/[$€£¥₹₩₽\s%]/g,"");if(!s)return NaN;if(/^-?\d{1,3}(\.\d{3})+,\d+$/.test(s)||(/^-?\d+,\d{1,2}$/.test(s)&&s.indexOf(".")===-1)){s=s.replace(/\./g,"").replace(",",".");}else{s=s.replace(/,/g,"");}var n=Number(s);return Number.isFinite(n)?n:NaN;}'
         'rows.sort(function(a,b){var x=(a.cells[col]&&a.cells[col].textContent||"").trim();'
         'var y=(b.cells[col]&&b.cells[col].textContent||"").trim();'
-        'var nx=Number(x.replace(/[,%]/g,"")),ny=Number(y.replace(/[,%]/g,""));'
+        'var ex=_isEmpty(x),ey=_isEmpty(y);if(ex&&ey)return 0;if(ex)return 1;if(ey)return -1;'
+        'var nx=_toNum(x),ny=_toNum(y);'
         'var cmp=Number.isFinite(nx)&&Number.isFinite(ny)?nx-ny:x.localeCompare(y,undefined,{numeric:true,sensitivity:"base"});'
         'return dir==="ascending"?cmp:-cmp;});rows.forEach(function(row){body.appendChild(row);});}'
         'table.addEventListener("click",function(ev){var h=ev.target&&ev.target.closest?ev.target.closest("th[data-sort-column]"):null;if(h&&table.contains(h))sort(h);});'
@@ -1272,9 +1275,9 @@ def chart_model_to_html(model: dict) -> str:
     adapter_source = adapter_path.read_text(encoding="utf-8")
     map3d_source = map3d_path.read_text(encoding="utf-8")
     # Script tags below contain only trusted, pinned application assets.
-    echarts_source = echarts_source.replace("</script", "<\\/script")
-    adapter_source = adapter_source.replace("</script", "<\\/script")
-    map3d_source = map3d_source.replace("</script", "<\\/script")
+    echarts_source = re.sub(r"</script", r"<\/script", echarts_source, flags=re.IGNORECASE)
+    adapter_source = re.sub(r"</script", r"<\/script", adapter_source, flags=re.IGNORECASE)
+    map3d_source = re.sub(r"</script", r"<\/script", map3d_source, flags=re.IGNORECASE)
     payload = _script_safe(json.dumps(normalized, ensure_ascii=False,
                                       separators=(",", ":"), allow_nan=False))
     geojson = _map_geojson_for_models([normalized])
@@ -1282,7 +1285,7 @@ def chart_model_to_html(model: dict) -> str:
     custom_gj = ((normalized.get("data") or {}).get("map") or {}).get("custom_geojson")
     custom_id = ((normalized.get("data") or {}).get("map") or {}).get("id")
     if custom_gj and custom_id:
-        map_register += f"echarts.registerMap({json.dumps(str(custom_id))},{{geoJSON:JSON.parse({json.dumps(_script_safe(json.dumps(custom_gj, separators=(',', ':'))))})}});"
+        map_register += f"echarts.registerMap({_script_safe(json.dumps(str(custom_id)))},{{geoJSON:JSON.parse({json.dumps(_script_safe(json.dumps(custom_gj, separators=(',', ':'))))})}});"
     map_notice = escape(_map_dataset_notice())
     title = escape(str(normalized.get("title") or "Lytrize chart"))
     ml_dir = assets_root() / "maplibre"
@@ -1292,8 +1295,8 @@ def chart_model_to_html(model: dict) -> str:
     gl_license_notice = ""
     if has_map and (ml_dir / "maplibre-gl.js").is_file() and (asset_dir / "lytrize_map_gl.js").is_file():
         gl_css = (ml_dir / "maplibre-gl.css").read_text(encoding="utf-8") if (ml_dir / "maplibre-gl.css").is_file() else ""
-        gl_js = (ml_dir / "maplibre-gl.js").read_text(encoding="utf-8").replace("</script", "<\\/script")
-        lygl_js = (asset_dir / "lytrize_map_gl.js").read_text(encoding="utf-8").replace("</script", "<\\/script")
+        gl_js = re.sub(r"</script", r"<\/script", (ml_dir / "maplibre-gl.js").read_text(encoding="utf-8"), flags=re.IGNORECASE)
+        lygl_js = re.sub(r"</script", r"<\/script", (asset_dir / "lytrize_map_gl.js").read_text(encoding="utf-8"), flags=re.IGNORECASE)
         gl_css_block = f"<style>{gl_css}</style>"
         gl_scripts_block = f"<script>{gl_js}</script><script>{lygl_js}</script>"
         if (ml_dir / "LICENSE.txt").is_file():

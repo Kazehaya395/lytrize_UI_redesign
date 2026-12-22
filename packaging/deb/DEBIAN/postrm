@@ -1,6 +1,6 @@
 #!/bin/bash
 # postrm – Debian package post-removal script
-# Removes system files on remove; deletes user data on purge only.
+# Removes system files on remove/purge; preserves per-user data in ~/.local/share/lytrize.
 
 set -e
 

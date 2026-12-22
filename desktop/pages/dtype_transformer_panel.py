@@ -61,18 +61,8 @@ class DtypeTransformerPanel(QWidget):
     def _build_ui(self) -> None:
         """Build ui."""
         root = QVBoxLayout(self)
-        root.setContentsMargins(0, 0, 0, 0)
-        root.setSpacing(12)
-
-        # -- Header --
-        header_wrap, _header_lbl = make_icon_title(
-            "studio.dtype_transformer",
-            "Data Type Inspector & Transformer",
-            icon_size=20,
-            title_class="sectionTitle",
-            spacing=8,
-        )
-        root.addWidget(header_wrap)
+        root.setContentsMargins(0, 4, 0, 0)
+        root.setSpacing(8)
 
         # -- Current dtypes table --
         self.table_dtypes = QTableWidget()

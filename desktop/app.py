@@ -245,6 +245,7 @@ def main() -> int:
     from desktop.session_bridge import SessionBridge
 
     QApplication.setApplicationName("Lytrize")
+    QApplication.setApplicationVersion("2.0.0")
     QApplication.setOrganizationName("Lytrize")
     QApplication.setApplicationDisplayName("Lytrize")
     QApplication.setDesktopFileName("lytrize")
@@ -295,26 +296,58 @@ def main() -> int:
             if sock is not None:
                 sock.close()
                 sock.deleteLater()
-            window.showNormal()
+            if window.isMinimized():
+                window.showNormal()
             window.raise_()
             window.activateWindow()
         _instance_server.newConnection.connect(_on_second_instance)
     window.show()
 
     def _register_user_fonts_deferred() -> None:
-        try:
-            from font_bundle import register_user_installed_fonts
-            register_user_installed_fonts()
-            import chart_display as _cd
-            _cd.invalidate_font_cache()
-            _cd.installed_font_families()
-        except Exception as exc:
-            log.debug("deferred user font registration skipped: %s", exc)
+        """Discover user fonts and warm fontconfig off the Qt main thread, then register in small batches."""
+        import threading as _threading
+
+        def _bg_discover() -> None:
+            try:
+                from font_bundle import user_font_files
+                import chart_display as _cd
+
+                paths = list(user_font_files())
+                _cd.invalidate_font_cache()
+                _cd.installed_font_families()
+
+                def _register_chunk(idx: int = 0) -> None:
+                    try:
+                        from font_bundle import register_user_installed_fonts
+                        from PySide6.QtGui import QFontDatabase
+                        # Register in bounded chunks to avoid stalling the UI event loop.
+                        batch = paths[idx : idx + 25]
+                        for fp in batch:
+                            try:
+                                QFontDatabase.addApplicationFont(str(fp))
+                            except Exception:
+                                pass
+                        if idx + 25 < len(paths):
+                            QTimer.singleShot(10, lambda: _register_chunk(idx + 25))
+                        else:
+                            register_user_installed_fonts()
+                    except Exception as exc:
+                        log.debug("deferred user font batch skipped: %s", exc)
+
+                QTimer.singleShot(0, window, lambda: _register_chunk(0))
+            except Exception as exc:
+                log.debug("deferred user font discovery skipped: %s", exc)
+
+        _threading.Thread(target=_bg_discover, name="lytrize-font-scan", daemon=True).start()
 
     QTimer.singleShot(0, _register_user_fonts_deferred)
 
-    # Clear the GPU crash-loop sentinel only after surviving initial paint;
-    # do NOT clear it on aboutToQuit (an abrupt early exit may itself be a GPU failure).
+    # Mark initial paint done shortly after show so clean rapid closes do not
+    # trigger GPU crash-loop auto-demotion, while keeping the 5s health timer.
+    def _mark_initial_paint_done() -> None:
+        window._lytrize_initial_paint_done = True
+
+    QTimer.singleShot(500, _mark_initial_paint_done)
     QTimer.singleShot(5000, mark_boot_healthy)
 
     return app.exec()

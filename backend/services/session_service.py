@@ -226,18 +226,23 @@ class SessionManager:
 
     def df_cache_path(self, user_id: int) -> Path:
         """Return the path for the per-user DataFrame parquet snapshot."""
-        runtime = os.environ.get("XDG_RUNTIME_DIR")
+        runtime = os.environ.get("XDG_RUNTIME_DIR") if os.name != "nt" else None
         if runtime:
             base = Path(runtime) / "lytrize"
         else:
-            cache_home = os.environ.get("XDG_CACHE_HOME", str(Path.home() / ".cache"))
-            base = Path(cache_home) / "lytrize"
+            try:
+                from modules.runtime_paths import app_cache_dir
+                base = app_cache_dir()
+            except Exception:
+                cache_home = os.environ.get("XDG_CACHE_HOME", str(Path.home() / ".cache"))
+                base = Path(cache_home) / "lytrize"
 
         base.mkdir(parents=True, exist_ok=True)
-        try:
-            base.chmod(0o700)
-        except Exception as exc:
-            log.debug("df_cache_path: chmod failed: %s", exc)
+        if os.name == "posix":
+            try:
+                base.chmod(0o700)
+            except Exception as exc:
+                log.debug("df_cache_path: chmod failed: %s", exc)
 
         return base / f"df_{user_id}.parquet"
 
@@ -275,6 +280,9 @@ class SessionManager:
     def load_df_snapshot(self, user_id: int) -> Optional[pl.DataFrame]:
         """Restore the DataFrame from the parquet snapshot (Polars)."""
         path = self.df_cache_path(user_id)
+        if path.is_symlink():
+            log.warning("load_df_snapshot: refusing symlink snapshot for user %s (%s)", user_id, path)
+            return None
         if not path.exists():
             return None
 

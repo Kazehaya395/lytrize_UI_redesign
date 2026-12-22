@@ -122,15 +122,13 @@ def _parse_date_expr_polars_ordered(col_name: str, *, day_first: bool = False):
         .str.strip_chars()
         .str.replace(r"[T ].*$", "")
     )
-    slash_fmts = ("%d/%m/%Y", "%m/%d/%Y") if day_first else ("%m/%d/%Y", "%d/%m/%Y")
-    dash_fmts = ("%d-%m-%Y", "%m-%d-%Y") if day_first else ("%m-%d-%Y", "%d-%m-%Y")
+    slash_fmt = "%d/%m/%Y" if day_first else "%m/%d/%Y"
+    dash_fmt = "%d-%m-%Y" if day_first else "%m-%d-%Y"
     return pl.coalesce([
         cleaned.str.to_date("%Y-%m-%d", strict=False),
-        cleaned.str.to_date(slash_fmts[0], strict=False),
-        cleaned.str.to_date(slash_fmts[1], strict=False),
+        cleaned.str.to_date(slash_fmt, strict=False),
         cleaned.str.to_date("%Y/%m/%d", strict=False),
-        cleaned.str.to_date(dash_fmts[0], strict=False),
-        cleaned.str.to_date(dash_fmts[1], strict=False),
+        cleaned.str.to_date(dash_fmt, strict=False),
     ])
 
 
@@ -151,7 +149,14 @@ def _normalize_date_series_polars(series: Any) -> Any:
             return series.dt.date()
         return series.cast(pl.Date, strict=False)
     if fam == "string":
-        _day_first = _detect_day_first_values(series.drop_nulls().head(200).to_list())
+        _nn = series.drop_nulls()
+        _n_len = int(_nn.len())
+        if _n_len <= 300:
+            _sample_vals = _nn.to_list()
+        else:
+            _step = max(1, _n_len // 200)
+            _sample_vals = pl.concat([_nn.head(100), _nn.gather_every(_step).head(100), _nn.tail(100)]).to_list()
+        _day_first = _detect_day_first_values(_sample_vals)
         tmp_df = pl.DataFrame({"__d": series})
         parsed = tmp_df.select(_parse_date_expr_polars_ordered("__d", day_first=_day_first).alias("__d"))["__d"]
         nn_orig = int(series.drop_nulls().len())

@@ -397,7 +397,9 @@ class _PageTabBar(QFrame):
         self._tab_style: dict = {}
         self._hpos: str = "left"
         self._preview_mode: bool = False
-        # Per-URI media cache so each page tab button can hold its own image/GIF independently.
+        # Bounded per-URI LRU media cache so each page tab button holds its own image/GIF
+        # without leaking QMovie/QPixmap buffers across theme/background switches.
+        self._max_media_cache: int = 16
         self._media_cache: dict[str, dict] = {}
         self.setStyleSheet(self._qss(self._accent))
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
@@ -419,12 +421,51 @@ class _PageTabBar(QFrame):
         self._active_pid = ""
         self._page_themes: dict[str, dict] = {}
 
+    def _active_media_uris(self) -> set[str]:
+        uris: set[str] = set()
+        base_img = str(self._tab_style.get("ex_tab_image") or "").strip()
+        if base_img:
+            uris.add(base_img)
+        for pt in self._page_themes.values():
+            if isinstance(pt, dict):
+                img = str(pt.get("ex_tab_image") or "").strip()
+                if img:
+                    uris.add(img)
+        return uris
+
+    def _evict_media_cache(self) -> None:
+        if len(self._media_cache) <= self._max_media_cache:
+            return
+        active = self._active_media_uris()
+        for key in list(self._media_cache.keys()):
+            if len(self._media_cache) <= self._max_media_cache:
+                break
+            if key in active:
+                continue
+            old = self._media_cache.pop(key, None)
+            if isinstance(old, dict):
+                mv = old.get("movie")
+                if mv is not None:
+                    try:
+                        mv.stop()
+                        mv.deleteLater()
+                    except Exception:
+                        pass
+                buf = old.get("buffer")
+                if buf is not None:
+                    try:
+                        buf.close()
+                        buf.deleteLater()
+                    except Exception:
+                        pass
+
     def _ensure_bg_media(self, uri: str) -> Optional[dict]:
         uri = str(uri or "").strip()
         if not uri or "," not in uri:
             return None
         cached = self._media_cache.get(uri)
         if cached is not None:
+            self._media_cache[uri] = self._media_cache.pop(uri)
             return cached
         entry: dict = {"pixmap": None, "movie": None, "buffer": None, "bytes": None}
         try:
@@ -437,12 +478,17 @@ class _PageTabBar(QFrame):
                 qbuf.open(QIODevice.ReadOnly)
                 movie = QMovie(qbuf, b"gif", self)
                 if movie.isValid():
-                    movie.frameChanged.connect(self._on_gif_frame)
-                    movie.start()
+                    movie.frameChanged.connect(lambda _f, u=uri: self._on_gif_frame(_f, u))
+                    if self.isVisible():
+                        movie.start()
+                    else:
+                        movie.start()
+                        movie.setPaused(True)
                     entry["bytes"] = qbytes
                     entry["buffer"] = qbuf
                     entry["movie"] = movie
                     self._media_cache[uri] = entry
+                    self._evict_media_cache()
                     return entry
             pm = QPixmap()
             if pm.loadFromData(raw):
@@ -450,6 +496,7 @@ class _PageTabBar(QFrame):
         except Exception:
             log.debug("tab background media decode failed", exc_info=True)
         self._media_cache[uri] = entry
+        self._evict_media_cache()
         return entry
 
     def _pixmap_provider_for(self, uri: str):
@@ -472,9 +519,35 @@ class _PageTabBar(QFrame):
     def _load_bg_media(self, uri: str) -> None:
         self._ensure_bg_media(uri)
 
-    def _on_gif_frame(self, _frame: int) -> None:
-        for btn in self._tab_buttons.values():
+    def _on_gif_frame(self, _frame: int, source_uri: Optional[str] = None) -> None:
+        if not self.isVisible():
+            return
+        for pid, btn in self._tab_buttons.items():
+            if source_uri is not None:
+                _acc, bstyle = self._button_config_for(pid)
+                if str(bstyle.get("ex_tab_image") or "").strip() != source_uri:
+                    continue
             btn.update()
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        for entry in self._media_cache.values():
+            mv = entry.get("movie") if isinstance(entry, dict) else None
+            if mv is not None:
+                try:
+                    mv.setPaused(True)
+                except Exception:
+                    pass
+        super().hideEvent(event)
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        for entry in self._media_cache.values():
+            mv = entry.get("movie") if isinstance(entry, dict) else None
+            if mv is not None:
+                try:
+                    mv.setPaused(False)
+                except Exception:
+                    pass
+        super().showEvent(event)
 
     def _button_config_for(self, pid: str) -> tuple[str, dict]:
         """Resolve (accent, tab_style) for a specific page tab button."""

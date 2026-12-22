@@ -84,6 +84,285 @@ def _normalize_style_name(value) -> str:
         return "Local boundaries (Dark)"
     return "Local boundaries (Light)"
 
+_DEST_LAT_HINTS = ("dest_lat", "dst_lat", "to_lat", "dropoff_lat", "end_lat", "target_lat", "merch_lat", "merchant_lat", "arrival_lat")
+_DEST_LON_HINTS = ("dest_lon", "dest_lng", "dst_lon", "to_lon", "to_lng", "dropoff_lon", "dropoff_lng", "end_lon", "end_lng", "target_lon", "merch_long", "merch_lon", "merch_lng", "merchant_lon", "arrival_lon")
+_ORIG_LAT_HINTS = ("origin_lat", "orig_lat", "from_lat", "pickup_lat", "start_lat", "source_lat", "src_lat", "depart_lat", "lat", "latitude")
+_ORIG_LON_HINTS = ("origin_lon", "origin_lng", "orig_lon", "from_lon", "from_lng", "pickup_lon", "pickup_lng", "start_lon", "start_lng", "source_lon", "src_lon", "depart_lon", "long", "lon", "lng", "longitude")
+_ORIG_NAME_HINTS = ("origin_city", "origin_name", "origin_place", "from_city", "from_place", "start_city", "source_city", "pickup_city", "departure_city", "origin", "source", "pickup", "departure", "city", "state", "country")
+_DEST_NAME_HINTS = ("dest_city", "destination_city", "dest_name", "destination_name", "dest_place", "to_city", "to_place", "end_city", "target_city", "dropoff_city", "arrival_city", "destination", "dest", "target", "dropoff", "arrival", "merchant", "store", "branch")
+_ROUTE_ID_HINTS = ("route_id", "route_name", "trip_id", "track_id", "flight_id", "vehicle_id", "vehicle", "session_id", "entity_id", "shipment_id", "device_id", "cc_num", "user_id", "customer_id", "driver_id", "asset_id")
+_TIME_SEQ_HINTS = ("stop_seq", "seq", "sequence", "timestamp", "trans_date_trans_time", "datetime", "event_time", "created_at", "recorded_at", "unix_time", "epoch", "date", "time", "step", "sort_order", "seq_order", "step_order")
+_GEOM_COL_HINTS = ("geometry", "geom", "wkt", "geojson", "the_geom", "shape", "polygon", "boundary")
+_LOCATION_HINTS = ("state", "country", "province", "region", "zone_name", "hub_city", "city", "district", "county", "territory", "iso", "location", "place", "name")
+_COORD_OR_SEQ_TOKENS = frozenset({"lat", "latitude", "lon", "lng", "long", "longitude", "northing", "easting", "seq", "sequence", "zip", "zipcode", "postal", "postcode"})
+
+
+def _col_tokens(name: str) -> set[str]:
+    """Split snake_case, kebab-case, spaces, and camelCase column names into lowercase tokens."""
+    import re as _re
+    parts = _re.findall(r"[A-Z]?[a-z]+|[A-Z]+(?=[A-Z]|$)|\d+", str(name or ""))
+    return {p.lower() for p in parts if p}
+
+
+def _pick_by_hints(cols: list[str], hints: tuple[str, ...], exclude: set[str] | None = None) -> str | None:
+    excl = exclude or set()
+    avail = [c for c in cols if c not in excl]
+    low_map = {c.lower(): c for c in avail}
+    # Pass 1: exact full-name match
+    for h in hints:
+        if h in low_map:
+            return low_map[h]
+    # Pass 2: token-boundary match (prevents "platform"->"lat", "belonging"->"lon", "relative"->"lat")
+    tok_cache = {c: _col_tokens(c) for c in avail}
+    for h in hints:
+        h_toks = _col_tokens(h)
+        if not h_toks:
+            continue
+        matches = [c for c in avail if h_toks.issubset(tok_cache[c])]
+        if matches:
+            if "id" not in h_toks:
+                non_id = [c for c in matches if "id" not in tok_cache[c]]
+                if non_id:
+                    return non_id[0]
+            return matches[0]
+    return None
+
+
+def _is_coord_or_seq_col(col: str | None, geo_profile: dict | None = None) -> bool:
+    if not col:
+        return False
+    role = ((geo_profile or {}).get("roles") or {}).get(col, {}).get("role")
+    if role in ("latitude", "longitude", "projected_x", "projected_y", "postal_code"):
+        return True
+    toks = _col_tokens(col)
+    return bool(toks & _COORD_OR_SEQ_TOKENS)
+
+
+def suggest_value_col(
+    all_cols: list[str],
+    num_cols: list[str] | None = None,
+    geo_profile: dict | None = None,
+    exclude: set[str] | None = None,
+) -> str | None:
+    """Pick the best numeric measure column, excluding coordinates, sequences, and IDs."""
+    excl = set(exclude or ())
+    prof = geo_profile or {}
+    bv = prof.get("best_value")
+    if bv and bv in all_cols and bv not in excl and not _is_coord_or_seq_col(bv, prof):
+        return str(bv)
+    pool = [c for c in (num_cols or prof.get("numeric_columns") or []) if c in all_cols and c not in excl]
+    clean = [c for c in pool if not _is_coord_or_seq_col(c, prof) and "id" not in _col_tokens(c)]
+    if clean:
+        return clean[0]
+    non_coord = [c for c in pool if not _is_coord_or_seq_col(c, prof)]
+    return non_coord[0] if non_coord else None
+
+
+def suggest_flow_fields(all_cols: list[str], coord_cols: list[str], geo_profile: dict | None = None) -> dict[str, str]:
+    """Detect best Origin/Destination labels and coordinate pairs for Flow / OD Arcs."""
+    out: dict[str, str] = {}
+    used: set[str] = set()
+    # Filter out columns explicitly identified as non-coordinate text/dates/booleans by geo_profile
+    roles = (geo_profile or {}).get("roles") or {}
+    if roles:
+        safe_coords = [
+            c for c in coord_cols
+            if roles.get(c, {}).get("role") in (None, "latitude", "longitude", "projected_x", "projected_y")
+        ]
+    else:
+        safe_coords = list(coord_cols)
+    # Detect dest coords first (usually prefixed like merch_lat / dest_lat), then origin coords (lat / origin_lat)
+    dlat = _pick_by_hints(safe_coords, _DEST_LAT_HINTS, used)
+    if dlat:
+        out["dest_lat_col"] = dlat
+        used.add(dlat)
+    dlon = _pick_by_hints(safe_coords, _DEST_LON_HINTS, used)
+    if dlon:
+        out["dest_lon_col"] = dlon
+        used.add(dlon)
+    olat = _pick_by_hints(safe_coords, _ORIG_LAT_HINTS, used)
+    if olat:
+        out["origin_lat_col"] = olat
+        used.add(olat)
+    olon = _pick_by_hints(safe_coords, _ORIG_LON_HINTS, used)
+    if olon:
+        out["origin_lon_col"] = olon
+        used.add(olon)
+
+    # Detect origin / destination place names
+    name_pool = [c for c in all_cols if c not in used]
+    ocol = _pick_by_hints(name_pool, _ORIG_NAME_HINTS)
+    if ocol:
+        out["origin_col"] = ocol
+        used.add(ocol)
+    dcol = _pick_by_hints([c for c in name_pool if c != ocol], _DEST_NAME_HINTS)
+    if dcol:
+        out["dest_col"] = dcol
+    return out
+
+
+def suggest_route_fields(all_cols: list[str], coord_cols: list[str], geo_profile: dict | None = None) -> dict[str, str]:
+    """Detect best Lat/Lon, Route ID, and Time / Seq columns for Routes / Paths."""
+    out: dict[str, str] = {}
+    prof = geo_profile or {}
+    roles = prof.get("roles") or {}
+    safe_coords = [
+        c for c in coord_cols
+        if not roles or roles.get(c, {}).get("role") in (None, "latitude", "longitude", "projected_x", "projected_y")
+    ]
+    lat = prof.get("best_lat") or _pick_by_hints(safe_coords, _ORIG_LAT_HINTS)
+    if lat:
+        out["lat_col"] = lat
+    lon = prof.get("best_lon") or _pick_by_hints(safe_coords, _ORIG_LON_HINTS, {lat} if lat else set())
+    if lon:
+        out["lon_col"] = lon
+    used = {v for v in out.values() if v}
+    rid = _pick_by_hints(all_cols, _ROUTE_ID_HINTS, used)
+    if rid:
+        out["route_id_col"] = rid
+        used.add(rid)
+    tcol = _pick_by_hints(all_cols, _TIME_SEQ_HINTS, used)
+    if tcol:
+        out["time_col"] = tcol
+    return out
+
+
+def suggest_geometry_fields(
+    all_cols: list[str],
+    num_cols: list[str] | None = None,
+    geo_profile: dict | None = None,
+) -> dict[str, str]:
+    """Detect best Geometry, Location label, and Value columns for GeoJSON / Geometry mode."""
+    out: dict[str, str] = {}
+    prof = geo_profile or {}
+    gcol = prof.get("best_geometry") or _pick_by_hints(all_cols, _GEOM_COL_HINTS)
+    if gcol:
+        out["geometry_col"] = gcol
+    used = {gcol} if gcol else set()
+    lcol = _pick_by_hints(all_cols, ("zone_name", "hub_city", "name", "state", "city", "region", "country", "district", "location"), used)
+    if not lcol and prof.get("best_location") and prof["best_location"] not in used:
+        lcol = prof["best_location"]
+    if lcol:
+        out["location_col"] = lcol
+        used.add(lcol)
+    vcol = suggest_value_col(all_cols, num_cols, prof, used)
+    if vcol:
+        out["value_col"] = vcol
+    return out
+
+
+def suggest_region_fields(
+    all_cols: list[str],
+    num_cols: list[str] | None = None,
+    geo_profile: dict | None = None,
+    *,
+    bivariate: bool = False,
+) -> dict[str, str]:
+    """Detect best Location, Value, and optional Colour columns for Choropleth / 3D Globe / Extruded Map."""
+    out: dict[str, str] = {}
+    prof = geo_profile or {}
+    lcol = prof.get("best_location") or _pick_by_hints(all_cols, _LOCATION_HINTS)
+    if lcol:
+        out["location_col"] = lcol
+    used = {lcol} if lcol else set()
+    vcol = suggest_value_col(all_cols, num_cols, prof, used)
+    if vcol:
+        out["value_col"] = vcol
+        used.add(vcol)
+    if bivariate:
+        # Suggest a clean categorical grouping (e.g. region/category) or secondary measure for bivariate 3D maps
+        cat_pool = [
+            c for c in (prof.get("category_columns") or all_cols)
+            if c in all_cols and c not in used and not _is_coord_or_seq_col(c, prof)
+            and not (_col_tokens(c) & {"id", "date", "month", "year", "time", "timestamp"})
+        ]
+        if cat_pool:
+            pref = _pick_by_hints(cat_pool, ("region", "category", "segment", "tier", "status", "type", "group"))
+            out["color_col"] = pref or cat_pool[0]
+    return out
+
+
+def build_map_mode_guidance(pending: dict, geo_profile: dict | None = None) -> str:
+    """Return a concise, mode-specific readiness & configuration hint for Map Plot."""
+    p = pending or {}
+    prof = geo_profile or {}
+    mode = str(p.get("map_mode") or MAP_MODES[0])
+
+    if mode == MAP_MODES[4]:  # Flow / OD Arcs
+        has_coords = all(p.get(k) for k in ("origin_lat_col", "origin_lon_col", "dest_lat_col", "dest_lon_col"))
+        has_places = bool(p.get("origin_col") and p.get("dest_col"))
+        if not has_coords and not has_places:
+            missing = []
+            if not p.get("dest_col"):
+                missing.append("Destination")
+            if not all(p.get(k) for k in ("origin_lat_col", "origin_lon_col")):
+                missing.append("Origin Lat/Lon")
+            if not all(p.get(k) for k in ("dest_lat_col", "dest_lon_col")):
+                missing.append("Dest Lat/Lon")
+            return (
+                f"⚠ Flow / OD Arcs missing {', '.join(missing)} — pick Origin+Destination or all 4 coords "
+                "(or click Auto-Fill Geo)."
+            )
+        if not has_coords:
+            return (
+                "ℹ Flow / OD Arcs using place names only — ensure Origin & Destination are geocodable places "
+                "(city/state/country), or pick Origin/Dest Lat & Lon for exact arcs."
+            )
+        return (
+            "✓ Flow / OD Arcs ready · Tip: use Sum for total volume/spend, Avg for per-trip mean, "
+            "and Hover Dim 1/2 for tooltip context."
+        )
+
+    if mode == MAP_MODES[6]:  # GeoJSON / Geometry
+        has_geom = bool(p.get("geometry_col"))
+        has_file = bool(str(p.get("custom_geojson_path") or "").strip())
+        if not has_geom and not has_file:
+            return (
+                "⚠ GeoJSON / Geometry needs a Geometry Col (WKT/GeoJSON) or a local .geojson file — "
+                "if you only have place names or lat/lon, switch to Choropleth or Scatter."
+            )
+        return (
+            "✓ GeoJSON / Geometry ready · Ensure Location keys match boundary IDs/names; "
+            "use Sum for totals, Avg for rates, Count for frequency."
+        )
+
+    if mode == MAP_MODES[2]:  # 3D Globe (Location Names)
+        if not p.get("location_col"):
+            return "⚠ 3D Globe requires a Location column (country, state, or city names) — click Auto-Fill Geo."
+        return (
+            "✓ 3D Globe ready · Optional: set Colour for a second variable, use Resolve Unmatched… "
+            "for custom names (best for multi-country / global data)."
+        )
+
+    if mode == MAP_MODES[3]:  # Extruded Map (Location Names)
+        if not p.get("location_col"):
+            return "⚠ Extruded Map requires a Location column (country, state, or city names) — click Auto-Fill Geo."
+        return (
+            "✓ Extruded Map ready · Blank Colour mirrors Value height; set Colour for a bivariate 3D map "
+            "(height = Value, colour = Colour), and use Resolve Unmatched… if needed."
+        )
+
+    if mode == MAP_MODES[5]:  # Routes / Paths
+        has_ll = bool(p.get("lat_col") and p.get("lon_col"))
+        has_rid = bool(p.get("route_id_col"))
+        has_time = bool(p.get("time_col"))
+        if not has_ll:
+            return "⚠ Routes / Paths requires Latitude & Longitude plus Route ID and Time / Seq (≥2 points per route)."
+        if not has_rid or not has_time:
+            miss = [lbl for lbl, ok in (("Route ID", has_rid), ("Time / Seq", has_time)) if not ok]
+            return (
+                f"⚠ Routes / Paths works best with {' & '.join(miss)} (partitions & orders ≥2 points per route) — "
+                "click Auto-Fill Geo."
+            )
+        return (
+            "✓ Routes / Paths ready · Vertices are ordered by Time / Seq within each Route ID "
+            "(null & (0, 0) coordinates skipped)."
+        )
+
+    if prof.get("swap_recommended"):
+        return "⚠ Lat/Lon ranges look swapped — click Auto-Fill Geo or enable Swap Lat/Lon."
+    return prof.get("reason") or "Select coordinate or geographic region fields below."
+
 
 class _GeoAliasDialog(QDialog):
     """Modal table allowing manual mapping of unmatched region names to keys."""
@@ -92,8 +371,9 @@ class _GeoAliasDialog(QDialog):
         """Initialize the instance and its state."""
         super().__init__(parent)
         self.setWindowTitle("Resolve Unmatched Geography")
-        self.resize(520, 380)
+        self.resize(640, 420)
         lay = QVBoxLayout(self)
+        lay.setSpacing(10)
         hint = QLabel(
             "Map unrecognized source values to canonical country ISO codes (e.g. USA, GBR), "
             "known city/Admin-1 names (e.g. Munich, Berlin), or coordinates (lat, lon e.g. 47.27, 11.40)."
@@ -108,6 +388,12 @@ class _GeoAliasDialog(QDialog):
         self._table = QTableWidget(max(1, len(rows)), 2, self)
         self._table.setHorizontalHeaderLabels(["Source Value", "Mapped Key / Name"])
         self._table.horizontalHeader().setStretchLastSection(True)
+        self._table.setColumnWidth(0, 260)
+        self._table.verticalHeader().setDefaultSectionSize(38)
+        self._table.verticalHeader().setMinimumSectionSize(36)
+        self._table.setStyleSheet(
+            "QTableWidget QLineEdit { padding: 2px 6px; margin: 0px; min-height: 24px; border-radius: 3px; }"
+        )
         for i, src in enumerate(rows):
             src_item = QTableWidgetItem(src)
             src_item.setFlags(src_item.flags() & ~Qt.ItemIsEditable)
@@ -117,7 +403,9 @@ class _GeoAliasDialog(QDialog):
             src_item = QTableWidgetItem("(No unmatched values currently recorded)")
             src_item.setFlags(src_item.flags() & ~Qt.ItemIsEditable)
             self._table.setItem(0, 0, src_item)
-            self._table.setItem(0, 1, QTableWidgetItem(""))
+            val_item = QTableWidgetItem("(All locations matched)")
+            val_item.setFlags(val_item.flags() & ~Qt.ItemIsEditable)
+            self._table.setItem(0, 1, val_item)
         lay.addWidget(self._table)
 
         buttons = QDialogButtonBox(
@@ -421,27 +709,68 @@ class MapPlotSettings(CorrelationSettings):
         self._sync_mode_sections()
 
     def _apply_recommended_geo(self) -> None:
-        """Apply recommended geo."""
+        """Apply recommended geo fields tailored to the active map mode."""
         prof = getattr(self, '_geo_profile', None) or {}
-        if not prof:
-            return
+        allc = [str(c) for c in (self._all_cols or [])]
+        numc = [str(c) for c in (self._num_cols or []) if c in allc]
+        coordc = self._filtered_cols('coord')
+        cur_mode = str(self._pending.get('map_mode') or MAP_MODES[0])
+        cur_val = self._pending.get('value_col')
+        val_needs_fix = (not cur_val) or _is_coord_or_seq_col(cur_val, prof)
         updates = {}
-        if prof.get('recommended_mode') in MAP_MODES:
-            updates['map_mode'] = prof['recommended_mode']
-        if prof.get('best_lat'):
-            updates['lat_col'] = prof['best_lat']
-        if prof.get('best_lon'):
-            updates['lon_col'] = prof['best_lon']
-        if prof.get('best_location'):
-            updates['location_col'] = prof['best_location']
-        if prof.get('best_geometry'):
-            updates['geometry_col'] = prof['best_geometry']
-        if prof.get('best_value') and not self._pending.get('value_col'):
-            updates['value_col'] = prof['best_value']
-        if prof.get('swap_recommended'):
-            updates['swap_lat_lon'] = True
-        self.prefill({**self._pending, **updates})
-        self._mark_dirty(emit=True)
+
+        if cur_mode == MAP_MODES[4]:  # Flow / OD Arcs
+            sug = suggest_flow_fields(allc, coordc, prof)
+            updates.update(sug)
+            if val_needs_fix:
+                bv = suggest_value_col(allc, numc, prof, set(sug.values()))
+                if bv:
+                    updates['value_col'] = bv
+            if str(self._pending.get('agg_func') or '') in ('', 'Avg'):
+                updates['agg_func'] = 'Sum'
+        elif cur_mode == MAP_MODES[5]:  # Routes / Paths
+            sug = suggest_route_fields(allc, coordc, prof)
+            updates.update(sug)
+            if val_needs_fix:
+                bv = suggest_value_col(allc, numc, prof, set(sug.values()))
+                if bv:
+                    updates['value_col'] = bv
+            if str(self._pending.get('agg_func') or '') in ('', 'Avg'):
+                updates['agg_func'] = 'Sum'
+        elif cur_mode == MAP_MODES[6]:  # GeoJSON / Geometry
+            sug = suggest_geometry_fields(allc, numc, prof)
+            if not val_needs_fix:
+                sug.pop('value_col', None)
+            updates.update(sug)
+            if str(self._pending.get('agg_func') or '') in ('', 'Avg'):
+                updates['agg_func'] = 'Sum'
+        elif cur_mode in (MAP_MODES[1], MAP_MODES[2], MAP_MODES[3]):  # Choropleth / 3D Globe / Extruded
+            sug = suggest_region_fields(allc, numc, prof, bivariate=(cur_mode in (MAP_MODES[2], MAP_MODES[3])))
+            if not val_needs_fix:
+                sug.pop('value_col', None)
+            if self._pending.get('color_col'):
+                sug.pop('color_col', None)
+            updates.update(sug)
+            if str(self._pending.get('agg_func') or '') in ('', 'Avg'):
+                updates['agg_func'] = 'Sum'
+        else:  # Scatter (Lat/Lon)
+            lat = prof.get('best_lat') or _pick_by_hints(coordc, _ORIG_LAT_HINTS)
+            lon = prof.get('best_lon') or _pick_by_hints(coordc, _ORIG_LON_HINTS, {lat} if lat else set())
+            if lat:
+                updates['lat_col'] = lat
+            if lon:
+                updates['lon_col'] = lon
+            if val_needs_fix:
+                bv = suggest_value_col(allc, numc, prof, {x for x in (lat, lon) if x})
+                if bv:
+                    updates['value_col'] = bv
+            if prof.get('swap_recommended'):
+                updates['swap_lat_lon'] = True
+
+        if updates:
+            self.prefill({**self._pending, **updates})
+            self._mark_dirty(emit=True)
+        self._refresh_mode_guidance()
 
     def _open_alias_dialog(self) -> None:
         """Open alias dialog."""
@@ -509,27 +838,75 @@ class MapPlotSettings(CorrelationSettings):
 
         if self._btn_aliases is not None:
             self._btn_aliases.setVisible(not is_flow and not is_route and not is_geom)
+        if self._btn_apply_geo is not None:
+            has_any_auto = bool(self._all_cols) or bool((getattr(self, '_geo_profile', None) or {}).get('has_geography'))
+            self._btn_apply_geo.setVisible(has_any_auto)
+        self._refresh_mode_guidance()
+
+    def _refresh_mode_guidance(self) -> None:
+        """Update the top guidance banner to match the active mode and current field state."""
+        lbl = getattr(self, '_lbl_geo_detect', None)
+        if lbl is None:
+            return
+        prof = getattr(self, '_geo_profile', None) or {}
+        lbl.setText(build_map_mode_guidance(self._pending, prof))
 
     def _set_pending(self, **kw):
         """Set pending."""
         self._pending.update(kw)
+        self._refresh_mode_guidance()
         self._mark_dirty(emit=True)
 
     def _on_mode(self, text):
         """Handle the mode event."""
         mode = str(text)
         self._set_pending(map_mode=mode)
-        # When switching into a region-name mode without a Location yet, seed
-        # the detected boundary column (country/state) if one is known.
-        if mode in (MAP_MODES[1], MAP_MODES[2], MAP_MODES[3]) and not self._pending.get('location_col'):
-            prof = getattr(self, '_geo_profile', None) or {}
-            best_loc = prof.get('best_location')
-            role = ((prof.get('roles') or {}).get(best_loc) or {}).get('role') if best_loc else None
-            if best_loc and role in ('country', 'state_province', 'city'):
-                updates = {'location_col': best_loc}
-                if not self._pending.get('value_col') and prof.get('best_value'):
-                    updates['value_col'] = prof['best_value']
-                self.prefill({**self._pending, **updates})
+        if getattr(self, '_suppress', False):
+            self._sync_mode_sections()
+            return
+        prof = getattr(self, '_geo_profile', None) or {}
+        allc = [str(c) for c in (self._all_cols or [])]
+        coordc = self._filtered_cols('coord')
+
+        # Auto-seed required fields when switching into any map mode
+        numc = [str(c) for c in (self._num_cols or []) if c in allc]
+        cur_val = self._pending.get('value_col')
+        val_needs_fix = (not cur_val) or _is_coord_or_seq_col(cur_val, prof)
+        updates = {}
+        if mode in (MAP_MODES[1], MAP_MODES[2], MAP_MODES[3]):
+            reg_sug = suggest_region_fields(allc, numc, prof, bivariate=False)
+            if not self._pending.get('location_col') and reg_sug.get('location_col'):
+                updates['location_col'] = reg_sug['location_col']
+            if val_needs_fix and reg_sug.get('value_col'):
+                updates['value_col'] = reg_sug['value_col']
+        elif mode == MAP_MODES[4]:  # Flow / OD Arcs
+            flow_sug = suggest_flow_fields(allc, coordc, prof)
+            for k, v in flow_sug.items():
+                if not self._pending.get(k):
+                    updates[k] = v
+            if val_needs_fix:
+                bv = suggest_value_col(allc, numc, prof, set(flow_sug.values()))
+                if bv:
+                    updates['value_col'] = bv
+        elif mode == MAP_MODES[5]:  # Routes / Paths
+            route_sug = suggest_route_fields(allc, coordc, prof)
+            for k, v in route_sug.items():
+                if not self._pending.get(k):
+                    updates[k] = v
+            if val_needs_fix:
+                bv = suggest_value_col(allc, numc, prof, set(route_sug.values()))
+                if bv:
+                    updates['value_col'] = bv
+        elif mode == MAP_MODES[6]:  # GeoJSON / Geometry
+            geom_sug = suggest_geometry_fields(allc, numc, prof)
+            for k, v in geom_sug.items():
+                if k == 'value_col':
+                    if val_needs_fix:
+                        updates[k] = v
+                elif not self._pending.get(k):
+                    updates[k] = v
+        if updates:
+            self.prefill({**self._pending, **updates})
         self._sync_mode_sections()
 
     def _on_lat(self, text):
@@ -678,9 +1055,13 @@ class MapPlotSettings(CorrelationSettings):
                         want = _agg_ui.get(want.strip().lower(), want)
                     if want and want in [w.itemText(i) for i in range(w.count())]:
                         w.setCurrentText(want)
-                    w.blockSignals(False)
                 except Exception:
                     pass
+                finally:
+                    try:
+                        w.blockSignals(False)
+                    except Exception:
+                        pass
             for spin_attr, key, dflt in (
                 ('_gen_opacity', 'marker_opacity', 0.82),
                 ('_gen_radius', 'hex_radius', 1.5),
@@ -690,16 +1071,24 @@ class MapPlotSettings(CorrelationSettings):
                     try:
                         w.blockSignals(True)
                         w.setValue(float(p.get(key, dflt) or dflt))
-                        w.blockSignals(False)
                     except Exception:
                         pass
+                    finally:
+                        try:
+                            w.blockSignals(False)
+                        except Exception:
+                            pass
             if self._le_geojson_path is not None:
                 try:
                     self._le_geojson_path.blockSignals(True)
                     self._le_geojson_path.setText(str(p.get('custom_geojson_path') or ''))
-                    self._le_geojson_path.blockSignals(False)
                 except Exception:
                     pass
+                finally:
+                    try:
+                        self._le_geojson_path.blockSignals(False)
+                    except Exception:
+                        pass
             for attr, key, dflt in (
                 ('_chk_invert', 'invert_colorscale', False),
                 ('_chk_borders', 'show_borders', True),
@@ -710,18 +1099,54 @@ class MapPlotSettings(CorrelationSettings):
                     try:
                         cb.blockSignals(True)
                         cb.setChecked(bool(p.get(key, dflt)))
-                        cb.blockSignals(False)
                     except Exception:
                         pass
+                    finally:
+                        try:
+                            cb.blockSignals(False)
+                        except Exception:
+                            pass
             self._sync_mode_sections()
         finally:
             self._suppress = _prev_suppress
+
+    def _sync_colorbar_controls_enabled(self) -> None:
+        """Enable colorbar styling controls only when the Colorbar toggle is active."""
+        ck = getattr(self, '_ck_cbar', None)
+        enabled = bool(ck.isChecked()) if ck is not None else True
+        for attr in (
+            '_cb_cbpos',
+            '_cb_cborient',
+            '_le_cb',
+            '_cbts_slider',
+            '_cbts_spin',
+            '_sw_cbtc',
+            '_cbtsz_slider',
+            '_cbtsz_spin',
+            '_sw_cbtclr',
+            '_ck_border',
+        ):
+            w = getattr(self, attr, None)
+            if w is not None:
+                try:
+                    w.setEnabled(enabled)
+                except Exception:
+                    pass
+
+    def _on_cbar_toggled(self, v: bool) -> None:
+        self._set_layout(show_colorbar=bool(v))
+        self._sync_colorbar_controls_enabled()
 
     def _add_map_rows(self, root):
         """Add map rows."""
         self._ck_cbar = QCheckBox('Colorbar')
         self._ck_cbar.setChecked(bool(self._layout_opts.get("show_colorbar", True)))
-        self._ck_cbar.toggled.connect(lambda v: self._set_layout(show_colorbar=bool(v)))
+        self._ck_cbar.setToolTip(
+            'Show continuous color bar when coloring by a numeric measure. '
+            'Hidden automatically for categorical color legends, constant colors, '
+            'and satellite choropleths.'
+        )
+        self._ck_cbar.toggled.connect(self._on_cbar_toggled)
         self._add_option_row(root, self._check_row(self._ck_cbar))
 
         self._ck_legend = QCheckBox('Show legend')
@@ -763,12 +1188,23 @@ class MapPlotSettings(CorrelationSettings):
     def build_layout(self):
         """Build layout."""
         root = super().build_layout()
-        self._mask_rows(root, ("X-axis", "Y-axis"))
+        # Correlation-only annotation controls have no effect on any map mode.
+        self._mask_rows(
+            root,
+            ("X-axis", "Y-axis", "Annotations", "Ann size", "Ann color", "Precision"),
+        )
         if getattr(self, '_le_title', None) is not None:
             self._le_title.setPlaceholderText('Map Title')
         if getattr(self, '_le_cb', None) is not None:
             self._le_cb.setPlaceholderText('Value')
         self._add_map_rows(root)
+        self._sync_colorbar_controls_enabled()
+        return root
+
+    def build_typography(self):
+        """Build typography options with irrelevant axis rows removed for maps."""
+        root = super().build_typography()
+        self._mask_rows(root, ("Title size", "Title color", "Axis size", "Axis color"))
         return root
 
     def prefill_layout(self, values):
@@ -783,17 +1219,25 @@ class MapPlotSettings(CorrelationSettings):
                 try:
                     ck.blockSignals(True)
                     ck.setChecked(bool(self._layout_opts.get(key, dflt)))
-                    ck.blockSignals(False)
                 except Exception:
                     pass
+                finally:
+                    try:
+                        ck.blockSignals(False)
+                    except Exception:
+                        pass
         ck_leg = getattr(self, '_ck_legend', None)
         if ck_leg is not None:
             try:
                 ck_leg.blockSignals(True)
                 ck_leg.setChecked(bool(self._layout_opts.get('show_legend', True)))
-                ck_leg.blockSignals(False)
             except Exception:
                 pass
+            finally:
+                try:
+                    ck_leg.blockSignals(False)
+                except Exception:
+                    pass
         cb_pos = getattr(self, '_cb_legpos', None)
         if cb_pos is not None:
             try:
@@ -801,9 +1245,14 @@ class MapPlotSettings(CorrelationSettings):
                 want = str(self._layout_opts.get('legend_position') or 'Bottom Left')
                 if want in [cb_pos.itemText(i) for i in range(cb_pos.count())]:
                     cb_pos.setCurrentText(want)
-                cb_pos.blockSignals(False)
             except Exception:
                 pass
+            finally:
+                try:
+                    cb_pos.blockSignals(False)
+                except Exception:
+                    pass
+        self._sync_colorbar_controls_enabled()
         for attr, key, dflt in (('_ms_spin', 'marker_size', 6), ('_mo_spin', 'marker_opacity', 0.8)):
             sp_w = getattr(self, attr, None)
             if sp_w is not None:
@@ -814,6 +1263,10 @@ class MapPlotSettings(CorrelationSettings):
                     sp_w.setValue(coerced)
                     if hasattr(sp_w, '_sync_slider'):
                         sp_w._sync_slider(coerced)
-                    sp_w.blockSignals(False)
                 except Exception:
                     pass
+                finally:
+                    try:
+                        sp_w.blockSignals(False)
+                    except Exception:
+                        pass

@@ -17,7 +17,9 @@ One helper, one answer:
 """
 from __future__ import annotations
 
+import getpass
 import os
+import re
 import sys
 import tempfile
 from pathlib import Path
@@ -30,6 +32,18 @@ def assets_root() -> Path:
         return Path(meipass) / "backend" / "assets"
     # This file is <repo>/backend/modules/runtime_paths.py.
     return Path(__file__).resolve().parents[1] / "assets"
+
+
+
+def _temp_user_tag() -> str:
+    """Return a sanitized per-user suffix for temp fallback dirs on POSIX and Windows."""
+    if hasattr(os, "getuid"):
+        return f"_{os.getuid()}"
+    try:
+        user = re.sub(r"[^A-Za-z0-9_.-]+", "_", getpass.getuser() or "").strip("_")
+        return f"_{user}" if user else ""
+    except Exception:
+        return ""
 
 
 def app_data_dir() -> Path:
@@ -65,7 +79,7 @@ def app_data_dir() -> Path:
                 pass
         return base
     except OSError:
-        uid_tag = f"_{os.getuid()}" if hasattr(os, "getuid") else ""
+        uid_tag = _temp_user_tag()
         fallback = Path(tempfile.gettempdir()) / f"lytrize{uid_tag}"
         fallback.mkdir(parents=True, exist_ok=True)
         if os.name == "posix":
@@ -97,7 +111,7 @@ def app_cache_dir() -> Path:
                 pass
         return base
     except OSError:
-        uid_tag = f"_{os.getuid()}" if hasattr(os, "getuid") else ""
+        uid_tag = _temp_user_tag()
         fallback = Path(tempfile.gettempdir()) / f"lytrize_cache{uid_tag}"
         fallback.mkdir(parents=True, exist_ok=True)
         if os.name == "posix":

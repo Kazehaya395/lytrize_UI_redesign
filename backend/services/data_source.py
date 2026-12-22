@@ -423,10 +423,10 @@ class SqlSource:
     def _resolve_sqlite_path(self) -> Optional[Path]:
         """Resolve sqlite path (handles POSIX and Windows drive-letter URIs)."""
         raw = self.uri
-        m = re.match(r"^sqlite:///(.+)$", raw)
+        m = re.match(r"^sqlite:///(.+)$", raw, re.IGNORECASE)
         if not m:
             return None
-        raw_path = m.group(1).strip()
+        raw_path = m.group(1).split("?", 1)[0].strip()
         if re.match(r"^/[A-Za-z]:", raw_path):
             raw_path = raw_path[1:]
         target = Path(raw_path).expanduser()
@@ -516,9 +516,37 @@ class SqlSource:
         if filters:
             clauses.append(build_safe_where(filters))
         if where:
-            stripped = re.sub(r"'(?:''|[^'])*'", "''", str(where))
-            if (";" in stripped or "--" in stripped or "/*" in stripped
-                    or "*/" in stripped or _DISALLOWED_SQL_RE.search(stripped)):
+            raw_where = str(where)
+            if "--" in raw_where or "/*" in raw_where or "*/" in raw_where:
+                # Check outside quoted strings/identifiers below too, but reject comments cleanly
+                pass
+            stripped = _SQL_STRING_OR_COMMENT_RE.sub(
+                lambda m: "''" if m.group(0).startswith(("'", '"')) else " ",
+                raw_where,
+            )
+            # Reject comments explicitly even if matched by _SQL_STRING_OR_COMMENT_RE
+            no_quotes = re.sub(r"'(?:''|[^'])*'" r'|"(?:""|[^"])*"', "''", raw_where)
+            depth = 0
+            balanced = True
+            for ch in stripped:
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                    if depth < 0:
+                        balanced = False
+                        break
+            if depth != 0:
+                balanced = False
+            if (
+                not balanced
+                or ";" in stripped
+                or "--" in no_quotes
+                or "/*" in no_quotes
+                or "*/" in no_quotes
+                or _DISALLOWED_SQL_RE.search(stripped)
+                or re.search(r"\b(?:GROUP|HAVING|ORDER|LIMIT|OFFSET|FETCH|INTO)\b", stripped, re.IGNORECASE)
+            ):
                 raise DataSourceError("push-down WHERE clause rejected")
             clauses.append(f"({where})")
         if clauses:
@@ -633,7 +661,7 @@ class SqlSource:
         """Perform describe."""
         described = {"kind": self.kind, "label": self.label,
                      "uri": _redact(self.uri) or "connection",
-                     "query": self.effective_query(),
+                     "query": _redact(self.effective_query()),
                      "fingerprint": self.fingerprint()}
         if self.engine:
             described["engine"] = self.engine

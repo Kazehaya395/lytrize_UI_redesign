@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import json
 import logging
 from pathlib import Path
+import threading
 from typing import Optional
 
 from PySide6.QtCore import Qt, QTimer, QUrl, Signal
@@ -236,7 +238,9 @@ _MAP_ASSETS = {
     "admin1-50m": ("admin1-50m.geojson",
                    ("lytrize_ne_admin1_10m", "lytrize_ne_admin1_50m")),
 }
-_map_register_cache: dict = {}
+_MAX_MAP_CACHE = 2
+_map_register_cache: OrderedDict[str, str] = OrderedDict()
+_map_register_lock = threading.Lock()
 
 
 def _local_map_register_js(asset: str):
@@ -247,8 +251,10 @@ def _local_map_register_js(asset: str):
     hangs in Qt WebEngine, which left the map canvas silently blank. The
     assets are read from disk here and injected once per asset per page.
     """
-    if asset in _map_register_cache:
-        return _map_register_cache[asset]
+    with _map_register_lock:
+        if asset in _map_register_cache:
+            _map_register_cache.move_to_end(asset)
+            return _map_register_cache[asset]
     entry = _MAP_ASSETS.get(asset)
     if not entry:
         return None
@@ -265,7 +271,11 @@ def _local_map_register_js(asset: str):
               "var ids=" + id_list + ";"
               "for(var i=0;i<ids.length;i++){echarts.registerMap(ids[i],{geoJSON:geo});}"
               "return true;})()")
-    _map_register_cache[asset] = script
+    with _map_register_lock:
+        _map_register_cache[asset] = script
+        _map_register_cache.move_to_end(asset)
+        while len(_map_register_cache) > _MAX_MAP_CACHE:
+            _map_register_cache.popitem(last=False)
     return script
 
 

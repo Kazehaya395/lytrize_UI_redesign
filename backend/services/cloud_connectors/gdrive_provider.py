@@ -43,7 +43,7 @@ from .base import (
     ProgressCallback,
     RemoteChangeResult,
 )
-from .loopback_server import run_google_picker_loopback, run_oauth_loopback
+from .loopback_server import run_oauth_loopback
 
 log = logging.getLogger(__name__)
 
@@ -320,7 +320,9 @@ class GoogleDriveProvider(CloudProvider):
             raise
 
     def _exchange_code(self, code: str, redirect_uri: str, verifier: str) -> str:
-        """Perform exchange code."""
+        """Exchange OAuth authorization code for tokens (guarded against concurrent sign_out)."""
+        with self._auth_lock:
+            start_epoch = self._auth_epoch
         form = {
             "client_id": self._client_id,
             "code": code,
@@ -344,7 +346,10 @@ class GoogleDriveProvider(CloudProvider):
             "expires_at": time.time() + expires_in,
             "account_email": email,
         }
-        self._store.set_tokens(self.provider_id, stored)
+        with self._auth_lock:
+            if self._auth_epoch != start_epoch:
+                raise CloudAuthError("Google Drive session was signed out during authorization.")
+            self._store.set_tokens(self.provider_id, stored)
         return access_token
 
     def _refresh_access_token(self, refresh_token: str, *, existing: Dict[str, Any]) -> str:

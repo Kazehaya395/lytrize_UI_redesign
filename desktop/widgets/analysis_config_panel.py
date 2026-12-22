@@ -85,6 +85,11 @@ class AnalysisConfigPanel(QFrame):
         self._ctx: dict = {}
         self._builder = None
         self._actions_busy = False
+        self._layout_built = False
+        self._typo_built = False
+        self._pending_layout: Optional[dict] = None
+        self._pending_typo: Optional[dict] = None
+        self._pending_tooltip_model: Optional[dict] = None
         self._generate_label = "Generate"
 
         self._style = dict(default_style())
@@ -190,6 +195,11 @@ class AnalysisConfigPanel(QFrame):
         self._builder = None
         self._ctx = {}
         self._editing = False
+        self._layout_built = False
+        self._typo_built = False
+        self._pending_layout = None
+        self._pending_typo = None
+        self._pending_tooltip_model = None
 
     def set_chart_number(self, n: int, title: str = "") -> None:
         """Record which chart the form is bound to (header shows type only).
@@ -231,6 +241,7 @@ class AnalysisConfigPanel(QFrame):
     def collect_layout(self) -> dict:
         """Collect layout."""
         if self._builder is not None:
+            self._ensure_layout_built()
             try:
                 return dict(self._builder.collect_layout())
             except Exception:
@@ -240,6 +251,7 @@ class AnalysisConfigPanel(QFrame):
     def collect_typography(self) -> dict:
         """Collect typography."""
         if self._builder is not None:
+            self._ensure_typo_built()
             try:
                 return dict(self._builder.collect_typography())
             except Exception:
@@ -258,26 +270,34 @@ class AnalysisConfigPanel(QFrame):
                 self._suppress_signals = False
 
     def prefill_layout(self, values: dict) -> None:
-        """Perform prefill layout."""
-        if self._builder is not None:
-            self._suppress_signals = True
-            try:
-                self._builder.prefill_layout(values)
-            except Exception:
-                log.exception("prefill_layout failed")
-            finally:
-                self._suppress_signals = False
+        """Perform prefill layout (deferred if Layout tab has not been opened yet)."""
+        if self._builder is None:
+            return
+        if not self._layout_built:
+            self._pending_layout = dict(values or {})
+            return
+        self._suppress_signals = True
+        try:
+            self._builder.prefill_layout(values)
+        except Exception:
+            log.exception("prefill_layout failed")
+        finally:
+            self._suppress_signals = False
 
     def prefill_typography(self, values: dict) -> None:
-        """Perform prefill typography."""
-        if self._builder is not None:
-            self._suppress_signals = True
-            try:
-                self._builder.prefill_typography(values)
-            except Exception:
-                log.exception("prefill_typography failed")
-            finally:
-                self._suppress_signals = False
+        """Perform prefill typography (deferred if Typography tab has not been opened yet)."""
+        if self._builder is None:
+            return
+        if not self._typo_built:
+            self._pending_typo = dict(values or {})
+            return
+        self._suppress_signals = True
+        try:
+            self._builder.prefill_typography(values)
+        except Exception:
+            log.exception("prefill_typography failed")
+        finally:
+            self._suppress_signals = False
 
     def is_dirty(self) -> bool:
         """Return whether dirty."""
@@ -430,14 +450,56 @@ class AnalysisConfigPanel(QFrame):
 
     def set_tooltip_model(self, model: dict | None) -> None:
         """Pass the active rendered ChartModel to the builder for dynamic tooltip fields."""
-        if self._builder is not None and hasattr(self._builder, "set_tooltip_model"):
+        self._pending_tooltip_model = model
+        if self._builder is not None and self._typo_built and hasattr(self._builder, "set_tooltip_model"):
             try:
                 self._builder.set_tooltip_model(model)
             except Exception:
                 log.exception("set_tooltip_model failed")
 
+    def _ensure_layout_built(self) -> None:
+        """Lazily build the Layout Options tab on first access or chart generation."""
+        if self._layout_built or self._builder is None:
+            return
+        try:
+            layout_widget = self._builder.build_layout()
+            self._clear_page(self.body_layout)
+            self.body_layout.layout().addWidget(layout_widget)
+            self._layout_built = True
+            if self._pending_layout is not None:
+                pending = self._pending_layout
+                self._pending_layout = None
+                self.prefill_layout(pending)
+        except Exception:
+            log.exception("lazy layout tab build failed for %s", self._active_aid)
+
+    def _ensure_typo_built(self) -> None:
+        """Lazily build the Typography Options tab on first access or chart generation."""
+        if self._typo_built or self._builder is None:
+            return
+        try:
+            typo_widget = self._builder.build_typography()
+            self._clear_page(self.body_typo)
+            self.body_typo.layout().addWidget(typo_widget)
+            self._typo_built = True
+            if self._pending_tooltip_model is not None and hasattr(self._builder, "set_tooltip_model"):
+                try:
+                    self._builder.set_tooltip_model(self._pending_tooltip_model)
+                except Exception:
+                    log.exception("deferred set_tooltip_model failed")
+            if self._pending_typo is not None:
+                pending = self._pending_typo
+                self._pending_typo = None
+                self.prefill_typography(pending)
+        except Exception:
+            log.exception("lazy typography tab build failed for %s", self._active_aid)
+
     def _on_tab_switched(self, index: int) -> None:
-        """Show only the selected setting-group page."""
+        """Show only the selected setting-group page (building secondary tabs lazily)."""
+        if index == 1:
+            self._ensure_layout_built()
+        elif index == 2:
+            self._ensure_typo_built()
         self.row1.setCurrentIndex(index)
         if index == 2 and self._builder is not None and hasattr(self._builder, "refresh_tooltip_fields"):
             try:
@@ -483,6 +545,11 @@ class AnalysisConfigPanel(QFrame):
         for _page in (self.body_generate, self.body_layout, self.body_typo):
             self._clear_page(_page)
         self._builder = None
+        self._layout_built = False
+        self._typo_built = False
+        self._pending_layout = None
+        self._pending_typo = None
+        self._pending_tooltip_model = None
 
         builder = None
         if self._active_aid:
@@ -496,33 +563,20 @@ class AnalysisConfigPanel(QFrame):
         gen_lay = self.body_generate.layout()
 
         if builder is not None:
-            # Build ALL THREE tabs BEFORE attaching any of them.
-            #
-            # The three pages are separate widgets, so attaching them one by
-            # time made a failure in the last tab leave the first two on
-            # screen: the user saw real Generate fields AND the "options go
-            # here" placeholders at the same time, and -- worse -- the
-            # half-built builder was still assigned, so collect_values() read
-            # a form whose Layout/Typography tabs had been thrown away.
-            #
-            # Building first and attaching second makes the swap atomic: on
-            # failure NOTHING is attached, the builder is dropped, and the
-            # pages show the placeholders consistently instead of a mix.
+            # Build the active Generate tab immediately; defer Layout and
+            # Typography tabs until opened or collected so switching across
+            # analysis types stays instantaneous even on large datasets.
             try:
                 builder.values_changed.connect(self._on_builder_values)
                 builder.generate_requested.connect(self.generate_requested.emit)
                 gen_widget = builder.build_generate()
-                layout_widget = builder.build_layout()
-                typo_widget = builder.build_typography()
             except Exception:
                 log.exception("settings builder build failed for %s", self._active_aid)
                 builder = None
-                gen_widget = layout_widget = typo_widget = None
+                gen_widget = None
 
             if builder is not None:
                 gen_lay.addWidget(gen_widget)
-                self.body_layout.layout().addWidget(layout_widget)
-                self.body_typo.layout().addWidget(typo_widget)
                 self._builder = builder
 
         if self._builder is None:

@@ -521,7 +521,8 @@ class TestDataStudioIconsAndCleanTextR59(unittest.TestCase):
 
     def test_04_column_classifier_clean_buttons_and_bold_headers(self) -> None:
         cc_src = (REPO_ROOT / "desktop" / "pages" / "column_classifier_panel.py").read_text(encoding="utf-8")
-        self.assertIn('"studio.column_classification"', cc_src)
+        # R109: redundant repeated sub-tab header removed; icon lives in upload_page tab strip
+        self.assertNotIn('"studio.column_classification"', cc_src)
         self.assertIn('QPushButton("Numeric")', cc_src)
         self.assertIn('QPushButton("Categorical")', cc_src)
         self.assertIn('QPushButton("Date/Time")', cc_src)
@@ -589,7 +590,8 @@ class TestDataStudioIconsAndCleanTextR59(unittest.TestCase):
 
     def test_07_metrics_panel_clean_buttons_and_header(self) -> None:
         mp_src = (REPO_ROOT / "desktop" / "pages" / "metrics_panel.py").read_text(encoding="utf-8")
-        self.assertIn('"studio.metrics"', mp_src)
+        # R109: redundant repeated sub-tab header removed; icon lives in upload_page tab strip
+        self.assertNotIn('"Semantic Metrics Studio"', mp_src)
         self.assertIn('self._mode_tabs.addTab(guided_tab, "Guided Builder")', mp_src)
         self.assertIn('QPushButton("Validate && Preview")', mp_src)
         self.assertIn('QPushButton("Save Metric")', mp_src)
@@ -630,7 +632,7 @@ class TestDataStudioIconsAndCleanTextR59(unittest.TestCase):
         self.assertIn('QRadioButton[accentLabel="true"]', th_src)
 
         cc_src = (REPO_ROOT / "desktop" / "pages" / "column_classifier_panel.py").read_text(encoding="utf-8")
-        self.assertIn("root.setContentsMargins(12, 8, 12, 8)", cc_src)
+        self.assertIn("root.setContentsMargins(12, 4, 12, 8)", cc_src)
         self.assertEqual(cc_src.count('setProperty("accentLabel", True)'), 3)
 
         xl_src = (REPO_ROOT / "desktop" / "pages" / "excel_loader_panel.py").read_text(encoding="utf-8")
@@ -2517,7 +2519,7 @@ class TestUiLooksAndThemeR58(unittest.TestCase):
         th_src = (REPO_ROOT / "desktop" / "theme.py").read_text(encoding="utf-8")
         self.assertIn("font-weight: 400; font-family: 'Inter', 'Noto Emoji';", th_src)
         self.assertIn('"warning_text": "#fbbf24"', th_src)
-        self.assertIn('QLabel[class="muted"] {{ color: palette(dark); }}', th_src)
+        self.assertIn('QLabel[class="muted"] {{ color: palette(dark); font-weight: 500; }}', th_src)
         self.assertIn('QPushButton[kind="primary"] {{ background: transparent; color: palette(window-text); border: 1.5px solid {ACCENT};', th_src)
         self.assertIn('background: {t["sidebar_bg"]}; border-right: 1px solid {t["sidebar_border"]};', th_src)
         self.assertIn('background: {t["scrollbar_bg"]};', th_src)
@@ -2596,8 +2598,8 @@ class TestAuditRefinementsR70(unittest.TestCase):
 
     def test_phase1_data_studio_ui_contracts(self) -> None:
         mp = (self.root / "desktop" / "pages" / "metrics_panel.py").read_text(encoding="utf-8")
-        self.assertIn("make_icon_title(", mp)
-        self.assertIn('"studio.metrics"', mp)
+        self.assertIn("SchemaCodeCompleter", mp)
+        self.assertIn("_apply_quick_recipe", mp)
         self.assertIn('setSpecialValueText("Auto")', mp)
         self.assertIn("_is_dirty", mp)
 

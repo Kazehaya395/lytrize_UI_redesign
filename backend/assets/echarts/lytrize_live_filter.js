@@ -408,9 +408,18 @@ function filterIdx(payload, slicers, sel, uid, cache, page) {
     var i, j, k;
     if (kind === "in" || kind === "not_in") {
       var want = Object.create(null);
+      var wantNull = false;
+      var hasAny = false;
       (Array.isArray(vals) ? vals : [vals]).forEach(function (x) {
-        if (x !== null && x !== undefined && String(x) !== "") want[normStr(x)] = true;
+        if (x === null || x === undefined || String(x) === "") {
+          wantNull = true;
+          hasAny = true;
+        } else {
+          want[normStr(x)] = true;
+          hasAny = true;
+        }
       });
+      if (!hasAny) return;
       var neg = kind === "not_in";
       for (i = 0; i < n; i++) {
         if (!keep[i]) continue;
@@ -419,8 +428,15 @@ function filterIdx(payload, slicers, sel, uid, cache, page) {
         if (Array.isArray(cellIn)) {
           matched = false;
           for (var si = 0; si < cellIn.length; si++) {
-            if (want[normStr(cellIn[si])] === true) { matched = true; break; }
+            var itemIn = cellIn[si];
+            if (itemIn === null || itemIn === undefined || String(itemIn) === "") {
+              if (wantNull) { matched = true; break; }
+            } else if (want[normStr(itemIn)] === true) {
+              matched = true; break;
+            }
           }
+        } else if (cellIn === null || cellIn === undefined || String(cellIn) === "") {
+          matched = wantNull;
         } else {
           matched = want[normStr(cellIn)] === true;
         }
@@ -520,11 +536,15 @@ function aggr(payload, idx, dim, met, op) {
     if (raw === null || raw === undefined || raw === "") return;
     var k = strVal(raw);
     if (!Object.prototype.hasOwnProperty.call(g, k)) {
-      g[k] = {count: 0, valid: 0, sum: 0, min: Infinity, max: -Infinity, values: []};
+      g[k] = {count: 0, nonNull: 0, valid: 0, sum: 0, min: Infinity, max: -Infinity, values: []};
       order.push(k);
     }
     var bucket = g[k];
     bucket.count++;
+    if (mC) {
+      var rawM = mC[r];
+      if (rawM !== null && rawM !== undefined && rawM !== "") bucket.nonNull++;
+    }
     var q = mC ? numVal(mC[r]) : 1;
     if (q === null) return;
     bucket.valid++;
@@ -534,7 +554,7 @@ function aggr(payload, idx, dim, met, op) {
     if (op === "median") bucket.values.push(q);
   });
   function calc(bucket) {
-    if (op === "count") return bucket.count;
+    if (op === "count") return mC ? bucket.nonNull : bucket.count;
     if (!bucket.valid) return null;
     if (op === "sum") return bucket.sum;
     if (op === "min") return bucket.min;

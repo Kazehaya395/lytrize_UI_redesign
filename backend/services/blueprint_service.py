@@ -285,7 +285,7 @@ def validate_blueprint_against_bridge(blueprint: Dict[str, Any], bridge: Any) ->
     missing_columns: Dict[str, List[str]] = {}
     warnings: List[str] = []
 
-    _bp_model_meta = blueprint.get("model") or {}
+    _bp_model_meta = blueprint.get("data_model_meta") or blueprint.get("model") or {}
     _auto_derived_names = set((_bp_model_meta.get("derived_tables") or {}).keys()) | set((_bp_model_meta.get("date_tables") or {}).keys())
     if exp.get("is_multi_table") and len(exp_tables) > 1:
         for tname, exp_cols in exp_tables.items():

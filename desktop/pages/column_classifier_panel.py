@@ -121,18 +121,8 @@ class ColumnClassifierPanel(QWidget):
     def _build_ui(self) -> None:
         """Build ui."""
         root = QVBoxLayout(self)
-        root.setContentsMargins(12, 8, 12, 8)
-        root.setSpacing(12)
-
-        # -- Header --
-        header_wrap, _header_lbl = make_icon_title(
-            "studio.column_classification",
-            "Column Classification",
-            icon_size=20,
-            title_class="sectionTitle",
-            spacing=8,
-        )
-        root.addWidget(header_wrap)
+        root.setContentsMargins(12, 4, 12, 8)
+        root.setSpacing(8)
 
         desc = QLabel(
             "Review the auto-detected column types below. "

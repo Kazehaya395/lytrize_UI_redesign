@@ -103,16 +103,25 @@ def read_csv_fast(file, **kwargs) -> pl.DataFrame:
     from services.polars_engine import open_csv, PolarsDataset
 
     path = file
+    tmp_path = None
     if hasattr(file, "read"):
         import tempfile
         import shutil
         suffix = Path(file.name).suffix if hasattr(file, "name") else ".csv"
         with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
             shutil.copyfileobj(file, tmp)
-            path = tmp.name
+            tmp_path = tmp.name
+            path = tmp_path
 
-    ds: PolarsDataset = open_csv(path)
-    return ds.frame.collect()
+    try:
+        ds: PolarsDataset = open_csv(path)
+        return ds.frame.collect()
+    finally:
+        if tmp_path:
+            try:
+                Path(tmp_path).unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def read_csv_chunked(
@@ -137,10 +146,8 @@ def read_csv_chunked(
 
     try:
         ds = open_csv(path)
-        df = ds.frame.collect()
-        if max_rows is not None and df.height > max_rows:
-            df = df.head(max_rows)
-        return df
+        frame = ds.frame.head(int(max_rows)) if (max_rows is not None and max_rows >= 0) else ds.frame
+        return frame.collect()
     finally:
         if tmp_path:
             try:

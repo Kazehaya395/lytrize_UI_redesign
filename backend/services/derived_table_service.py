@@ -2,7 +2,7 @@
 
 Builds new tables from either a single imported dataset or multi-table
 ``RelationshipModel`` tables using lazy Polars pipelines and zero-``eval``
-expressions. Supports 6 modes:
+expressions. Supports 7 modes:
 
 1. ``summarize``       -- Pre-filter -> pre-group row helpers -> Group By +
                           standard & conditional aggregations (COUNT_IF, SUM_IF,
@@ -61,8 +61,9 @@ _FORBIDDEN_SQL_RE = re.compile(
 )
 
 _FORBIDDEN_SQL_FILE_FN_RE = re.compile(
-    r"\b(READ_CSV|READ_PARQUET|READ_NDJSON|READ_JSON|READ_IPC|READ_AVRO|"
-    r"READ_EXCEL|SCAN_CSV|SCAN_PARQUET|SCAN_NDJSON|SCAN_IPC|GLOB)\s*\(",
+    r"\b(READ_CSV_AUTO|READ_CSV|READ_PARQUET|READ_NDJSON_AUTO|READ_NDJSON|"
+    r"READ_JSON_AUTO|READ_JSON|READ_IPC|READ_AVRO|READ_EXCEL|READ_TEXT|READ_BLOB|"
+    r"SCAN_CSV_AUTO|SCAN_CSV|SCAN_PARQUET|SCAN_NDJSON|SCAN_IPC|GLOB)\s*\(",
     re.IGNORECASE,
 )
 
@@ -105,7 +106,9 @@ def validate_derived_recipe(recipe: Optional[dict]) -> dict:
             raise ValueError(f"Mode '{mode}' requires a non-empty 'source_table'.")
     elif mode == "join":
         tables = [str(t).strip() for t in (out.get("tables") or []) if str(t).strip()]
-        if len(tables) < 2 and not str(out.get("source_table") or "").strip():
+        left_t = str(out.get("left_table") or out.get("source_table") or "").strip()
+        right_t = str(out.get("right_table") or "").strip()
+        if len(tables) < 2 and not (left_t and right_t) and not left_t:
             raise ValueError("Mode 'join' requires at least two tables or a base 'source_table'.")
     elif mode == "union":
         tables = [str(t).strip() for t in (out.get("tables") or []) if str(t).strip()]
@@ -146,6 +149,173 @@ def validate_readonly_sql(sql_text: str) -> str:
             f"External file-reading function '{fm.group(1).upper()}()' is disallowed in read-only SQL mode."
         )
     return body
+
+
+_SQL_VALUE_PREDECESSORS = frozenset({
+    "=", "==", "!=", "<>", "<", "<=", ">", ">=",
+    "LIKE", "ILIKE", "NOT", "IN", "BETWEEN", "AND", "OR",
+    "THEN", "ELSE", "WHEN", "CASE", "(",
+})
+
+
+def normalize_polars_sql(
+    sql_text: str,
+    known_identifiers: Optional[set] = None,
+) -> str:
+    """Normalize user-friendly SQL quirks into ANSI / Polars SQL safely.
+
+    * Converts ``==`` outside strings/comments into ``=``.
+    * Converts backtick identifiers (`` `col` ``) into double-quoted ``"col"``.
+    * Converts double-quoted tokens (``"misc_net"``) into single-quoted string
+      literals (``'misc_net'``) ONLY when the token is NOT a known table/column
+      identifier, does NOT follow ``AS``, and appears in a value-expecting
+      position (after ``=``, ``!=``, ``IN (``, ``LIKE``, ``THEN``, etc.).
+    """
+    known_low = {str(x).strip().lower() for x in (known_identifiers or ()) if str(x or "").strip()}
+    s = str(sql_text or "")
+    n = len(s)
+    out: List[str] = []
+    i = 0
+    prev_tok = ""
+    # Track whether an open parenthesis expects a value list (e.g. IN (...), VALUES (...))
+    # so commas inside IN ("A", "B") allow string conversion without mutating SELECT a, "typo".
+    paren_value_stack: List[bool] = []
+
+    while i < n:
+        ch = s[i]
+
+        # Line comment: -- ...
+        if ch == "-" and i + 1 < n and s[i + 1] == "-":
+            end = s.find("\n", i)
+            if end < 0:
+                end = n
+            out.append(s[i:end])
+            i = end
+            continue
+
+        # Block comment: /* ... */
+        if ch == "/" and i + 1 < n and s[i + 1] == "*":
+            end = s.find("*/", i + 2)
+            end = n if end < 0 else end + 2
+            out.append(s[i:end])
+            i = end
+            continue
+
+        # Single-quoted string literal: preserve verbatim (with '' escapes)
+        if ch == "'":
+            j = i + 1
+            while j < n:
+                if s[j] == "'":
+                    if j + 1 < n and s[j + 1] == "'":
+                        j += 2
+                        continue
+                    j += 1
+                    break
+                j += 1
+            out.append(s[i:j])
+            prev_tok = "LITERAL"
+            i = j
+            continue
+
+        # Backtick identifier: `col` -> "col"
+        if ch == "`":
+            j = i + 1
+            while j < n and s[j] != "`":
+                j += 1
+            ident = s[i + 1 : j].replace('"', '""')
+            out.append(f'"{ident}"')
+            prev_tok = "IDENT"
+            i = j + 1 if j < n else n
+            continue
+
+        # Double-quoted token: keep as identifier if known or alias; else convert to 'literal' in value positions
+        if ch == '"':
+            j = i + 1
+            while j < n:
+                if s[j] == '"':
+                    if j + 1 < n and s[j + 1] == '"':
+                        j += 2
+                        continue
+                    j += 1
+                    break
+                j += 1
+            raw_tok = s[i:j]
+            inner = raw_tok[1:-1].replace('""', '"') if raw_tok.endswith('"') and len(raw_tok) >= 2 else raw_tok[1:]
+            is_known = inner.strip().lower() in known_low
+            is_alias = prev_tok == "AS"
+            in_value_list = prev_tok == "," and bool(paren_value_stack and paren_value_stack[-1])
+            if (not is_known) and (not is_alias) and (prev_tok in _SQL_VALUE_PREDECESSORS or in_value_list):
+                escaped = inner.replace("'", "''")
+                out.append(f"'{escaped}'")
+                prev_tok = "LITERAL"
+            else:
+                out.append(raw_tok)
+                prev_tok = "IDENT"
+            i = j
+            continue
+
+        # Two-char operators (convert == -> =)
+        two = s[i : i + 2]
+        if two == "==":
+            out.append("=")
+            prev_tok = "="
+            i += 2
+            continue
+        if two in ("!=", "<>", "<=", ">="):
+            out.append(two)
+            prev_tok = two
+            i += 2
+            continue
+
+        # Single-char operators / delimiters
+        if ch in ("=", "<", ">", "(", ")", ","):
+            if ch == "(":
+                paren_value_stack.append(prev_tok in ("IN", "VALUES"))
+            elif ch == ")" and paren_value_stack:
+                paren_value_stack.pop()
+            out.append(ch)
+            prev_tok = ch
+            i += 1
+            continue
+
+        # Whitespace
+        if ch.isspace():
+            out.append(ch)
+            i += 1
+            continue
+
+        # Word / number token
+        if ch.isalnum() or ch == "_":
+            j = i + 1
+            while j < n and (s[j].isalnum() or s[j] == "_"):
+                j += 1
+            word = s[i:j]
+            out.append(word)
+            prev_tok = word.upper()
+            i = j
+            continue
+
+        out.append(ch)
+        prev_tok = ch
+        i += 1
+
+    return "".join(out)
+
+
+def format_sql_error(exc: Exception) -> str:
+    """Return a concise, human-readable SQL error without raw Polars query-plan dumps."""
+    raw = str(exc or "").strip()
+    if not raw:
+        return "SQL query execution failed."
+    # Strip Polars multi-line logical plan tracebacks
+    for marker in ("Resolved plan until failure:", "---> FAILED HERE", "\n\n\t"):
+        pos = raw.find(marker)
+        if pos > 0:
+            raw = raw[:pos].strip()
+    first_line = " ".join(raw.splitlines()[:2]).strip()
+    if len(first_line) > 260:
+        first_line = first_line[:257].rstrip() + "..."
+    return first_line
 
 
 def extract_recipe_dependencies(recipe: Optional[dict]) -> List[str]:
@@ -197,9 +367,16 @@ def topological_derived_order(model: Any) -> List[str]:
         deps = extract_recipe_dependencies(recipe)
         # Also detect table names referenced in SQL mode against known derived tables.
         if str(recipe.get("mode") or "").lower() == "sql":
-            sql_txt = _SQL_STRING_OR_COMMENT_RE.sub(" ", str(recipe.get("sql") or ""))
+            # Strip single-quoted string literals and SQL comments, but preserve
+            # double-quoted identifiers (unquoted) so names like "Base Calc" stay detectable.
+            def _unquote_ident(m):
+                tok = m.group(0)
+                if tok.startswith('"'):
+                    return " " + tok[1:-1].replace('""', '"') + " "
+                return " "
+            sql_txt = _SQL_STRING_OR_COMMENT_RE.sub(_unquote_ident, str(recipe.get("sql") or ""))
             for candidate in derived_names:
-                if candidate != name and re.search(rf"\b{re.escape(candidate)}\b", sql_txt):
+                if candidate != name and re.search(rf"(?<!\w){re.escape(candidate)}(?!\w)", sql_txt):
                     if candidate not in deps:
                         deps.append(candidate)
         for dep in deps:
@@ -610,7 +787,7 @@ def _exec_summarize(model: Any, recipe: dict) -> "pl.DataFrame":
         grouped = grouped.sort(group_by[0])
 
     limit = recipe.get("limit")
-    if limit is not None and int(limit) > 0:
+    if limit not in (None, "") and int(limit) > 0:
         grouped = grouped.head(int(limit))
 
     # 7. Output column selection (hide intermediate helper metrics) + optional rename
@@ -651,7 +828,7 @@ def _exec_distinct(model: Any, recipe: dict) -> "pl.DataFrame":
     if sort_by in out.columns:
         out = out.sort(sort_by, descending=bool(recipe.get("sort_desc", False)))
     limit = recipe.get("limit")
-    if limit is not None and int(limit) > 0:
+    if limit not in (None, "") and int(limit) > 0:
         out = out.head(int(limit))
     return out
 
@@ -670,7 +847,7 @@ def _exec_filter_project(model: Any, recipe: dict) -> "pl.DataFrame":
     if sort_by and sort_by in df.columns:
         df = df.sort(sort_by, descending=bool(recipe.get("sort_desc", False)))
     limit = recipe.get("limit")
-    if limit is not None and int(limit) > 0:
+    if limit not in (None, "") and int(limit) > 0:
         df = df.head(int(limit))
     out_cols = [str(c).strip() for c in (recipe.get("output_columns") or []) if str(c).strip() in df.columns]
     if out_cols:
@@ -697,6 +874,21 @@ def _exec_join(model: Any, recipe: dict) -> "pl.DataFrame":
     left_key = str(recipe.get("left_key") or "").strip()
     right_key = str(recipe.get("right_key") or "").strip()
     how = str(recipe.get("how") or "left").strip().lower()
+
+    # If explicit keys were left blank, check for an active direct RelationshipModel link
+    # so inner/full joins honor the user's chosen join type instead of defaulting to left.
+    if (not left_key or not right_key) and left_tbl and right_tbl and how != "left":
+        for rel in (getattr(model, "relationships", None) or []):
+            if not getattr(rel, "active", True):
+                continue
+            if rel.from_table == left_tbl and rel.to_table == right_tbl:
+                left_key = left_key or str(rel.from_col or "").strip()
+                right_key = right_key or str(rel.to_col or "").strip()
+                break
+            if rel.from_table == right_tbl and rel.to_table == left_tbl:
+                left_key = left_key or str(rel.to_col or "").strip()
+                right_key = right_key or str(rel.from_col or "").strip()
+                break
 
     if left_key and right_key and left_tbl in model.tables and right_tbl in model.tables:
         from services.dataset_composer import ComposeSource, compose_join
@@ -735,7 +927,7 @@ def _exec_join(model: Any, recipe: dict) -> "pl.DataFrame":
     if sort_by and sort_by in out.columns:
         out = out.sort(sort_by, descending=bool(recipe.get("sort_desc", False)))
     limit = recipe.get("limit")
-    if limit is not None and int(limit) > 0:
+    if limit not in (None, "") and int(limit) > 0:
         out = out.head(int(limit))
     out_cols = [str(c).strip() for c in (recipe.get("output_columns") or []) if str(c).strip() in out.columns]
     if out_cols:
@@ -786,17 +978,70 @@ def _exec_calendar(model: Any, recipe: dict) -> "pl.DataFrame":
     return _coerce_df(cal_df)
 
 
+def _exec_sql_duckdb_fallback(
+    registered_frames: Dict[str, Any], normalized_sql: str
+) -> Optional["pl.DataFrame"]:
+    """Execute read-only SQL in a sandboxed in-memory DuckDB instance when Polars SQL
+    cannot handle duplicate-column ``SELECT *`` joins or extended ANSI JOIN syntax.
+    """
+    try:
+        import duckdb  # noqa: F401
+        from services import data_engine
+    except Exception:
+        return None
+    sql_low = normalized_sql.lower()
+    referenced = {
+        k: v for k, v in registered_frames.items()
+        if re.search(rf'(?<!\w){re.escape(str(k).lower())}(?!\w)', sql_low)
+    }
+    target_frames = referenced or registered_frames
+    with data_engine.duckdb_connection(allow_external_access=False) as con:
+        for tbl_name, frame in target_frames.items():
+            try:
+                con.register(tbl_name, frame)
+            except Exception:
+                con.register(tbl_name, _coerce_df(frame))
+        rel = con.execute(normalized_sql)
+        return _coerce_df(rel.pl())
+
+
 def _exec_sql(model: Any, recipe: dict) -> "pl.DataFrame":
     _require_polars()
     sql_text = validate_readonly_sql(str(recipe.get("sql") or ""))
     ctx = pl.SQLContext()
+    known_idents: set[str] = set()
+    registered_frames: Dict[str, Any] = {}
     for tbl_name in model.tables:
+        known_idents.add(str(tbl_name))
         frame = model.get_frame(tbl_name)
         if frame is not None:
+            registered_frames[tbl_name] = frame
             lf = frame if isinstance(frame, pl.LazyFrame) else frame.lazy()
             ctx.register(tbl_name, lf)
-    result = ctx.execute(sql_text)
-    return _coerce_df(result)
+            try:
+                cols = lf.collect_schema().names() if hasattr(lf, "collect_schema") else list(frame.columns)
+                for c in cols:
+                    if str(c or "").strip():
+                        known_idents.add(str(c))
+            except Exception:
+                pass
+    normalized_sql = normalize_polars_sql(sql_text, known_identifiers=known_idents)
+    try:
+        result = ctx.execute(normalized_sql)
+        return _coerce_df(result)
+    except Exception as exc:
+        # Fallback to sandboxed in-memory DuckDB for full ANSI JOIN / duplicate SELECT * support
+        fb_err: Optional[str] = None
+        try:
+            fb_df = _exec_sql_duckdb_fallback(registered_frames, normalized_sql)
+            if fb_df is not None:
+                return fb_df
+        except Exception as fb_exc:
+            fb_err = format_sql_error(fb_exc)
+        polars_msg = format_sql_error(exc)
+        if fb_err and fb_err != polars_msg:
+            raise ValueError(f"{polars_msg} (DuckDB fallback: {fb_err})") from exc
+        raise ValueError(polars_msg) from exc
 
 
 # ---------------------------------------------------------------------------

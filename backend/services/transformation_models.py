@@ -179,13 +179,22 @@ def frame_revision_token(df: Any) -> str:
     if df is None:
         return "none"
     if isinstance(df, pl.DataFrame):
-        head_sig = ""
+        sample_sig = ""
+        dtype_sig = ",".join(f"{c}:{dt}" for c, dt in df.schema.items())
         if df.height > 0 and df.columns:
             try:
-                head_sig = repr(df.head(3).to_dicts())
+                if df.height <= 6:
+                    sample_sig = repr(df.to_dicts())
+                else:
+                    mid = df.height // 2
+                    sample_sig = repr(
+                        df.head(3).to_dicts()
+                        + df.slice(mid, 1).to_dicts()
+                        + df.tail(2).to_dicts()
+                    )
             except Exception:
-                head_sig = ""
-        raw = f"{df.height}x{len(df.columns)}|{','.join(df.columns)}|{head_sig}"
+                sample_sig = ""
+        raw = f"{df.height}x{len(df.columns)}|{dtype_sig}|{sample_sig}"
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
     return hashlib.sha256(repr(type(df)).encode("utf-8")).hexdigest()[:16]
 

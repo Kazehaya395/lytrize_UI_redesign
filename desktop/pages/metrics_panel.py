@@ -8,6 +8,7 @@ Metrics (e.g. ``DIVIDE(SUM(Exited), COUNT_ROWS())``,
 raw table rows.
 """
 from __future__ import annotations
+from desktop.widgets import block_signals
 
 import logging
 import math
@@ -18,12 +19,14 @@ from typing import Any, Dict, List, Optional
 from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtGui import QTextCursor
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QCheckBox,
     QComboBox,
     QFileDialog,
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
     QLineEdit,
     QListWidget,
@@ -33,7 +36,10 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QSpinBox,
+    QSizePolicy,
     QSplitter,
+    QTableWidget,
+    QTableWidgetItem,
     QTabWidget,
     QToolButton,
     QVBoxLayout,
@@ -48,38 +54,38 @@ from services.metric_engine import (
     compile_metric,
 )
 from services.semantic_model import MetricSpec, format_scalar
-from services.semantic_query_planner import evaluate_metric_scalar
-from desktop.widgets.icon_registry import make_icon_title
+from services.semantic_query_planner import AnalyticalQuery, evaluate_metric_scalar, execute_semantic_query
+from desktop.widgets.code_completer import SchemaCodeCompleter, suggest_formula_completions
 
 log = logging.getLogger(__name__)
 
 # Composable Guided Builder options
 _BASE_AGG_OPTIONS: List[tuple[str, str]] = [
-    ("SUM", "Sum — SUM(col)"),
-    ("AVG", "Average — AVG(col)"),
-    ("MEDIAN", "Median — MEDIAN(col)"),
-    ("MIN", "Minimum — MIN(col)"),
-    ("MAX", "Maximum — MAX(col)"),
-    ("COUNT", "Count Non-Empty — COUNT(col)"),
-    ("COUNT_DISTINCT", "Unique Count — COUNT_DISTINCT(col)"),
-    ("COUNT_ROWS", "Total Row Count — COUNT_ROWS()"),
-    ("METRIC", "Existing Saved Metric — [Metric]"),
+    ("SUM", "Total (Sum)"),
+    ("AVG", "Average (Mean)"),
+    ("MEDIAN", "Median (Middle Value)"),
+    ("MIN", "Lowest (Minimum)"),
+    ("MAX", "Highest (Maximum)"),
+    ("COUNT", "Count Filled Values"),
+    ("COUNT_DISTINCT", "Count Unique Values"),
+    ("COUNT_ROWS", "Total Number of Rows"),
+    ("METRIC", "Reuse a Saved Metric"),
 ]
 
 _MODIFIER_OPTIONS: List[tuple[str, str]] = [
-    ("none", "None — Direct Value"),
-    ("ratio", "Ratio — Base ÷ Compare To"),
-    ("pct_ratio", "Percentage (%) — Base ÷ Compare To"),
-    ("pct_rows", "Rate per Row (%) — Base ÷ COUNT_ROWS()"),
-    ("pct_of_total", "% of Grand Total — Base ÷ ALL(Base)"),
-    ("pct_of_selected", "% of Filtered Total — Base ÷ ALLSELECTED(Base)"),
-    ("ytd", "Year-to-Date (YTD)"),
-    ("qtd", "Quarter-to-Date (QTD)"),
-    ("mtd", "Month-to-Date (MTD)"),
-    ("prev_year", "Previous Year (PY)"),
-    ("yoy_pct", "YoY Growth (%) — (Base − PY) ÷ PY"),
-    ("rolling_avg", "Rolling Average — trailing N days"),
-    ("rolling_sum", "Rolling Sum — trailing N days"),
+    ("none", "Direct Value (no comparison)"),
+    ("ratio", "Divide by Another Value (Ratio)"),
+    ("pct_ratio", "Percent of Another Value (%)"),
+    ("pct_rows", "Rate per Row (%) — e.g. conversion or churn"),
+    ("pct_of_total", "Share of Grand Total (%) — ignores slicers"),
+    ("pct_of_selected", "Share of Filtered Total (%) — respects slicers"),
+    ("ytd", "Year-to-Date Total (YTD)"),
+    ("qtd", "Quarter-to-Date Total (QTD)"),
+    ("mtd", "Month-to-Date Total (MTD)"),
+    ("prev_year", "Same Period Last Year (PY)"),
+    ("yoy_pct", "Year-over-Year Growth (%)"),
+    ("rolling_avg", "Rolling Average (trailing N days)"),
+    ("rolling_sum", "Rolling Total (trailing N days)"),
 ]
 
 _MODIFIER_TOOLTIPS: Dict[str, str] = {
@@ -139,24 +145,80 @@ _INSERT_FUNCTIONS: List[str] = [
 
 
 class _MetricPreviewWorker(QThread):
-    """Evaluate a compiled metric scalar off the Qt UI thread."""
+    """Evaluate a compiled metric scalar and optional top-10 breakdown off the Qt UI thread."""
 
-    finished_ok = Signal(int, object)   # seq, scalar_val
-    finished_err = Signal(int, str)     # seq, error_msg
+    finished_ok = Signal(int, object, object)   # seq, scalar_val, breakdown_rows [(dim_val, metric_val), ...]
+    finished_err = Signal(int, str)             # seq, error_msg
 
-    def __init__(self, seq: int, source: Any, formula: str, catalog: Any, parent=None) -> None:
+    def __init__(
+        self,
+        seq: int,
+        source: Any,
+        formula: str,
+        catalog: Any,
+        breakdown_dim: str = "",
+        parent=None,
+    ) -> None:
         super().__init__(parent)
         self._seq = seq
         self._source = source
         self._formula = formula
         self._catalog = catalog
+        self._breakdown_dim = str(breakdown_dim or "").strip()
 
     def run(self) -> None:
         try:
             val = evaluate_metric_scalar(self._source, self._formula, catalog=self._catalog)
-            self.finished_ok.emit(self._seq, val)
+            rows: List[tuple[Any, Any]] = []
+            if self._breakdown_dim:
+                try:
+                    q = AnalyticalQuery(
+                        dimensions=[self._breakdown_dim],
+                        metrics=[MetricSpec(name="__preview__", formula=self._formula)],
+                        sort_by="__preview__",
+                        descending=True,
+                        limit=10,
+                    )
+                    res = execute_semantic_query(self._source, q, catalog=self._catalog)
+                    df_res = getattr(res, "df", None)
+                    if df_res is not None and df_res.height > 0 and len(df_res.columns) >= 2:
+                        c0, c1 = df_res.columns[0], df_res.columns[1]
+                        for r in df_res.select([c0, c1]).iter_rows():
+                            rows.append((r[0], r[1]))
+                except Exception:
+                    rows = []
+            self.finished_ok.emit(self._seq, val, rows)
         except Exception as exc:
             self.finished_err.emit(self._seq, str(exc))
+
+
+class _AdaptiveTabWidget(QTabWidget):
+    """QTabWidget whose vertical sizeHint tracks the active tab instead of the tallest tab."""
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Maximum)
+        self.currentChanged.connect(self._on_tab_changed)
+
+    def _on_tab_changed(self, _idx: int) -> None:
+        self.updateGeometry()
+        p = self.parentWidget()
+        if p is not None:
+            p.updateGeometry()
+
+    def sizeHint(self):  # type: ignore[override]
+        base = super().sizeHint()
+        cur = self.currentWidget()
+        if cur is None:
+            return base
+        bar_h = self.tabBar().sizeHint().height() if self.tabBar() else 30
+        cur_h = cur.sizeHint().height()
+        return base.__class__(base.width(), max(bar_h + cur_h + 12, 80))
+
+    def minimumSizeHint(self):  # type: ignore[override]
+        base = super().minimumSizeHint()
+        bar_h = self.tabBar().sizeHint().height() if self.tabBar() else 30
+        return base.__class__(base.width(), max(bar_h + 48, 80))
 
 
 class MetricsPanel(QWidget):
@@ -175,7 +237,6 @@ class MetricsPanel(QWidget):
         self._col_kind_map: Dict[str, str] = {}
         self._preview_seq: int = 0
         self._preview_worker: Optional[_MetricPreviewWorker] = None
-        self._retired_workers: List[_MetricPreviewWorker] = []
         self._preview_meta: Dict[int, tuple[MetricSpec, str, str]] = {}
         self._build_ui()
         self.bridge.df_changed.connect(lambda _df: self.refresh())
@@ -189,25 +250,15 @@ class MetricsPanel(QWidget):
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(8, 8, 8, 8)
+        root.setContentsMargins(8, 4, 8, 8)
         root.setSpacing(6)
 
-        header = QHBoxLayout()
-        title_wrap, _title_lbl = make_icon_title(
-            "studio.metrics",
-            "Semantic Metrics Studio",
-            icon_size=20,
-            title_class="sectionTitle",
-            spacing=8,
-        )
         subtitle = QLabel(
             "Define reusable, filter-aware calculations once and use them across any chart or KPI."
         )
-        subtitle.setStyleSheet("color: palette(placeholderText); font-size: 11px;")
-        header.addWidget(title_wrap)
-        header.addSpacing(8)
-        header.addWidget(subtitle, 1)
-        root.addLayout(header)
+        subtitle.setProperty("class", "muted")
+        subtitle.setWordWrap(True)
+        root.addWidget(subtitle)
 
         splitter = QSplitter(Qt.Horizontal)
 
@@ -253,14 +304,19 @@ class MetricsPanel(QWidget):
 
         splitter.addWidget(left)
 
-        # Right: Editor + Format + Live Preview
+        # Right: Vertical splitter — compact Builder/Editor on top, spacious Live Preview below
+        right_splitter = QSplitter(Qt.Vertical)
+        right_splitter.setChildrenCollapsible(False)
+        right_splitter.setHandleWidth(6)
+
         right = QWidget()
         right_lay = QVBoxLayout(right)
-        right_lay.setContentsMargins(6, 0, 0, 0)
-        right_lay.setSpacing(8)
+        right_lay.setContentsMargins(6, 0, 0, 4)
+        right_lay.setSpacing(6)
 
         meta_form = QFormLayout()
-        meta_form.setSpacing(6)
+        meta_form.setVerticalSpacing(4)
+        meta_form.setHorizontalSpacing(8)
         self._le_name = QLineEdit()
         self._le_name.setPlaceholderText("e.g. Churn Rate % or Gross Margin %")
         self._le_desc = QLineEdit()
@@ -269,13 +325,38 @@ class MetricsPanel(QWidget):
         meta_form.addRow("Description:", self._le_desc)
         right_lay.addLayout(meta_form)
 
-        # Guided vs Formula tabs
-        self._mode_tabs = QTabWidget()
+        # Guided vs Formula tabs (adaptive height follows active tab)
+        self._mode_tabs = _AdaptiveTabWidget()
 
         # Tab 1: Composable Guided Builder (Base + Optional Filter + Optional Modifier)
         guided_tab = QWidget()
         g_lay = QFormLayout(guided_tab)
-        g_lay.setSpacing(6)
+        g_lay.setContentsMargins(8, 6, 8, 6)
+        g_lay.setVerticalSpacing(4)
+        g_lay.setHorizontalSpacing(8)
+
+        self._last_auto_metric_name: str = ""
+        recipes_wrap = QWidget()
+        recipes_lay = QHBoxLayout(recipes_wrap)
+        recipes_lay.setContentsMargins(0, 0, 0, 0)
+        recipes_lay.setSpacing(4)
+        for r_label, r_agg, r_mod in (
+            ("Total", "SUM", "none"),
+            ("Average", "AVG", "none"),
+            ("Row Count", "COUNT_ROWS", "none"),
+            ("% of Total", "SUM", "pct_of_total"),
+            ("YTD", "SUM", "ytd"),
+            ("YoY %", "SUM", "yoy_pct"),
+        ):
+            btn_r = QPushButton(r_label)
+            btn_r.setProperty("kind", "ghost")
+            btn_r.setToolTip(f"Quick setup: {r_label}")
+            btn_r.clicked.connect(
+                lambda _chk=False, a=r_agg, m=r_mod: self._apply_quick_recipe(a, m)
+            )
+            recipes_lay.addWidget(btn_r)
+        recipes_lay.addStretch(1)
+        g_lay.addRow("Quick Recipes:", recipes_wrap)
 
         self._cb_base_agg = QComboBox()
         self._cb_base_agg.setToolTip("Pick an aggregation or reuse an existing saved metric as your starting measure.")
@@ -368,7 +449,11 @@ class MetricsPanel(QWidget):
         self._sp_periods.setToolTip("Number of trailing days/periods included in the rolling window.")
         self._sp_periods.valueChanged.connect(self._update_guided_preview)
 
-        # Live formula preview right inside Guided Builder
+        # Plain-English summary + live formula preview inside Guided Builder
+        self._lbl_guided_explain = QLabel("")
+        self._lbl_guided_explain.setWordWrap(True)
+        self._lbl_guided_explain.setProperty("class", "muted")
+
         self._lbl_guided_formula = QLabel("")
         self._lbl_guided_formula.setWordWrap(True)
         self._lbl_guided_formula.setTextInteractionFlags(Qt.TextSelectableByMouse)
@@ -377,7 +462,7 @@ class MetricsPanel(QWidget):
             "border: 1px solid palette(mid); border-radius: 5px; background: palette(base);"
         )
 
-        self._btn_apply_guided = QPushButton("Apply to Formula Editor & Preview ↓")
+        self._btn_apply_guided = QPushButton("Apply to Formula Editor && Preview ↓")
         self._btn_apply_guided.setToolTip("Send this generated formula to the Formula Editor and run an instant preview.")
         self._btn_apply_guided.clicked.connect(self._apply_guided_template)
 
@@ -399,6 +484,7 @@ class MetricsPanel(QWidget):
         g_lay.addRow(self._lbl_date_col, self._cb_date_col)
         self._lbl_periods = QLabel("Window (days):")
         g_lay.addRow(self._lbl_periods, self._sp_periods)
+        g_lay.addRow("What this does:", self._lbl_guided_explain)
         g_lay.addRow("Generated Formula:", self._lbl_guided_formula)
         g_lay.addRow("", self._btn_apply_guided)
         self._mode_tabs.addTab(guided_tab, "Guided Builder")
@@ -406,6 +492,7 @@ class MetricsPanel(QWidget):
         # Tab 2: Formula Editor
         formula_tab = QWidget()
         f_lay = QVBoxLayout(formula_tab)
+        f_lay.setContentsMargins(8, 6, 8, 6)
         f_lay.setSpacing(6)
 
         insert_row = QHBoxLayout()
@@ -446,12 +533,22 @@ class MetricsPanel(QWidget):
 
         self._txt_formula = QPlainTextEdit()
         self._txt_formula.setPlaceholderText(
+            "Type or press Ctrl+Space for column, function, and [Metric] suggestions\n"
             "e.g. DIVIDE(SUM(Exited), COUNT_ROWS())   (choose Format: Percent (%) — no * 100 needed)\n"
-            "or   CALCULATE(SUM(Sales.Revenue), Region == \"North\")\n"
-            "or   DIVIDE([Net Revenue], ALL([Net Revenue]))"
+            "or   CALCULATE(SUM(Sales.Revenue), Region == \"North\")"
         )
-        self._txt_formula.setMinimumHeight(80)
-        self._txt_formula.setMaximumHeight(130)
+        self._txt_formula.setMinimumHeight(64)
+        self._txt_formula.setMaximumHeight(96)
+        self._formula_completer = (
+            SchemaCodeCompleter(
+                self._txt_formula,
+                self._provide_formula_completions,
+                mode="formula",
+                parent=self._txt_formula,
+            )
+            if SchemaCodeCompleter is not None
+            else None
+        )
         f_lay.addWidget(self._txt_formula)
         self._mode_tabs.addTab(formula_tab, "ƒx Formula Editor")
 
@@ -460,7 +557,8 @@ class MetricsPanel(QWidget):
         # Formatting defaults
         fmt_box = QGroupBox("Default Formatting")
         fmt_row = QHBoxLayout(fmt_box)
-        fmt_row.setSpacing(8)
+        fmt_row.setContentsMargins(8, 2, 8, 6)
+        fmt_row.setSpacing(6)
 
         self._cb_fmt = QComboBox()
         for code, lbl in (
@@ -505,9 +603,17 @@ class MetricsPanel(QWidget):
         fmt_row.addWidget(self._le_prefix)
         fmt_row.addWidget(self._le_suffix)
         right_lay.addWidget(fmt_box)
+        right_splitter.addWidget(right)
 
-        # Validation / Preview + Save actions
+        # Bottom pane of vertical splitter: actions + status + spacious live preview table
+        preview_pane = QWidget()
+        preview_lay = QVBoxLayout(preview_pane)
+        preview_lay.setContentsMargins(6, 4, 0, 0)
+        preview_lay.setSpacing(6)
+
         action_row = QHBoxLayout()
+        action_row.setContentsMargins(0, 0, 0, 0)
+        action_row.setSpacing(6)
         self._btn_preview = QPushButton("Validate && Preview")
         self._btn_preview.clicked.connect(self._on_preview)
         self._btn_save = QPushButton("Save Metric")
@@ -516,17 +622,40 @@ class MetricsPanel(QWidget):
         action_row.addWidget(self._btn_preview)
         action_row.addWidget(self._btn_save)
         action_row.addStretch(1)
-        right_lay.addLayout(action_row)
+        lbl_bd = QLabel("Preview by:")
+        lbl_bd.setProperty("class", "muted")
+        self._cb_preview_dim = QComboBox()
+        self._cb_preview_dim.setMinimumWidth(140)
+        self._cb_preview_dim.setToolTip("Choose a dimension column to preview top 10 values alongside the overall total.")
+        self._cb_preview_dim.currentIndexChanged.connect(self._on_preview_dim_changed)
+        action_row.addWidget(lbl_bd)
+        action_row.addWidget(self._cb_preview_dim)
+        preview_lay.addLayout(action_row)
 
         self._lbl_preview = QLabel("Build a metric in Guided Builder or enter a formula, then click Validate & Preview.")
         self._lbl_preview.setWordWrap(True)
         self._lbl_preview.setStyleSheet(
-            "padding: 6px 8px; border: 1px solid palette(mid); border-radius: 6px; font-size: 12px;"
+            "padding: 5px 8px; border: 1px solid palette(mid); border-radius: 6px; font-size: 12px;"
         )
-        right_lay.addWidget(self._lbl_preview)
-        right_lay.addStretch(1)
+        preview_lay.addWidget(self._lbl_preview)
 
-        splitter.addWidget(right)
+        self._tbl_preview = QTableWidget(0, 2)
+        self._tbl_preview.setHorizontalHeaderLabels(["Group", "Preview Value"])
+        self._tbl_preview.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        self._tbl_preview.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        self._tbl_preview.verticalHeader().setVisible(False)
+        self._tbl_preview.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self._tbl_preview.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self._tbl_preview.setAlternatingRowColors(True)
+        self._tbl_preview.setMinimumHeight(140)
+        self._tbl_preview.setMaximumHeight(360)
+        self._tbl_preview.setVisible(False)
+        preview_lay.addWidget(self._tbl_preview, 1)
+
+        right_splitter.addWidget(preview_pane)
+        right_splitter.setStretchFactor(0, 0)
+        right_splitter.setStretchFactor(1, 1)
+        splitter.addWidget(right_splitter)
         splitter.setStretchFactor(0, 1)
         splitter.setStretchFactor(1, 2)
         root.addWidget(splitter, 1)
@@ -573,31 +702,30 @@ class MetricsPanel(QWidget):
     ) -> None:
         """Populate *cb*, grouping *preferred_kind* columns first with optional placeholder."""
         prev = cb.currentData()
-        cb.blockSignals(True)
-        cb.clear()
-        if placeholder:
-            cb.addItem(placeholder, "")
-        if preferred_kind:
-            preferred = [(d, t) for d, t, k in typed_cols if k == preferred_kind]
-            rest = [(d, t) for d, t, k in typed_cols if k != preferred_kind]
-            if preferred:
-                for disp, tok in preferred:
-                    cb.addItem(disp, tok)
-                if rest:
-                    cb.insertSeparator(cb.count())
-                    for disp, tok in rest:
+        with block_signals(cb):
+            cb.clear()
+            if placeholder:
+                cb.addItem(placeholder, "")
+            if preferred_kind:
+                preferred = [(d, t) for d, t, k in typed_cols if k == preferred_kind]
+                rest = [(d, t) for d, t, k in typed_cols if k != preferred_kind]
+                if preferred:
+                    for disp, tok in preferred:
+                        cb.addItem(disp, tok)
+                    if rest:
+                        cb.insertSeparator(cb.count())
+                        for disp, tok in rest:
+                            cb.addItem(disp, tok)
+                else:
+                    for disp, tok, _k in typed_cols:
                         cb.addItem(disp, tok)
             else:
                 for disp, tok, _k in typed_cols:
                     cb.addItem(disp, tok)
-        else:
-            for disp, tok, _k in typed_cols:
-                cb.addItem(disp, tok)
-        if prev:
-            idx = cb.findData(prev)
-            if idx >= 0:
-                cb.setCurrentIndex(idx)
-        cb.blockSignals(False)
+            if prev:
+                idx = cb.findData(prev)
+                if idx >= 0:
+                    cb.setCurrentIndex(idx)
 
     def refresh(self) -> None:
         """Reload available columns (single-table or multi-table model) and saved metrics."""
@@ -612,8 +740,30 @@ class MetricsPanel(QWidget):
         self._populate_prioritized_combo(
             self._cb_ins_col, self._typed_columns, None, placeholder="— Insert column —"
         )
+        self._populate_preview_dim_combo()
         self._refresh_list()
         self._update_guided_preview()
+
+    def _populate_preview_dim_combo(self) -> None:
+        if not hasattr(self, "_cb_preview_dim"):
+            return
+        prev = self._cb_preview_dim.currentData()
+        with block_signals(self._cb_preview_dim):
+            self._cb_preview_dim.clear()
+            dims = [(d, t) for d, t, k in self._typed_columns if k == "other"]
+            temps = [(d, t) for d, t, k in self._typed_columns if k == "temporal"]
+            for disp, tok in dims + temps:
+                raw_dim = tok.strip("`")
+                self._cb_preview_dim.addItem(disp, raw_dim)
+            self._cb_preview_dim.addItem("(Overall Only)", "")
+            if prev:
+                idx = self._cb_preview_dim.findData(prev)
+                if idx >= 0:
+                    self._cb_preview_dim.setCurrentIndex(idx)
+
+    def _on_preview_dim_changed(self) -> None:
+        if self._txt_formula.toPlainText().strip():
+            self._on_preview()
 
     def _collect_typed_columns(self) -> List[tuple[str, str, str]]:
         """Collect ``(display_label, formula_token, kind)`` from active model or df."""
@@ -630,22 +780,57 @@ class MetricsPanel(QWidget):
                 except Exception:
                     schema = {}
                 for col in (meta.columns or []):
+                    c = str(col or "").strip()
+                    if not c:
+                        continue
                     _t_safe = bool(tname) and all(ch.isalnum() or ch == "_" for ch in tname) and not tname[0].isdigit()
-                    _c_safe = bool(col) and all(ch.isalnum() or ch == "_" for ch in col) and not col[0].isdigit()
-                    tok = f"{tname}.{col}" if (_t_safe and _c_safe) else f"`{tname}`.`{col}`"
-                    kind = self._classify_dtype(schema.get(col), str(col))
-                    out.append((f"{tlabel} › {col}", tok, kind))
-            return out
+                    _c_safe = bool(c) and all(ch.isalnum() or ch == "_" for ch in c) and not c[0].isdigit()
+                    tok = f"{tname}.{c}" if (_t_safe and _c_safe) else f"`{tname}`.`{c}`"
+                    kind = self._classify_dtype(schema.get(col), c)
+                    out.append((f"{tlabel} › {c}", tok, kind))
+            return self._deprioritize_index_columns(out)
         df = getattr(self.bridge, "df", None)
         if df is not None and hasattr(df, "columns"):
             schema = dict(getattr(df, "schema", {}) or {})
             for col in df.columns:
-                c = str(col)
+                c = str(col or "").strip()
+                if not c:
+                    continue
                 _c_safe = bool(c) and all(ch.isalnum() or ch == "_" for ch in c) and not c[0].isdigit()
                 tok = c if _c_safe else f"`{c}`"
-                kind = self._classify_dtype(schema.get(c), c)
+                kind = self._classify_dtype(schema.get(col), c)
                 out.append((c, tok, kind))
-        return out
+        return self._deprioritize_index_columns(out)
+
+    @staticmethod
+    def _deprioritize_index_columns(
+        cols: List[tuple[str, str, str]],
+    ) -> List[tuple[str, str, str]]:
+        """Keep unnamed/index-like columns available without selecting them as default measures."""
+        normal: List[tuple[str, str, str]] = []
+        index_like: List[tuple[str, str, str]] = []
+        for item in cols:
+            leaf = item[0].rsplit("›", 1)[-1].strip().lower()
+            if leaf in {"index", "row_id", "rowid"} or leaf.startswith("unnamed:"):
+                index_like.append(item)
+            else:
+                normal.append(item)
+        return normal + index_like
+
+    def _provide_formula_completions(self, text_before_cursor: str):
+        """Return live schema-aware suggestions for the fx Formula Editor."""
+        catalog = getattr(self.bridge, "semantic_catalog", None)
+        metric_names = [m.name for m in catalog.list_metrics()] if catalog is not None else []
+        fn_docs = [
+            (fn, METRIC_FUNCTION_DOCS.get(fn.split("(", 1)[0].strip().upper(), ""))
+            for fn in _INSERT_FUNCTIONS
+        ]
+        return suggest_formula_completions(
+            text_before_cursor,
+            columns=getattr(self, "_typed_columns", ()),
+            metrics=metric_names,
+            functions=fn_docs,
+        )
 
     def _collect_columns(self) -> List[tuple[str, str]]:
         """Collect ``(display_label, formula_token)`` pairs from active model or df."""
@@ -655,16 +840,15 @@ class MetricsPanel(QWidget):
         catalog = getattr(self.bridge, "semantic_catalog", None)
         metrics = catalog.list_metrics() if catalog is not None else []
 
-        self._list.blockSignals(True)
-        self._list.clear()
-        for m in metrics:
-            grain_tag = f"  [{m.grain_table}]" if m.grain_table else ""
-            item = QListWidgetItem(f"{m.name}{grain_tag}\n    {m.formula[:60]}")
-            item.setData(Qt.UserRole, m.id)
-            self._list.addItem(item)
-            if m.id == self._editing_id:
-                self._list.setCurrentItem(item)
-        self._list.blockSignals(False)
+        with block_signals(self._list):
+            self._list.clear()
+            for m in metrics:
+                grain_tag = f"  [{m.grain_table}]" if m.grain_table else ""
+                item = QListWidgetItem(f"{m.name}{grain_tag}\n    {m.formula[:60]}")
+                item.setData(Qt.UserRole, m.id)
+                self._list.addItem(item)
+                if m.id == self._editing_id:
+                    self._list.setCurrentItem(item)
 
         for cb, ph in (
             (self._cb_ins_metric, "— Insert metric —"),
@@ -672,17 +856,16 @@ class MetricsPanel(QWidget):
             (self._cb_metric_b, None),
         ):
             prev = cb.currentData()
-            cb.blockSignals(True)
-            cb.clear()
-            if ph:
-                cb.addItem(ph, "")
-            for m in metrics:
-                cb.addItem(f"[{m.name}]", f"[{m.name}]")
-            if prev:
-                idx = cb.findData(prev)
-                if idx >= 0:
-                    cb.setCurrentIndex(idx)
-            cb.blockSignals(False)
+            with block_signals(cb):
+                cb.clear()
+                if ph:
+                    cb.addItem(ph, "")
+                for m in metrics:
+                    cb.addItem(f"[{m.name}]", f"[{m.name}]")
+                if prev:
+                    idx = cb.findData(prev)
+                    if idx >= 0:
+                        cb.setCurrentIndex(idx)
 
     # ── Guided Builder Helpers ────────────────────────────────────────────
 
@@ -823,8 +1006,111 @@ class MetricsPanel(QWidget):
             return f"{fn}({base_expr}, {dt}, {days})", suggested_fmt
         return base_expr, suggested_fmt
 
+    def _apply_quick_recipe(self, base_agg: str, modifier: str) -> None:
+        """Configure Guided Builder controls for a common business KPI in one click."""
+        idx_a = self._cb_base_agg.findData(base_agg)
+        if idx_a >= 0:
+            self._cb_base_agg.setCurrentIndex(idx_a)
+        idx_m = self._cb_modifier.findData(modifier)
+        if idx_m >= 0:
+            self._cb_modifier.setCurrentIndex(idx_m)
+        self._sync_guided_fields()
+        self._maybe_autofill_metric_name()
+
+    def _suggest_guided_metric_name(self) -> str:
+        """Build a clean, human-readable default Metric Name from Guided Builder controls."""
+        base_agg = str(self._cb_base_agg.currentData() or "SUM")
+        mod = str(self._cb_modifier.currentData() or "none")
+        col_disp = self._cb_col_a.currentText().rsplit("›", 1)[-1].strip()
+        if base_agg == "COUNT_ROWS":
+            core = "Total Rows"
+        elif base_agg == "METRIC":
+            core = self._cb_base_metric.currentText().strip("[] ") or "Metric"
+        else:
+            prefix_map = {
+                "SUM": "Total",
+                "AVG": "Avg",
+                "MEDIAN": "Median",
+                "MIN": "Min",
+                "MAX": "Max",
+                "COUNT": "Count of",
+                "COUNT_DISTINCT": "Unique",
+            }
+            core = f"{prefix_map.get(base_agg, base_agg)} {col_disp}".strip() if col_disp else ""
+        if not core:
+            return ""
+        suffix_map = {
+            "pct_of_total": " (% of Total)",
+            "pct_of_selected": " (% of Filtered)",
+            "pct_rows": " (Rate %)",
+            "pct_ratio": " (%)",
+            "ratio": " Ratio",
+            "ytd": " (YTD)",
+            "qtd": " (QTD)",
+            "mtd": " (MTD)",
+            "prev_year": " (PY)",
+            "yoy_pct": " (YoY %)",
+            "rolling_avg": f" ({self._sp_periods.value()}d Rolling Avg)",
+            "rolling_sum": f" ({self._sp_periods.value()}d Rolling Total)",
+        }
+        return f"{core}{suffix_map.get(mod, '')}"
+
+    def _maybe_autofill_metric_name(self) -> None:
+        """Fill Metric Name only when blank or still holding a previous auto-suggestion."""
+        cur = self._le_name.text().strip()
+        if cur and cur != getattr(self, "_last_auto_metric_name", ""):
+            return
+        suggested = self._suggest_guided_metric_name()
+        if suggested:
+            self._last_auto_metric_name = suggested
+            self._le_name.setText(suggested)
+
+    def _describe_guided_metric(self) -> str:
+        """Return a 1-line plain-English explanation of the current Guided Builder setup."""
+        base_agg = str(self._cb_base_agg.currentData() or "SUM")
+        mod = str(self._cb_modifier.currentData() or "none")
+        col_disp = self._cb_col_a.currentText().rsplit("›", 1)[-1].strip()
+        if base_agg == "COUNT_ROWS":
+            base_desc = "the total number of rows"
+        elif base_agg == "METRIC":
+            m_name = self._cb_base_metric.currentText().strip() or "the selected metric"
+            base_desc = f"saved metric {m_name}"
+        elif col_disp:
+            verb_map = {
+                "SUM": "the sum of",
+                "AVG": "the average of",
+                "MEDIAN": "the median of",
+                "MIN": "the minimum value of",
+                "MAX": "the maximum value of",
+                "COUNT": "the count of filled values in",
+                "COUNT_DISTINCT": "the unique count of",
+            }
+            base_desc = f"{verb_map.get(base_agg, base_agg)} '{col_disp}'"
+        else:
+            return "Pick a column above to build your calculation."
+
+        filter_note = " (for matching filtered rows)" if self._chk_filter.isChecked() else ""
+        mod_map = {
+            "none": f"Calculates {base_desc}{filter_note}.",
+            "ratio": f"Divides {base_desc}{filter_note} by the comparison value below.",
+            "pct_ratio": f"Calculates {base_desc}{filter_note} as a percentage of the comparison value below.",
+            "pct_rows": f"Calculates {base_desc}{filter_note} divided by total rows as a percentage.",
+            "pct_of_total": f"Calculates {base_desc}{filter_note} as a % share of the grand total across all rows.",
+            "pct_of_selected": f"Calculates {base_desc}{filter_note} as a % share of the currently filtered total.",
+            "ytd": f"Calculates cumulative Year-to-Date for {base_desc}{filter_note}.",
+            "qtd": f"Calculates cumulative Quarter-to-Date for {base_desc}{filter_note}.",
+            "mtd": f"Calculates cumulative Month-to-Date for {base_desc}{filter_note}.",
+            "prev_year": f"Calculates {base_desc}{filter_note} shifted back 1 year.",
+            "yoy_pct": f"Calculates Year-over-Year % growth for {base_desc}{filter_note}.",
+            "rolling_avg": f"Calculates a trailing {self._sp_periods.value()}-day rolling average of {base_desc}{filter_note}.",
+            "rolling_sum": f"Calculates a trailing {self._sp_periods.value()}-day rolling total of {base_desc}{filter_note}.",
+        }
+        return mod_map.get(mod, f"Calculates {base_desc}{filter_note}.")
+
     def _update_guided_preview(self) -> None:
         formula, _fmt = self._compose_guided_formula()
+        if hasattr(self, "_lbl_guided_explain"):
+            self._lbl_guided_explain.setText(self._describe_guided_metric())
         if formula:
             self._lbl_guided_formula.setText(formula)
         else:
@@ -848,6 +1134,7 @@ class MetricsPanel(QWidget):
             if reply != QMessageBox.Yes:
                 return
 
+        self._maybe_autofill_metric_name()
         self._txt_formula.setPlainText(formula)
         idx = self._cb_fmt.findData(suggested_fmt)
         if idx >= 0:
@@ -917,10 +1204,9 @@ class MetricsPanel(QWidget):
         self._loading_metric = True
         try:
             self._editing_id = ""
-            self._list.blockSignals(True)
-            self._list.clearSelection()
-            self._list.setCurrentRow(-1)
-            self._list.blockSignals(False)
+            with block_signals(self._list):
+                self._list.clearSelection()
+                self._list.setCurrentRow(-1)
             self._le_name.clear()
             self._le_desc.clear()
             self._txt_formula.clear()
@@ -930,6 +1216,8 @@ class MetricsPanel(QWidget):
             self._le_prefix.clear()
             self._le_suffix.clear()
             self._lbl_preview.setText("Ready to create a new metric.")
+            if hasattr(self, "_tbl_preview"):
+                self._tbl_preview.setVisible(False)
         finally:
             self._loading_metric = False
             self._is_dirty = False
@@ -939,9 +1227,8 @@ class MetricsPanel(QWidget):
         if current is None or current is prev:
             return
         if not self._confirm_discard_unsaved():
-            self._list.blockSignals(True)
-            self._list.setCurrentItem(prev)
-            self._list.blockSignals(False)
+            with block_signals(self._list):
+                self._list.setCurrentItem(prev)
             return
         mid = str(current.data(Qt.UserRole) or "")
         catalog = getattr(self.bridge, "semantic_catalog", None)
@@ -1035,7 +1322,7 @@ class MetricsPanel(QWidget):
             for entry in charts:
                 if isinstance(entry, (list, tuple)) and len(entry) >= 3:
                     c_title = str(entry[1] or "Chart")
-                    if mid in str(entry[2]):
+                    if _chart_entry_references_metric(entry, mid):
                         dep_charts.append(c_title)
             if dep_charts:
                 warnings_list.append("Chart(s): " + ", ".join(dep_charts[:5]))
@@ -1132,18 +1419,28 @@ class MetricsPanel(QWidget):
         return {"__default__": cols}, "__default__", {}
 
     def _detach_preview_worker(self) -> None:
+        from desktop.workers import retire_worker
         w = self._preview_worker
         self._preview_worker = None
         if w is None:
             return
-        try:
-            w.finished_ok.disconnect()
-            w.finished_err.disconnect()
-        except Exception:
-            pass
+        for sig in (getattr(w, "finished_ok", None), getattr(w, "finished_err", None)):
+            if sig is not None:
+                try:
+                    sig.disconnect()
+                except Exception:
+                    pass
         if w.isRunning():
-            self._retired_workers.append(w)
-            w.finished.connect(lambda _w=w: self._retired_workers.remove(_w) if _w in self._retired_workers else None)
+            retire_worker(w)
+        else:
+            try:
+                w.deleteLater()
+            except RuntimeError:
+                pass
+
+    def cancel_workers(self) -> None:
+        """Cleanly detach and retire any in-flight metric preview worker before widget teardown."""
+        self._detach_preview_worker()
 
     def _compile_draft(self) -> Optional[tuple[MetricSpec, str, str]]:
         draft = self._build_draft_spec()
@@ -1194,35 +1491,84 @@ class MetricsPanel(QWidget):
         self._lbl_preview.setText(f"⏳ Valid syntax · Evaluating preview… · Grain: {grain_str}{deps_str}")
 
         catalog = getattr(self.bridge, "semantic_catalog", None)
-        worker = _MetricPreviewWorker(seq, source, draft.formula, catalog, self)
+        breakdown_dim = (
+            str(self._cb_preview_dim.currentData() or "").strip()
+            if hasattr(self, "_cb_preview_dim")
+            else ""
+        )
+        worker = _MetricPreviewWorker(
+            seq, source, draft.formula, catalog, breakdown_dim=breakdown_dim, parent=None
+        )
         worker.finished_ok.connect(self._on_preview_worker_ok)
         worker.finished_err.connect(self._on_preview_worker_err)
         self._preview_worker = worker
         worker.start()
         return draft
 
-    def _on_preview_worker_ok(self, seq: int, val: Any) -> None:
+    def _on_preview_worker_ok(self, seq: int, val: Any, breakdown_rows: Any = None) -> None:
         meta = self._preview_meta.pop(seq, None)
         if seq != self._preview_seq or meta is None:
             return
         draft, grain_str, deps_str = meta
-        formatted = format_scalar(
-            val,
-            fmt=draft.number_format,
-            decimals=draft.decimals,
-            unit=draft.unit,
-            prefix=draft.prefix,
-            suffix=draft.suffix,
-        )
+
+        def _fmt(v: Any) -> str:
+            return format_scalar(
+                v,
+                fmt=draft.number_format,
+                decimals=draft.decimals,
+                unit=draft.unit,
+                prefix=draft.prefix,
+                suffix=draft.suffix,
+            )
+
+        self._last_preview_ok = (draft.formula, val)
+        formatted = _fmt(val)
         self._lbl_preview.setText(
-            f"✅ Valid · Preview Value: <b>{formatted}</b> · Grain: {grain_str}{deps_str}"
+            f"✅ Valid · Overall Preview: <b>{formatted}</b> · Grain: {grain_str}{deps_str}"
         )
+        if hasattr(self, "_tbl_preview"):
+            dim_label = (
+                self._cb_preview_dim.currentText().rsplit("›", 1)[-1].strip()
+                if hasattr(self, "_cb_preview_dim") and self._cb_preview_dim.currentData()
+                else "Scope"
+            )
+            metric_hdr = draft.name or "Metric Value"
+            self._tbl_preview.setHorizontalHeaderLabels([dim_label, metric_hdr])
+            rows = list(breakdown_rows or [])
+            if rows:
+                self._tbl_preview.setRowCount(len(rows) + 1)
+                it_ov_k = QTableWidgetItem("Overall (All Rows)")
+                it_ov_v = QTableWidgetItem(formatted)
+                it_ov_v.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                f_bold = it_ov_k.font()
+                f_bold.setBold(True)
+                it_ov_k.setFont(f_bold)
+                it_ov_v.setFont(f_bold)
+                self._tbl_preview.setItem(0, 0, it_ov_k)
+                self._tbl_preview.setItem(0, 1, it_ov_v)
+                for r_idx, (grp_val, m_val) in enumerate(rows, start=1):
+                    it_k = QTableWidgetItem("(Blank)" if grp_val is None else str(grp_val))
+                    it_v = QTableWidgetItem(_fmt(m_val))
+                    it_v.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                    self._tbl_preview.setItem(r_idx, 0, it_k)
+                    self._tbl_preview.setItem(r_idx, 1, it_v)
+            else:
+                self._tbl_preview.setRowCount(1)
+                it_k = QTableWidgetItem("Overall (All Rows)")
+                it_v = QTableWidgetItem(formatted)
+                it_v.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                self._tbl_preview.setItem(0, 0, it_k)
+                self._tbl_preview.setItem(0, 1, it_v)
+            self._tbl_preview.setVisible(True)
 
     def _on_preview_worker_err(self, seq: int, err: str) -> None:
         self._preview_meta.pop(seq, None)
         if seq != self._preview_seq:
             return
+        self._last_preview_ok = None
         self._lbl_preview.setText(f"⚠️ Valid syntax, evaluation error: {err}")
+        if hasattr(self, "_tbl_preview"):
+            self._tbl_preview.setVisible(False)
 
     def closeEvent(self, event) -> None:  # noqa: N802
         self._detach_preview_worker()
@@ -1252,11 +1598,11 @@ class MetricsPanel(QWidget):
             return
         draft, grain_str, deps_str = res
         source = getattr(self.bridge, "data_model", None) or getattr(self.bridge, "df", None)
+        cached_ok = getattr(self, "_last_preview_ok", None)
         if source is not None:
-            try:
-                val = evaluate_metric_scalar(source, draft.formula, catalog=catalog)
+            if cached_ok is not None and cached_ok[0] == draft.formula:
                 formatted = format_scalar(
-                    val,
+                    cached_ok[1],
                     fmt=draft.number_format,
                     decimals=draft.decimals,
                     unit=draft.unit,
@@ -1266,12 +1612,77 @@ class MetricsPanel(QWidget):
                 self._lbl_preview.setText(
                     f"✅ Valid · Preview Value: <b>{formatted}</b> · Grain: {grain_str}{deps_str}"
                 )
-            except Exception as exc:
-                self._lbl_preview.setText(f"⚠️ Valid syntax, evaluation error: {exc}")
-                return
+            elif _estimate_source_rows(source) <= 50_000:
+                try:
+                    val = evaluate_metric_scalar(source, draft.formula, catalog=catalog)
+                    self._last_preview_ok = (draft.formula, val)
+                    formatted = format_scalar(
+                        val,
+                        fmt=draft.number_format,
+                        decimals=draft.decimals,
+                        unit=draft.unit,
+                        prefix=draft.prefix,
+                        suffix=draft.suffix,
+                    )
+                    self._lbl_preview.setText(
+                        f"✅ Valid · Preview Value: <b>{formatted}</b> · Grain: {grain_str}{deps_str}"
+                    )
+                except Exception as exc:
+                    self._lbl_preview.setText(f"⚠️ Valid syntax, evaluation error: {exc}")
+                    return
+            else:
+                # Large dataset without cached preview: avoid blocking the UI thread on Save.
+                self._schedule_preview()
         saved = catalog.add_metric(draft)
         self._editing_id = saved.id
         self._is_dirty = False
         self.bridge.notify_semantic_catalog_changed()
         self._refresh_list()
         self.metric_changed.emit(f"Saved metric '{saved.name}'")
+
+
+def _chart_entry_references_metric(entry: Any, metric_id: str) -> bool:
+    """Return True if a chart entry's structured metadata references *metric_id*."""
+    mid = str(metric_id or "").strip()
+    if not mid or not isinstance(entry, (list, tuple)) or len(entry) < 3:
+        return False
+    payload = entry[2]
+    if not isinstance(payload, dict):
+        return False
+
+    def _walk(obj: Any) -> bool:
+        if isinstance(obj, dict):
+            for key, val in obj.items():
+                k_low = str(key).lower()
+                if k_low in ("metric_id", "y_metric_id", "value_metric_id", "color_metric_id", "size_metric_id"):
+                    if str(val or "").strip() == mid:
+                        return True
+                elif k_low in ("metric_ids", "metrics"):
+                    if isinstance(val, (list, tuple, set)):
+                        for item in val:
+                            if isinstance(item, str) and item.strip() == mid:
+                                return True
+                            if isinstance(item, dict) and str(item.get("id") or item.get("metric_id") or "").strip() == mid:
+                                return True
+                elif k_low in ("recipe", "_recipe", "semantic", "meta", "metadata", "spec", "config"):
+                    if _walk(val):
+                        return True
+        elif isinstance(obj, (list, tuple)):
+            for item in obj:
+                if _walk(item):
+                    return True
+        return False
+
+    return _walk(payload)
+
+
+def _estimate_source_rows(source: Any) -> int:
+    """Best-effort row count for a DataModel or DataFrame without materializing lazy frames."""
+    try:
+        if hasattr(source, "height"):
+            return int(source.height)
+        if hasattr(source, "tables") and isinstance(source.tables, dict):
+            return max((int(getattr(t, "rows", 0) or 0) for t in source.tables.values()), default=0)
+        return int(len(source))
+    except Exception:
+        return 0

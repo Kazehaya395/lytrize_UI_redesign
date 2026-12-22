@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
 
 from desktop.session_bridge import SessionBridge
 from desktop.widgets.icon_registry import get_icon
+from desktop.widgets.wheel_navigator import attach_wheel_step_navigation
 from desktop.pages.home_page import HomePage
 from desktop.pages.upload_page import UploadPage
 from desktop.pages.analysis_page import AnalysisPage
@@ -209,6 +210,8 @@ class MainWindow(QMainWindow):
                 item.setIcon(ico)
             item.setData(Qt.UserRole, key)
             self.nav_list.addItem(item)
+        if attach_wheel_step_navigation is not None:
+            attach_wheel_step_navigation(self.nav_list)
         side_layout.addWidget(self.nav_list, stretch=1)
 
         body.addWidget(self.sidebar)
@@ -623,6 +626,12 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event) -> None:  # noqa: N802
         """Flush in-progress draft and DataFrame snapshot synchronously on exit."""
         try:
+            if getattr(self, "_lytrize_initial_paint_done", False):
+                try:
+                    from desktop.gpu_bootstrap import mark_boot_healthy
+                    mark_boot_healthy()
+                except Exception:
+                    pass
             if getattr(self, "_auto_save_timer", None) is not None:
                 self._auto_save_timer.stop()
             up = getattr(self, "upload_page", None)
@@ -637,8 +646,6 @@ class MainWindow(QMainWindow):
                 "analysis_page",
                 "dashboard_page",
                 "profile_page",
-                "data_cleaner_panel",
-                "column_manager_panel",
             ):
                 _pg = getattr(self, _page_attr, None)
                 if _pg is None:

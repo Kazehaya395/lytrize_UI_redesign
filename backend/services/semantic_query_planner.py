@@ -110,13 +110,19 @@ def _condition_ast_to_polars(node: dict, col_resolver) -> Any:
         left_node, right_node = node["left"], node["right"]
         l_e = _condition_ast_to_polars(left_node, col_resolver)
         r_e = _condition_ast_to_polars(right_node, col_resolver)
-        # Align numeric vs string comparisons cleanly when literal is numeric/string
+        # Align numeric vs string comparisons cleanly when literal is on either side
         if right_node.get("op") == "lit":
             rv = right_node.get("value")
             if isinstance(rv, (int, float)) and not isinstance(rv, bool):
                 l_e = l_e.cast(pl.Float64, strict=False)
             elif isinstance(rv, str):
                 l_e = l_e.cast(pl.String, strict=False)
+        elif left_node.get("op") == "lit":
+            lv = left_node.get("value")
+            if isinstance(lv, (int, float)) and not isinstance(lv, bool):
+                r_e = r_e.cast(pl.Float64, strict=False)
+            elif isinstance(lv, str):
+                r_e = r_e.cast(pl.String, strict=False)
         cmp_op = node["cmp"]
         if cmp_op == "==":
             return l_e == r_e
@@ -209,8 +215,13 @@ def _leaf_to_polars_agg(leaf: LeafAggregate, col_resolver, schema: Optional[Dict
     else:
         raw_str = base.cast(pl.String, strict=False).str.strip_chars()
         is_acct_neg = raw_str.str.starts_with("(") & raw_str.str.ends_with(")")
+        is_eu = raw_str.str.contains(r"^[^0-9]*-?\d{1,3}(?:\.\d{3})+,\d+\D*$") | (
+            raw_str.str.contains(r"^[^0-9]*-?\d+,\d{1,2}\D*$") & ~raw_str.str.contains(r"\.")
+        )
+        eu_norm = raw_str.str.replace_all(r"\.", "").str.replace_all(",", ".")
+        norm_str = pl.when(is_eu).then(eu_norm).otherwise(raw_str)
         cleaned = (
-            raw_str.str.replace_all(r"[^0-9.\-]", "")
+            norm_str.str.replace_all(r"[^0-9.\-]", "")
             .cast(pl.Float64, strict=False)
         )
         parsed_str = pl.when(is_acct_neg).then(-cleaned.abs()).otherwise(cleaned)
@@ -515,18 +526,26 @@ def _apply_grouped_time_intel(
         return grouped
     kind = str(ti.get("kind") or "").lower()
     part_cols = [p for p in (partition_dims or []) if p in grouped.columns and p != dim_col]
-    sort_cols = part_cols + [dim_col]
-    df_sorted = grouped.sort(sort_cols, nulls_last=True)
-
-    dim_dtype = df_sorted.schema.get(dim_col)
+    dim_dtype = grouped.schema.get(dim_col)
     _parsed_dim = None
     if dim_dtype is not None and not (dim_dtype == pl.Date or isinstance(dim_dtype, pl.Datetime)):
         try:
-            _parsed_dim = _parse_date_series_for_ti(df_sorted[dim_col])
-            if _parsed_dim.null_count() == df_sorted.height:
-                _parsed_dim = None
+            _parsed_raw = _parse_date_series_for_ti(grouped[dim_col])
+            if _parsed_raw.null_count() < grouped.height:
+                _parsed_dim = _parsed_raw
         except Exception:
             _parsed_dim = None
+
+    if _parsed_dim is not None:
+        df_sorted = (
+            grouped.with_columns(_parsed_dim.alias("__ly_ti_sort_date"))
+            .sort(part_cols + ["__ly_ti_sort_date", dim_col], nulls_last=True)
+        )
+        _parsed_dim = df_sorted["__ly_ti_sort_date"]
+        df_sorted = df_sorted.drop("__ly_ti_sort_date")
+    else:
+        sort_cols = part_cols + [dim_col]
+        df_sorted = grouped.sort(sort_cols, nulls_last=True)
 
     if kind == "ytd":
         if dim_dtype is not None and (dim_dtype == pl.Date or isinstance(dim_dtype, pl.Datetime)):
@@ -591,6 +610,8 @@ def _apply_grouped_time_intel(
                 shifted_vals.append(None)
         if any_parsed:
             return df_sorted.with_columns(pl.Series(alias, shifted_vals, dtype=pl.Float64))
+        if kind == "prev_year":
+            return df_sorted.with_columns(pl.lit(None, dtype=pl.Float64).alias(alias))
         shift_expr = pl.col(alias).shift(1)
         if part_cols:
             shift_expr = shift_expr.over([pl.col(p) for p in part_cols])
@@ -910,10 +931,25 @@ def execute_semantic_query(
 
         grouped = grain_df.group_by(group_exprs, maintain_order=True).agg(agg_exprs)
         if ti_spec and group_out_names:
-            part_dims = group_out_names[1:]
+            ti_date_col = str(ti_spec.get("date_col") or "").strip()
+            ti_date_tbl = str(ti_spec.get("date_table") or "").strip()
+            date_axis = None
+            for d_out in group_out_names:
+                if d_out == ti_date_col or (ti_date_tbl and d_out == f"{ti_date_tbl}.{ti_date_col}"):
+                    date_axis = d_out
+                    break
+            if date_axis is None:
+                for d_out in group_out_names:
+                    dt_d = grouped.schema.get(d_out)
+                    if dt_d is not None and (dt_d in (pl.Date, pl.Datetime) or isinstance(dt_d, pl.Datetime)):
+                        date_axis = d_out
+                        break
+            if date_axis is None:
+                date_axis = group_out_names[0]
+            part_dims = [d for d in group_out_names if d != date_axis]
             for la in bucket_leaves:
                 grouped = _apply_grouped_time_intel(
-                    grouped, group_out_names[0], la.alias, ti_spec, partition_dims=part_dims
+                    grouped, date_axis, la.alias, ti_spec, partition_dims=part_dims
                 )
             if ti_allowed_keys is not None:
                 grouped = grouped.join(ti_allowed_keys, on=group_out_names, how="semi")

@@ -234,8 +234,17 @@ class PolarsDataset:
                 if dtype in (pl.Date, pl.Datetime, pl.Time) or dtype == pl.String:
                     date_expr = _parse_dates(result, column)
                     try:
-                        low = pl.Series([low]).str.to_datetime(strict=False).item() if low not in (None, "") else None
-                        high = pl.Series([high]).str.to_datetime(strict=False).item() if high not in (None, "") else None
+                        def _coerce_range_dt(val):
+                            if val in (None, ""):
+                                return None
+                            if isinstance(val, _dt.datetime):
+                                return val.replace(tzinfo=None)
+                            if isinstance(val, _dt.date):
+                                return _dt.datetime.combine(val, _dt.time.min)
+                            return pl.Series([str(val)]).str.to_datetime(strict=False).item()
+
+                        low = _coerce_range_dt(low)
+                        high = _coerce_range_dt(high)
                     except Exception:
                         continue
                     expr = date_expr
@@ -814,7 +823,9 @@ def _parse_dates(dataset: PolarsDataset, column: str):
         dayfirst = False
         try:
             from services.transform_service import _detect_dayfirst
-            sample_s = dataset.frame.select(pl.col(column)).head(256).collect().get_column(column)
+            _head_s = dataset.frame.select(pl.col(column)).drop_nulls().head(128).collect().get_column(column)
+            _tail_s = dataset.frame.select(pl.col(column)).drop_nulls().tail(128).collect().get_column(column)
+            sample_s = pl.concat([_head_s, _tail_s])
             dayfirst = bool(_detect_dayfirst(sample_s))
         except Exception:
             dayfirst = False

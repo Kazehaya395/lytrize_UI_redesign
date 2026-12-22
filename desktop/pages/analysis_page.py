@@ -13,7 +13,7 @@ import logging
 from typing import Any, Optional
 
 import polars as pl
-from PySide6.QtCore import QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QSize, Qt, QThread, QTimer, Signal
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QScrollArea, QGridLayout, QComboBox, QListWidget, QListWidgetItem,
@@ -26,6 +26,7 @@ from desktop.widgets.icon_registry import get_analysis_icon, get_icon, make_icon
 from desktop.session_bridge import SessionBridge
 from desktop.widgets.analysis_config_panel import AnalysisConfigPanel
 from desktop.widgets.chart_card import ChartCard
+from desktop.widgets.wheel_navigator import attach_wheel_step_navigation
 from desktop.workers import ChartGenerationWorker
 from services.analysis_service import (
     ANALYSIS_OPTIONS, WIDGET_SPEC, run_analysis_with_config, run_analysis,
@@ -42,6 +43,36 @@ log = logging.getLogger(__name__)
 # so the short path is safe -- there is no flood behind it to coalesce.
 _PREVIEW_DEBOUNCE_MS = 120
 _PREVIEW_FAST_MS = 25
+_ANALYSIS_SWITCH_DEBOUNCE_MS = 65
+
+
+class _GeoProfileWorker(QThread):
+    """Profile geographic columns off the UI thread so Map Plot never stalls."""
+
+    completed = Signal(int, object, object)
+
+    def __init__(self, token: int, revision: object, frame, schema, row_id=None, parent=None) -> None:
+        super().__init__(parent)
+        self._token = token
+        self._revision = revision
+        self._frame = frame
+        self._schema = schema
+        self._row_id = row_id
+
+    def run(self) -> None:
+        geo_prof = None
+        try:
+            from services.geo_engine import profile_geo_columns
+            from services.polars_chart_service import _natural_earth_lookup
+            geo_prof = profile_geo_columns(
+                self._frame,
+                self._schema,
+                lookup=_natural_earth_lookup(),
+                row_id=self._row_id,
+            )
+        except Exception:
+            log.debug('background geo profiling failed', exc_info=True)
+        self.completed.emit(self._token, self._revision, geo_prof)
 
 # id -> friendly display name, built from the same list the analysis-type
 # picker on the left already uses -- so tab labels ("Pie Chart 1") stay
@@ -233,6 +264,8 @@ class AnalysisPage(QWidget):
             item.setData(Qt.UserRole, opt["id"])
             item.setToolTip(opt["desc"])
             self.analysis_list.addItem(item)
+        if attach_wheel_step_navigation is not None:
+            attach_wheel_step_navigation(self.analysis_list)
         left_layout.addWidget(self.analysis_list, stretch=1)
 
         splitter.addWidget(left_panel)
@@ -541,19 +574,40 @@ class AnalysisPage(QWidget):
     # -- Analysis selection -------------------------------------------------
 
     def _on_analysis_selected(self, current: QListWidgetItem, previous) -> None:
-        """Handle the analysis selected event."""
+        """Handle the analysis selected event with rapid-scroll coalescing."""
         if current is None:
             return
         # A fresh manual selection always starts clean (the edit path
         # explicitly re-builds with its target bound afterwards).
-        if not self._suppress_rebuild:
-            aid = current.data(Qt.UserRole)
-            self._build_config_panel(aid, prefill=self._pending_prefill)
+        if self._suppress_rebuild:
+            return
+        aid = current.data(Qt.UserRole)
+        if self._pending_prefill is not None:
+            prefill = self._pending_prefill
             self._pending_prefill = None
-            # The chart tab strip is scoped to the selected analysis type, so
-            # it has to be rebuilt on every type change -- otherwise the tabs
-            # keep showing the previous type's charts.
-            self._refresh_charts()
+            self._apply_analysis_selection(aid, prefill=prefill)
+            return
+        self._pending_switch_aid = aid
+        timer = getattr(self, "_switch_debounce_timer", None)
+        if timer is None:
+            timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.timeout.connect(self._flush_pending_analysis_selection)
+            self._switch_debounce_timer = timer
+        timer.start(_ANALYSIS_SWITCH_DEBOUNCE_MS)
+
+    def _flush_pending_analysis_selection(self) -> None:
+        aid = getattr(self, "_pending_switch_aid", None)
+        self._pending_switch_aid = None
+        if aid:
+            self._apply_analysis_selection(aid)
+
+    def _apply_analysis_selection(self, aid: str, prefill: Optional[dict] = None) -> None:
+        self._build_config_panel(aid, prefill=prefill)
+        # The chart tab strip is scoped to the selected analysis type, so
+        # it has to be rebuilt on every type change -- otherwise the tabs
+        # keep showing the previous type's charts.
+        self._refresh_charts()
 
     # -- Config panel construction -----------------------------------------
 
@@ -737,14 +791,7 @@ class AnalysisPage(QWidget):
                     if isinstance(cached, tuple) and cached[0] == rev:
                         geo_prof = cached[1]
                     else:
-                        from services.geo_engine import profile_geo_columns
-                        from services.polars_chart_service import _natural_earth_lookup
-                        geo_prof = profile_geo_columns(
-                            ds.frame, ds.schema,
-                            lookup=_natural_earth_lookup(),
-                            row_id=getattr(ds, "row_id", None),
-                        )
-                        self._geo_profile_cache = (rev, geo_prof)
+                        self._start_geo_profile_worker(ds, rev)
             except Exception:
                 geo_prof = None
 
@@ -791,6 +838,55 @@ class AnalysisPage(QWidget):
         self._update_config_chart_no()
         self._show_chart_area(False)
         self._update_regen_state()
+
+    def _start_geo_profile_worker(self, ds, rev: object) -> None:
+        """Run Map Plot geo profiling on a background thread so UI switching stays instant."""
+        inflight_rev = getattr(self, "_geo_profile_inflight_rev", None)
+        if inflight_rev is not None and inflight_rev == rev:
+            return
+        token = getattr(self, "_geo_profile_token", 0) + 1
+        self._geo_profile_token = token
+        self._geo_profile_inflight_rev = rev
+        worker = _GeoProfileWorker(
+            token,
+            rev,
+            ds.frame,
+            ds.schema,
+            row_id=getattr(ds, "row_id", None),
+            parent=self,
+        )
+        # Keep strong reference until thread finishes so Qt never destroys an active QThread
+        workers = getattr(self, "_geo_profile_workers", None)
+        if workers is None:
+            workers = []
+            self._geo_profile_workers = workers
+        workers.append(worker)
+        worker.completed.connect(self._on_geo_profile_ready)
+        worker.finished.connect(
+            lambda w=worker: (
+                workers.remove(w) if w in workers else None,
+                w.deleteLater(),
+            )
+        )
+        worker.start()
+
+    def _on_geo_profile_ready(self, token: int, rev: object, geo_prof: object) -> None:
+        if getattr(self, "_geo_profile_inflight_rev", None) == rev:
+            self._geo_profile_inflight_rev = None
+        if geo_prof is not None:
+            self._geo_profile_cache = (rev, geo_prof)
+        if token != getattr(self, "_geo_profile_token", 0):
+            return
+        if (
+            self._active_analysis == "map_plot"
+            and geo_prof is not None
+            and not self.config_panel.is_dirty()
+        ):
+            self._build_config_panel(
+                "map_plot",
+                target_uid=self._settings_target_uid,
+                bind=(self._settings_target_uid is None),
+            )
 
     def _bind_selected_chart_settings(self, switch_type: bool = True,
                                       force: bool = False) -> None:

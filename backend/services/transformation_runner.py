@@ -142,6 +142,54 @@ def _build_source_quality(df: pl.DataFrame, spec: TransformationSpec) -> dict[st
     return {"null_count": 0, "nan_count": 0, "inf_count": 0}
 
 
+
+def _resolve_source_column(
+    spec: TransformationSpec,
+    *,
+    out_name: Optional[str] = None,
+    columns: Optional[Any] = None,
+) -> Optional[str]:
+    """Resolve the primary source column referenced by *spec* for diff/quality metrics."""
+    expr = spec.expr if isinstance(getattr(spec, "expr", None), dict) else {}
+    params = spec.params if isinstance(getattr(spec, "params", None), dict) else {}
+    out = getattr(spec, "output", None)
+    candidates = [
+        getattr(spec, "source_column", None),
+        expr.get("source"),
+        expr.get("column"),
+        params.get("column"),
+        params.get("source"),
+        params.get("col"),
+    ]
+    if out is not None and getattr(out, "mode", None) == "replace_column":
+        candidates.append(out_name or getattr(out, "name", None))
+    elif out_name and columns is not None and out_name in columns:
+        candidates.append(out_name)
+    for cand in candidates:
+        if isinstance(cand, str) and cand.strip():
+            if columns is None or cand in columns:
+                return cand
+    return None
+
+
+def _count_changed_rows(df_in: Any, source_col: Optional[str], out_series: Any) -> int:
+    """Count rows whose value actually changed relative to source_col (or non-nulls for new columns)."""
+    try:
+        import polars as pl
+        if source_col and source_col in df_in.columns:
+            before = df_in[source_col]
+            if len(before) == len(out_series):
+                diff_null = before.is_null() != out_series.is_null()
+                diff_val = (
+                    before.cast(pl.String, strict=False)
+                    != out_series.cast(pl.String, strict=False)
+                ).fill_null(False)
+                return int((diff_null | diff_val).sum())
+        return int(out_series.len() - out_series.null_count())
+    except Exception:
+        return int(len(out_series))
+
+
 def preview_transformation(
     df: Any,
     spec: TransformationSpec,
@@ -255,7 +303,11 @@ def preview_transformation(
         nan_count_after=q_after["nan_count"],
         inf_count_before=q_before["inf_count"],
         inf_count_after=q_after["inf_count"],
-        changed_count=sample_df.height,
+        changed_count=_count_changed_rows(
+            sample_df,
+            _resolve_source_column(spec, out_name=out_name, columns=sample_df.columns),
+            named_series,
+        ),
         changed_is_estimate=is_sampled,
         unmapped_count=unmapped_cnt,
         distinct_count=distinct_cnt,
@@ -344,7 +396,11 @@ def apply_transformation(df: Any, spec: TransformationSpec) -> TransformationRes
         nan_count_after=q_after["nan_count"],
         inf_count_before=q_before["inf_count"],
         inf_count_after=q_after["inf_count"],
-        changed_count=new_df.height,
+        changed_count=_count_changed_rows(
+            df,
+            _resolve_source_column(spec, out_name=out_name, columns=df.columns),
+            named_series,
+        ),
         changed_is_estimate=False,
         unmapped_count=int(meta.get("unmapped_count") or 0),
         distinct_count=distinct_cnt,

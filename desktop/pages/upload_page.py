@@ -8,6 +8,7 @@ Replaces the Streamlit ``page_upload()`` with a native Qt page that:
 """
 
 from __future__ import annotations
+from desktop.widgets import block_signals
 
 import logging
 from pathlib import Path
@@ -654,6 +655,39 @@ class UploadPage(QWidget):
             self._auto_sync_ctrl = ctrl
         return self._auto_sync_ctrl
 
+    def cancel_workers(self) -> None:
+        """Cancel/retire background workers owned by UploadPage and its sub-panels."""
+        self.stop_cloud_sync()
+        mp = getattr(self, "_metrics_panel", None)
+        if mp is not None and hasattr(mp, "cancel_workers"):
+            try:
+                mp.cancel_workers()
+            except Exception:
+                pass
+        from desktop.workers import retire_worker
+        for panel_attr in (
+            "_data_cleaner_panel",
+            "_column_manager_panel",
+            "_dtype_transformer_panel",
+            "_excel_loader_panel",
+        ):
+            panel = getattr(self, panel_attr, None)
+            if panel is None:
+                continue
+            if hasattr(panel, "cancel_workers"):
+                try:
+                    panel.cancel_workers()
+                except Exception:
+                    pass
+            for w_attr in ("_worker", "_merge_worker"):
+                w = getattr(panel, w_attr, None)
+                if w is not None:
+                    setattr(panel, w_attr, None)
+                    try:
+                        retire_worker(w)
+                    except Exception:
+                        pass
+
     def stop_cloud_sync(self) -> None:
         """Cleanly stop any active Auto-Sync timer and background probe/sync worker."""
         if getattr(self, "_auto_sync_ctrl", None) is not None:
@@ -750,9 +784,8 @@ class UploadPage(QWidget):
         if getattr(self, "_auto_sync_opted_in_key", None) != ref_key:
             off_idx = self.cmb_auto_sync.findData(0)
             if off_idx >= 0 and self.cmb_auto_sync.currentIndex() != off_idx:
-                self.cmb_auto_sync.blockSignals(True)
-                self.cmb_auto_sync.setCurrentIndex(off_idx)
-                self.cmb_auto_sync.blockSignals(False)
+                with block_signals(self.cmb_auto_sync):
+                    self.cmb_auto_sync.setCurrentIndex(off_idx)
             if getattr(self, "_auto_sync_ctrl", None) is not None:
                 self._auto_sync_ctrl.stop()
 
@@ -804,9 +837,8 @@ class UploadPage(QWidget):
 
     def _on_auto_sync_auth_required(self, _msg: str) -> None:
         """Handle the auto sync auth required event."""
-        self.cmb_auto_sync.blockSignals(True)
-        self.cmb_auto_sync.setCurrentIndex(0)
-        self.cmb_auto_sync.blockSignals(False)
+        with block_signals(self.cmb_auto_sync):
+            self.cmb_auto_sync.setCurrentIndex(0)
 
     def _on_sync_now(self, _checked: bool = False, *, interactive: bool = True) -> None:
         """Manually check connected cloud file(s) for changes and refresh if updated."""
@@ -1893,10 +1925,9 @@ class UploadPage(QWidget):
             finally:
                 self.search_box.blockSignals(False)
             if hasattr(self, "cmb_filter_col"):
-                self.cmb_filter_col.blockSignals(True)
-                self.cmb_filter_col.clear()
-                self.cmb_filter_col.addItem("All columns")
-                self.cmb_filter_col.blockSignals(False)
+                with block_signals(self.cmb_filter_col):
+                    self.cmb_filter_col.clear()
+                    self.cmb_filter_col.addItem("All columns")
             if self._classifier_panel is not None and hasattr(self._classifier_panel, "set_dataframe"):
                 try:
                     self._classifier_panel.set_dataframe(None)

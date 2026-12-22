@@ -27,6 +27,8 @@ codebase:
 """
 from __future__ import annotations
 
+import re
+
 import datetime
 import logging
 from typing import Any, Dict, Optional, Sequence
@@ -203,7 +205,13 @@ def _parse_numeric_text_scalar(val: Any) -> Optional[float]:
     for tok in ("USD", "EUR", "GBP", "INR", "JPY", "CHF", "AUD", "CAD"):
         if s.upper().startswith(tok):
             s = s[len(tok):].strip()
-    s = s.lstrip("$€£₹¥₩₽+- ").rstrip("% ").replace(",", "").replace(" ", "")
+    s = s.lstrip("$€£₹¥₩₽+- ").rstrip("% ").replace(" ", "")
+    if re.match(r"^\d{1,3}(?:\.\d{3})+,\d+$", s) or (
+        re.match(r"^\d+,\d{1,2}$", s) and "." not in s
+    ):
+        s = s.replace(".", "").replace(",", ".")
+    else:
+        s = s.replace(",", "")
     raw_orig = str(val).strip()
     if not neg and (raw_orig.startswith("-") or raw_orig.lstrip("$€£₹¥₩₽ ").startswith("-")):
         neg = True
@@ -223,11 +231,19 @@ def _numeric_text_expr(column: str) -> "pl.Expr":
     """Polars expression parsing formatted numeric/currency/accounting-negative text to Float64."""
     base = pl.col(column).cast(pl.Utf8, strict=False).str.strip_chars()
     is_acct_neg = base.str.starts_with("(") & base.str.ends_with(")")
-    cleaned = (
+    stripped = (
         base
         .str.replace_all(r"^[(\s]+|[)\s%]+$", "")
         .str.replace_all(r"(?i)^(USD|EUR|GBP|INR|JPY|CHF|AUD|CAD)\s*", "")
-        .str.replace_all(r"[$€£₹¥₩₽,\s]", "")
+        .str.replace_all(r"[$€£₹¥₩₽\s]", "")
+    )
+    is_eu = stripped.str.contains(r"^-?\d{1,3}(?:\.\d{3})+,\d+$") | (
+        stripped.str.contains(r"^-?\d+,\d{1,2}$") & ~stripped.str.contains(r"\.")
+    )
+    cleaned = pl.when(is_eu).then(
+        stripped.str.replace_all(r"\.", "").str.replace_all(",", ".")
+    ).otherwise(
+        stripped.str.replace_all(",", "")
     )
     num = cleaned.cast(pl.Float64, strict=False)
     return pl.when(is_acct_neg).then(-num.abs()).otherwise(num)
@@ -328,42 +344,50 @@ def _mask_in(df: pl.DataFrame, spec: dict, *, negate: bool = False) -> pl.DataFr
         return df
     column = spec.get("column")
     dtype = df[column].dtype
-    if dtype == pl.Utf8 and all(isinstance(v, str) for v in values):
-        expr = pl.col(column).is_in(values)
+    includes_null = any(v is None for v in values)
+    non_null_values = [v for v in values if v is not None]
+    if not non_null_values:
+        expr = pl.col(column).is_null()
     else:
-        # 2b: coerce the VALUES to the column's own dtype and test natively.
-        # Casting the whole COLUMN to Utf8 allocated a full-length string
-        # vector for every membership test; casting a handful of values costs
-        # nothing. Falls back to the string comparison only when a value cannot
-        # be coerced (a genuinely mixed-type spec).
-        coerced = None
-        try:
-            if dtype.is_numeric():
-                coerced = [float(v) if isinstance(v, (int, float, str)) else v
-                           for v in values if v is not None]
-                if dtype.is_integer():
-                    coerced = [int(float(v)) for v in coerced]
-            elif dtype == pl.Boolean:
-                def _to_bool(v):
-                    if isinstance(v, bool):
-                        return v
-                    s_low = str(v).strip().lower()
-                    if s_low in ("true", "1", "yes", "y", "t"):
-                        return True
-                    if s_low in ("false", "0", "no", "n", "f"):
-                        return False
-                    raise ValueError(f"Non-boolean token: {v!r}")
-                coerced = [_to_bool(v) for v in values if v is not None]
-        except (TypeError, ValueError):
-            coerced = None
-        if coerced:
-            expr = pl.col(column).is_in(coerced)
+        if dtype == pl.Utf8 and all(isinstance(v, str) for v in non_null_values):
+            expr = pl.col(column).is_in(non_null_values)
         else:
-            str_values = [str(v) for v in values if v is not None]
-            expr = pl.col(column).cast(pl.Utf8).is_in(str_values)
+            # 2b: coerce the VALUES to the column's own dtype and test natively.
+            # Casting the whole COLUMN to Utf8 allocated a full-length string
+            # vector for every membership test; casting a handful of values costs
+            # nothing. Falls back to the string comparison only when a value cannot
+            # be coerced (a genuinely mixed-type spec).
+            coerced = None
+            try:
+                if dtype.is_numeric():
+                    coerced = [float(v) if isinstance(v, (int, float, str)) else v
+                               for v in non_null_values]
+                    if dtype.is_integer():
+                        coerced = [int(float(v)) for v in coerced]
+                elif dtype == pl.Boolean:
+                    def _to_bool(v):
+                        if isinstance(v, bool):
+                            return v
+                        s_low = str(v).strip().lower()
+                        if s_low in ("true", "1", "yes", "y", "t"):
+                            return True
+                        if s_low in ("false", "0", "no", "n", "f"):
+                            return False
+                        raise ValueError(f"Non-boolean token: {v!r}")
+                    coerced = [_to_bool(v) for v in non_null_values]
+            except (TypeError, ValueError):
+                coerced = None
+            if coerced:
+                expr = pl.col(column).is_in(coerced)
+            else:
+                str_values = [str(v) for v in non_null_values]
+                expr = pl.col(column).cast(pl.Utf8).is_in(str_values)
+        expr = expr.fill_null(False)
+        if includes_null:
+            expr = expr | pl.col(column).is_null()
     if negate:
-        return df.filter((~expr.fill_null(False)))
-    return df.filter(expr.fill_null(False))
+        return df.filter(~expr)
+    return df.filter(expr)
 
 
 def _mask_range(df: pl.DataFrame, spec: dict) -> pl.DataFrame:

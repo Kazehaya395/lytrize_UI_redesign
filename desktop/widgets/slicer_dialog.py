@@ -12,6 +12,7 @@ Design invariants:
 """
 
 from __future__ import annotations
+from desktop.widgets import block_signals
 
 import base64
 import logging
@@ -687,12 +688,11 @@ class SlicerDialog(QDialog):
         """Populate the widget."""
         want = combo.currentText()
         texts = [str(i) for i in items]
-        combo.blockSignals(True)
-        combo.clear()
-        combo.addItems(texts)
-        if want and want in texts:
-            combo.setCurrentText(want)
-        combo.blockSignals(False)
+        with block_signals(combo):
+            combo.clear()
+            combo.addItems(texts)
+            if want and want in texts:
+                combo.setCurrentText(want)
 
     # -- Behaviour ---------------------------------------------------------
 

@@ -1841,8 +1841,9 @@ class TestUnifiedRelationalAppliedStepsR18(unittest.TestCase):
     def test_applied_steps_panel_shows_all_tables_header(self) -> None:
         text = (REPO_ROOT / "desktop" / "widgets" / "applied_steps_panel.py").read_text(encoding="utf-8")
         self.assertIn("Applied Steps (All Tables)", text)
-        self.assertIn('make_icon_title(', text)
-        self.assertIn('"studio.applied_steps"', text)
+        # R109: redundant repeated sub-tab header removed; icon lives in upload_page tab strip
+        self.assertIn('self.lbl_count = QLabel("0 steps")', text)
+        self.assertNotIn('"studio.applied_steps"', text)
 
 
 class TestCascadeAndBlueprintR19(unittest.TestCase):

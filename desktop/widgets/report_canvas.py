@@ -369,7 +369,7 @@ class ReportCanvas(QWidget):
             etype = event.type()
             if etype == QEvent.Type.ChildAdded:
                 child = event.child()
-                if child is not None:
+                if child is not None and child.isWidgetType():
                     child.installEventFilter(self)
             elif etype == QEvent.Type.MouseButtonPress:
                 btn = event.button()
@@ -474,8 +474,33 @@ class ReportCanvas(QWidget):
             _ReportWriteTask(html, payload_text, self._write_signals))
 
     def _on_render_process_terminated(self, status, exit_code: int) -> None:
-        """Auto-recover if QtWebEngine's Chromium renderer/GPU process terminates unexpectedly."""
-        log.warning("ReportCanvas render process terminated (status=%s, exit_code=%s)", status, exit_code)
+        """Auto-recover on abnormal WebEngine termination and notify the GPU crash-loop guard."""
+        is_normal = False
+        try:
+            from PySide6.QtWebEngineCore import QWebEnginePage
+            norm = getattr(
+                getattr(QWebEnginePage, "RenderProcessTerminationStatus", None),
+                "NormalTerminationStatus",
+                None,
+            )
+            if norm is not None and status == norm:
+                is_normal = True
+        except Exception:
+            pass
+        if not is_normal and "normal" in str(status).lower():
+            is_normal = True
+        if is_normal:
+            return
+        log.warning(
+            "ReportCanvas render process terminated abnormally (status=%s, exit_code=%s)",
+            status,
+            exit_code,
+        )
+        try:
+            from desktop.gpu_bootstrap import record_gpu_crash
+            record_gpu_crash(f"report_canvas_render_process_terminated:{status}:{exit_code}")
+        except Exception:
+            log.debug("gpu_bootstrap.record_gpu_crash failed", exc_info=True)
         reloads = int(getattr(self, "_render_crash_reloads", 0))
         if reloads < 2 and self._view is not None:
             self._render_crash_reloads = reloads + 1

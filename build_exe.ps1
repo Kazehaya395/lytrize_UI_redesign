@@ -51,7 +51,7 @@
   elsewhere.
 
 .PARAMETER AppVersion
-  Version stamped into the installer (default: 1.0.0). Overridden if you pass
+  Version stamped into the installer (default: version from pyproject.toml, currently 2.0.0). Overridden if you pass
   it; the exe itself carries no version resource.
 
 .PARAMETER IsccPath
@@ -247,6 +247,7 @@ $pyiArgs = @(
     '--collect-all', 'polars_runtime_compat',
     '--collect-all', 'pyarrow',
     '--collect-all', 'msal',
+    '--collect-all', 'cryptography',
     '--collect-all', 'fastexcel',
     '--collect-all', 'duckdb',
     '--collect-submodules', 'openpyxl',

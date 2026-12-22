@@ -8,8 +8,11 @@ ASSETS=/opt/lytrize/backend/assets
 ICON_SRC="$ASSETS/lytrize.png"
 
 # ── 1. Clear stale bytecode ───────────────────────────────────────────────────
-find /opt/lytrize/backend -type d -name '__pycache__' -exec rm -rf {} + 2>/dev/null || true
-find /opt/lytrize/backend -type f \( -name '*.pyc' -o -name '*.pyo' \) -delete 2>/dev/null || true
+for _pyroot in /opt/lytrize/backend /opt/lytrize/desktop /opt/lytrize/plugins; do
+    [ -d "$_pyroot" ] || continue
+    find "$_pyroot" -type d -name '__pycache__' -exec rm -rf {} + 2>/dev/null || true
+    find "$_pyroot" -type f \( -name '*.pyc' -o -name '*.pyo' \) -delete 2>/dev/null || true
+done
 
 # ── 2. Re-link venv to this machine's Python ─────────────────────────────────
 # Replaces build-machine python symlinks with the target machine's python3.

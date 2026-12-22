@@ -252,6 +252,27 @@ class LocalTokenStore:
         self._key_path = self._dir / ".key"
         self._store_path = self._dir / "tokens.enc"
 
+    @staticmethod
+    def _write_owner_only_bytes(path: Path, payload: bytes) -> None:
+        """Create and write *path* with mode 0600 on POSIX (avoiding umask window)."""
+        if os.name == "posix":
+            flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+            if hasattr(os, "O_NOFOLLOW"):
+                flags |= os.O_NOFOLLOW
+            fd = os.open(str(path), flags, 0o600)
+            try:
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(payload)
+            except Exception:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                raise
+        else:
+            path.write_bytes(payload)
+        _chmod_owner_only(path)
+
     def _write_key_file(self, key: bytes) -> None:
         """Persist the 32-byte key atomically (DPAPI-wrapped on Windows, 0600 on POSIX)."""
         payload = key
@@ -259,8 +280,7 @@ class LocalTokenStore:
         if protected is not None:
             payload = _DPAPI_PREFIX + protected
         tmp = self._dir / f".key.{secrets.token_hex(6)}.tmp"
-        tmp.write_bytes(payload)
-        _chmod_owner_only(tmp)
+        self._write_owner_only_bytes(tmp, payload)
         os.replace(tmp, self._key_path)
         _chmod_owner_only(self._key_path)
 
@@ -272,7 +292,7 @@ class LocalTokenStore:
                 unwrapped = _dpapi_unprotect(raw[len(_DPAPI_PREFIX):])
                 if unwrapped is not None and len(unwrapped) == 32:
                     return unwrapped
-                log.warning("Could not unwrap DPAPI-protected cloud key; backing up old key to .key.bak and rotating.")
+                log.warning("Could not unwrap DPAPI-protected cloud key; preserving .key and backing up to .key.bak.")
                 try:
                     bak = self._key_path.with_suffix(self._key_path.suffix + ".bak")
                     if not bak.exists():
@@ -280,6 +300,9 @@ class LocalTokenStore:
                         _chmod_owner_only(bak)
                 except OSError:
                     pass
+                raise RuntimeError(
+                    "Could not unwrap DPAPI-protected cloud token key; refusing to overwrite existing key."
+                )
             elif len(raw) == 32:
                 # Transparently upgrade legacy raw Windows .key files to DPAPI protection.
                 if os.name == "nt":
@@ -292,8 +315,8 @@ class LocalTokenStore:
         self._write_key_file(key)
         return key
 
-    def _read_all(self) -> Dict[str, Dict[str, Any]]:
-        """Read all."""
+    def _read_all(self, *, strict: bool = False) -> Dict[str, Dict[str, Any]]:
+        """Read all stored provider tokens. When strict=True, propagate errors so writes never clobber existing tokens."""
         if not self._store_path.is_file():
             return {}
         try:
@@ -302,6 +325,8 @@ class LocalTokenStore:
             data = json.loads(pt.decode("utf-8"))
             return data if isinstance(data, dict) else {}
         except Exception as exc:
+            if strict:
+                raise RuntimeError(f"Could not decrypt local cloud token store: {exc}") from exc
             log.warning("Could not read local cloud token store (%s); treating as empty.", exc)
             return {}
 
@@ -311,8 +336,7 @@ class LocalTokenStore:
         pt = json.dumps(data, separators=(",", ":"), sort_keys=True).encode("utf-8")
         blob = _encrypt_bytes(key, pt)
         tmp = self._dir / f"tokens.{secrets.token_hex(6)}.tmp"
-        tmp.write_bytes(blob)
-        _chmod_owner_only(tmp)
+        self._write_owner_only_bytes(tmp, blob)
         os.replace(tmp, self._store_path)
         _chmod_owner_only(self._store_path)
 
@@ -326,7 +350,7 @@ class LocalTokenStore:
     def set_tokens(self, provider: str, tokens: Dict[str, Any]) -> None:
         """Set tokens."""
         with _STORE_LOCK:
-            data = self._read_all()
+            data = self._read_all(strict=True)
             data[str(provider)] = dict(tokens)
             self._write_all(data)
 

@@ -246,16 +246,6 @@ class DataCleanerPanel(QWidget):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(8)
 
-        # -- Header --
-        header_wrap, _header_lbl = make_icon_title(
-            "studio.data_cleaner",
-            "Data Cleaning & Validation",
-            icon_size=20,
-            title_class="sectionTitle",
-            spacing=8,
-        )
-        root.addWidget(header_wrap)
-
         # -- Tabs --
         self.tabs = QTabWidget()
         self.tabs.setIconSize(QSize(18, 18))

@@ -16,6 +16,7 @@ Design invariants:
 """
 
 from __future__ import annotations
+from desktop.widgets import block_signals
 
 import logging
 from typing import Optional
@@ -687,9 +688,8 @@ class KpiDialog(QDialog):
             self._sparkline_dirty = True
             idx = self.cb_spark_color_mode.findData("custom")
             if idx >= 0:
-                self.cb_spark_color_mode.blockSignals(True)
-                self.cb_spark_color_mode.setCurrentIndex(idx)
-                self.cb_spark_color_mode.blockSignals(False)
+                with block_signals(self.cb_spark_color_mode):
+                    self.cb_spark_color_mode.setCurrentIndex(idx)
             self._refresh_spark_color_btn()
             self._paint_preview_from_last()
 
@@ -905,12 +905,11 @@ class KpiDialog(QDialog):
         """Populate the widget."""
         want = combo.currentText()
         texts = [str(i) for i in items]
-        combo.blockSignals(True)
-        combo.clear()
-        combo.addItems(texts)
-        if want and want in texts:
-            combo.setCurrentText(want)
-        combo.blockSignals(False)
+        with block_signals(combo):
+            combo.clear()
+            combo.addItems(texts)
+            if want and want in texts:
+                combo.setCurrentText(want)
 
     # -- Behaviour ---------------------------------------------------------
 
@@ -983,34 +982,29 @@ class KpiDialog(QDialog):
                            (self.cb_date, "filter_col")):
             want = str(r.get(key) or "")
             if want and want in [combo.itemText(i) for i in range(combo.count())]:
-                combo.blockSignals(True)
-                combo.setCurrentText(want)
-                combo.blockSignals(False)
+                with block_signals(combo):
+                    combo.setCurrentText(want)
         if "group_col" in kpi_svc.kpi_spec(self.cb_type.currentText())["fields"]:
             self._reload_values()
         if r.get("filter_val") is not None:
-            self.cb_value.blockSignals(True)
-            self.cb_value.setCurrentText(str(r["filter_val"]))
-            self.cb_value.blockSignals(False)
+            with block_signals(self.cb_value):
+                self.cb_value.setCurrentText(str(r["filter_val"]))
         if r.get("metric_id"):
             idx_m = self.cb_semantic_metric.findData(str(r["metric_id"]))
             if idx_m >= 0:
-                self.cb_semantic_metric.blockSignals(True)
-                self.cb_semantic_metric.setCurrentIndex(idx_m)
-                self.cb_semantic_metric.blockSignals(False)
+                with block_signals(self.cb_semantic_metric):
+                    self.cb_semantic_metric.setCurrentIndex(idx_m)
         for le, key in ((self.le_formula, "formula"),
                         (self.le_period, "baseline_period")):
             if r.get(key):
-                le.blockSignals(True)
-                le.setText(str(r[key]))
-                le.blockSignals(False)
+                with block_signals(le):
+                    le.setText(str(r[key]))
         saved_label = str(r.get("label") or "").strip()
         if not saved_label and "label" not in r:
             saved_label = str(self._existing.get("label") or "").strip()
         if saved_label and not self.le_label.text().strip():
-            self.le_label.blockSignals(True)
-            self.le_label.setText(saved_label)
-            self.le_label.blockSignals(False)
+            with block_signals(self.le_label):
+                self.le_label.setText(saved_label)
 
     def _current_args(self) -> dict:
         """Perform current args."""

@@ -13,7 +13,7 @@ fi
 # ── Sanity checks ─────────────────────────────────────────────────────────────
 if [ ! -d "$VENV" ]; then
     echo "ERROR: Lytrize installation not found at /opt/lytrize" >&2
-    echo "Try reinstalling: sudo dpkg -i lytrize_*.deb" >&2
+    echo "Try reinstalling: sudo dpkg -i lytrize-desktop_*.deb" >&2
     exit 1
 fi
 

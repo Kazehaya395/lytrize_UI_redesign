@@ -194,10 +194,6 @@ class ColumnManagerPanel(QWidget):
         left_lay.setContentsMargins(4, 4, 4, 4)
         left_lay.setSpacing(8)
 
-        header = QLabel("Column Manager")
-        header.setProperty("class", "sectionTitle")
-        left_lay.addWidget(header)
-
         self.tabs = QTabWidget()
         # Tab styling handled by global _tabs_qss
 

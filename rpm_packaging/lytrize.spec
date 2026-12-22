@@ -3,6 +3,7 @@ Version:        %{?app_version}%{!?app_version:2.0.0}
 Release:        1%{?dist}
 Summary:        Offline desktop analytics — CSV and Excel to interactive dashboards
 BuildArch:      x86_64
+Obsoletes:      lytrize < 2.0.0
 
 License:        LicenseRef-MITNC-1.0
 URL:            https://github.com/Kazehaya395/lytrize_desktop

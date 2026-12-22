@@ -46,13 +46,7 @@ class AppliedStepsPanel(QWidget):
 
         hdr = QHBoxLayout()
         hdr.setSpacing(6)
-        title_wrap, self.lbl_title = make_icon_title(
-            "studio.applied_steps",
-            "Applied Steps",
-            icon_size=20,
-            title_class="sectionTitle",
-            spacing=8,
-        )
+        self.lbl_title = None
         self.lbl_count = QLabel("0 steps")
         self.lbl_count.setProperty("class", "muted")
         self.cmb_table_filter = QComboBox()
@@ -60,7 +54,6 @@ class AppliedStepsPanel(QWidget):
         self.cmb_table_filter.setToolTip("Filter applied steps by table")
         self.cmb_table_filter.currentIndexChanged.connect(self.refresh)
         self.cmb_table_filter.setVisible(False)
-        hdr.addWidget(title_wrap)
         hdr.addWidget(self.lbl_count)
         hdr.addWidget(self.cmb_table_filter)
         hdr.addStretch(1)
@@ -173,12 +166,13 @@ class AppliedStepsPanel(QWidget):
                 self.list_steps.setCurrentItem(item)
         self.list_steps.blockSignals(False)
 
-        if selected_table:
-            self.lbl_title.setText(f"Applied Steps ({selected_table})")
-        elif len(model_tables) > 1:
-            self.lbl_title.setText("Applied Steps (All Tables)")
-        else:
-            self.lbl_title.setText("Applied Steps")
+        if self.lbl_title is not None:
+            if selected_table:
+                self.lbl_title.setText(f"Applied Steps ({selected_table})")
+            elif len(model_tables) > 1:
+                self.lbl_title.setText("Applied Steps (All Tables)")
+            else:
+                self.lbl_title.setText("Applied Steps")
         total = len(pipe.steps)
         active = sum(1 for s in pipe.steps if s.enabled)
         if discrepancies:

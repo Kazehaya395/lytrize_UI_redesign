@@ -16,11 +16,19 @@ from typing import Any, Callable, Optional
 class BoardHistory:
     """Bounded undo/redo snapshot stack for dashboard layout and card edits."""
 
-    def __init__(self, max_steps: int = 50, coalesce_ms: float = 300.0) -> None:
+    def __init__(
+        self,
+        max_steps: int = 50,
+        coalesce_ms: float = 300.0,
+        max_bytes: int = 64 * 1024 * 1024,
+    ) -> None:
         self._max_steps = max(5, int(max_steps))
         self._coalesce_s = max(0.0, float(coalesce_ms) / 1000.0)
+        self._max_bytes = max(4096, int(max_bytes))
         self._undo: list[dict[str, Any]] = []
         self._redo: list[dict[str, Any]] = []
+        self._undo_sizes: list[int] = []
+        self._redo_sizes: list[int] = []
         self._last_ts: float = 0.0
         self._last_coalesce_key: Optional[str] = None
         self._applying: bool = False
@@ -37,9 +45,51 @@ class BoardHistory:
     def can_redo(self) -> bool:
         return bool(self._redo)
 
+    @property
+    def total_bytes(self) -> int:
+        return sum(self._undo_sizes) + sum(self._redo_sizes)
+
+    @staticmethod
+    def _estimate_bytes(snapshot: dict[str, Any]) -> int:
+        try:
+            return len(json.dumps(snapshot, separators=(",", ":"), default=str).encode("utf-8"))
+        except Exception:
+            return len(repr(snapshot).encode("utf-8", errors="ignore"))
+
+    def _trim_stacks(self, *, protect: str = "undo") -> None:
+        if len(self._undo) > self._max_steps:
+            drop = len(self._undo) - self._max_steps
+            del self._undo[:drop]
+            del self._undo_sizes[:drop]
+        if len(self._redo) > self._max_steps:
+            drop = len(self._redo) - self._max_steps
+            del self._redo[:drop]
+            del self._redo_sizes[:drop]
+        while self.total_bytes > self._max_bytes:
+            if protect == "undo":
+                if self._redo:
+                    self._redo.pop(0)
+                    self._redo_sizes.pop(0)
+                elif len(self._undo) > 1:
+                    self._undo.pop(0)
+                    self._undo_sizes.pop(0)
+                else:
+                    break
+            else:
+                if self._undo:
+                    self._undo.pop(0)
+                    self._undo_sizes.pop(0)
+                elif len(self._redo) > 1:
+                    self._redo.pop(0)
+                    self._redo_sizes.pop(0)
+                else:
+                    break
+
     def clear(self) -> None:
         self._undo.clear()
         self._redo.clear()
+        self._undo_sizes.clear()
+        self._redo_sizes.clear()
         self._last_ts = 0.0
         self._last_coalesce_key = None
 
@@ -78,14 +128,16 @@ class BoardHistory:
         ):
             self._last_ts = ts
             self._redo.clear()
+            self._redo_sizes.clear()
             return False
 
         entry = self._clone(before_snapshot)
         entry["_label"] = str(label or "Board edit")
         self._undo.append(entry)
-        if len(self._undo) > self._max_steps:
-            self._undo = self._undo[-self._max_steps:]
+        self._undo_sizes.append(self._estimate_bytes(entry))
         self._redo.clear()
+        self._redo_sizes.clear()
+        self._trim_stacks(protect="undo")
         self._last_ts = ts
         self._last_coalesce_key = coalesce_key
         return True
@@ -95,11 +147,13 @@ class BoardHistory:
         if not self._undo:
             return None
         target = self._undo.pop()
+        if self._undo_sizes:
+            self._undo_sizes.pop()
         redo_entry = self._clone(current_snapshot)
         redo_entry["_label"] = target.get("_label", "Board edit")
         self._redo.append(redo_entry)
-        if len(self._redo) > self._max_steps:
-            self._redo = self._redo[-self._max_steps:]
+        self._redo_sizes.append(self._estimate_bytes(redo_entry))
+        self._trim_stacks(protect="redo")
         self._last_coalesce_key = None
         return target
 
@@ -108,11 +162,13 @@ class BoardHistory:
         if not self._redo:
             return None
         target = self._redo.pop()
+        if self._redo_sizes:
+            self._redo_sizes.pop()
         undo_entry = self._clone(current_snapshot)
         undo_entry["_label"] = target.get("_label", "Board edit")
         self._undo.append(undo_entry)
-        if len(self._undo) > self._max_steps:
-            self._undo = self._undo[-self._max_steps:]
+        self._undo_sizes.append(self._estimate_bytes(undo_entry))
+        self._trim_stacks(protect="undo")
         self._last_coalesce_key = None
         return target
 

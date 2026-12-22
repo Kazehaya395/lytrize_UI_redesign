@@ -79,8 +79,8 @@ THEMES = {
         "border": "#34343a",
         "border_subtle": "#26262a",
         "text": "#e4e4e7",
-        "text_muted": "#a1a1aa",
-        "text_faint": "#71717a",
+        "text_muted": "#cbd5e1",
+        "text_faint": "#94a3b8",
         "text_bright": "#7ec2d8",
         "brand": "#a1a1aa",
         "header_bg": "#26262a",
@@ -130,8 +130,8 @@ THEMES = {
         "border": "#cfd9e3",
         "border_subtle": "#e0e7ef",
         "text": "#1e293b",
-        "text_muted": "#526071",
-        "text_faint": "#7b8794",
+        "text_muted": "#334155",
+        "text_faint": "#475569",
         "text_bright": "#2563eb",
         "brand": "#526071",
         "header_bg": "#e6eef8",
@@ -296,15 +296,15 @@ QLabel[class="pageTitle"] {{ font-size: 20px; font-weight: 700; color: palette(w
 QLabel[class="cardTitle"] {{ font-size: 14px; font-weight: 600; color: palette(window-text); }}
 QLabel[class="cardSub"] {{ font-size: 12px; font-weight: 600; color: palette(window-text); }}
 QLabel[class="sectionTitle"] {{ font-size: 15px; font-weight: 700; color: palette(window-text); margin-top: 8px; }}
-QLabel[class="muted"] {{ color: palette(dark); }}
-QLabel[class="faint"] {{ color: palette(dark); }}
+QLabel[class="muted"] {{ color: palette(dark); font-weight: 500; }}
+QLabel[class="faint"] {{ color: palette(dark); font-weight: 500; }}
 QLabel[class="kpiLabel"] {{ font-size: 11px; font-weight: 700; color: palette(window-text); }}
 QLabel[class="kpiValue"] {{ font-size: 14px; font-weight: 700; color: palette(window-text); }}
 QLabel[class="kpiDelta"] {{ font-size: 11px; font-weight: 600; color: {delta_up}; }}
 QLabel[class="heroHeadline"] {{ font-size: 25px; font-weight: 700; color: palette(window-text); }}
 QLabel[class="heroSubtitle"] {{ font-size: 15px; font-weight: 600; color: palette(dark); }}
 QLabel[class="statValue"] {{ font-size: 26px; font-weight: 700; color: palette(window-text); }}
-QLabel[class="statLabel"] {{ font-size: 12px; font-weight: 600; color: palette(dark); }}
+QLabel[class="statLabel"] {{ font-size: 12.5px; font-weight: 700; color: palette(window-text); }}
 QLabel[class="warning"] {{ font-size: 12px; font-weight: 600; color: {t["warning_text"]}; background: {t["warning_fill"]}; border: 1px solid {t["warning_border"]}; border-radius: 6px; padding: 8px 12px; }}
 QLabel[class="iconEmoji"] {{ font-size: 18px; }}
 """
@@ -337,7 +337,7 @@ def _buttons_qss(mode=None):
     t = mode_tokens(mode)
     accent_label = ACCENT_LIGHT if (mode or _current_mode) == "dark" else t["text_bright"]
     return f"""
-QPushButton {{ background: transparent; color: palette(window-text); border: 1.5px solid palette(mid); border-radius: 6px; padding: 7px 14px; font-weight: 600; font-size: {BASE_FONT_PT}dpt; }}
+QPushButton {{ background: transparent; color: palette(window-text); border: 1.5px solid palette(mid); border-radius: 6px; padding: 7px 14px; font-weight: 600; font-size: {BASE_FONT_PT}pt; }}
 QPushButton:hover {{ background: {ACCENT_RGBA_HOVER}; border-color: {ACCENT_LIGHT}; color: palette(window-text); }}
 QPushButton:pressed {{ background: {ACCENT_RGBA_SELECTED}; border-color: {ACCENT}; }}
 QPushButton:focus {{ border-color: {ACCENT}; }}
@@ -375,7 +375,7 @@ QRadioButton[accentLabel="true"] {{ color: {accent_label}; font-weight: 700; }}
 def _inputs_qss():
     """Perform inputs qss."""
     return f"""
-QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QDateEdit, QTimeEdit {{ background: palette(base); color: palette(window-text); border: 1px solid palette(mid); border-radius: 6px; padding: 6px 10px; font-size: {BASE_FONT_PT}dpt; selection-background-color: {ACCENT}; selection-color: #ffffff; }}
+QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QDateEdit, QTimeEdit {{ background: palette(base); color: palette(window-text); border: 1px solid palette(mid); border-radius: 6px; padding: 6px 10px; font-size: {BASE_FONT_PT}pt; selection-background-color: {ACCENT}; selection-color: #ffffff; }}
 QLineEdit:hover, QComboBox:hover, QSpinBox:hover, QDoubleSpinBox:hover {{ border-color: {ACCENT_LIGHT}; }}
 QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus, QDateEdit:focus, QTimeEdit:focus {{ border: 1.5px solid {ACCENT}; }}
 QComboBox::drop-down {{ border: none; width: 24px; }}
@@ -388,11 +388,11 @@ def _tables_qss(mode=None):
     """Perform tables qss."""
     t = mode_tokens(mode)
     return f"""
-QTableView, QTableWidget {{ background: palette(window); color: palette(window-text); border: 1px solid palette(mid); border-radius: 8px; gridline-color: palette(mid); font-size: {BASE_FONT_PT}dpt; alternate-background-color: palette(alternate-base); }}
+QTableView, QTableWidget {{ background: palette(window); color: palette(window-text); border: 1px solid palette(mid); border-radius: 8px; gridline-color: palette(mid); font-size: {BASE_FONT_PT}pt; alternate-background-color: palette(alternate-base); }}
 QTableView::item, QTableWidget::item {{ padding: 4px 6px; }}
 QTableView::item:selected, QTableWidget::item:selected {{ background: {ACCENT_RGBA_SELECTED}; color: palette(window-text); }}
 QTableView::item:hover, QTableWidget::item:hover {{ background: {ACCENT_RGBA_HOVER}; }}
-QHeaderView::section {{ background: {t["header_bg"]}; color: {t["header_text"]}; border: none; border-bottom: 1px solid {t["border"]}; padding: 7px 8px; font-weight: 700; font-size: {HEADER_FONT_PT}dpt; }}
+QHeaderView::section {{ background: {t["header_bg"]}; color: {t["header_text"]}; border: none; border-bottom: 1px solid {t["border"]}; padding: 7px 8px; font-weight: 700; font-size: {HEADER_FONT_PT}pt; }}
 QTableCornerButton::section {{ background: {t["header_bg"]}; border: none; border-bottom: 1px solid {t["border"]}; }}
 """
 
@@ -400,7 +400,7 @@ QTableCornerButton::section {{ background: {t["header_bg"]}; border: none; borde
 def _lists_qss():
     """Perform lists qss."""
     return f"""
-QListWidget, QListView {{ background: palette(window); color: palette(window-text); border: 1px solid palette(midlight); border-radius: 6px; font-size: {BASE_FONT_PT}dpt; outline: none; }}
+QListWidget, QListView {{ background: palette(window); color: palette(window-text); border: 1px solid palette(midlight); border-radius: 6px; font-size: {BASE_FONT_PT}pt; outline: none; }}
 QListWidget:focus, QListView:focus {{ border-color: {ACCENT}; }}
 QListWidget::item, QListView::item {{ padding: 6px 10px; border-radius: 4px; }}
 QListWidget::item:hover, QListView::item:hover {{ background: {ACCENT_RGBA_HOVER}; }}
@@ -413,7 +413,7 @@ def _tabs_qss(mode=None):
     t = mode_tokens(mode)
     return f"""
 QTabWidget::pane {{ border: 1px solid palette(midlight); border-radius: 6px; background: palette(window); top: -1px; }}
-QTabBar::tab {{ background: transparent; color: palette(dark); padding: 8px 14px; border: none; border-bottom: 2px solid transparent; font-weight: 600; font-size: {BASE_FONT_PT}dpt; }}
+QTabBar::tab {{ background: transparent; color: palette(dark); padding: 8px 14px; border: none; border-bottom: 2px solid transparent; font-weight: 700; font-size: {BASE_FONT_PT}pt; }}
 QTabBar::tab:hover {{ color: palette(window-text); }}
 QTabBar::tab:selected {{ color: {t["text_bright"]}; border-bottom: 2px solid {ACCENT}; font-weight: 700; }}
 """
@@ -422,8 +422,8 @@ QTabBar::tab:selected {{ color: {t["text_bright"]}; border-bottom: 2px solid {AC
 def _groupbox_qss():
     """Perform groupbox qss."""
     return """
-QGroupBox { background: palette(alternate-base); border: 1px solid palette(mid); border-radius: 8px; margin-top: 10px; padding-top: 8px; font-weight: 700; color: palette(window-text); }
-QGroupBox::title { subcontrol-origin: margin; left: 12px; padding: 0 6px; color: palette(window-text); }
+QGroupBox { background: palette(alternate-base); border: 1px solid palette(mid); border-radius: 8px; margin-top: 2px; padding-top: 26px; font-weight: 700; color: palette(window-text); }
+QGroupBox::title { subcontrol-origin: padding; subcontrol-position: top left; top: 8px; left: 12px; padding: 0 2px; background: transparent; color: palette(window-text); }
 """
 
 
@@ -541,7 +541,7 @@ QTextEdit#chart_notes {{ background: palette(base); color: palette(window-text);
 def _misc_qss():
     """Perform misc qss."""
     return f"""
-QCheckBox, QRadioButton {{ color: palette(window-text); font-size: {BASE_FONT_PT}dpt; spacing: 6px; }}
+QCheckBox, QRadioButton {{ color: palette(window-text); font-size: {BASE_FONT_PT}pt; spacing: 6px; }}
 QCheckBox::indicator, QRadioButton::indicator {{ width: 16px; height: 16px; }}
 QCheckBox::indicator {{ border: 1px solid palette(mid); border-radius: 4px; background: palette(base); }}
 QCheckBox::indicator:checked {{ background: {ACCENT}; border-color: {ACCENT}; }}

@@ -323,6 +323,11 @@ def _stage_backup(path: Path) -> tuple[list[dict], list[str], Optional[dict]]:
         from services.session_bundle import _bundle_dir
         bundle_dir = _bundle_dir()
         bundle_dir.mkdir(parents=True, exist_ok=True)
+        if os.name != "nt":
+            try:
+                os.chmod(bundle_dir, 0o700)
+            except OSError:
+                pass
         installs: list[tuple[Path, str, str]] = []
         uri_remap: dict[str, str] = {}
         # Stage inside bundle_dir so os.replace() stays on the same filesystem (avoids EXDEV on tmpfs /tmp)
@@ -331,6 +336,17 @@ def _stage_backup(path: Path) -> tuple[list[dict], list[str], Optional[dict]]:
             staging = Path(staged_dir.name)
             archived = set(names)
             mapped_uris: set[str] = set()
+            declared_total = manifest_total + sum(
+                a.get("size", 0)
+                for a in assets
+                if isinstance(a, dict)
+                and isinstance(a.get("size"), int)
+                and not isinstance(a.get("size"), bool)
+                and a.get("size", 0) >= 0
+            )
+            if declared_total > _MAX_BACKUP_UNPACKED:
+                raise ValueError("Backup exceeds the 8 GiB expanded-size limit.")
+            extracted_total = manifest_total
             for asset in assets:
                 if not isinstance(asset, dict):
                     raise ValueError("Backup contains an invalid asset record.")
@@ -380,12 +396,20 @@ def _stage_backup(path: Path) -> tuple[list[dict], list[str], Optional[dict]]:
                 with archive.open(member, "r") as source, staged_file.open("wb") as target:
                     for chunk in iter(lambda: source.read(1024 * 1024), b""):
                         size += len(chunk)
+                        extracted_total += len(chunk)
+                        if extracted_total > _MAX_BACKUP_UNPACKED:
+                            raise ValueError("Backup exceeds the 8 GiB expanded-size limit.")
                         if size > expected_size:
                             raise ValueError(f"Dataset asset size mismatch: {uri}")
                         digest.update(chunk)
                         target.write(chunk)
                 if size != expected_size or digest.hexdigest() != digest_expected:
                     raise ValueError(f"Dataset asset checksum mismatch: {uri}")
+                if os.name != "nt":
+                    try:
+                        os.chmod(staged_file, 0o600)
+                    except OSError:
+                        pass
                 installs.append((staged_file, target_uri, digest_expected))
 
             unavailable = set(str(uri) for uri in manifest.get("missing_datasets", []))
@@ -575,6 +599,7 @@ class ProfilePage(QWidget):
             "portable Lytrize package, or restore a package or older JSON backup."
         )
         backup_group = QGroupBox("")
+        backup_group.setStyleSheet("QGroupBox { padding-top: 4px; }")
         backup_layout = QVBoxLayout(backup_group)
         backup_layout.setContentsMargins(16, 12, 16, 16)
         backup_layout.setSpacing(10)
@@ -622,6 +647,7 @@ class ProfilePage(QWidget):
             "then load a matching dataset in Data Studio and apply the Blueprint in one click."
         )
         blueprint_group = QGroupBox("")
+        blueprint_group.setStyleSheet("QGroupBox { padding-top: 4px; }")
         blueprint_layout = QVBoxLayout(blueprint_group)
         blueprint_layout.setContentsMargins(16, 12, 16, 16)
         blueprint_layout.setSpacing(10)
@@ -674,6 +700,7 @@ class ProfilePage(QWidget):
             "titles, notes, and styling."
         )
         refresh_group = QGroupBox("")
+        refresh_group.setStyleSheet("QGroupBox { padding-top: 4px; }")
         refresh_layout = QVBoxLayout(refresh_group)
         refresh_layout.setContentsMargins(16, 12, 16, 16)
         refresh_layout.setSpacing(10)
@@ -834,6 +861,7 @@ class ProfilePage(QWidget):
             "to Software Safe Mode if consecutive GPU crashes occur. Changes take effect on restart."
         )
         gpu_group = QGroupBox("")
+        gpu_group.setStyleSheet("QGroupBox { padding-top: 4px; }")
         gpu_layout = QVBoxLayout(gpu_group)
         gpu_layout.setContentsMargins(16, 12, 16, 16)
         gpu_layout.setSpacing(10)

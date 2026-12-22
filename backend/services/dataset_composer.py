@@ -28,7 +28,7 @@ class ComposeSource:
     name: str
     path: Optional[Path] = None
     sheet_name: Any = None
-    separator: str = ","
+    separator: str = ""
     frame: Any = None  # pl.DataFrame | pl.LazyFrame | PolarsDataset
 
     def __post_init__(self) -> None:
@@ -72,7 +72,7 @@ def coerce_source(spec: Any) -> ComposeSource:
             name=name,
             path=p,
             sheet_name=spec.get("sheet_name"),
-            separator=str(spec.get("separator") or ","),
+            separator=str(spec.get("separator") or ""),
             frame=spec.get("frame"),
         )
     raise TypeError(f"Unsupported ComposeSource spec: {type(spec).__name__}")
@@ -274,19 +274,27 @@ def compose_union(
     frames: list[pl.LazyFrame] = []
     source_schemas: list[tuple[str, list[str]]] = []
     source_rows: dict[str, int] = {}
+    seen_names: dict[str, int] = {}
 
     for src in specs:
+        base_label = str(src.name or "dataset")
+        seen_names[base_label] = seen_names.get(base_label, 0) + 1
+        src_label = (
+            base_label
+            if seen_names[base_label] == 1
+            else f"{base_label} ({seen_names[base_label]})"
+        )
         lf = load_source_lazy(src, n_rows=preview_rows)
         names = list(lf.collect_schema().names())
-        source_schemas.append((src.name, names))
+        source_schemas.append((src_label, names))
         if source_column:
             col_name = str(source_column)
-            lf = lf.with_columns(pl.lit(src.name).alias(col_name))
+            lf = lf.with_columns(pl.lit(src_label).alias(col_name))
         else:
             try:
-                source_rows[src.name] = int(lf.select(pl.len()).collect().item())
+                source_rows[src_label] = int(lf.select(pl.len()).collect().item())
             except Exception:
-                source_rows[src.name] = 0
+                source_rows[src_label] = 0
         frames.append(lf)
 
     union_cols: list[str] = []
@@ -358,16 +366,21 @@ def _align_join_keys(
                 left.with_columns(pl.col(left_key).cast(pl.Float64)),
                 right.with_columns(pl.col(right_key).cast(pl.Float64)),
             )
+        if pl.UInt64 in (ldt, rdt) and ldt != rdt:
+            # Avoid UInt64 -> Int64 overflow when pairing unsigned 64-bit IDs with signed ints.
+            return (
+                left.with_columns(pl.col(left_key).cast(pl.String)),
+                right.with_columns(pl.col(right_key).cast(pl.String)),
+            )
         return (
             left.with_columns(pl.col(left_key).cast(pl.Int64)),
             right.with_columns(pl.col(right_key).cast(pl.Int64)),
         )
     l_expr = pl.col(left_key).cast(pl.String).str.strip_chars()
     r_expr = pl.col(right_key).cast(pl.String).str.strip_chars()
-    if ldt.is_numeric():
-        l_expr = l_expr.str.replace(r"\.0+$", "")
-    if rdt.is_numeric():
-        r_expr = r_expr.str.replace(r"\.0+$", "")
+    if ldt.is_numeric() or rdt.is_numeric():
+        l_expr = l_expr.str.replace(r"^(-?\d+)\.0+$", "$1")
+        r_expr = r_expr.str.replace(r"^(-?\d+)\.0+$", "$1")
     return (
         left.with_columns(l_expr),
         right.with_columns(r_expr),
@@ -525,7 +538,7 @@ def compose_union_duckdb(
     use_temp_idx = (not can_count_from_source_col) and (out_parquet is None)
     temp_idx_col = "__ly_union_src_idx__"
 
-    with data_engine.duckdb_connection(memory_limit=memory_limit) as con:
+    with data_engine.duckdb_connection(memory_limit=memory_limit, allow_external_access=True) as con:
         selects: list[str] = []
         source_rows: dict[str, int] = {p.name: 0 for p in paths}
         for idx, p in enumerate(paths):

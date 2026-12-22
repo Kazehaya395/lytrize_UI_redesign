@@ -618,7 +618,20 @@ def profile_geo_columns(
         "best_lon": best_lon,
         "best_location": best_loc,
         "best_geometry": best_geom,
-        "best_value": num_measures[0] if num_measures else None,
+        "best_value": next(
+            (
+                c for c in num_measures
+                if roles.get(c, {}).get("role") not in ("latitude", "longitude", "projected_x", "projected_y", "postal_code")
+                and not (_col_name_tokens(c) & {"lat", "latitude", "lon", "lng", "long", "longitude", "seq", "sequence", "id", "zip", "postal"})
+            ),
+            next(
+                (
+                    c for c in num_measures
+                    if roles.get(c, {}).get("role") not in ("latitude", "longitude", "projected_x", "projected_y")
+                ),
+                num_measures[0] if num_measures else None,
+            ),
+        ),
         "swap_recommended": swap_recommended,
         "has_geography": bool(rec_mode),
         "numeric_columns": num_measures,
@@ -816,6 +829,15 @@ def parse_wkt_or_geojson_geometry(raw: Any) -> Optional[dict[str, Any]]:
     if kind == "POINT":
         pts = _pts(body)
         return {"type": "Point", "coordinates": pts[0]} if pts else None
+    if kind == "MULTIPOINT":
+        paren_groups = re.findall(r"\(([^()]+)\)", body)
+        pts = []
+        if paren_groups:
+            for grp in paren_groups:
+                pts.extend(_pts(grp))
+        else:
+            pts = _pts(body)
+        return {"type": "MultiPoint", "coordinates": pts} if pts else None
     if kind == "LINESTRING":
         pts = _pts(body)
         return {"type": "LineString", "coordinates": pts} if len(pts) >= 2 else None

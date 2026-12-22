@@ -20,7 +20,7 @@ hiddenimports = (
     + collect_submodules('duckdb')
     + collect_submodules('msal')
 )
-for _pkg in ('PySide6', 'polars', 'pyarrow', 'fastexcel', 'duckdb', 'msal'):
+for _pkg in ('PySide6', 'polars', 'pyarrow', 'fastexcel', 'duckdb', 'msal', 'cryptography'):
     tmp_ret = collect_all(_pkg)
     datas += tmp_ret[0]
     binaries += tmp_ret[1]

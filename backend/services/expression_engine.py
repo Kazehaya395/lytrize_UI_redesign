@@ -100,12 +100,18 @@ def _to_numeric_expr(
     if _dtype_is_numeric(dt):
         return expr.cast(target, strict=False)
     if _dtype_is_string_like(dt):
-        s = (
+        raw = (
             expr.cast(pl.String, strict=False)
             .str.strip_chars()
             .str.replace_all(r"^\((.*)\)$", "-$1")
-            .str.replace_all(",", "")
         )
+        # Detect European decimals (e.g. '€1.234,56' or '12,34') before stripping commas.
+        is_eu = raw.str.contains(r"^[^0-9]*-?\d{1,3}(?:\.\d{3})+,\d+\D*$") | (
+            raw.str.contains(r"^[^0-9]*-?\d+,\d{1,2}\D*$") & ~raw.str.contains(r"\.")
+        )
+        s_eu = raw.str.replace_all(r"\.", "").str.replace_all(",", ".")
+        s_us = raw.str.replace_all(",", "")
+        s = pl.when(is_eu).then(s_eu).otherwise(s_us)
         is_neg = s.str.contains(r"^\s*-")
         val = s.str.extract(_CURRENCY_NUMBER_EXTRACT_RE, 1).cast(target, strict=False)
         return pl.when(is_neg & (val > 0)).then(-val).otherwise(val)
@@ -119,9 +125,15 @@ def _try_parse_float(val: Any) -> Optional[float]:
     if isinstance(val, (int, float)):
         return float(val)
     if isinstance(val, str):
-        s = val.strip().replace(",", "")
+        s = val.strip().replace(" ", "")
         if not s:
             return None
+        if re.match(r"^[+-]?\d{1,3}(?:\.\d{3})+,\d+$", s) or (
+            re.match(r"^[+-]?\d+,\d{1,2}$", s) and "." not in s
+        ):
+            s = s.replace(".", "").replace(",", ".")
+        else:
+            s = s.replace(",", "")
         try:
             return float(s)
         except ValueError:

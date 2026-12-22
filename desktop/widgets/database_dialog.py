@@ -35,6 +35,7 @@ machine and the source raises an actionable error when its driver is missing.
 """
 
 from __future__ import annotations
+from desktop.widgets import block_signals
 
 import logging
 from pathlib import Path
@@ -390,15 +391,14 @@ class DatabaseDialog(QDialog):
         if spec.default_port:
             self.sb_port.setValue(int(spec.default_port))
 
-        self.cb_sslmode.blockSignals(True)
-        self.cb_sslmode.clear()
-        if has_ssl:
-            self.cb_sslmode.addItems(list(spec.ssl_modes))
-            if spec.default_ssl:
-                idx = self.cb_sslmode.findText(spec.default_ssl)
-                if idx >= 0:
-                    self.cb_sslmode.setCurrentIndex(idx)
-        self.cb_sslmode.blockSignals(False)
+        with block_signals(self.cb_sslmode):
+            self.cb_sslmode.clear()
+            if has_ssl:
+                self.cb_sslmode.addItems(list(spec.ssl_modes))
+                if spec.default_ssl:
+                    idx = self.cb_sslmode.findText(spec.default_ssl)
+                    if idx >= 0:
+                        self.cb_sslmode.setCurrentIndex(idx)
 
         if is_sql:
             self.le_uri.setPlaceholderText(
@@ -484,17 +484,43 @@ class DatabaseDialog(QDialog):
             "font-size: 11px; color: #ef4444;" if error
             else "font-size: 11px; color: #22c55e;")
 
+    def _retire_test_worker(self) -> None:
+        """Detach and retire any in-flight connection probe without blocking."""
+        w = getattr(self, "_test_worker", None)
+        self._test_worker = None
+        if w is None:
+            return
+        for sig, slot in (
+            (w.ok, self._on_test_ok),
+            (w.failed, self._on_test_failed),
+            (w.finished, self._on_test_finished),
+        ):
+            try:
+                sig.disconnect(slot)
+            except Exception:
+                pass
+        from desktop.workers import retire_worker
+        retire_worker(w)
+
+    def _on_test_finished(self) -> None:
+        """Re-enable test button after probe completes."""
+        self._test_worker = None
+        if hasattr(self, "btn_test") and self.btn_test is not None:
+            self.btn_test.setEnabled(True)
+
     def _on_test(self) -> None:
         """Handle the test event."""
         spec = self._load_spec()
         if spec is None:
             return
+        self._retire_test_worker()
         self.btn_test.setEnabled(False)
         self._set_status("Testing…")
-        worker = _TestWorker(spec, parent=self)
+        worker = _TestWorker(spec, parent=None)
         worker.ok.connect(self._on_test_ok)
         worker.failed.connect(self._on_test_failed)
-        worker.finished.connect(lambda: self.btn_test.setEnabled(True))
+        worker.finished.connect(self._on_test_finished)
+        worker.finished.connect(worker.deleteLater)
         self._test_worker = worker
         worker.start()
 
@@ -513,4 +539,9 @@ class DatabaseDialog(QDialog):
             return
         self._spec = spec
         self.accept()
+
+    def done(self, result: int) -> None:
+        """Retire any active probe worker before dialog destruction."""
+        self._retire_test_worker()
+        super().done(result)
 

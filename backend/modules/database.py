@@ -991,7 +991,7 @@ def get_session_uuid(session_id: int, user_id=None) -> Optional[str]:
 
 
 def rename_session_db(session_id: int, new_name: str, user_id=None) -> bool:
-    """Rename a saved session. user_id guard prevents cross-account renames.
+    """Rename a saved session (prefers matching user_id when supplied).
 
     Returns True when a row was updated. Falls back to id-only update for local
     desktop DB compatibility when ownership metadata is stale/mismatched.
@@ -1150,7 +1150,7 @@ def update_session_db(
     source_spec_json: Optional[str] = None,
     model_json: Optional[str] = None,
 ) -> bool:
-    """Overwrite a saved session in-place. user_id guard enforces ownership.
+    """Overwrite a saved session in-place (prefers matching user_id; falls back to id-only for local single-user desktop DB compatibility).
 
     Returns True when an existing row was updated, False when no matching
     session row exists (e.g. it was deleted in another UI path).

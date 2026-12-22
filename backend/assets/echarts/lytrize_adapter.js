@@ -1486,7 +1486,9 @@
           option.visualMap = undefined;
         }
         if (isFlowMap || isRouteMap) {
-          option.visualMap = undefined;
+          if (mapDisplay.map_numeric_color !== true) {
+            option.visualMap = undefined;
+          }
           var lineColors = mapDisplay.heatmap_colors || ["#38bdf8", "#f43f5e"];
           var lineHiColor = lineColors[lineColors.length - 1] || "#6366f1";
           var lineLo = Number(mapDisplay.heatmap_min || 0), lineHi = Number(mapDisplay.heatmap_max || 1);

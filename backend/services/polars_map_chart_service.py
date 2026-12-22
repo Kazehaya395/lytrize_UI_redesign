@@ -301,6 +301,13 @@ def build_choropleth_chart(dataset: PolarsDataset, config: dict, *,
                 display["show_colorbar"] = bool(layout.get("show_colorbar", config.get("show_colorbar", True)))
                 display["colorbar_title"] = str(
                     layout.get("colorbar_title") or value_col)
+                display["colorbar_title_size"] = int(layout.get("colorbar_title_size", 11))
+                display["colorbar_title_color"] = str(layout.get("colorbar_title_color", "auto"))
+                display["colorbar_tick_size"] = int(layout.get("colorbar_tick_size", 10))
+                display["colorbar_tick_color"] = str(layout.get("colorbar_tick_color", "auto"))
+                display["colorbar_position"] = str(layout.get("colorbar_position", "right")).lower()
+                display["colorbar_orientation"] = str(layout.get("colorbar_orientation", "auto")).lower()
+                display["colorbar_border"] = bool(layout.get("show_border", False))
                 display["map_value_title"] = f"{_fb_label}({value_col})"
             elif value_col:
                 display["map_numeric_color"] = False
@@ -805,13 +812,76 @@ def _build_extended_geo_layer(
         "number_format": _number_format(layout),
     }
 
+    hover_dims = [
+        c for c in (config.get("hover_dims") or [config.get("hover_dim1"), config.get("hover_dim2")])
+        if c in schema and c != dataset.row_id
+    ]
+    hover_vals: list[tuple[str, str, str]] = []  # (col, agg_name, display_label)
+    for key in ("hover_val1", "hover_val2"):
+        hcol = config.get(key)
+        if hcol not in schema or hcol == dataset.row_id:
+            continue
+        hagg = str(config.get(f"{key}_agg") or "sum").strip().lower()
+        hagg = {"avg": "mean", "average": "mean"}.get(hagg, hagg)
+        if hagg not in {"sum", "mean", "median", "count", "min", "max"}:
+            hagg = "sum"
+        if not schema[hcol].is_numeric():
+            hagg = "count"
+        hlbl = f"{'AVG' if hagg == 'mean' else hagg.upper()}({hcol})"
+        hover_vals.append((hcol, hagg, hlbl))
+
+    def _safe_float(v):
+        if v is None:
+            return None
+        try:
+            fv = float(v)
+            return fv if math.isfinite(fv) else None
+        except (TypeError, ValueError):
+            return None
+
+    def _agg_py(nums: list[float], agg_name: str) -> float | None:
+        if not nums:
+            return None
+        if agg_name == "mean":
+            return sum(nums) / len(nums)
+        if agg_name == "median":
+            sn = sorted(nums)
+            m = len(sn) // 2
+            return sn[m] if len(sn) % 2 else (sn[m - 1] + sn[m]) / 2.0
+        if agg_name == "min":
+            return min(nums)
+        if agg_name == "max":
+            return max(nums)
+        if agg_name == "count":
+            return float(len(nums))
+        return sum(nums)
+
+    def _append_hover_aggs(sel_cols: list[str], agg_list: list, exclude: set[str]) -> list[tuple[str, str]]:
+        extras: list[tuple[str, str]] = []
+        for idx_d, dc in enumerate(hover_dims):
+            if dc in exclude:
+                continue
+            if dc not in sel_cols:
+                sel_cols.append(dc)
+            al = f"__ly_hdim_{idx_d}"
+            agg_list.append(pl.col(dc).drop_nulls().first().alias(al))
+            extras.append((al, str(dc)))
+        for idx_v, (vc, va, vlbl) in enumerate(hover_vals):
+            if vc in exclude:
+                continue
+            if vc not in sel_cols:
+                sel_cols.append(vc)
+            al = f"__ly_hval_{idx_v}"
+            agg_list.append(_map_agg_expr(vc, va, schema).alias(al))
+            extras.append((al, vlbl))
+        return extras
+
     if map_mode.startswith("flow"):
         olat, olon = config.get("origin_lat_col"), config.get("origin_lon_col")
         dlat, dlon = config.get("dest_lat_col"), config.get("dest_lon_col")
         ocol, dcol = config.get("origin_col"), config.get("dest_col")
-        has_coords = all(c in schema for c in (olat, olon, dlat, dlon) if c)
         has_coord_cols = bool(olat in schema and olon in schema and dlat in schema and dlon in schema)
-        if has_coord_cols and has_coords:
+        if has_coord_cols:
             sel = [olat, olon, dlat, dlon]
             if ocol in schema and ocol not in sel:
                 sel.append(ocol)
@@ -819,7 +889,9 @@ def _build_extended_geo_layer(
                 sel.append(dcol)
             if value_col and value_col not in sel:
                 sel.append(value_col)
-            lf = dataset.frame.select(sel).with_columns(
+            flow_hover_aggs: list = []
+            flow_extras = _append_hover_aggs(sel, flow_hover_aggs, {olat, olon, dlat, dlon})
+            lf = dataset.frame.select(list(dict.fromkeys(sel))).with_columns(
                 parse_coordinate_expr(olat, schema.get(olat)).alias("__olat"),
                 parse_coordinate_expr(olon, schema.get(olon)).alias("__olon"),
                 parse_coordinate_expr(dlat, schema.get(dlat)).alias("__dlat"),
@@ -827,6 +899,8 @@ def _build_extended_geo_layer(
             ).filter(
                 pl.col("__olat").is_between(-90, 90) & pl.col("__olon").is_between(-180, 180)
                 & pl.col("__dlat").is_between(-90, 90) & pl.col("__dlon").is_between(-180, 180)
+                & ~((pl.col("__olat") == 0.0) & (pl.col("__olon") == 0.0))
+                & ~((pl.col("__dlat") == 0.0) & (pl.col("__dlon") == 0.0))
             )
             group_cols = [ocol, dcol] if (ocol in schema and dcol in schema) else ["__olon", "__olat", "__dlon", "__dlat"]
             aggs = [
@@ -838,6 +912,7 @@ def _build_extended_geo_layer(
             ] if group_cols == [ocol, dcol] else [pl.len().alias("__ly_count")]
             if value_col:
                 aggs.append(_map_agg_expr(value_col, agg, schema).alias("__ly_metric"))
+            aggs.extend(flow_hover_aggs)
             grouped = (
                 lf.group_by(group_cols).agg(aggs)
                 .sort("__ly_metric" if value_col else "__ly_count", descending=True)
@@ -849,6 +924,7 @@ def _build_extended_geo_layer(
             aggs = [pl.len().alias("__ly_count")]
             if value_col:
                 aggs.append(_map_agg_expr(value_col, agg, schema).alias("__ly_metric"))
+            flow_extras = _append_hover_aggs(sel, aggs, {ocol, dcol})
             raw_pairs = (
                 dataset.frame.select(sel)
                 .filter(pl.col(ocol).is_not_null() & pl.col(dcol).is_not_null())
@@ -861,11 +937,14 @@ def _build_extended_geo_layer(
                 oc = resolve_place_coordinates(row[ocol], lookup)
                 dc = resolve_place_coordinates(row[dcol], lookup)
                 if oc and dc:
-                    grouped.append({
+                    rec = {
                         ocol: row[ocol], dcol: row[dcol],
                         "__olon": oc[0], "__olat": oc[1], "__dlon": dc[0], "__dlat": dc[1],
                         "__ly_count": row["__ly_count"], "__ly_metric": row.get("__ly_metric"),
-                    })
+                    }
+                    for _al, _lbl in flow_extras:
+                        rec[_al] = row.get(_al)
+                    grouped.append(rec)
                 if len(grouped) >= 250:
                     break
         else:
@@ -887,9 +966,13 @@ def _build_extended_geo_layer(
                 "fromName": o_lbl, "toName": d_lbl,
                 "coords": [o_pt, d_pt],
                 "value": v,
-                "details": {"Origin": o_lbl, "Destination": d_lbl,
-                            "Trips": int(row.get("__ly_count") or 0),
-                            "Distance (km)": round(dist, 1)},
+                "details": {
+                    "Origin": o_lbl,
+                    "Destination": d_lbl,
+                    "Trips": int(row.get("__ly_count") or 0),
+                    "Distance (km)": round(dist, 1),
+                    **{_lbl: row.get(_al) for _al, _lbl in flow_extras if row.get(_al) is not None},
+                },
             })
             lons.extend((o_pt[0], d_pt[0]))
             lats.extend((o_pt[1], d_pt[1]))
@@ -929,13 +1012,17 @@ def _build_extended_geo_layer(
         route_col = config.get("route_id_col") if config.get("route_id_col") in schema else None
         time_col = config.get("time_col") if config.get("time_col") in schema else None
         sel = [lat, lon]
-        for c in (route_col, time_col, value_col):
+        for c in (route_col, time_col, value_col, *hover_dims, *(vc for vc, _va, _vl in hover_vals)):
             if c and c not in sel:
                 sel.append(c)
         lf = dataset.frame.select(sel).with_columns(
             parse_coordinate_expr(lat, schema.get(lat)).alias("__ly_lat"),
             parse_coordinate_expr(lon, schema.get(lon)).alias("__ly_lon"),
-        ).filter(pl.col("__ly_lat").is_between(-90, 90) & pl.col("__ly_lon").is_between(-180, 180))
+        ).filter(
+            pl.col("__ly_lat").is_between(-90, 90)
+            & pl.col("__ly_lon").is_between(-180, 180)
+            & ~((pl.col("__ly_lat") == 0.0) & (pl.col("__ly_lon") == 0.0))
+        )
         if time_col:
             lf = lf.sort([route_col, time_col] if route_col else [time_col])
         elif route_col:
@@ -959,12 +1046,27 @@ def _build_extended_geo_layer(
                        for i in range(len(coords) - 1))
             val = float(len(coords))
             if value_col:
-                nums = [float(p[value_col]) for p in pts if p.get(value_col) is not None and math.isfinite(float(p[value_col]))]
-                if nums:
-                    val = (sum(nums) / len(nums)) if agg == "mean" else sum(nums)
+                nums = [fv for p in pts if (fv := _safe_float(p.get(value_col))) is not None]
+                agg_res = _agg_py(nums, agg)
+                if agg_res is not None:
+                    val = agg_res
+            rt_details = {"Route": rk, "Waypoints": len(coords), "Distance (km)": round(dist, 2)}
+            for dc in hover_dims:
+                dv = next((p.get(dc) for p in pts if p.get(dc) is not None), None)
+                if dv is not None:
+                    rt_details[str(dc)] = dv
+            for vc, va, vlbl in hover_vals:
+                if va == "count":
+                    cnt = sum(1 for p in pts if p.get(vc) is not None)
+                    rt_details[vlbl] = cnt
+                else:
+                    vnums = [fv for p in pts if (fv := _safe_float(p.get(vc))) is not None]
+                    vres = _agg_py(vnums, va)
+                    if vres is not None:
+                        rt_details[vlbl] = round(vres, 4)
             items.append({
                 "name": rk, "coords": coords, "value": val,
-                "details": {"Route": rk, "Waypoints": len(coords), "Distance (km)": round(dist, 2)},
+                "details": rt_details,
             })
             for c in coords:
                 lons.append(c[0]); lats.append(c[1])
@@ -1016,7 +1118,7 @@ def _build_extended_geo_layer(
             log.warning("Could not parse GeoJSON file %s: %s", custom_path, exc)
     elif geom_col in schema:
         loc_col = config.get("location_col") if config.get("location_col") in schema else None
-        sel = [geom_col] + ([loc_col] if loc_col else []) + ([value_col] if value_col else [])
+        sel = [geom_col] + ([loc_col] if loc_col else []) + ([value_col] if value_col else []) + hover_dims + [vc for vc, _va, _vl in hover_vals]
         raw_rows = dataset.frame.select(list(dict.fromkeys(sel))).limit(4000).collect().to_dicts()
         for idx_r, row in enumerate(raw_rows):
             geom = parse_wkt_or_geojson_geometry(row.get(geom_col))
@@ -1032,10 +1134,17 @@ def _build_extended_geo_layer(
                         values_list.append(fv)
                 except (TypeError, ValueError):
                     val = None
+            props = {"name": fname, "value": val if val is not None else 1.0}
+            for dc in hover_dims:
+                if row.get(dc) is not None:
+                    props[str(dc)] = row.get(dc)
+            for vc, _va, vlbl in hover_vals:
+                if row.get(vc) is not None:
+                    props[vlbl] = row.get(vc)
             features.append({
                 "type": "Feature",
                 "id": fname,
-                "properties": {"name": fname, "value": val if val is not None else 1.0},
+                "properties": props,
                 "geometry": geom,
             })
     if not features:
@@ -1074,7 +1183,7 @@ def _build_extended_geo_layer(
                       "custom_geojson": fc,
                       "diagnostics": {"features": len(features)}},
               "series": [{"id": "geojson", "name": title, "type": "map",
-                          "values": [[f["properties"]["name"], f["properties"].get("value", 1.0), f["properties"]["name"], {}] for f in features]}]},
+                          "values": [[f["properties"]["name"], f["properties"].get("value", 1.0), f["properties"]["name"], {k: v for k, v in f["properties"].items() if k not in ("name", "value")}] for f in features]}]},
         recipe={"version": 1, "chart_type": "map_plot", "config": config,
                 "layout": layout, "typography": typography},
         display=base_display,
