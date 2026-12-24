@@ -49,6 +49,21 @@ COLORS = ["#6163df", "#8566fc", "#3390c8", "#f59e0b",
 
 DANGER = ["#bbf7d0", "#fbbf24", "#ef4444"]
 
+AUTO_THEME_PALETTE_KEY = "Auto (Theme)"
+THEME_LIGHT_COLORS = [
+    "#4f46e5", "#0ea5e9", "#10b981", "#f59e0b",
+    "#ef4444", "#8b5cf6", "#ec4899", "#14b8a6",
+]
+THEME_DARK_COLORS = [
+    "#818cf8", "#38bdf8", "#34d399", "#fbbf24",
+    "#f87171", "#a78bfa", "#f472b6", "#2dd4bf",
+]
+
+
+def theme_palette(theme_mode: str = "light") -> list[str]:
+    """Return a crisp theme-aware default chart palette for light or dark mode."""
+    return list(THEME_DARK_COLORS if str(theme_mode or "").strip().lower() == "dark" else THEME_LIGHT_COLORS)
+
 
 PALETTES = {
     "🔵 Default Blue-Purple": [

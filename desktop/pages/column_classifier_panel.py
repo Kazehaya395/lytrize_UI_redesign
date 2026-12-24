@@ -103,6 +103,7 @@ class ColumnClassifierPanel(QWidget):
     """
 
     classification_confirmed = Signal(dict)  # emits {"numeric": [...], "categorical": [...], "datetime": [...]}
+    classification_changed = Signal(dict)  # live updates for Descriptive Overview tab
 
     def __init__(self, bridge, parent=None) -> None:
         """Initialize the instance and its state."""
@@ -291,6 +292,7 @@ class ColumnClassifierPanel(QWidget):
 
         self._populate_lists()
         self._check_overlap()
+        self.classification_changed.emit(self.get_classification())
 
     def set_status(self, message: str) -> None:
         """Display or clear a subtle inline confirmation next to Apply Classification."""
@@ -317,12 +319,14 @@ class ColumnClassifierPanel(QWidget):
         self.set_status("")
         self._check_overlap()
         self._update_confirm_state()
+        self.classification_changed.emit(self.get_classification())
 
     def _on_confirm(self) -> None:
         """Handle the confirm event."""
         if not self._df_is_valid():
             return
         classification = self.get_classification()
+        self.classification_changed.emit(classification)
         self.classification_confirmed.emit(classification)
 
     # -- Helpers ------------------------------------------------------------
@@ -391,6 +395,7 @@ class ColumnClassifierPanel(QWidget):
             self.set_status("")
             self._check_overlap()
             self._update_confirm_state()
+            self.classification_changed.emit(self.get_classification())
 
     def _check_overlap(self) -> None:
         """Check for overlapping selections and show/hide warning."""

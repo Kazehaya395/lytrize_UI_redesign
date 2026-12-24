@@ -349,8 +349,18 @@ class PolarsDataset:
                 # needs -- how many merchants were folded away. "Other (228)"
                 # answers it in the legend, where the question is asked.
                 rest_rows = result.slice(top_n)
-                rest_value = rest_rows["__value"].sum()
                 rest_label = f"Other ({rest_rows.height})"
+                if operation in ("count", "sum"):
+                    rest_value = rest_rows["__value"].sum()
+                else:
+                    rest_keys = rest_rows[dimension].to_list()
+                    rest_value = (
+                        self.frame
+                        .filter(dimension_valid & pl.col(dimension).is_in(rest_keys))
+                        .select(agg_exprs)
+                        .collect()
+                        .item()
+                    )
                 # The bucket has to carry the SAME dtype as the head or the
                 # vertical concat below raises SchemaError. `.sum()` widens
                 # (UInt32 counts -> Int64), which made this branch crash for

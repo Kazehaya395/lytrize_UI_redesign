@@ -22,7 +22,7 @@ different question entirely -- and adds the two marker controls and the
 render-mode dropdown to the Layout tab.
 """
 from __future__ import annotations
-from PySide6.QtWidgets import QWidget, QVBoxLayout, QComboBox
+from PySide6.QtWidgets import QWidget, QVBoxLayout, QComboBox, QLabel
 from .base import (hint_label, cap_widget, slider_with_readout, page_root,
                    section_box, grid_row, FlowGrid, GEN_W, HINT_GAP)
 from .statistical import NONE_SENTINEL
@@ -84,7 +84,7 @@ class ScatterPlotSettings(TimeSeriesSettings):
 
         allc = [str(c) for c in (self._all_cols or [])]
         box, self._combo_color = self._combo_section(
-            'Colour by', 'None = one colour for every point',
+            'Color by', 'None = one color for every point',
             [NONE_SENTINEL] + allc, NONE_SENTINEL, self._on_color)
         flow.add_section(box)
         box, self._combo_size = self._combo_section(
@@ -97,10 +97,7 @@ class ScatterPlotSettings(TimeSeriesSettings):
             TRENDLINES, TRENDLINES[0], self._on_trend)
         flow.add_section(box)
 
-        pals = list(self._palette_names or ['Default'])
-        box, self._combo_palette = self._combo_section(
-            '\U0001f3a8 Palette', '', pals, pals[0], self._on_palette)
-        flow.add_section(box)
+        self._pending.setdefault('palette', self._layout_opts.get('palette') or 'Auto (Theme)')
 
         rl.addWidget(flow)
         rl.addStretch()
@@ -115,7 +112,7 @@ class ScatterPlotSettings(TimeSeriesSettings):
             self._on_color(self._combo_color.currentText())
             self._on_size(self._combo_size.currentText())
             self._on_trend(self._combo_trend.currentText())
-            self._on_palette(self._combo_palette.currentText())
+            self._sync_scatter_controls()
         except Exception:
             pass
 
@@ -134,9 +131,29 @@ class ScatterPlotSettings(TimeSeriesSettings):
         self._pending['y_col'] = str(text) if text else None
         self._mark_dirty(emit=True)
 
+    def _sync_scatter_controls(self):
+        """Enable trendline style only when Trendline != None; legend only when Colour by is set."""
+        has_trend = str(self._pending.get('trendline') or TRENDLINES[0]) != TRENDLINES[0]
+        for attr in ('_lw_spin', '_lw_slider', '_cb_lshape', '_cb_lfill'):
+            w = getattr(self, attr, None)
+            if w is not None:
+                try:
+                    w.setEnabled(has_trend)
+                except RuntimeError:
+                    pass
+        has_color = bool(self._pending.get('color_col'))
+        for attr in ('_le_leg', '_cb_legpos', '_cb_legorient', '_cb_legorder', '_cb_legclick', '_ls_spin', '_ls_slider', '_sw_lcol'):
+            w = getattr(self, attr, None)
+            if w is not None:
+                try:
+                    w.setEnabled(has_color)
+                except RuntimeError:
+                    pass
+
     def _on_color(self, text):
         """Handle the color event."""
         self._pending['color_col'] = self._clean(text)
+        self._sync_scatter_controls()
         self._mark_dirty(emit=True)
 
     def _on_size(self, text):
@@ -147,6 +164,7 @@ class ScatterPlotSettings(TimeSeriesSettings):
     def _on_trend(self, text):
         """Handle the trend event."""
         self._pending['trendline'] = str(text)
+        self._sync_scatter_controls()
         self._mark_dirty(emit=True)
 
     def _on_palette(self, text):
@@ -183,7 +201,7 @@ class ScatterPlotSettings(TimeSeriesSettings):
                 'color_col': p.get('color_col'), 'size_col': p.get('size_col'),
                 'trendline': p.get('trendline', TRENDLINES[0]),
                 'palette': p.get('palette'),
-                'render_mode': str(self._layout_opts.get('render_mode', 'svg'))}
+                'render_mode': str(self._layout_opts.get('render_mode', 'canvas'))}
 
     def prefill(self, values):
         """Restore a saved config, snapping each name to an option that exists.
@@ -221,6 +239,17 @@ class ScatterPlotSettings(TimeSeriesSettings):
                     w.blockSignals(False)
                 except Exception:
                     pass
+            rm = str(v.get('render_mode') or self._layout_opts.get('render_mode') or 'canvas').lower()
+            rm = 'canvas' if rm == 'webgl' else (rm if rm in RENDER_MODES else 'canvas')
+            self._layout_opts['render_mode'] = rm
+            cb_rm = getattr(self, '_cb_rmode', None)
+            if cb_rm is not None:
+                try:
+                    cb_rm.blockSignals(True)
+                    cb_rm.setCurrentText(rm)
+                    cb_rm.blockSignals(False)
+                except Exception:
+                    pass
             self._sync_layout_palette_widget(p.get('palette'))
         finally:
             self._suppress = _prev_suppress
@@ -252,7 +281,7 @@ class ScatterPlotSettings(TimeSeriesSettings):
         self._cb_rmode = QComboBox()
         cap_widget(self._cb_rmode, 200)
         self._cb_rmode.addItems(RENDER_MODES)
-        saved_mode = str(self._layout_opts.get("render_mode", "svg")).lower()
+        saved_mode = str(self._layout_opts.get("render_mode", "canvas")).lower()
         self._cb_rmode.setCurrentText("canvas" if saved_mode == "webgl" else saved_mode)
         self._cb_rmode.currentTextChanged.connect(self._on_render_mode)
         self._add_option_row(root, grid_row('Render mode', self._cb_rmode))
@@ -270,7 +299,11 @@ class ScatterPlotSettings(TimeSeriesSettings):
         here could only lie about what it does. Removed for the same reason.
         """
         root = super().build_layout()
-        self._mask_rows(root, ("Show value labels", "Label pos", "Markers"))
+        self._mask_rows(root, ("show_value_labels", "label_position", "Markers", "Y-axis (right)"))
+        for lbl in root.findChildren(QLabel):
+            if lbl.text().strip() == "Y-axis (left)":
+                lbl.setText("Y-axis")
         self._add_scatter_rows(root)
+        self._sync_scatter_controls()
         return root
 

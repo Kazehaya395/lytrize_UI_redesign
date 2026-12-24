@@ -173,22 +173,18 @@ class CategoricalSettings(StatisticalSettings):
         self._spin_topn.valueChanged.connect(self._on_topn)
         tl.addWidget(self._spin_topn)
         tl.addStretch()
-        flow.add_section(section_box('Top N', tbox, 'Max bars (0 = Auto, folds the rest into Other)'))
+        flow.add_section(section_box('Top N', tbox, 'Max bars (0 = show all; > 0 folds rest into Other)'))
         box, self._combo_dual = self._combo_section(
             'Secondary Y-Axis', 'None = disabled.',
             [NONE_SENTINEL] + nums, NONE_SENTINEL, self._on_dual_y)
         flow.add_section(box)
 
-        # -- Slots 7-8: Secondary Agg | Palette -----------------------------
+        # -- Slot 7: Secondary Agg (Palette lives in Layout Options) --------
         box, self._combo_dual_agg = self._combo_section(
             'Secondary Agg', 'Aggregation for secondary Y-axis metric',
             AGGS, AGGS[0], self._on_dual_agg)
         flow.add_section(box)
-        pals = list(self._palette_names or ['Default'])
-        box, self._combo_palette = self._combo_section(
-            '\U0001f3a8 Palette', '', pals,
-            self._pending.get('palette') or pals[0], self._on_palette)
-        flow.add_section(box)
+        self._pending.setdefault('palette', self._layout_opts.get('palette') or 'Auto (Theme)')
 
         rl.addWidget(flow)
         rl.addStretch()
@@ -209,7 +205,7 @@ class CategoricalSettings(StatisticalSettings):
             self._on_topn(int(self._spin_topn.value()))
             self._on_dual_y(self._combo_dual.currentText())
             self._on_dual_agg(self._combo_dual_agg.currentText())
-            self._on_palette(self._combo_palette.currentText())
+            self._sync_dual_y_controls()
         except Exception:
             pass
 
@@ -244,13 +240,21 @@ class CategoricalSettings(StatisticalSettings):
         self._pending['direction'] = text if text in DIRECTIONS else DIRECTIONS[0]
         self._mark_dirty(emit=True)
 
+    def _sync_dual_y_controls(self):
+        """Enable secondary-axis controls only when Secondary Y-Axis is set."""
+        has_dual = bool(self._pending.get('dual_y'))
+        for attr in ('_combo_dual_agg', '_le_y2', '_lw_spin', '_lw_slider'):
+            w = getattr(self, attr, None)
+            if w is not None:
+                try:
+                    w.setEnabled(has_dual)
+                except RuntimeError:
+                    pass
+
     def _on_dual_y(self, text):
         """Handle the dual y event."""
         self._pending['dual_y'] = text if text else ''
-        visible = bool(self._pending['dual_y'])
-        row = getattr(self, '_row_secondary_labels', None)
-        if row is not None:
-            row.setVisible(visible)
+        self._sync_dual_y_controls()
         self._mark_dirty(emit=True)
 
     def _on_dual_agg(self, text):
@@ -356,7 +360,7 @@ class CategoricalSettings(StatisticalSettings):
         the legend rows and the border toggle (has_legend=False and no
         colour bar, so both would be dead controls)."""
         root = super().build_layout()
-        self._mask_rows(root, ("Show value labels",))
+        self._mask_rows(root, ("show_value_labels", "bar_mode", "bar_opacity"))
         try:
             self._le_title.setPlaceholderText('Mean <metric> by <dimension>')
         except Exception:
@@ -375,23 +379,30 @@ class CategoricalSettings(StatisticalSettings):
             self._le_y2.textChanged.connect(lambda t: self._set_layout(y2_label=t))
             lay_y.insertWidget(lay_y.indexOf(row_y) + 1,
                                grid_row('Y-axis (right)', self._le_y2))
-        # -- Line width, between Bar mode and Bar gap (the old panel's order:
-        #    Value labels -> Label pos -> Bar mode -> Line width -> Bar gap).
-        row_bm = self._cb_bmode.parentWidget()
-        lay_r = row_bm.parentWidget().layout() if row_bm.parentWidget() is not None else None
+        # -- Line width (for secondary Y-axis line overlay), placed directly
+        #    above Bar gap now that Bar mode / Bar opacity are masked.
+        lw = slider_with_readout(LINE_WIDTH_RANGE[0], LINE_WIDTH_RANGE[1],
+                                 int(self._layout_opts.get('line_width',
+                                                           LINE_WIDTH_DEFAULT)),
+                                 is_int=True, step=1)
+        self._lw_slider = lw._as_slider
+        self._lw_spin = lw._as_spin
+        try:
+            self._lw_spin.valueChanged.connect(lambda v: self._set_layout(line_width=int(v)))
+        except Exception:
+            pass
+        lw_row = grid_row('Line width', lw, row_key='line_width')
+        inserted_lw = False
+        gap_wrap = self._gap_spin.parentWidget() if getattr(self, '_gap_spin', None) is not None else None
+        gap_row = gap_wrap.parentWidget() if gap_wrap is not None else None
+        lay_r = gap_row.parentWidget().layout() if (gap_row is not None and gap_row.parentWidget() is not None) else None
         if lay_r is not None:
-            lw = slider_with_readout(LINE_WIDTH_RANGE[0], LINE_WIDTH_RANGE[1],
-                                     int(self._layout_opts.get('line_width',
-                                                               LINE_WIDTH_DEFAULT)),
-                                     is_int=True, step=1)
-            self._lw_slider = lw._as_slider
-            self._lw_spin = lw._as_spin
-            try:
-                self._lw_spin.valueChanged.connect(lambda v: self._set_layout(line_width=int(v)))
-            except Exception:
-                pass
-            lay_r.insertWidget(lay_r.indexOf(row_bm) + 1,
-                               grid_row('Line width', lw))
+            idx_gap = lay_r.indexOf(gap_row)
+            if idx_gap >= 0:
+                lay_r.insertWidget(idx_gap, lw_row)
+                inserted_lw = True
+        if not inserted_lw:
+            self._add_option_row(root, lw_row, column_index=1)
         # Single Value labels toggle drives BOTH primary bars and secondary line/axis overlay
         self._ck_primary_values = QCheckBox('Show value labels')
         _init_vl = bool(self._layout_opts.get(
@@ -411,6 +422,13 @@ class CategoricalSettings(StatisticalSettings):
                 primary_show_value_labels=flag,
                 secondary_show_value_labels=flag,
             )
+            cb_lpos = getattr(self, '_cb_lpos', None)
+            if cb_lpos is not None:
+                try:
+                    cb_lpos.setEnabled(flag)
+                except RuntimeError:
+                    pass
+            self._sync_cat_value_label_typo()
         self._ck_primary_values.toggled.connect(_on_values_toggled)
         self._ck_secondary_values.toggled.connect(lambda value: self._set_layout(
             secondary_show_value_labels=bool(value)))
@@ -421,6 +439,10 @@ class CategoricalSettings(StatisticalSettings):
         self._row_secondary_labels = grid_row('Secondary labels', self._ck_secondary_values)
         self._row_secondary_labels.setVisible(False)
         self._add_option_row(root, self._row_secondary_labels, column_index=1)
+        self._sync_dual_y_controls()
+        cb_lpos = getattr(self, '_cb_lpos', None)
+        if cb_lpos is not None:
+            cb_lpos.setEnabled(bool(self._ck_primary_values.isChecked()))
         # Legend title / Legend position / Show border are deliberately NOT
         # masked here. The categorical runner draws a second series (the
         # Secondary Y-Axis overlay) and Plotly legends it, so a legend really
@@ -491,6 +513,90 @@ class CategoricalSettings(StatisticalSettings):
                 w.blockSignals(False)
             except Exception:
                 pass
+
+
+    def build_typography(self):
+        """Shared Typography tab plus bar value-label size & color."""
+        root = super().build_typography()
+        cols = self._option_columns(root)
+        if cols:
+            col_lay = cols[-1].layout()
+            idx = self._option_insert_index(cols[-1])
+            vl_sz = slider_with_readout(8, 28, int(self._typo_opts.get("value_label_size", 11)))
+            self._vls_spin = vl_sz._as_spin
+            self._vls_spin.valueChanged.connect(lambda v: self._set_typo(value_label_size=int(v)))
+            col_lay.insertWidget(idx, grid_row("Value label size", vl_sz, 120, row_key="value_label_size"))
+            vl_col_row, self._ck_vl_auto, self._sw_vl_col = self._auto_color_control(
+                "value_label_color", "Value label color", 120
+            )
+            col_lay.insertWidget(idx + 1, vl_col_row)
+            self._sync_cat_value_label_typo()
+        return root
+
+    def _sync_cat_value_label_typo(self):
+        ck = getattr(self, "_ck_primary_values", None)
+        try:
+            enabled = bool(ck.isChecked()) if ck is not None else bool(self._layout_opts.get("show_value_labels", False))
+        except RuntimeError:
+            enabled = bool(self._layout_opts.get("show_value_labels", False))
+        for attr in ("_vls_spin", "_ck_vl_auto", "_sw_vl_col"):
+            w = getattr(self, attr, None)
+            if w is not None:
+                try:
+                    w.setEnabled(enabled and not (attr == "_sw_vl_col" and getattr(self, "_ck_vl_auto", None) and self._ck_vl_auto.isChecked()))
+                except RuntimeError:
+                    pass
+
+    def prefill_typography(self, values):
+        super().prefill_typography(values)
+        _prev_suppress = getattr(self, "_suppress", False)
+        self._suppress = True
+        try:
+            sp = getattr(self, "_vls_spin", None)
+            if sp is not None:
+                try:
+                    val = int(self._typo_opts.get("value_label_size", 11))
+                    sp.blockSignals(True)
+                    sp.setValue(val)
+                    if hasattr(sp, "_sync_slider"):
+                        sp._sync_slider(val)
+                    sp.blockSignals(False)
+                except Exception:
+                    pass
+            ck = getattr(self, "_ck_vl_auto", None)
+            sw = getattr(self, "_sw_vl_col", None)
+            if ck is not None and sw is not None:
+                try:
+                    cval = str(self._typo_opts.get("value_label_color", "auto") or "auto")
+                    is_auto = (cval.lower() == "auto")
+                    ck.blockSignals(True)
+                    ck.setChecked(is_auto)
+                    ck.blockSignals(False)
+                    if hasattr(sw, "_retint"):
+                        sw._retint("auto" if is_auto else cval)
+                except Exception:
+                    pass
+            self._sync_cat_value_label_typo()
+        finally:
+            self._suppress = _prev_suppress
+
+    def collect_typography(self):
+        opts = super().collect_typography()
+        sp = getattr(self, "_vls_spin", None)
+        if sp is not None:
+            try:
+                opts["value_label_size"] = int(sp.value())
+            except Exception:
+                pass
+        ck = getattr(self, "_ck_vl_auto", None)
+        sw = getattr(self, "_sw_vl_col", None)
+        if ck is not None and sw is not None:
+            try:
+                opts["value_label_color"] = "auto" if ck.isChecked() else str(getattr(sw, "_color_value", sw.text()) or "auto")
+            except Exception:
+                pass
+        self._typo_opts.update(opts)
+        return dict(self._typo_opts)
 
     def collect_layout(self):
         """Collect layout."""

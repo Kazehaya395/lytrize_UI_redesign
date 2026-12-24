@@ -52,7 +52,8 @@ TITLE_MIN_H = 24.0
 # snapped user-resized slicer cards back to 120px on every add/remove. Keep in
 # sync with SLICER_MIN_H in ``report_editor``'s clampGeom.
 SLICER_MIN_H = 56.0
-STORY_MIN_H = 64.0
+STORY_MIN_H = 32.0
+STORY_MIN_W = 0.03
 
 # Floor for KPI cards. A KPI is a label and a number -- 3-4 lines of text, ~55px
 # of real content -- so clamping it to the CHART floor (MIN_H, 120px) left more
@@ -181,6 +182,8 @@ def min_w_for_uid(uid: object) -> float:
     if isinstance(uid, str) and (uid.startswith("kpi:") or uid.startswith("kpi-")
                                  or uid.isdigit()):
         return KPI_MIN_W
+    if isinstance(uid, str) and uid.startswith("card_"):
+        return STORY_MIN_W
     return MIN_W
 
 
@@ -469,7 +472,7 @@ def tidy_dashboard(
 
     # Band 3: Charts & Story Cards below the KPI/Slicer strip
     clean_charts = clamp_all(chart_map, min_h=MIN_H) if chart_map else {}
-    clean_stories = clamp_all(story_map, min_h=STORY_MIN_H) if story_map else {}
+    clean_stories = clamp_all(story_map, min_h=STORY_MIN_H, min_w=STORY_MIN_W) if story_map else {}
     body_clean = {**clean_charts, **clean_stories}
     body_items = [(u, body_clean[u]) for u in visual_order(body_clean)]
     if body_items:

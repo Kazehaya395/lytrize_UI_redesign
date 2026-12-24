@@ -429,6 +429,8 @@ class _GeoAliasDialog(QDialog):
 
 
 class MapPlotSettings(CorrelationSettings):
+    _mask_units = False
+    _mask_decimals_for_precision = False
     """Generate + Layout + Typography settings for the Map Plot type."""
 
     def _build(self):
@@ -570,7 +572,7 @@ class MapPlotSettings(CorrelationSettings):
             ('Latitude', '_combo_lat', coordc, self._on_lat, 'Latitude [-90, 90] or DMS'),
             ('Longitude', '_combo_lon', coordc, self._on_lon, 'Longitude [-180, 180] or DMS'),
             ('Location', '_combo_loc', allc, self._on_loc, 'Place, state, or country name'),
-            ('Colour', '_combo_color', allc, self._on_color, 'Colour markers or regions by'),
+            ('Color by', '_combo_color', allc, self._on_color, 'Color markers or regions by'),
             ('Value', '_combo_value', numc, self._on_value, 'Measure per marker or region'),
             ('Size', '_combo_size', numc, self._on_size, 'Bubble size measure'),
             ('Origin', '_combo_origin', allc, lambda t: self._set_pending(origin_col=self._clean(t)), 'Origin place name'),
@@ -1113,7 +1115,10 @@ class MapPlotSettings(CorrelationSettings):
     def _sync_colorbar_controls_enabled(self) -> None:
         """Enable colorbar styling controls only when the Colorbar toggle is active."""
         ck = getattr(self, '_ck_cbar', None)
-        enabled = bool(ck.isChecked()) if ck is not None else True
+        try:
+            enabled = bool(ck.isChecked()) if ck is not None else True
+        except RuntimeError:
+            enabled = bool(self._layout_opts.get("show_colorbar", True))
         for attr in (
             '_cb_cbpos',
             '_cb_cborient',
@@ -1132,6 +1137,20 @@ class MapPlotSettings(CorrelationSettings):
                     w.setEnabled(enabled)
                 except Exception:
                     pass
+
+    def _sync_legend_controls_enabled(self) -> None:
+        """Enable Legend position only when Show legend is checked."""
+        ck = getattr(self, '_ck_legend', None)
+        cb = getattr(self, '_cb_legpos', None)
+        if ck is not None and cb is not None:
+            try:
+                cb.setEnabled(bool(ck.isChecked()))
+            except RuntimeError:
+                pass
+
+    def _on_legend_toggled(self, v: bool) -> None:
+        self._set_layout(show_legend=bool(v))
+        self._sync_legend_controls_enabled()
 
     def _on_cbar_toggled(self, v: bool) -> None:
         self._set_layout(show_colorbar=bool(v))
@@ -1152,7 +1171,7 @@ class MapPlotSettings(CorrelationSettings):
         self._ck_legend = QCheckBox('Show legend')
         self._ck_legend.setChecked(bool(self._layout_opts.get("show_legend", True)))
         self._ck_legend.setToolTip('Show or hide category markers legend')
-        self._ck_legend.toggled.connect(lambda v: self._set_layout(show_legend=bool(v)))
+        self._ck_legend.toggled.connect(self._on_legend_toggled)
         self._add_option_row(root, self._check_row(self._ck_legend))
 
         leg_opts = dict(self._layout_opts or {})
@@ -1198,13 +1217,21 @@ class MapPlotSettings(CorrelationSettings):
         if getattr(self, '_le_cb', None) is not None:
             self._le_cb.setPlaceholderText('Value')
         self._add_map_rows(root)
+        self._ck_layout_invert = QCheckBox('Invert colorscale')
+        self._ck_layout_invert.setChecked(bool(self._layout_opts.get('invert_colorscale', self._pending.get('invert_colorscale', False))))
+        def _on_layout_invert(v: bool):
+            self._pending['invert_colorscale'] = bool(v)
+            self._set_layout(discrete=True, invert_colorscale=bool(v))
+        self._ck_layout_invert.toggled.connect(_on_layout_invert)
+        self._add_option_row(root, self._check_row(self._ck_layout_invert), column_index=0)
         self._sync_colorbar_controls_enabled()
+        self._sync_legend_controls_enabled()
         return root
 
     def build_typography(self):
         """Build typography options with irrelevant axis rows removed for maps."""
         root = super().build_typography()
-        self._mask_rows(root, ("Title size", "Title color", "Axis size", "Axis color"))
+        self._mask_rows(root, ("axis_title_size", "axis_title_color", "axis_tick_size", "axis_tick_color"))
         return root
 
     def prefill_layout(self, values):

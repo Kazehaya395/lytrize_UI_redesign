@@ -882,7 +882,7 @@ function rebuild(model, payload, idx, rootPayloadArg, idxByTableArg, nonDateIdxB
     if (rawTopN === "all" || rawTopN === "none" || rawTopN === "off" || (isFinite(topN) && topN < 0)) {
       topN = 0;
     } else if (!isFinite(topN) || topN === 0) {
-      topN = 12;  // Match Python's AUTO_TOP_N_CAP = 12 with Other bucket
+      topN = 0;  // 0 = show all categories (matches Python _resolve_top_n)
     }
     var out = Object.assign({}, model, {
       data: Object.assign({}, model.data || {}),

@@ -565,7 +565,6 @@ class ProfilePage(QWidget):
             self.bridge.theme_changed.connect(self._apply_privacy_badge_theme)
         self._refresh_user_info()
         self._populate_sessions_combo()
-        self._refresh_gpu_diagnostics()
 
     # -- UI construction ----------------------------------------------------
 
@@ -854,65 +853,6 @@ class ProfilePage(QWidget):
         refresh_layout.addLayout(act_row)
         root.addWidget(refresh_group)
 
-        # -- Hardware Acceleration preference & GPU diagnostics --
-        _gpu_tip = (
-            "Choose how Lytrize renders charts and the Board Canvas. "
-            "Auto GPU detects NVIDIA, AMD, and Intel graphics automatically and falls back "
-            "to Software Safe Mode if consecutive GPU crashes occur. Changes take effect on restart."
-        )
-        gpu_group = QGroupBox("")
-        gpu_group.setStyleSheet("QGroupBox { padding-top: 4px; }")
-        gpu_layout = QVBoxLayout(gpu_group)
-        gpu_layout.setContentsMargins(16, 12, 16, 16)
-        gpu_layout.setSpacing(10)
-
-        gpu_head = QHBoxLayout()
-        gpu_head.setSpacing(6)
-        gpu_title_wrap, _ = make_icon_title(
-            "vault.sync", "Hardware Acceleration", icon_size=22, title_class="cardTitle", spacing=8
-        )
-        gpu_title_wrap.setToolTip(_gpu_tip)
-        gpu_head.addWidget(gpu_title_wrap)
-        gpu_head.addWidget(make_info_badge(_gpu_tip))
-        gpu_head.addStretch(1)
-        gpu_layout.addLayout(gpu_head)
-
-        gpu_mode_row = QHBoxLayout()
-        gpu_mode_row.setSpacing(8)
-        lbl_gpu_mode = QLabel("Rendering mode:")
-        lbl_gpu_mode.setStyleSheet("QLabel { font-weight: 600; }")
-        gpu_mode_row.addWidget(lbl_gpu_mode)
-
-        self.cmb_gpu_mode = QComboBox()
-        self.cmb_gpu_mode.setMinimumWidth(240)
-        self.cmb_gpu_mode.setMaximumWidth(340)
-        self.cmb_gpu_mode.addItem("Auto GPU (Default)", "auto")
-        self.cmb_gpu_mode.addItem("Force GPU", "force_gpu")
-        self.cmb_gpu_mode.addItem("Software Safe Mode", "software")
-        gpu_mode_row.addWidget(self.cmb_gpu_mode)
-
-        self.lbl_gpu_restart_note = QLabel("")
-        self.lbl_gpu_restart_note.setObjectName("gpuRestartNote")
-        self.lbl_gpu_restart_note.setStyleSheet(
-            "QLabel#gpuRestartNote { font-size: 12px; font-weight: 600; color: #f59e0b; }"
-        )
-        self.lbl_gpu_restart_note.setVisible(False)
-        gpu_mode_row.addWidget(self.lbl_gpu_restart_note)
-        gpu_mode_row.addStretch(1)
-        gpu_layout.addLayout(gpu_mode_row)
-
-        self.lbl_gpu_diagnostics = QLabel("")
-        self.lbl_gpu_diagnostics.setObjectName("gpuDiagnosticsBox")
-        self.lbl_gpu_diagnostics.setProperty("class", "muted")
-        self.lbl_gpu_diagnostics.setWordWrap(True)
-        self.lbl_gpu_diagnostics.setStyleSheet(
-            "QLabel#gpuDiagnosticsBox { font-size: 12px; padding: 8px 10px; "
-            "border: 1px solid rgba(128,128,128,0.25); border-radius: 6px; }"
-        )
-        gpu_layout.addWidget(self.lbl_gpu_diagnostics)
-
-        root.addWidget(gpu_group)
-
         # -- Data location highlighted local-first feature card --
         data_group = QFrame()
         data_group.setObjectName("localFeatureBanner")
@@ -973,7 +913,6 @@ class ProfilePage(QWidget):
         self.btn_pick_db.clicked.connect(self._on_pick_replacement_db)
         self.btn_sync_cloud.clicked.connect(self._on_sync_session_cloud)
         self.chk_replay_pipeline.toggled.connect(self._on_replay_toggled)
-        self.cmb_gpu_mode.currentIndexChanged.connect(self._on_gpu_mode_changed)
         self.btn_apply_refresh.clicked.connect(self._on_apply_refresh)
         self.btn_open_refreshed.clicked.connect(self._on_open_refreshed_dashboard)
 
@@ -1596,77 +1535,6 @@ class ProfilePage(QWidget):
         self._cloud_validate_worker = val_worker
         val_worker.start()
 
-    # -- Hardware Acceleration Preferences & GPU Diagnostics ----------------
-
-    def _refresh_gpu_diagnostics(self) -> None:
-        """Load persisted GPU mode and detected hardware diagnostics from desktop.gpu_bootstrap."""
-        if not hasattr(self, "cmb_gpu_mode") or not hasattr(self, "lbl_gpu_diagnostics"):
-            return
-        try:
-            from desktop.gpu_bootstrap import get_gpu_diagnostics, get_gpu_mode
-
-            mode = get_gpu_mode()
-            diag = get_gpu_diagnostics()
-        except Exception as exc:
-            log.debug("Could not load GPU diagnostics: %s", exc)
-            self.lbl_gpu_diagnostics.setText("GPU diagnostics unavailable in this environment.")
-            return
-
-        self.cmb_gpu_mode.blockSignals(True)
-        try:
-            idx = self.cmb_gpu_mode.findData(mode)
-            if idx >= 0:
-                self.cmb_gpu_mode.setCurrentIndex(idx)
-        finally:
-            self.cmb_gpu_mode.blockSignals(False)
-
-        probe = diag.get("probe") or {}
-        effective = str(diag.get("effective_mode") or "unconfigured")
-        profile = str(diag.get("profile") or "unconfigured")
-        primary = str(probe.get("primary_vendor") or "none").upper()
-        vendors = [str(v).upper() for v in (probe.get("vendors") or [])]
-        ds = str(probe.get("display_server") or probe.get("os") or "unknown")
-        has_hw = bool(probe.get("has_hardware_gpu"))
-        nv_ver = probe.get("nvidia_driver_version")
-        fallback_reason = str(diag.get("auto_fallback_reason") or "").strip()
-
-        hw_desc = (
-            f"{', '.join(vendors)} (primary: {primary})"
-            if vendors
-            else "No hardware GPU detected"
-        )
-        if nv_ver:
-            hw_desc += f" · NVIDIA driver {nv_ver}"
-        eff_label = (
-            "Hardware GPU" if effective == "gpu"
-            else ("Software Safe Mode" if effective == "software" else effective)
-        )
-        runtime_renderer = str(diag.get("runtime_renderer") or "").strip()
-        runtime_hw = diag.get("runtime_hw_verified")
-        lines = [
-            f"Active renderer: {eff_label} ({profile})  ·  Display: {ds}",
-            f"Detected graphics: {hw_desc}  ·  Hardware GPU: {'Yes' if has_hw else 'No'}",
-        ]
-        if runtime_renderer:
-            hw_tag = "Hardware verified" if runtime_hw else "Software fallback"
-            lines.append(f"Live WebGL/Canvas GPU: {runtime_renderer} ({hw_tag})")
-        if fallback_reason:
-            lines.append(f"Auto-fallback notice: {fallback_reason}")
-        self.lbl_gpu_diagnostics.setText("\n".join(lines))
-
-    def _on_gpu_mode_changed(self, _index: int) -> None:
-        """Persist the user's Hardware Acceleration preference via desktop.gpu_bootstrap."""
-        mode = str(self.cmb_gpu_mode.currentData() or "auto")
-        try:
-            from desktop.gpu_bootstrap import set_gpu_mode
-            set_gpu_mode(mode)
-            self.lbl_gpu_restart_note.setText("Saved — restart Lytrize to apply.")
-            self.lbl_gpu_restart_note.setVisible(True)
-            self._refresh_gpu_diagnostics()
-        except Exception as exc:
-            log.warning("Failed to save GPU mode %r: %s", mode, exc)
-            QMessageBox.warning(self, "Hardware Acceleration", f"Could not save GPU preference:\n{exc}")
-
     # -- Backup / Restore ---------------------------------------------------
 
     def _on_backup(self) -> None:
@@ -1923,4 +1791,3 @@ class ProfilePage(QWidget):
         self._refresh_user_info()
         target_sid = self.bridge.pop("refresh_target_session_id", None)
         self._populate_sessions_combo(select_session_id=target_sid)
-        self._refresh_gpu_diagnostics()

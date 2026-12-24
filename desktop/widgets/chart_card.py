@@ -89,6 +89,44 @@ def _style_legacy_figure(fig, style, chart_type):
 _RESIZE_GLYPHS = {"right": "\u2502", "bottom": "\u2500", "corner": "\u25e2"}
 
 
+
+def extract_limit_notice(chart_model: Optional[dict]) -> str:
+    """Extract a concise limit/truncation/folding notice from *chart_model*, if any."""
+    if not isinstance(chart_model, dict):
+        return ""
+    display = chart_model.get("display") or {}
+    source = chart_model.get("source") or {}
+    data = chart_model.get("data") or {}
+
+    for candidate in (display.get("notice"), source.get("notice")):
+        if isinstance(candidate, str) and candidate.strip():
+            return candidate.strip()
+
+    diag = source.get("diagnostics")
+    if isinstance(diag, dict):
+        folded = int(diag.get("folded_children") or 0)
+        if folded > 0:
+            return f"Folded {folded} tail item(s) into Other"
+        omitted = int(diag.get("omitted_steps") or diag.get("omitted_stages") or 0)
+        if omitted > 0:
+            return f"{omitted} item(s) omitted by display cap"
+
+    if source.get("truncated"):
+        shown = source.get("shown_rows") or source.get("row_cap")
+        total = source.get("total_rows")
+        if shown and total:
+            return f"Showing top {int(shown):,} of {int(total):,}"
+        return "Display capped for readability"
+
+    # Check if categories/slices folded tail items into "Other (N)"
+    dims = data.get("dimensions") or []
+    for d in dims[-3:]:
+        txt = str(d or "")
+        if txt.startswith("Other (") and txt.endswith(")"):
+            return f"Tail folded into {txt}"
+    return ""
+
+
 class ChartCard(QFrame):
     """A single chart card with title, plot, notes, and actions."""
 
@@ -199,6 +237,22 @@ class ChartCard(QFrame):
         # tab bar and tooltips, so nothing is lost.
         header = QHBoxLayout()
         header.setSpacing(4)
+
+        self.lbl_limit_badge = QLabel("")
+        self.lbl_limit_badge.setObjectName("chart_limit_badge")
+        self.lbl_limit_badge.setStyleSheet(
+            "font-size: 11px; padding: 2px 8px; border-radius: 10px; "
+            "background: rgba(99, 102, 241, 0.14); color: #6366f1;"
+        )
+        _notice = extract_limit_notice(self._chart_model)
+        if _notice:
+            self.lbl_limit_badge.setText(f"ℹ {_notice}")
+            self.lbl_limit_badge.setToolTip(_notice)
+            self.lbl_limit_badge.setVisible(True)
+        else:
+            self.lbl_limit_badge.setVisible(False)
+        header.addWidget(self.lbl_limit_badge)
+
         header.addStretch(1)
 
         self.btn_up = QPushButton("⬆")

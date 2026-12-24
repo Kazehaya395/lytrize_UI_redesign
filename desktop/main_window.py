@@ -17,11 +17,11 @@ import math
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QSize, QTimer
-from PySide6.QtGui import QIcon, QPixmap, QPainter, QPen, QColor, QShortcut, QKeySequence
+from PySide6.QtGui import QActionGroup, QIcon, QPixmap, QPainter, QPen, QColor, QShortcut, QKeySequence
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QStackedWidget, QFrame, QListWidget,
-    QListWidgetItem, QStatusBar, QToolButton,
+    QListWidgetItem, QStatusBar, QToolButton, QMenu,
     QLineEdit, QTextEdit, QPlainTextEdit, QAbstractSpinBox, QComboBox,
 )
 
@@ -143,6 +143,32 @@ class MainWindow(QMainWindow):
         rail_layout.addWidget(self.btn_sidebar_top)
 
         rail_layout.addStretch()
+
+        # Hardware Acceleration button: interactive chip icon pinned next to
+        # the theme toggle; clicking opens a concise Auto / GPU / CPU menu,
+        # hovering shows helper text and live GPU diagnostics.
+        self.btn_gpu_mode = QToolButton()
+        self.btn_gpu_mode.setObjectName("topbar_btn")
+        self.btn_gpu_mode.setIconSize(QSize(20, 20))
+        _gpu_ico = get_icon("hardware.acceleration")
+        if _gpu_ico is not None and not _gpu_ico.isNull():
+            self.btn_gpu_mode.setIcon(_gpu_ico)
+        self.btn_gpu_mode.setPopupMode(QToolButton.InstantPopup)
+        self.btn_gpu_mode.setStyleSheet("QToolButton::menu-indicator { image: none; width: 0px; }")
+        self._gpu_menu = QMenu(self.btn_gpu_mode)
+        self._gpu_action_group = QActionGroup(self._gpu_menu)
+        self._gpu_action_group.setExclusive(True)
+        self._gpu_actions = {}
+        for _label, _mode in (("Auto", "auto"), ("GPU", "force_gpu"), ("CPU", "software")):
+            _act = self._gpu_menu.addAction(_label)
+            _act.setCheckable(True)
+            _act.setData(_mode)
+            _act.triggered.connect(lambda checked=False, m=_mode: self._on_gpu_mode_selected(m))
+            self._gpu_action_group.addAction(_act)
+            self._gpu_actions[_mode] = _act
+        self.btn_gpu_mode.setMenu(self._gpu_menu)
+        rail_layout.addWidget(self.btn_gpu_mode)
+        self._refresh_gpu_controls()
 
         # Theme toggle: pinned to the extreme top-right corner, one global
         # instance, always visible regardless of page or sidebar state.
@@ -387,6 +413,83 @@ class MainWindow(QMainWindow):
                 self.setUpdatesEnabled(True)
 
         QTimer.singleShot(0, _apply)
+
+    def _build_gpu_tooltip(self, diag: dict | None = None) -> str:
+        """Build hover tooltip combining helper text and live GPU diagnostics."""
+        lines = [
+            "Hardware Acceleration",
+            "Choose how Lytrize renders charts and the Board Canvas.",
+            "Auto GPU detects NVIDIA, AMD, and Intel graphics automatically and "
+            "falls back to Software Safe Mode after consecutive GPU crashes. "
+            "Changes take effect on restart.",
+        ]
+        if isinstance(diag, dict):
+            probe = diag.get("probe") or {}
+            effective = str(diag.get("effective_mode") or "unconfigured")
+            profile = str(diag.get("profile") or "unconfigured")
+            primary = str(probe.get("primary_vendor") or "none").upper()
+            vendors = [str(v).upper() for v in (probe.get("vendors") or [])]
+            ds = str(probe.get("display_server") or probe.get("os") or "unknown")
+            has_hw = bool(probe.get("has_hardware_gpu"))
+            nv_ver = probe.get("nvidia_driver_version")
+            fallback_reason = str(diag.get("auto_fallback_reason") or "").strip()
+            hw_desc = f"{', '.join(vendors)} (primary: {primary})" if vendors else "No hardware GPU detected"
+            if nv_ver:
+                hw_desc += f" · NVIDIA driver {nv_ver}"
+            eff_label = (
+                "Hardware GPU" if effective == "gpu"
+                else ("Software Safe Mode" if effective == "software" else effective)
+            )
+            lines.append("")
+            lines.append(f"Active renderer: {eff_label} ({profile}) · Display: {ds}")
+            lines.append(f"Detected graphics: {hw_desc} · Hardware GPU: {'Yes' if has_hw else 'No'}")
+            runtime_renderer = str(diag.get("runtime_renderer") or "").strip()
+            if runtime_renderer:
+                hw_tag = "Hardware verified" if diag.get("runtime_hw_verified") else "Software fallback"
+                lines.append(f"Live WebGL/Canvas GPU: {runtime_renderer} ({hw_tag})")
+            if fallback_reason:
+                lines.append(f"Auto-fallback notice: {fallback_reason}")
+        return "\n".join(lines)
+
+    def _refresh_gpu_controls(self) -> None:
+        """Sync top-bar Hardware Acceleration icon menu and hover tooltip."""
+        if not hasattr(self, "btn_gpu_mode"):
+            return
+        try:
+            from desktop.gpu_bootstrap import get_gpu_diagnostics, get_gpu_mode
+
+            mode = get_gpu_mode()
+            diag = get_gpu_diagnostics()
+        except Exception as exc:
+            log.debug("Could not load GPU diagnostics: %s", exc)
+            tip = self._build_gpu_tooltip(None) + "\n\nGPU diagnostics unavailable in this environment."
+            self.btn_gpu_mode.setToolTip(tip)
+            return
+
+        for m, act in getattr(self, "_gpu_actions", {}).items():
+            act.blockSignals(True)
+            act.setChecked(m == mode)
+            act.blockSignals(False)
+
+        mode_label = {"auto": "Auto", "force_gpu": "GPU", "software": "CPU"}.get(mode, mode)
+        tip = f"Mode: {mode_label}\n" + self._build_gpu_tooltip(diag)
+        self.btn_gpu_mode.setToolTip(tip)
+
+    def _on_gpu_mode_selected(self, mode: str) -> None:
+        """Persist Hardware Acceleration mode selected from the icon menu."""
+        mode = str(mode or "auto")
+        label = {"auto": "Auto", "force_gpu": "GPU", "software": "CPU"}.get(mode, mode)
+        try:
+            from desktop.gpu_bootstrap import set_gpu_mode
+
+            set_gpu_mode(mode)
+            self._refresh_gpu_controls()
+            if hasattr(self, "status") and self.status is not None:
+                self.status.showMessage(f"Hardware Acceleration ({label}) saved — restart Lytrize to apply.", 5000)
+        except Exception as exc:
+            log.warning("Failed to save GPU mode %r: %s", mode, exc)
+            if hasattr(self, "status") and self.status is not None:
+                self.status.showMessage(f"Could not save GPU preference: {exc}", 5000)
 
     def _toggle_sidebar(self) -> None:
         """Toggle sidebar visibility."""
@@ -668,6 +771,8 @@ class MainWindow(QMainWindow):
                     "_export_inputs_worker",
                     "_autoload_worker",
                     "_dash_cloud_worker",
+                    "_dash_cloud_read_worker",
+                    "_dash_compose_worker",
                     "_import_worker",
                     "_cloud_sync_worker",
                     "_cloud_read_worker",

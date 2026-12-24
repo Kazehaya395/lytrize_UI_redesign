@@ -55,6 +55,7 @@ ICON_PATHS: dict[str, str] = {
     "data.database": "Data Studio/Database.png",
     "studio.excel_sheets": "Data Studio/Tabs/Excel Sheets.png",
     "studio.column_classification": "Data Studio/Tabs/Column Classification.png",
+    "studio.descriptive_overview": "Visual Lab/Descriptive.png",
     "studio.column_manager": "Data Studio/Tabs/Column Manager.png",
     "studio.metrics": "Data Studio/Tabs/Metrics.png",
     "studio.data_cleaner": "Data Studio/Tabs/Data Cleaner.png",
@@ -84,6 +85,7 @@ ICON_PATHS: dict[str, str] = {
     "vault.sync": "Lytrize main pages left bar/Sync.png",
     "vault.session_packages": "Vault & Sync/Session Packages.png",
     "vault.data_location": "Vault & Sync/Data Location.png",
+    "hardware.acceleration": "Lytrize main pages left bar/Hardware Acceleration.png",
 
     # -- Lytrize Hub KPIs --
     "hub.kpi_sessions": "Lytrize Hub page KPIs/Session Saved.png",

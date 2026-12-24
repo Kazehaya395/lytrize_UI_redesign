@@ -163,10 +163,7 @@ class TimeSeriesSettings(StatisticalSettings):
             AGGS, AGGS[0], self._on_dual_agg)
         flow.add_section(box)
 
-        pals = list(self._palette_names or ['Default'])
-        box, self._combo_palette = self._combo_section(
-            '\U0001f3a8 Palette', '', pals, pals[0], self._on_palette)
-        flow.add_section(box)
+        self._pending.setdefault('palette', self._layout_opts.get('palette') or 'Auto (Theme)')
 
         rl.addWidget(flow)
         rl.addStretch()
@@ -192,7 +189,7 @@ class TimeSeriesSettings(StatisticalSettings):
             if self._combo_dual is not None:
                 self._pending['dual_y_ts'] = list(self._combo_dual.current_selected())
             self._on_dual_agg(self._combo_dualagg.currentText())
-            self._on_palette(self._combo_palette.currentText())
+            self._sync_dual_y_controls()
         except Exception:
             pass
 
@@ -217,9 +214,21 @@ class TimeSeriesSettings(StatisticalSettings):
         self._pending['agg'] = str(text)
         self._mark_dirty(emit=True)
 
+    def _sync_dual_y_controls(self):
+        """Enable secondary-axis controls only when Secondary Y-Axis is non-empty."""
+        has_dual = bool(self._pending.get('dual_y_ts'))
+        for attr in ('_combo_dualagg', '_le_y2'):
+            w = getattr(self, attr, None)
+            if w is not None:
+                try:
+                    w.setEnabled(has_dual)
+                except RuntimeError:
+                    pass
+
     def _on_dual(self, cols):
         """Handle the dual event."""
         self._pending['dual_y_ts'] = self._norm_cols(cols)
+        self._sync_dual_y_controls()
         self._mark_dirty(emit=True)
 
     def _on_dual_agg(self, text):
@@ -338,12 +347,31 @@ class TimeSeriesSettings(StatisticalSettings):
             lambda t: self._set_layout(line_fill=t))
         self._add_option_row(root, grid_row('Fill', self._cb_lfill))
 
+        self._cb_lstyle = QComboBox()
+        cap_widget(self._cb_lstyle, 200)
+        self._cb_lstyle.addItems(['solid', 'dashed', 'dotted'])
+        self._cb_lstyle.setCurrentText(str(self._layout_opts.get('line_style', 'solid') or 'solid'))
+        self._cb_lstyle.currentTextChanged.connect(lambda t: self._set_layout(discrete=True, line_style=t))
+        self._add_option_row(root, grid_row('Line style', self._cb_lstyle, row_key='line_style'))
+
+        ms = slider_with_readout(2, 16, int(self._layout_opts.get('marker_size', 6)))
+        self._ms_spin = ms._as_spin
+        self._ms_spin.valueChanged.connect(lambda v: self._set_layout(marker_size=int(v)))
+        self._add_option_row(root, grid_row('Marker size', ms, row_key='marker_size'))
+        self._ck_markers.toggled.connect(lambda v: self._ms_spin.setEnabled(bool(v)))
+        self._ms_spin.setEnabled(bool(self._ck_markers.isChecked()))
+
+        self._ck_connect_nulls = QCheckBox('Connect gaps')
+        self._ck_connect_nulls.setChecked(bool(self._layout_opts.get('connect_nulls', False)))
+        self._ck_connect_nulls.toggled.connect(lambda v: self._set_layout(connect_nulls=bool(v)))
+        self._add_option_row(root, self._check_row(self._ck_connect_nulls, row_key='connect_nulls'))
+
     _mask_number_format = False
 
     def build_layout(self):
         """The shared Layout tab plus the line options, minus the bar rows."""
         root = super().build_layout()
-        masked = ("Bar mode", "Bar gap", "Units", "Decimals") if self._mask_number_format else ("Bar mode", "Bar gap")
+        masked = ("Bar mode", "Bar gap", "bar_opacity", "Units", "Decimals") if self._mask_number_format else ("Bar mode", "Bar gap", "bar_opacity")
         self._mask_rows(root, masked)
         try:
             y_row = self._le_y.parentWidget()
@@ -360,3 +388,46 @@ class TimeSeriesSettings(StatisticalSettings):
             pass
         self._add_line_rows(root)
         return root
+
+    def prefill_layout(self, values):
+        super().prefill_layout(values)
+        cb = getattr(self, '_cb_lstyle', None)
+        if cb is not None:
+            try:
+                cb.blockSignals(True)
+                cb.setCurrentText(str(self._layout_opts.get('line_style', 'solid') or 'solid'))
+                cb.blockSignals(False)
+            except Exception:
+                pass
+        ck = getattr(self, '_ck_connect_nulls', None)
+        if ck is not None:
+            try:
+                ck.blockSignals(True)
+                ck.setChecked(bool(self._layout_opts.get('connect_nulls', False)))
+                ck.blockSignals(False)
+            except Exception:
+                pass
+        ms_spin = getattr(self, '_ms_spin', None)
+        ck_markers = getattr(self, '_ck_markers', None)
+        if ms_spin is not None and ck_markers is not None:
+            try:
+                ms_spin.setEnabled(bool(ck_markers.isChecked()))
+            except RuntimeError:
+                pass
+
+    def collect_layout(self):
+        opts = super().collect_layout()
+        cb = getattr(self, '_cb_lstyle', None)
+        if cb is not None:
+            try:
+                opts['line_style'] = str(cb.currentText() or 'solid')
+            except Exception:
+                pass
+        ck = getattr(self, '_ck_connect_nulls', None)
+        if ck is not None:
+            try:
+                opts['connect_nulls'] = bool(ck.isChecked())
+            except Exception:
+                pass
+        self._layout_opts.update(opts)
+        return dict(self._layout_opts)

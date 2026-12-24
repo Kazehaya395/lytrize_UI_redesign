@@ -154,12 +154,7 @@ class LineAreaSettings(StatisticalSettings):
             pass
         flow.add_section(box)
 
-        box, self._combo_area_mode = self._combo_section(
-            "Chart Mode", "Line or filled Area using the colour palette",
-            AREA_MODES, self._pending.get("area_mode") or AREA_MODES[0],
-            self._on_gen_area_mode,
-        )
-        flow.add_section(box)
+        self._pending.setdefault("area_mode", self._layout_opts.get("area_mode") or AREA_MODES[0])
 
         box, self._combo_agg = self._combo_section(
             "Aggregation", "How to combine values at each X point",
@@ -215,11 +210,7 @@ class LineAreaSettings(StatisticalSettings):
         )
         flow.add_section(box)
 
-        pals = list(self._palette_names or ["Default"])
-        box, self._combo_palette = self._combo_section(
-            "\U0001f3a8 Palette", "", pals, pals[0], self._on_palette,
-        )
-        flow.add_section(box)
+        self._pending.setdefault("palette", self._layout_opts.get("palette") or "Auto (Theme)")
 
         rl.addWidget(flow)
         rl.addStretch()
@@ -233,14 +224,12 @@ class LineAreaSettings(StatisticalSettings):
             if self._combo_metrics is not None:
                 self._pending["y"] = list(self._combo_metrics.current_selected())
             self._on_color_col(self._combo_color.currentText())
-            self._on_gen_area_mode(self._combo_area_mode.currentText())
             self._on_agg(self._combo_agg.currentText())
             self._on_sort(self._combo_sort.currentText())
             self._on_topn(self._spin_topn.value())
             if self._combo_dual is not None:
                 self._pending["dual_y"] = list(self._combo_dual.current_selected())
             self._on_dual_agg(self._combo_dualagg.currentText())
-            self._on_palette(self._combo_palette.currentText())
             self._update_split_hint()
         except Exception:
             log.exception("Failed to sync pending line/area settings")
@@ -445,7 +434,7 @@ class LineAreaSettings(StatisticalSettings):
     def build_layout(self):
         """Build layout."""
         root = super().build_layout()
-        self._mask_rows(root, ("Bar mode", "Bar gap"))
+        self._mask_rows(root, ("bar_mode", "bar_gap", "bar_opacity"))
 
         # Add Y-axis (right) directly below Y-axis (left), matching CategoricalSettings.
         try:
@@ -513,7 +502,7 @@ class LineAreaSettings(StatisticalSettings):
 
         self._ck_markers = QCheckBox("Markers")
         self._ck_markers.setChecked(bool(self._layout_opts.get("show_markers", True)))
-        self._ck_markers.toggled.connect(lambda v: self._set_layout(discrete=True, show_markers=bool(v)))
+        self._ck_markers.toggled.connect(self._on_markers_toggled)
         self._add_option_row(root, self._check_row(self._ck_markers))
 
         ms = slider_with_readout(2, 16, int(self._layout_opts.get("marker_size", 6)))
@@ -529,8 +518,40 @@ class LineAreaSettings(StatisticalSettings):
         self._ck_cnulls.setToolTip("Draw continuous lines across missing data points")
         self._ck_cnulls.toggled.connect(lambda v: self._set_layout(discrete=True, connect_nulls=bool(v)))
         self._add_option_row(root, self._check_row(self._ck_cnulls))
+        self._sync_line_area_controls()
 
         return root
+
+    def _sync_line_area_controls(self):
+        """Sync mode-dependent Area, Marker, and Secondary Y-Axis controls."""
+        mode = str(self._layout_opts.get("area_mode") or AREA_MODES[0]).strip().lower()
+        is_area = mode != "line"
+        for attr in ("_aop_spin", "_ck_agrad"):
+            w = getattr(self, attr, None)
+            if w is not None:
+                try:
+                    w.setEnabled(is_area)
+                except RuntimeError:
+                    pass
+        mk = getattr(self, "_ck_markers", None)
+        ms = getattr(self, "_ms_spin", None)
+        if mk is not None and ms is not None:
+            try:
+                ms.setEnabled(bool(mk.isChecked()))
+            except RuntimeError:
+                pass
+        has_dual = bool(self._pending.get("dual_y"))
+        for attr in ("_combo_dualagg", "_le_y2"):
+            w = getattr(self, attr, None)
+            if w is not None:
+                try:
+                    w.setEnabled(has_dual)
+                except RuntimeError:
+                    pass
+
+    def _on_markers_toggled(self, v: bool):
+        self._set_layout(discrete=True, show_markers=bool(v))
+        self._sync_line_area_controls()
 
     def prefill_layout(self, opts):
         """Perform prefill layout."""

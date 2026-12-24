@@ -254,57 +254,6 @@ def suggest_formula_completions(
     return [item for _, _, _, item in scored[:limit]]
 
 
-_SQL_ALIAS_STOPWORDS = frozenset({
-    "where", "on", "using", "left", "right", "inner", "outer", "full", "cross",
-    "join", "group", "order", "limit", "having", "union", "except", "intersect",
-    "set", "values", "into", "select", "from", "and", "or", "as",
-})
-_SQL_FROM_JOIN_ALIAS_RE = re.compile(
-    r'\b(?:FROM|JOIN)\s+("[^"]+"|`[^`]+`|[A-Za-z_][A-Za-z0-9_]*)'
-    r"(?:\s+(?:AS\s+)?([A-Za-z_][A-Za-z0-9_]*))?",
-    re.IGNORECASE,
-)
-
-
-def extract_sql_table_aliases(sql_text: str, tables: Sequence[str]) -> Dict[str, str]:
-    """Map lowercased table aliases (e.g. ``d`` -> ``daily_data``) found in FROM/JOIN clauses."""
-    tbl_by_low = {str(t).strip().lower(): str(t).strip() for t in tables if str(t or "").strip()}
-    aliases: Dict[str, str] = {}
-    for m in _SQL_FROM_JOIN_ALIAS_RE.finditer(sql_text or ""):
-        raw_tbl = (m.group(1) or "").strip().strip('"`')
-        real_tbl = tbl_by_low.get(raw_tbl.lower())
-        if not real_tbl:
-            continue
-        raw_alias = (m.group(2) or "").strip()
-        if raw_alias and raw_alias.lower() not in _SQL_ALIAS_STOPWORDS:
-            aliases[raw_alias.lower()] = real_tbl
-    return aliases
-
-
-def build_sql_join_starter(
-    left_table: str,
-    right_table: str,
-    left_key: str = "",
-    right_key: str = "",
-) -> str:
-    """Return a clean, ready-to-run LEFT JOIN SQL template between two tables."""
-    lt = _quote_sql_ident(left_table or "TableA")
-    rt = _quote_sql_ident(right_table or "TableB")
-    la = (re.sub(r"[^A-Za-z]", "", left_table or "a")[:1] or "a").lower()
-    ra = (re.sub(r"[^A-Za-z]", "", right_table or "b")[:1] or "b").lower()
-    if ra == la:
-        ra = f"{ra}2"
-    lk = _quote_sql_ident(left_key or "Id")
-    rk = _quote_sql_ident(right_key or left_key or "Id")
-    return (
-        f"SELECT {la}.*, {ra}.*\n"
-        f"FROM {lt} AS {la}\n"
-        f"LEFT JOIN {rt} AS {ra}\n"
-        f"  ON {la}.{lk} = {ra}.{rk}\n"
-        f"LIMIT 100"
-    )
-
-
 def suggest_sql_completions(
     text_before_cursor: str,
     *,
@@ -320,16 +269,11 @@ def suggest_sql_completions(
 
     scored: List[Tuple[int, int, str, CompletionItem]] = []
 
-    # Extract table aliases like `FROM daily_data d` / `LEFT JOIN hourly_data AS h`
-    alias_map = extract_sql_table_aliases(before, tables)
-
-    # Case A: Qualified `TableName.<col>` or `alias.<col>`
+    # Case A: Qualified `TableName.<col>`
     m_dot = _QUALIFIED_DOT_RE.search(before)
     if m_dot:
         raw_tbl = m_dot.group(1).strip().strip('"`')
-        matched_tbl = alias_map.get(raw_tbl.lower()) or next(
-            (t for t in tables if t.lower() == raw_tbl.lower()), None
-        )
+        matched_tbl = next((t for t in tables if t.lower() == raw_tbl.lower()), None)
         if matched_tbl is not None:
             for col_name, dtype in table_columns.get(matched_tbl, ()):
                 if not col_name:
@@ -498,11 +442,37 @@ def build_sql_starter_snippet(
     return f"SELECT *\nFROM {tbl}\nLIMIT 100"
 
 
+def clamp_popup_position(
+    x: int,
+    y: int,
+    cursor_top_y: int,
+    pop_w: int,
+    pop_h: int,
+    avail_left: int,
+    avail_top: int,
+    avail_right: int,
+    avail_bottom: int,
+) -> Tuple[int, int]:
+    """Clamp autocomplete popup coordinates within available screen bounds.
+
+    Flips the popup above ``cursor_top_y`` when extending below ``avail_bottom``
+    and clamps horizontally to ``[avail_left, avail_right - pop_w]``.
+    """
+    max_x = max(avail_left, avail_right - pop_w)
+    clamped_x = max(avail_left, min(x, max_x))
+    if y + pop_h > avail_bottom:
+        flipped_y = cursor_top_y - pop_h - 4
+        clamped_y = max(avail_top, flipped_y)
+    else:
+        clamped_y = max(avail_top, y)
+    return int(clamped_x), int(clamped_y)
+
+
 # ── Qt Popup Widget (lazy-imported so pure helpers work headless) ────────────
 
 try:
     from PySide6.QtCore import QEvent, QObject, QPoint, Qt
-    from PySide6.QtGui import QTextCursor
+    from PySide6.QtGui import QGuiApplication, QTextCursor
     from PySide6.QtWidgets import QListWidget, QListWidgetItem, QPlainTextEdit
 
     class SchemaCodeCompleter(QObject):
@@ -573,25 +543,18 @@ try:
             pos = self._editor.viewport().mapToGlobal(
                 QPoint(rect.left(), rect.bottom() + 4)
             )
-            cursor_top = self._editor.viewport().mapToGlobal(
+            top_pos = self._editor.viewport().mapToGlobal(
                 QPoint(rect.left(), rect.top())
             )
             row_h = max(24, self._popup.sizeHintForRow(0) + 4)
             pop_h = min(220, row_h * min(len(items), 8) + 8)
             pop_w = min(460, max(320, self._editor.width() - 24))
-            screen = self._editor.screen()
+            screen = QGuiApplication.screenAt(pos) or QGuiApplication.primaryScreen()
             if screen is not None:
                 avail = screen.availableGeometry()
                 cx, cy = clamp_popup_position(
-                    pos.x(),
-                    pos.y(),
-                    cursor_top.y(),
-                    pop_w,
-                    pop_h,
-                    avail.left(),
-                    avail.top(),
-                    avail.right(),
-                    avail.bottom(),
+                    pos.x(), pos.y(), top_pos.y(), pop_w, pop_h,
+                    avail.left(), avail.top(), avail.right() + 1, avail.bottom() + 1,
                 )
                 pos = QPoint(cx, cy)
             self._popup.resize(pop_w, pop_h)
@@ -638,10 +601,6 @@ try:
                 if key == Qt.Key.Key_Space and (mods & Qt.KeyboardModifier.ControlModifier):
                     self.trigger(force=True)
                     return True
-                # Let Ctrl+Enter / Ctrl+Return pass through to execute query/preview
-                if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and (mods & Qt.KeyboardModifier.ControlModifier):
-                    self.hide_popup()
-                    return False
                 if self._popup.isVisible():
                     if key in (Qt.Key.Key_Down,):
                         nxt = (self._popup.currentRow() + 1) % self._popup.count()
@@ -681,31 +640,3 @@ try:
 
 except ImportError:
     SchemaCodeCompleter = None  # type: ignore[assignment,misc]
-
-
-def clamp_popup_position(
-    pos_x: int,
-    pos_y: int,
-    cursor_top_y: int,
-    pop_w: int,
-    pop_h: int,
-    avail_left: int,
-    avail_top: int,
-    avail_right: int,
-    avail_bottom: int,
-) -> Tuple[int, int]:
-    """Clamp autocomplete popup coordinates within available screen bounds.
-
-    Flips the popup above the cursor if placing it below would overflow the
-    bottom edge of the screen.
-    """
-    x = min(max(pos_x, avail_left), max(avail_left, avail_right - pop_w))
-    y = pos_y
-    if y + pop_h > avail_bottom:
-        above_y = cursor_top_y - pop_h - 4
-        if above_y >= avail_top:
-            y = above_y
-        else:
-            y = max(avail_top, avail_bottom - pop_h)
-    y = max(avail_top, y)
-    return int(x), int(y)

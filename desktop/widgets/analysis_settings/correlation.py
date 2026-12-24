@@ -133,7 +133,7 @@ class CorrelationSettings(StatisticalSettings):
         # change.
         """Collect values."""
         try:
-            return {'x': list(self._pending.get('x') or [])}
+            return {'x': list(self._pending.get('x') or []), 'method': str(self._pending.get('method') or 'Pearson'), 'triangle': str(self._pending.get('triangle') or 'Full')}
         except Exception:
             return {'x': []}
 
@@ -166,6 +166,34 @@ class CorrelationSettings(StatisticalSettings):
         nl.addWidget(self._combo_columns)
         nl.addStretch()
         flow.add_section(section_box('Columns', nbody, 'Two or more numeric columns'))
+        # -- Correlation method (Pearson / Spearman) ------------------------
+        meth_body = QWidget()
+        ml = QVBoxLayout(meth_body)
+        ml.setContentsMargins(0, 0, 0, 0)
+        ml.setSpacing(HINT_GAP)
+        self._combo_method = QComboBox()
+        cap_widget(self._combo_method, GEN_W)
+        self._combo_method.addItems(['Pearson', 'Spearman'])
+        cur_m = str(self._pending.get('method') or 'Pearson')
+        self._combo_method.setCurrentText(cur_m if cur_m in ('Pearson', 'Spearman') else 'Pearson')
+        self._combo_method.currentTextChanged.connect(lambda t: (self._pending.__setitem__('method', t), self._mark_dirty(emit=True)))
+        ml.addWidget(self._combo_method)
+        ml.addStretch()
+        flow.add_section(section_box('Method', meth_body, 'Linear (Pearson) or rank (Spearman)'))
+        # -- Triangle view (Full / Lower / Upper) ---------------------------
+        tri_body = QWidget()
+        tl = QVBoxLayout(tri_body)
+        tl.setContentsMargins(0, 0, 0, 0)
+        tl.setSpacing(HINT_GAP)
+        self._combo_triangle = QComboBox()
+        cap_widget(self._combo_triangle, GEN_W)
+        self._combo_triangle.addItems(['Full', 'Lower', 'Upper'])
+        cur_tri = str(self._pending.get('triangle') or 'Full')
+        self._combo_triangle.setCurrentText(cur_tri if cur_tri in ('Full', 'Lower', 'Upper') else 'Full')
+        self._combo_triangle.currentTextChanged.connect(lambda t: (self._pending.__setitem__('triangle', t), self._mark_dirty(emit=True)))
+        tl.addWidget(self._combo_triangle)
+        tl.addStretch()
+        flow.add_section(section_box('Triangle', tri_body, 'Show full matrix or half-triangle'))
         # -- Slot 3: Palette is deliberately NOT built --------------------
         # The old _WIDGET_SPEC listed a palette for correlation, but it was a
         # DEAD control there too: the old display layer unconditionally wrote
@@ -310,8 +338,10 @@ class CorrelationSettings(StatisticalSettings):
         self._ck_border.toggled.connect(lambda v: self._set_layout(show_border=bool(v)))
         rr.addWidget(self._check_row(self._ck_border))
         _u_row, _d_row = self._build_number_format_rows()
-        rr.addWidget(_u_row)
-        rr.addWidget(_d_row)
+        if not getattr(self, '_mask_units', True):
+            rr.addWidget(_u_row)
+        if not getattr(self, '_mask_decimals_for_precision', True):
+            rr.addWidget(_d_row)
         rr.addStretch()
         cl.addWidget(left, stretch=1)
         cl.addWidget(right, stretch=1)
@@ -390,9 +420,9 @@ class CorrelationSettings(StatisticalSettings):
                     w.blockSignals(False)
             except Exception:
                 pass
-        for attr, key, dflt in (("_sw_cbtc", "colorbar_tick_color", "#94a3b8"),
-                                ("_sw_cbtclr", "colorbar_title_color", "#cbd5e1"),
-                                ("_sw_ann", "heatmap_annotation_color", "#ffffff")):
+        for attr, key, dflt in (("_sw_cbtc", "colorbar_tick_color", "auto"),
+                                ("_sw_cbtclr", "colorbar_title_color", "auto"),
+                                ("_sw_ann", "heatmap_annotation_color", "auto")):
             try:
                 w = getattr(self, attr, None)
                 if w is not None and hasattr(w, "_retint"):
@@ -420,6 +450,6 @@ class CorrelationSettings(StatisticalSettings):
         the font handling applies here too.
         """
         root = super().build_typography()
-        self._mask_rows(root, ("Title size", "Title color",
-                               "Legend size", "Legend color"))
+        self._mask_rows(root, ("axis_title_size", "axis_title_color",
+                               "legend_item_size", "legend_item_color"))
         return root

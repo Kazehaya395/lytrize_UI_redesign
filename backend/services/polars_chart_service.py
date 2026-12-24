@@ -30,6 +30,7 @@ from services._chart_helpers import (
     _interp_hex_color,
     _number_format,
     _numeric_values_expr,
+    _is_auto_palette,
     _palette,
     _robust_colour_bounds,
     _sample_colorscale_stops,
@@ -224,7 +225,7 @@ def _explicit_top_n(raw) -> bool:
 def _resolve_top_n(raw) -> Optional[int]:
     """Turn the stored Top N setting into a fold count, or None for all.
 
-    ``0``/absent/unparseable -> Auto (fold to AUTO_TOP_N_CAP).
+    ``0``/absent/unparseable -> None (show all categories without capping).
     A positive int          -> that many named slices, plus an Other bucket.
     A negative int or "all" -> None, i.e. show every category.
 
@@ -242,14 +243,14 @@ def _resolve_top_n(raw) -> Optional[int]:
         value = 0
     if value < 0:
         return None
-    return AUTO_TOP_N_CAP if value == 0 else value
+    return None if value == 0 else value
 
 
 _SORTS = {
     "value (desc)": "value_desc", "value ↓": "value_desc",
     "value (asc)": "value_asc", "value ↑": "value_asc",
-    "category (a-z)": "category_asc", "category a→z": "category_asc",
-    "category (z-a)": "category_desc", "category z→a": "category_desc",
+    "category (a-z)": "category_asc", "category a→z": "category_asc", "cat_asc": "category_asc",
+    "category (z-a)": "category_desc", "category z→a": "category_desc", "cat_desc": "category_desc",
 }
 
 log = logging.getLogger(__name__)
@@ -284,12 +285,12 @@ def _heatmap_display_options(layout: Optional[dict], typography: Optional[dict],
     scale = colorscale if colorscale is not None else pick(
         "heatmap_colorscale", "RdBu")
 
-    annotation_size = pick("heatmap_annotation_size", 10)
-    # A stored 10 is the untouched default, so the typography value wins --
-    # this is the same "10 means unset" rule the live-preview path uses.
-    if annotation_size in (None, 10, "10"):
+    raw_ann_size = layout.get("heatmap_annotation_size") if "heatmap_annotation_size" in layout else None
+    if raw_ann_size is not None:
+        annotation_size = raw_ann_size
+    else:
         annotation_size = (typography.get("value_label_size")
-                           or annotation_size or 10)
+                           or prev_labels.get("font_size") or 10)
 
     annotation_color = pick("heatmap_annotation_color", None)
     if not annotation_color:
@@ -388,6 +389,7 @@ def _display(layout: Optional[dict], typography: Optional[dict], palette) -> dic
         else 600,
         "text_color": typography.get("axis_tick_color", "auto"),
         "palette": palette,
+        "palette_mode": "auto" if _is_auto_palette((layout or {}).get("palette")) else "custom",
         "chart_background": "transparent",
         "legend": {
             "show": True,
@@ -664,10 +666,13 @@ def build_categorical_charts(dataset: PolarsDataset, config: dict, *,
     sort = _SORTS.get(str(config.get("sort_by", "Value (Desc)")).lower(),
                       _SORTS.get(str(config.get("sort", "Value ↓")).lower(),
                                  "value_desc"))
-    # Bars get the same fold, but their legend is per-series rather than
-    # per-category, so the reason here is axis readability, not legend
-    # paging: 233 bar labels cannot be drawn without overlap.
-    top_n = _resolve_top_n(config.get("top_n", 0))
+    # Top N = 0 means show all categories; positive N folds the tail into
+    # Other (N) using the exact source-row aggregate.
+    _raw_cat_top_n = config.get("top_n", 0)
+    try:
+        top_n = int(_raw_cat_top_n) if int(_raw_cat_top_n or 0) > 0 else None
+    except (TypeError, ValueError):
+        top_n = None
 
     direction = str(config.get("direction", "Vertical (Column chart)"))
     horizontal = "horizontal" in direction.lower()
@@ -846,6 +851,7 @@ def build_statistical_charts(dataset: PolarsDataset, config: dict, *,
                 "x_title": (layout or {}).get("x_label") or x_title,
                 "y_title": (layout or {}).get("y_label") or y_title,
                 "bar_mode": str((layout or {}).get("bar_mode", "group")).lower(),
+                "bar_opacity": max(0.2, min(1.0, float((layout or {}).get("bar_opacity", 0.75) or 0.75))),
             })
             models.append(make_chart_model(
                 uid=str(uuid.uuid4()), chart_type="categorical",
@@ -888,6 +894,7 @@ def build_statistical_charts(dataset: PolarsDataset, config: dict, *,
         "x_title": (layout or {}).get("x_label") or x_title,
         "y_title": (layout or {}).get("y_label") or y_title,
         "bar_mode": str((layout or {}).get("bar_mode", "group")).lower(),
+        "bar_opacity": max(0.2, min(1.0, float((layout or {}).get("bar_opacity", 0.75) or 0.75))),
     })
     return [make_chart_model(
         uid=str(uuid.uuid4()), chart_type="categorical",
@@ -920,9 +927,16 @@ def build_correlation_chart(dataset: PolarsDataset, config: dict, *,
         if name in schema and name != dataset.row_id and schema[name].is_numeric()))
     if len(columns) < 2:
         return None
-    expressions = [pl.col(name).cast(pl.Float64, strict=False)
-                   .fill_nan(None).alias(f"__c{i}")
-                   for i, name in enumerate(columns)]
+    corr_method = str(config.get("method") or "pearson").strip().lower()
+    triangle = str(config.get("triangle") or "full").strip().lower()
+    if corr_method == "spearman":
+        expressions = [pl.col(name).cast(pl.Float64, strict=False)
+                       .fill_nan(None).rank(method="average").alias(f"__c{i}")
+                       for i, name in enumerate(columns)]
+    else:
+        expressions = [pl.col(name).cast(pl.Float64, strict=False)
+                       .fill_nan(None).alias(f"__c{i}")
+                       for i, name in enumerate(columns)]
     typed = dataset.frame.select(expressions)
     correlation_expressions = [
         pl.corr(pl.col(f"__c{i}"), pl.col(f"__c{j}")).alias(f"r{i}_{j}")
@@ -935,6 +949,10 @@ def build_correlation_chart(dataset: PolarsDataset, config: dict, *,
         for column_index, column_name in enumerate(columns):
             value = correlation_row[value_index]
             value_index += 1
+            if triangle == "lower" and column_index > row_index:
+                value = None
+            elif triangle == "upper" and column_index < row_index:
+                value = None
             values.append([column_name, row_name, _json_scalar(value)])
 
     palette = _palette(config.get("palette"))
@@ -1505,10 +1523,10 @@ def build_data_table_chart(dataset: PolarsDataset, config: dict, *,
         table_theme = "light"
 
     table_display = {
-        "table_font_size": int(layout.get("table_font_size", 12)),
+        "table_font_size": int(layout.get("table_font_size", 11)),
         "table_header_font_size": int(layout.get("table_header_font_size", 12)),
-        "table_row_height": int(layout.get("table_row_height", 30)),
-        "table_header_height": int(layout.get("table_header_height", 34)),
+        "table_row_height": int(layout.get("table_row_height", 28)),
+        "table_header_height": int(layout.get("table_header_height", 32)),
         "table_header_labels": dict(layout.get("table_header_labels") or {}) if isinstance(layout.get("table_header_labels"), dict) else {},
         "show_border": bool(layout.get("show_border", False)),
         "table_index_align": str(layout.get("table_index_align", "left")),
@@ -1516,11 +1534,11 @@ def build_data_table_chart(dataset: PolarsDataset, config: dict, *,
         "table_number_format": str(layout.get("table_number_format", ",.2f")),
         "number_format": _number_format(layout),
         "table_font_color": str(layout.get("table_font_color", "auto")),
-        "table_header_color": str(layout.get("table_header_color", "#6163df")),
+        "table_header_color": str(layout.get("table_header_color", "#4f46e5")),
         "table_stripe_even_color": str(layout.get("table_stripe_even_color", "auto")),
         "table_stripe_odd_color": str(layout.get("table_stripe_odd_color", "auto")),
         "table_heat_enabled": bool(layout.get("table_heat_enabled", False)),
-        "table_heat_color": str(layout.get("table_heat_color", "#1e40af")),
+        "table_heat_color": str(layout.get("table_heat_color", "#3b82f6")),
         "table_style_mode": str(layout.get("table_style_mode", "default")),
         "table_has_row_total": False,
         "table_col_totals": table_col_totals,
@@ -1658,7 +1676,7 @@ def build_descriptive_table_chart(dataset: PolarsDataset, *,
 
 
 def _outlier_summary(dataset: PolarsDataset, column: str,
-                     multiplier: float) -> Optional[dict]:
+                     multiplier: float, method: str = "iqr") -> Optional[dict]:
     """Calculate IQR fences and source row IDs for one numeric column."""
     schema = dataset.schema
     dtype = schema.get(column)
@@ -1667,11 +1685,15 @@ def _outlier_summary(dataset: PolarsDataset, column: str,
     value = pl.col(column)
     if dtype.is_float():
         value = pl.when(value.is_finite()).then(value).otherwise(None)
+    mkey = str(method or "iqr").strip().lower().replace("-", "").replace(" ", "")
     stats = dataset.frame.select(
         pl.len().alias("row_count"),
         value.count().alias("count"),
         value.quantile(0.25, interpolation="linear").alias("q1"),
+        value.quantile(0.50, interpolation="linear").alias("median"),
         value.quantile(0.75, interpolation="linear").alias("q3"),
+        value.mean().alias("mean"),
+        value.std(ddof=1).alias("std"),
         pl.col(dataset.row_id).min().alias("row_id_min"),
         pl.col(dataset.row_id).max().alias("row_id_max"),
     ).collect().row(0, named=True)
@@ -1682,15 +1704,31 @@ def _outlier_summary(dataset: PolarsDataset, column: str,
         return None
     q1, q3 = float(q1), float(q3)
     iqr = q3 - q1
-    lower = q1 - float(multiplier) * iqr
-    upper = q3 + float(multiplier) * iqr
+    if mkey == "zscore":
+        mu = float(stats.get("mean") or 0.0)
+        sd = float(stats.get("std") or 0.0)
+        lower = mu - float(multiplier) * sd
+        upper = mu + float(multiplier) * sd
+        method_label = "Z-Score"
+    elif mkey == "mad":
+        med = float(stats.get("median") or 0.0)
+        mad_val = dataset.frame.select((value - med).abs().median().alias("mad")).collect().item()
+        mad = float(mad_val or 0.0)
+        scaled_mad = 1.4826 * mad
+        lower = med - float(multiplier) * scaled_mad
+        upper = med + float(multiplier) * scaled_mad
+        method_label = "MAD"
+    else:
+        lower = q1 - float(multiplier) * iqr
+        upper = q3 + float(multiplier) * iqr
+        method_label = "IQR" 
     outside = value.is_not_null() & ((value < lower) | (value > upper))
     out_rows = (dataset.frame.filter(outside)
                 .select(dataset.row_id, column).sort(dataset.row_id).collect())
     row_count = int(stats.get("row_count") or 0)
     row_ids = [int(row[dataset.row_id]) for row in out_rows.to_dicts()]
     return {
-        "q1": q1, "q3": q3, "iqr": iqr, "lo": lower, "hi": upper,
+        "q1": q1, "q3": q3, "iqr": iqr, "lo": lower, "hi": upper, "method": method_label,
         "out_count": len(row_ids),
         "pct": round(len(row_ids) / row_count * 100, 2) if row_count else 0.0,
         "row_ids": row_ids,
@@ -1701,7 +1739,7 @@ def _outlier_summary(dataset: PolarsDataset, column: str,
 
 
 def detect_outliers_polars(dataset: PolarsDataset, columns: list,
-                           multiplier: float = 1.5) -> dict:
+                           multiplier: float = 1.5, method: str = "iqr") -> dict:
     """Return IQR results and stable snapshot row IDs using Polars."""
     if not isinstance(dataset, PolarsDataset):
         raise TypeError("detect_outliers_polars requires a PolarsDataset")
@@ -1710,7 +1748,7 @@ def detect_outliers_polars(dataset: PolarsDataset, columns: list,
         raise ValueError("IQR multiplier must be a finite non-negative number")
     results = {}
     for column in dict.fromkeys(str(name) for name in (columns or [])):
-        summary = _outlier_summary(dataset, column, multiplier)
+        summary = _outlier_summary(dataset, column, multiplier, method=method)
         if summary is not None:
             results[column] = summary
     return results
@@ -1729,9 +1767,11 @@ def _header_align(value, default="left"):
 
 def build_outlier_charts(dataset: PolarsDataset, columns: list, *,
                          multiplier: float = 1.5,
+                         method: str = "iqr",
                          layout: Optional[dict] = None,
                          typography: Optional[dict] = None,
                          roles: Optional[dict] = None,  # accepted for a uniform builder signature; columns are explicit
+                         render_mode: str = "canvas",
                          normal_sample_limit: int = 8_000,
                          outlier_sample_limit: int = 20_000) -> list[dict]:
     """Build ECharts scatter models with Polars-computed IQR fences.
@@ -1747,7 +1787,7 @@ def build_outlier_charts(dataset: PolarsDataset, columns: list, *,
     schema = dataset.schema
     models = []
     for column, info in detect_outliers_polars(
-            dataset, columns, multiplier).items():
+            dataset, columns, multiplier, method=method).items():
         value = pl.col(column)
         if schema[column].is_float():
             value = pl.when(value.is_finite()).then(value).otherwise(None)
@@ -1800,32 +1840,51 @@ def build_outlier_charts(dataset: PolarsDataset, columns: list, *,
         if normal_sampled or outlier_sampled:
             sample_note = (f" · displayed {len(normal_values):,} normal and "
                            f"{len(outlier_values):,} outlier points")
-        title = (f"Outliers — {column} ({info['out_count']:,} detected"
-                 f"{sample_note})")
+        default_title = (f"Outliers — {column} ({info['out_count']:,} detected"
+                         f"{sample_note})")
+        title = str(layout.get("title") or "").strip() or default_title
+        _rm = str(layout.get("render_mode") or render_mode or "canvas").strip().lower()
+        _rm = "canvas" if _rm == "webgl" else (_rm if _rm in ("svg", "canvas") else "canvas")
+        _leg = _legend_display(layout, typography)
+        _leg["show"] = bool(layout.get("show_legend", True))
         models.append(make_chart_model(
             uid=str(uuid.uuid4()), chart_type="scatter_plot", title=title,
             data={"dimensions": [dataset.row_id, column], "series": series},
             recipe={"version": 1, "chart_type": "outlier",
-                    "config": {"column": column, "multiplier": multiplier},
+                    "config": {"column": column, "multiplier": multiplier,
+                               "method": str(method or "iqr"), "render_mode": _rm},
                     "layout": layout,
                     "typography": typography},
             display={
                 "title_size": int(typography.get("header_size", 18)),
                 "text_color": str(typography.get("axis_tick_color", "auto")),
-                "x_title": "Source row ID", "y_title": column,
-                "symbol_size": 6, "symbol_opacity": 0.6,
-                "legend": {"show": True, "position": "top right",
-                           "layout": "vertical", "font_size": 10,
-                           "click": True},
+                "typography": _typography_display(typography),
+                "x_title": str(layout.get("x_label") or "").strip() or "Source row ID",
+                "y_title": str(layout.get("y_label") or "").strip() or column,
+                "symbol_size": int(layout.get("marker_size", 6) or 6),
+                "symbol_opacity": float(layout.get("marker_opacity", 0.6) if layout.get("marker_opacity") is not None else 0.6),
+                "render_mode": _rm,
+                "show_grid": bool(layout.get("show_grid", True)),
+                "show_border": bool(layout.get("show_border", False)),
+                "number_format": _number_format(layout),
+                "tooltip": _tooltip_display(layout),
+                "legend": _leg,
                 "labels": {"show": False}, "chart_background": "transparent",
-                "outlier_summary": {k: info[k] for k in
-                                     ("q1", "q3", "iqr", "lo", "hi",
-                                      "out_count", "pct")},
+                "outlier_summary": {
+                    **{k: info[k] for k in ("q1", "q3", "iqr", "lo", "hi", "out_count", "pct")},
+                    "method": info.get("method", "IQR"),
+                },
                 "point_sampling": {"normal": normal_sampled,
                                     "outlier": outlier_sampled},
             },
-            source={"engine": "polars", "revision": dataset.revision,
-                    "row_id": dataset.row_id},
+            source={
+                "engine": "polars", "revision": dataset.revision,
+                "row_id": dataset.row_id,
+                "notice": (
+                    f"{info.get('method', 'IQR')} · {info['out_count']:,} outliers "
+                    f"({info['pct']:.1f}%) · Fences [{info['lo']:.4g}, {info['hi']:.4g}]"
+                ),
+            },
         ))
     return models
 
@@ -1990,6 +2049,7 @@ def _categorical_display(layout: Optional[dict], typography: Optional[dict],
         "title_weight": 700 if "bold" in str(typography.get("header_font_style", "")).lower() else 600,
         "text_color": typography.get("axis_tick_color", "auto"),
         "palette": palette,
+        "palette_mode": "auto" if _is_auto_palette((layout or {}).get("palette")) else "custom",
         "chart_background": "transparent",
         # Charts sharing the categorical family (bars, statistical bars) DO
         # draw a legend -- per-category rows for single-series bars, one row
@@ -2008,8 +2068,11 @@ def _categorical_display(layout: Optional[dict], typography: Optional[dict],
         "labels": {"show": bool(layout.get("show_value_labels", False)),
                    "position": str(layout.get("label_position", "outside")).lower(),
                    "font_size": typography.get("value_label_size", 11),
-                   "color": layout.get("value_label_color", "auto")},
+                   "color": (typography.get("value_label_color")
+                             if typography.get("value_label_color") not in (None, "", "auto")
+                             else layout.get("value_label_color", "auto"))},
         "bar_mode": str(layout.get("bar_mode", "group")).lower(),
+        "bar_opacity": max(0.2, min(1.0, float(layout.get("bar_opacity", 0.75) or 0.75))),
         # Keep these renderer-neutral controls on the model in both the
         # generation and live-preview paths. The ECharts adapter translates
         # bar_gap to category spacing and line_width to lineStyle.width.
@@ -2070,9 +2133,13 @@ def build_nightingale_rose_chart(dataset: PolarsDataset, config: dict, *,
     model["chart_type"] = "nightingale_rose"
     model["title"] = str(layout.get("title") or
                          model.get("title", "Nightingale Rose"))
-    model["display"] = {**dict(model.get("display") or {}),
+    _rose_disp = dict(model.get("display") or {})
+    _rose_leg = dict(_rose_disp.get("legend") or {})
+    _rose_leg["show"] = bool(layout.get("show_legend", True))
+    model["display"] = {**_rose_disp,
                          "donut": False,
                          "inner_radius": 0.0,
+                         "legend": _rose_leg,
                          "rose_type": str(layout.get("rose_type", "area")),
                          "rose_diagnostics": {"total": float(pos_sum), "categories": len(raw_vals)}}
     model["recipe"] = {**dict(model.get("recipe") or {}),
@@ -2827,6 +2894,10 @@ def apply_chart_model_display_options(model: dict, layout: dict,
             result["display"]["inner_radius"] = 0.0
             result["display"]["rose_type"] = str((layout or {}).get(
                 "rose_type", (result.get("display") or {}).get("rose_type", "area")))
+            _rose_leg = dict(result["display"].get("legend") or {})
+            _rose_leg["show"] = bool((layout or {}).get(
+                "show_legend", (previous_display.get("legend") or {}).get("show", True)))
+            result["display"]["legend"] = _rose_leg
             result["recipe"] = {**dict(result.get("recipe") or {}),
                                 "layout": dict(layout or {}),
                                 "typography": dict(typography or {})}
@@ -2846,6 +2917,8 @@ def apply_chart_model_display_options(model: dict, layout: dict,
             "sankey_node_gap": int((layout or {}).get("sankey_node_gap", previous.get("sankey_node_gap", 10))),
             "sankey_node_width": int((layout or {}).get("sankey_node_width", previous.get("sankey_node_width", 18))),
             "sankey_iterations": max(0, min(64, int((layout or {}).get("sankey_iterations", previous.get("sankey_iterations", 32))))),
+            "sankey_draggable": bool((layout or {}).get("sankey_draggable", previous.get("sankey_draggable", True))),
+            "sankey_link_opacity": max(0.1, min(100.0, float((layout or {}).get("sankey_link_opacity", previous.get("sankey_link_opacity", 48)) or 48))),
             "sunburst_node_click": str((layout or {}).get("sunburst_node_click", previous.get("sunburst_node_click", "rootToNode"))),
             "sunburst_inner_radius": int((layout or {}).get("sunburst_inner_radius", previous.get("sunburst_inner_radius", 0))),
             "sunburst_sort": str((layout or {}).get("sunburst_sort", previous.get("sunburst_sort", "desc"))),
@@ -2859,17 +2932,23 @@ def apply_chart_model_display_options(model: dict, layout: dict,
                 else previous.get("calendar_cell_size", ["auto", 18])
             ),
             "show_colorbar": bool(layout.get("show_colorbar", previous.get("show_colorbar", True))),
+            "calendar_year_label": bool((layout or {}).get("calendar_year_label", previous.get("calendar_year_label", True))),
+            "colorbar_position": str((layout or {}).get("colorbar_position", previous.get("colorbar_position", "bottom"))).lower(),
             "waterfall_start": (lambda _v, _fb: float(_v) if str(_v).strip() not in ("", "None") else float(_fb))(
                 (layout or {}).get("waterfall_start", previous.get("waterfall_start", 0)),
                 previous.get("waterfall_start", 0) or 0,
             ),
-            "map_projection": str((layout or {}).get("map_projection", previous.get("map_projection", "globe"))),
             "waterfall_connectors": bool(layout.get("waterfall_connectors", previous.get("waterfall_connectors", True))),
             "waterfall_labels": bool(layout.get("waterfall_labels", previous.get("waterfall_labels", True))),
             "increase_color": str(layout.get("increase_color", previous.get("increase_color", "#10b981"))),
             "decrease_color": str(layout.get("decrease_color", previous.get("decrease_color", "#ef4444"))),
             "total_color": str(layout.get("total_color", previous.get("total_color", "#6366f1"))),
             "funnel_border_color": str(layout.get("funnel_border_color", previous.get("funnel_border_color", "#ffffff"))),
+            "funnel_border_width": max(0, min(8, int((layout or {}).get("funnel_border_width", previous.get("funnel_border_width", 1)) or 0))),
+            "labels": {
+                **dict(previous.get("labels") or {}),
+                "show": bool((layout or {}).get("show_value_labels", (previous.get("labels") or {}).get("show", True))),
+            },
             "x_title": layout["x_label"] if "x_label" in layout else previous.get("x_title", ""),
             "y_title": layout["y_label"] if "y_label" in layout else previous.get("y_title", ""),
             "show_grid": bool(layout.get("show_grid", previous.get("show_grid", True))),
@@ -2907,7 +2986,8 @@ def apply_chart_model_display_options(model: dict, layout: dict,
             "typography": _typography_display(typography) if typography else previous.get("typography", _typography_display({})),
             "legend": _legend_display(layout, typography) if (layout or typography) else previous.get("legend", _legend_display({}, {})),
             "tooltip": _tooltip_display(layout, typography) if (layout or typography) else previous.get("tooltip", _tooltip_display({}, {})),
-            "palette": _palette(layout["palette"]) if layout.get("palette") else previous.get("palette", _palette(None)),
+            "palette": _palette(layout["palette"], theme_mode=theme_mode) if layout.get("palette") else previous.get("palette", _palette(None, theme_mode=theme_mode)),
+            "palette_mode": "auto" if _is_auto_palette(layout.get("palette") if "palette" in layout else previous.get("palette_mode")) else "custom",
         }
         title = str((layout or {}).get("title") or "").strip()
         if title:
@@ -3051,6 +3131,7 @@ def apply_chart_model_display_options(model: dict, layout: dict,
             "show_border": bool(layout.get("show_border", previous.get("show_border", False))),
             "bar_gap": float(layout.get("bar_gap", previous.get("bar_gap", 0.28))),
             "bar_mode": str(layout.get("bar_mode", previous.get("bar_mode", "group"))).lower(),
+            "bar_opacity": max(0.2, min(1.0, float(layout.get("bar_opacity", previous.get("bar_opacity", 0.75)) or 0.75))),
             "line_width": int(layout.get("line_width", previous.get("line_width", 2))),
         })
         title = str((layout or {}).get("title") or "").strip()
@@ -3184,6 +3265,9 @@ def apply_chart_model_display_options(model: dict, layout: dict,
             "show_grid": bool(layout.get("show_grid", previous.get("show_grid", True))),
             "show_border": bool(layout.get("show_border", previous.get("show_border", False))),
             "line_width": int((layout or {}).get("line_width", previous.get("line_width", 2))),
+            "line_style": (lambda _ls: _ls if _ls in {"solid", "dashed", "dotted"} else "solid")(
+                str((layout or {}).get("line_style", previous.get("line_style", "solid")) or "solid").lower()
+            ),
             "markers": bool((layout or {}).get("show_markers", previous.get("markers", True))),
             "marker_size": int((layout or {}).get("marker_size", previous.get("marker_size", 6))),
             "line_shape": str((layout or {}).get(
@@ -3191,6 +3275,7 @@ def apply_chart_model_display_options(model: dict, layout: dict,
             "smooth": str((layout or {}).get(
                 "line_shape", previous.get("line_shape", "linear"))) == "spline",
             "line_fill": (layout or {}).get("line_fill", previous.get("line_fill", "none")),
+            "connect_nulls": bool((layout or {}).get("connect_nulls", previous.get("connect_nulls", False))),
             "theme_mode": theme_mode,
         })
         title = str((layout or {}).get("title") or "").strip()
@@ -3266,7 +3351,7 @@ def apply_chart_model_display_options(model: dict, layout: dict,
         display = _categorical_display(
             layout, typography, pal, theme_mode=theme_mode)
         display["legend"]["show"] = bool(
-            (previous.get("legend") or {}).get("show", False))
+            layout["show_legend"] if "show_legend" in layout else (previous.get("legend") or {}).get("show", False))
         display["orientation"] = "vertical"
         dims = list((model.get("data") or {}).get("dimensions") or [])
         default_x = str(dims[0]) if dims else str(previous.get("x_title", ""))
@@ -3318,6 +3403,9 @@ def apply_chart_model_display_options(model: dict, layout: dict,
             "symbol_size": int((layout or {}).get("marker_size", previous.get("symbol_size", 6))),
             "symbol_opacity": float((layout or {}).get("marker_opacity", previous.get("symbol_opacity", 0.8))),
             "line_width": int((layout or {}).get("line_width", previous.get("line_width", 2))),
+            "line_style": (lambda _ls: _ls if _ls in {"solid", "dashed", "dotted"} else "dashed")(
+                str((layout or {}).get("line_style", previous.get("line_style", "dashed")) or "dashed").lower()
+            ),
             "line_shape": str((layout or {}).get("line_shape", previous.get("line_shape", "linear"))),
             "line_fill": str((layout or {}).get("line_fill", previous.get("line_fill", "none"))),
             # The adapter decides whether the trendline's points are drawn from
@@ -3694,11 +3782,15 @@ def build_time_series_chart(dataset: PolarsDataset, config: dict, *,
     display.update({"orientation": "vertical", "x_title": (layout or {}).get("x_label") or x_title,
                     "y_title": (layout or {}).get("y_label") or metric,
                     "line_width": int((layout or {}).get("line_width", 2)),
+                    "line_style": (lambda _ls: _ls if _ls in {"solid", "dashed", "dotted"} else "solid")(
+                        str((layout or {}).get("line_style", "solid") or "solid").lower()
+                    ),
                     "markers": bool((layout or {}).get("show_markers", True)),
                     "marker_size": int((layout or {}).get("marker_size", 6)),
                     "line_shape": str((layout or {}).get("line_shape", "linear")),
                     "smooth": str((layout or {}).get("line_shape", "linear")) == "spline",
                     "line_fill": (layout or {}).get("line_fill", "none"),
+                    "connect_nulls": bool((layout or {}).get("connect_nulls", False)),
                     "legend": {**display["legend"], "show": False}})
     if _raw_sampling_info:
         display["point_sampling"] = _raw_sampling_info
@@ -3855,12 +3947,12 @@ def build_line_area_chart(dataset: PolarsDataset, config: dict, *,
             categories = categories[:top_n]
         cat_set = set(categories)
         grouped = grouped.filter(pl.col("__x").is_in(list(cat_set)))
-        # Top 12 series groups
+        # Keep all series groups (no hardcoded Top 12 legend cap)
         top_groups = (
             grouped.group_by("__g")
             .agg(pl.col("__val").abs().sum().alias("__gtot"))
             .sort(["__gtot", "__g"], descending=[True, False], nulls_last=True)
-            .head(12)["__g"].to_list()
+            ["__g"].to_list()
         )
         lookup: dict[tuple[str, str], Any] = {}
         for rx, rg, rv in grouped.iter_rows():
@@ -4328,6 +4420,9 @@ def build_scatter_chart(dataset: PolarsDataset, config: dict, *,
         "large": str((layout or {}).get("render_mode",
                        config.get("render_mode", "canvas"))).lower() in {"canvas", "webgl"},
         "line_width": int((layout or {}).get("line_width", 2)),
+        "line_style": (lambda _ls: _ls if _ls in {"solid", "dashed", "dotted"} else "dashed")(
+            str((layout or {}).get("line_style", "dashed") or "dashed").lower()
+        ),
         "line_shape": str((layout or {}).get("line_shape", "linear")),
         "line_fill": str((layout or {}).get("line_fill", "none")),
         "size_by_value": bool(size_col and size_max > size_min),

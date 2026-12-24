@@ -103,7 +103,19 @@ class DistributionSettings(StatisticalSettings):
     def _on_color(self, text):
         """Handle the color event."""
         self._pending['color'] = None if text in ('', NONE_SENTINEL) else text
+        self._sync_legend_controls()
         self._mark_dirty(emit=True)
+
+    def _sync_legend_controls(self):
+        """Enable legend controls only when Colour by is set."""
+        has_color = bool(self._pending.get('color'))
+        for attr in ('_le_leg', '_cb_legpos', '_cb_legorient', '_cb_legorder', '_cb_legclick', '_ls_spin', '_ls_slider', '_sw_lcol'):
+            w = getattr(self, attr, None)
+            if w is not None:
+                try:
+                    w.setEnabled(has_color)
+                except RuntimeError:
+                    pass
 
     def _on_palette(self, text):
         """Handle the palette event."""
@@ -154,7 +166,7 @@ class DistributionSettings(StatisticalSettings):
         self._combo_color.currentTextChanged.connect(self._on_color)
         clay.addWidget(self._combo_color)
         clay.addStretch()
-        flow.add_section(section_box('Colour by (optional)', cbody, 'Leave blank for a single distribution'))
+        flow.add_section(section_box('Color by (optional)', cbody, 'Leave blank for a single distribution'))
         # -- Slot 2: Numeric columns (multi-select) ---------------------------
         nbody = QWidget()
         nl = QVBoxLayout(nbody)
@@ -173,25 +185,7 @@ class DistributionSettings(StatisticalSettings):
         nl.addWidget(self._combo_numeric)
         nl.addStretch()
         flow.add_section(section_box('Numeric columns', nbody, 'One or more numeric columns'))
-        # -- Palette --------------------------------------------------------
-        pbody = QWidget()
-        pl = QVBoxLayout(pbody)
-        pl.setContentsMargins(0, 0, 0, 0)
-        pl.setSpacing(HINT_GAP)
-        self._combo_palette = QComboBox()
-        cap_widget(self._combo_palette, GEN_W)
-        pals = list(self._palette_names or ['Default'])
-        self._combo_palette.addItems(pals)
-        from desktop.widgets.analysis_settings.base import apply_palette_swatches
-        apply_palette_swatches(self._combo_palette)
-        if self._pending.get('palette') in pals:
-            self._combo_palette.setCurrentText(str(self._pending['palette']))
-        else:
-            self._pending['palette'] = self._combo_palette.currentText()
-        self._combo_palette.currentTextChanged.connect(self._on_palette)
-        pl.addWidget(self._combo_palette)
-        pl.addStretch()
-        flow.add_section(section_box('\U0001f3a8 Palette', pbody))
+        self._pending.setdefault('palette', self._layout_opts.get('palette') or 'Auto (Theme)')
         rl.addWidget(flow)
         rl.addStretch()
         return root
@@ -245,7 +239,7 @@ class DistributionSettings(StatisticalSettings):
         self._cb_lpos.addItems(LPOS)
         self._cb_lpos.setCurrentText(str(self._layout_opts.get('label_position', 'outside')))
         self._cb_lpos.currentTextChanged.connect(lambda t: self._set_layout(label_position=t))
-        rr.addWidget(grid_row('Label pos', self._cb_lpos))
+        rr.addWidget(grid_row('Label position', self._cb_lpos, row_key='label_position'))
         self._cb_bmode = QComboBox()
         cap_widget(self._cb_bmode, 200)
         self._cb_bmode.addItems(BMODES)
@@ -262,7 +256,7 @@ class DistributionSettings(StatisticalSettings):
         rr.addWidget(grid_row('Bar gap', gap))
         # Bins sits with the other bar-geometry row, straight after Bar gap.
         # Range/default from the old app's histogram_bins control.
-        bins = slider_with_readout(BINS_RANGE[0], BINS_RANGE[1], int(self._layout_opts.get('histogram_bins', 30)), is_int=True, step=BINS_STEP)
+        bins = slider_with_readout(BINS_RANGE[0], BINS_RANGE[1], int(self._layout_opts.get('histogram_bins', 35)), is_int=True, step=BINS_STEP)
         self._bins_slider = bins._as_slider
         self._bins_spin = bins._as_spin
         try:
@@ -270,7 +264,7 @@ class DistributionSettings(StatisticalSettings):
         except Exception:
             pass
         rr.addWidget(grid_row('Bins', bins))
-        op = slider_with_readout(OPACITY_RANGE[0], OPACITY_RANGE[1], float(self._layout_opts.get('histogram_opacity', 0.80)), is_int=False, step=OPACITY_STEP)
+        op = slider_with_readout(OPACITY_RANGE[0], OPACITY_RANGE[1], float(self._layout_opts.get('histogram_opacity', 0.75)), is_int=False, step=OPACITY_STEP)
         self._op_slider = op._as_slider
         self._op_spin = op._as_spin
         try:

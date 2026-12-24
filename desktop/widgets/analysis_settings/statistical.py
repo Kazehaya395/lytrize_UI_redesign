@@ -34,9 +34,9 @@ def _fonts() -> list:
         return ['DejaVu Sans', 'DejaVu Serif', 'DejaVu Sans Mono']
 
 
-FSTYLES = ['Normal', 'Bold', 'Italic', 'Bold Italic', 'Underline']
+FSTYLES = ['Normal', 'Bold', 'Italic', 'Bold Italic']
 LPOS = ['outside', 'inside', 'auto']
-BMODES = ['group', 'stack', 'relative', 'overlay']
+BMODES = ['group', 'stack', 'overlay']
 # The legend placement choices are NOT listed here: they are read from the
 # backend by ``legend_position_row`` (see ``.base``) so the UI can never offer a
 # position the renderer does not understand. A second local list is exactly how
@@ -76,7 +76,7 @@ class StatisticalSettings(AnalysisSettingsBase):
             self._layout_opts = {}
             self._typo_opts = {}
         self._pending = {'x': None, 'y': [], 'palette': None}
-        for attr in ('_as_slider', '_as_spin', '_axs_slider', '_axs_spin', '_cb_bmode', '_cb_fam', '_cb_fstyle', '_cb_halign', '_cb_hfont', '_cb_hfstyle', '_cb_legclick', '_cb_legorder', '_cb_legorient', '_cb_legpos', '_cb_lpos', '_ck_border', '_ck_grid', '_ck_vals', '_combo_groupby', '_combo_metrics', '_combo_palette', '_gap_slider', '_gap_spin', '_hs_slider', '_hs_spin', '_le_leg', '_le_title', '_le_x', '_le_y', '_ls_slider', '_ls_spin', '_prev1', '_prev2', '_sw_acol', '_sw_hcol', '_sw_lcol', '_sw_tcol', '_ts_slider', '_ts_spin', '_tips_spin', '_sw_tipcol', '_ck_tipauto', '_cb_layout_palette', '_cb_num_units', '_sb_decimals'):
+        for attr in ('_as_slider', '_as_spin', '_axs_slider', '_axs_spin', '_cb_bmode', '_cb_fam', '_cb_fstyle', '_cb_halign', '_cb_hfont', '_cb_hfstyle', '_cb_legclick', '_cb_legorder', '_cb_legorient', '_cb_legpos', '_cb_lpos', '_ck_border', '_ck_grid', '_ck_vals', '_combo_groupby', '_combo_metrics', '_combo_palette', '_gap_slider', '_gap_spin', '_bop_spin', '_hs_slider', '_hs_spin', '_le_leg', '_le_title', '_le_x', '_le_y', '_ls_slider', '_ls_spin', '_prev1', '_prev2', '_sw_acol', '_sw_hcol', '_sw_lcol', '_sw_tcol', '_ts_slider', '_ts_spin', '_tips_spin', '_sw_tipcol', '_ck_tipauto', '_cb_layout_palette', '_cb_num_units', '_sb_decimals'):
             if not hasattr(self, attr):
                 setattr(self, attr, None)
     def prefill(self, values):
@@ -204,6 +204,7 @@ class StatisticalSettings(AnalysisSettingsBase):
                                     ("_lw_spin", "line_width", 2),
                                     ("_bins_spin", "histogram_bins", 30),
                                     ("_op_spin", "histogram_opacity", 0.8),
+                                    ("_bop_spin", "bar_opacity", 0.75),
                                     ("_dh_spin", "donut_hole", 0.0),
                                     ("_spin_donut", "donut_hole", 0.0),
                                     ("_pl_spin", "pull_slices", 0.0),
@@ -471,6 +472,29 @@ class StatisticalSettings(AnalysisSettingsBase):
             w.blockSignals(False)
         except Exception:
             pass
+    def _sync_value_label_controls(self):
+        """Enable Label pos only when Show value labels is checked."""
+        ck = getattr(self, '_ck_vals', None)
+        cb = getattr(self, '_cb_lpos', None)
+        if ck is not None and cb is not None:
+            try:
+                cb.setEnabled(bool(ck.isChecked()))
+            except RuntimeError:
+                pass
+
+    def _on_bar_mode_changed(self, text: str):
+        self._set_layout(bar_mode=text)
+        sp = getattr(self, '_bop_spin', None)
+        if sp is not None:
+            try:
+                sp.setEnabled(str(text or '').strip().lower() == 'overlay')
+            except RuntimeError:
+                pass
+
+    def _on_show_value_labels_toggled(self, v: bool):
+        self._set_layout(show_value_labels=bool(v))
+        self._sync_value_label_controls()
+
     def _on_layout_palette(self, text):
         """Handle the layout palette event."""
         self._pending['palette'] = text
@@ -485,19 +509,20 @@ class StatisticalSettings(AnalysisSettingsBase):
                 pass
         self._set_layout(discrete=True, palette=str(text))
     def _build_palette_row(self):
-        """Build palette row."""
-        pals = [str(p) for p in (getattr(self, '_palette_names', None) or []) if str(p).strip()] or ['Default Blue-Purple']
+        """Build palette row (with Auto (Theme) Light/Dark default)."""
+        raw_pals = [str(p) for p in (getattr(self, '_palette_names', None) or []) if str(p).strip()]
+        pals = ['Auto (Theme)'] + [p for p in raw_pals if p != 'Auto (Theme)']
         self._cb_layout_palette = QComboBox()
         cap_widget(self._cb_layout_palette, 200)
         self._cb_layout_palette.addItems(pals)
         from desktop.widgets.analysis_settings.base import apply_palette_swatches
         apply_palette_swatches(self._cb_layout_palette)
-        cur = str(self._layout_opts.get('palette') or self._pending.get('palette') or pals[0])
+        cur = str(self._layout_opts.get('palette') or self._pending.get('palette') or 'Auto (Theme)')
         if cur in pals:
             self._cb_layout_palette.setCurrentText(cur)
-        self._cb_layout_palette.setToolTip('Switch chart colour palette instantly without regenerating')
+        self._cb_layout_palette.setToolTip('Auto (Theme) syncs with Light/Dark mode; pick a palette to override live')
         self._cb_layout_palette.currentTextChanged.connect(self._on_layout_palette)
-        return grid_row('Colour palette', self._cb_layout_palette)
+        return grid_row('Color palette', self._cb_layout_palette, row_key='palette')
     def _build_number_format_rows(self):
         """Build number format rows."""
         fmt = dict(self._layout_opts.get('number_format') or {})
@@ -515,7 +540,7 @@ class StatisticalSettings(AnalysisSettingsBase):
         self._sb_decimals.setSpecialValueText('Auto')
         self._sb_decimals.setToolTip('Decimal places shown on value labels and hover tooltips (Auto keeps short form)')
         self._sb_decimals.valueChanged.connect(lambda v: self._set_number_format(decimals=v))
-        return grid_row('Units', self._cb_num_units), grid_row('Decimals', self._sb_decimals)
+        return grid_row('Units', self._cb_num_units, row_key='number_units'), grid_row('Decimals', self._sb_decimals, row_key='number_decimals')
     def _prefill_number_format(self, raw_fmt):
         """Perform prefill number format."""
         fmt = dict(raw_fmt or {}) if isinstance(raw_fmt, dict) else {}
@@ -613,32 +638,17 @@ class StatisticalSettings(AnalysisSettingsBase):
         ml.addWidget(self._combo_metrics)
         ml.addStretch()
         flow.add_section(section_box('Metrics', mbody, 'One or more numeric columns'))
-        pbody = QWidget()
-        pl = QVBoxLayout(pbody)
-        pl.setContentsMargins(0, 0, 0, 0)
-        pl.setSpacing(HINT_GAP)
-        self._combo_palette = QComboBox()
-        cap_widget(self._combo_palette, GEN_W)
-        pals = list(self._palette_names or ['Default'])
-        self._combo_palette.addItems(pals)
-        from desktop.widgets.analysis_settings.base import apply_palette_swatches
-        apply_palette_swatches(self._combo_palette)
-        if self._pending.get('palette') in pals:
-            self._combo_palette.setCurrentText(str(self._pending['palette']))
-        else:
-            self._pending['palette'] = self._combo_palette.currentText()
-        self._combo_palette.currentTextChanged.connect(self._on_palette)
-        pl.addWidget(self._combo_palette)
-        pl.addStretch()
-        flow.add_section(section_box('\U0001f3a8 Palette', pbody))
+        self._pending.setdefault('palette', self._layout_opts.get('palette') or 'Auto (Theme)')
         rl.addWidget(flow)
         rl.addStretch()
         return root
     @staticmethod
-    def _check_row(box):
+    def _check_row(box, row_key=None):
         """A checkbox that carries its own label (design: the tick box sits
         in the label column instead of getting a separate leading label)."""
         row = QWidget()
+        if row_key:
+            row.setProperty('row_key', str(row_key))
         hl = QHBoxLayout(row)
         hl.setContentsMargins(0, 0, 0, 0)
         hl.setSpacing(ROW_SPACING)
@@ -659,7 +669,6 @@ class StatisticalSettings(AnalysisSettingsBase):
         """
         col = QWidget()
         col.setProperty('option_column', True)
-        col.setProperty('option_column', True)
         lay = QVBoxLayout(col)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(HINT_GAP)
@@ -678,16 +687,16 @@ class StatisticalSettings(AnalysisSettingsBase):
         self._le_title = QLineEdit(str(self._layout_opts.get('title', '') or ''))
         self._le_title.setPlaceholderText('Statistics of <metric> by <group>')
         self._le_title.textChanged.connect(lambda t: self._set_layout(title=t))
-        ll_.addWidget(grid_row('Chart title', self._le_title))
+        ll_.addWidget(grid_row('Chart title', self._le_title, row_key='title'))
         self._le_x = QLineEdit(str(self._layout_opts.get('x_label', '') or ''))
         self._le_x.textChanged.connect(lambda t: self._set_layout(x_label=t))
-        ll_.addWidget(grid_row('X-axis', self._le_x))
+        ll_.addWidget(grid_row('X-axis', self._le_x, row_key='x_label'))
         self._le_y = QLineEdit(str(self._layout_opts.get('y_label', '') or ''))
         self._le_y.textChanged.connect(lambda t: self._set_layout(y_label=t))
-        ll_.addWidget(grid_row('Y-axis', self._le_y))
+        ll_.addWidget(grid_row('Y-axis', self._le_y, row_key='y_label'))
         self._le_leg = QLineEdit(str(self._layout_opts.get('legend_title', '') or ''))
         self._le_leg.textChanged.connect(lambda t: self._set_layout(legend_title=t))
-        ll_.addWidget(grid_row('Legend title', self._le_leg))
+        ll_.addWidget(grid_row('Legend title', self._le_leg, row_key='legend_title'))
         # The mockup's Layout tab lists no legend-position row; it stays with
         # the other legend control (still exercised) rather than being dropped.
         # All eight placements are offered, plus the direction the items run in
@@ -707,20 +716,26 @@ class StatisticalSettings(AnalysisSettingsBase):
         # -- Right column: the design's display rows, in design order --------
         self._ck_vals = QCheckBox('Show value labels')
         self._ck_vals.setChecked(bool(self._layout_opts.get('show_value_labels', True)))
-        self._ck_vals.toggled.connect(lambda v: self._set_layout(show_value_labels=bool(v)))
-        rr.addWidget(self._check_row(self._ck_vals))
+        self._ck_vals.toggled.connect(self._on_show_value_labels_toggled)
+        rr.addWidget(self._check_row(self._ck_vals, row_key='show_value_labels'))
         self._cb_lpos = QComboBox()
         cap_widget(self._cb_lpos, 200)
         self._cb_lpos.addItems(LPOS)
         self._cb_lpos.setCurrentText(str(self._layout_opts.get('label_position', 'outside')))
         self._cb_lpos.currentTextChanged.connect(lambda t: self._set_layout(label_position=t))
-        rr.addWidget(grid_row('Label pos', self._cb_lpos))
+        rr.addWidget(grid_row('Label position', self._cb_lpos, row_key='label_position'))
+        self._sync_value_label_controls()
         self._cb_bmode = QComboBox()
         cap_widget(self._cb_bmode, 200)
         self._cb_bmode.addItems(BMODES)
         self._cb_bmode.setCurrentText(str(self._layout_opts.get('bar_mode', 'group')))
-        self._cb_bmode.currentTextChanged.connect(lambda t: self._set_layout(bar_mode=t))
-        rr.addWidget(grid_row('Bar mode', self._cb_bmode))
+        self._cb_bmode.currentTextChanged.connect(self._on_bar_mode_changed)
+        rr.addWidget(grid_row('Bar mode', self._cb_bmode, row_key='bar_mode'))
+        bop = slider_with_readout(0.2, 1.0, float(self._layout_opts.get('bar_opacity', 0.75)), is_int=False, step=0.05)
+        self._bop_spin = bop._as_spin
+        self._bop_spin.valueChanged.connect(lambda v: self._set_layout(bar_opacity=float(v)))
+        rr.addWidget(grid_row('Bar opacity', bop, row_key='bar_opacity'))
+        self._bop_spin.setEnabled(str(self._cb_bmode.currentText()).lower() == 'overlay')
         gap = exp_slider_with_readout(0.9, float(self._layout_opts.get('bar_gap', 0.28)), k=2.0)
         self._gap_slider = gap._as_slider
         self._gap_spin = gap._as_spin
@@ -728,14 +743,14 @@ class StatisticalSettings(AnalysisSettingsBase):
             self._gap_spin.valueChanged.connect(lambda v: self._set_layout(bar_gap=float(v)))
         except Exception:
             pass
-        rr.addWidget(grid_row('Bar gap', gap))
+        rr.addWidget(grid_row('Bar gap', gap, row_key='bar_gap'))
         _u_row, _d_row = self._build_number_format_rows()
         rr.addWidget(_u_row)
         rr.addWidget(_d_row)
         self._ck_grid = QCheckBox('Show grid')
         self._ck_grid.setChecked(bool(self._layout_opts.get('show_grid', True)))
         self._ck_grid.toggled.connect(lambda v: self._set_layout(show_grid=bool(v)))
-        rr.addWidget(self._check_row(self._ck_grid))
+        rr.addWidget(self._check_row(self._ck_grid, row_key='show_grid'))
         # Sits directly under "Show grid" (design order) and controls every
         # frame the chart draws around a key: the legend plate and the colour
         # bar / colour range.  Checked by default -- that is the look the
@@ -746,7 +761,7 @@ class StatisticalSettings(AnalysisSettingsBase):
         self._ck_border.setToolTip(
             'Border around the legend, colour bar / colour range')
         self._ck_border.toggled.connect(lambda v: self._set_layout(show_border=bool(v)))
-        rr.addWidget(self._check_row(self._ck_border))
+        rr.addWidget(self._check_row(self._ck_border, row_key='show_border'))
         rr.addStretch()
         cl.addWidget(left, stretch=1)
         cl.addWidget(right, stretch=1)
@@ -797,13 +812,13 @@ class StatisticalSettings(AnalysisSettingsBase):
             self._typo_opts['family'] = want
         self._cb_fam.setCurrentText(want)
         self._cb_fam.currentTextChanged.connect(lambda t: self._set_typo(discrete=True, family=t))
-        bl.addWidget(grid_row('Font family', self._cb_fam, label_w))
+        bl.addWidget(grid_row('Font family', self._cb_fam, label_w, row_key='family'))
         self._cb_fstyle = QComboBox()
         cap_widget(self._cb_fstyle, 220)
         self._cb_fstyle.addItems(FSTYLES)
         self._cb_fstyle.setCurrentText(str(self._typo_opts.get('font_style', 'Normal')))
         self._cb_fstyle.currentTextChanged.connect(lambda t: self._set_typo(discrete=True, font_style=t))
-        bl.addWidget(grid_row('Font style', self._cb_fstyle, label_w))
+        bl.addWidget(grid_row('Font style', self._cb_fstyle, label_w, row_key='font_style'))
         self._prev1 = live_preview_label()
         bl.addWidget(self._prev1)
         bl.addStretch()
@@ -815,9 +830,9 @@ class StatisticalSettings(AnalysisSettingsBase):
             self._hs_spin.valueChanged.connect(lambda v: self._set_typo(header_size=int(v)))
         except Exception:
             pass
-        hl.addWidget(grid_row('Header size', hs, label_w))
+        hl.addWidget(grid_row('Chart title size', hs, label_w, row_key='header_size'))
         self._sw_hcol = color_swatch(str(self._typo_opts.get('header_color', 'auto')), lambda c: self._set_typo(header_color=c))
-        hl.addWidget(grid_row('Header color', self._sw_hcol, label_w))
+        hl.addWidget(grid_row('Chart title color', self._sw_hcol, label_w, row_key='header_color'))
         self._cb_hfont = QComboBox()
         cap_widget(self._cb_hfont, 220)
         self._cb_hfont.addItems(fonts)
@@ -827,13 +842,13 @@ class StatisticalSettings(AnalysisSettingsBase):
             self._typo_opts['header_family'] = want_h
         self._cb_hfont.setCurrentText(want_h)
         self._cb_hfont.currentTextChanged.connect(lambda t: self._set_typo(discrete=True, header_family=t))
-        hl.addWidget(grid_row('Header font', self._cb_hfont, label_w))
+        hl.addWidget(grid_row('Chart title font', self._cb_hfont, label_w, row_key='header_family'))
         self._cb_hfstyle = QComboBox()
         cap_widget(self._cb_hfstyle, 220)
         self._cb_hfstyle.addItems(FSTYLES)
         self._cb_hfstyle.setCurrentText(str(self._typo_opts.get('header_font_style', 'Normal')))
         self._cb_hfstyle.currentTextChanged.connect(lambda t: self._set_typo(discrete=True, header_font_style=t))
-        hl.addWidget(grid_row('Header font style', self._cb_hfstyle, label_w))
+        hl.addWidget(grid_row('Chart title style', self._cb_hfstyle, label_w, row_key='header_font_style'))
         # Header alignment. Sits with the other header controls because it is
         # a property of the header; the canvas-wide anchors in
         # chart_display make it auto-adjust to the card width and cover the
@@ -848,7 +863,7 @@ class StatisticalSettings(AnalysisSettingsBase):
         self._cb_halign.currentTextChanged.connect(
             lambda lbl: self._set_typo(
                 header_align=self._halign_key(lbl)))
-        hl.addWidget(grid_row('Header align', self._cb_halign, label_w))
+        hl.addWidget(grid_row('Chart title align', self._cb_halign, label_w, row_key='header_align'))
         self._prev2 = live_preview_label()
         hl.addWidget(self._prev2)
         hl.addStretch()
@@ -860,9 +875,9 @@ class StatisticalSettings(AnalysisSettingsBase):
             self._ts_spin.valueChanged.connect(lambda v: self._set_typo(axis_title_size=int(v)))
         except Exception:
             pass
-        al.addWidget(grid_row('Title size', ts, label_w))
+        al.addWidget(grid_row('Axis title size', ts, label_w, row_key='axis_title_size'))
         self._sw_tcol = color_swatch(str(self._typo_opts.get('axis_title_color', 'auto')), lambda c: self._set_typo(axis_title_color=c))
-        al.addWidget(grid_row('Title color', self._sw_tcol, label_w))
+        al.addWidget(grid_row('Axis title color', self._sw_tcol, label_w, row_key='axis_title_color'))
         axs = slider_with_readout(8, 24, int(self._typo_opts.get('axis_tick_size', 12)))
         self._axs_slider = axs._as_slider
         self._axs_spin = axs._as_spin
@@ -870,9 +885,9 @@ class StatisticalSettings(AnalysisSettingsBase):
             self._axs_spin.valueChanged.connect(lambda v: self._set_typo(axis_tick_size=int(v)))
         except Exception:
             pass
-        al.addWidget(grid_row('Axis size', axs, label_w))
+        al.addWidget(grid_row('Axis tick size', axs, label_w, row_key='axis_tick_size'))
         self._sw_acol = color_swatch(str(self._typo_opts.get('axis_tick_color', 'auto')), lambda c: self._set_typo(axis_tick_color=c))
-        al.addWidget(grid_row('Axis color', self._sw_acol, label_w))
+        al.addWidget(grid_row('Axis tick color', self._sw_acol, label_w, row_key='axis_tick_color'))
         ls = slider_with_readout(8, 24, int(self._typo_opts.get('legend_item_size', 11)))
         self._ls_slider = ls._as_slider
         self._ls_spin = ls._as_spin
@@ -880,23 +895,19 @@ class StatisticalSettings(AnalysisSettingsBase):
             self._ls_spin.valueChanged.connect(lambda v: self._set_typo(legend_item_size=int(v), legend_title_size=int(v)))
         except Exception:
             pass
-        al.addWidget(grid_row('Legend size', ls, label_w))
+        al.addWidget(grid_row('Legend size', ls, label_w, row_key='legend_item_size'))
         self._sw_lcol = color_swatch(str(self._typo_opts.get('legend_item_color', 'auto')), lambda c: self._set_typo(legend_item_color=c, legend_title_color=c))
-        al.addWidget(grid_row('Legend color', self._sw_lcol, label_w))
+        al.addWidget(grid_row('Legend color', self._sw_lcol, label_w, row_key='legend_item_color'))
         tooltip_size = slider_with_readout(8, 32, int(self._typo_opts.get('tooltip_size', 12)))
         self._tips_spin = tooltip_size._as_spin
         self._tips_spin.valueChanged.connect(lambda v: self._set_typo(tooltip_size=int(v)))
-        al.addWidget(grid_row('Tooltip size', tooltip_size, label_w))
+        al.addWidget(grid_row('Tooltip size', tooltip_size, label_w, row_key='tooltip_size'))
         tooltip_color_row, self._ck_tipauto, self._sw_tipcol = self._auto_color_control(
             'tooltip_color', 'Tooltip color', label_w)
         al.addWidget(tooltip_color_row)
         tip_hdr = section_label('Legend & tooltip labels')
         tip_hdr.setToolTip(
-            "Rename aggregated metric/series labels (e.g. sum(col), avg(col), custom metrics)\n"
-            "for both chart legends and hover tooltips."
-        )
-        tip_hdr.setToolTip(
-            "Custom labels for each field shown in hover tooltips. "
+            "Custom labels for each field shown in legends and hover tooltips. "
             "Leave any box blank to use the auto-cleaned column name."
         )
         al.addWidget(tip_hdr)
@@ -948,7 +959,7 @@ class StatisticalSettings(AnalysisSettingsBase):
             self._set_typo(**{key: 'auto' if checked else str(swatch.text() or '#111827')})))
         group_lay.addWidget(auto)
         group_lay.addWidget(swatch)
-        return grid_row(label, group, label_w), auto, swatch
+        return grid_row(label, group, label_w, row_key=key), auto, swatch
     def _set_typo(self, emit=True, discrete=False, **kw):
         """Update typography options and (optionally) notify listeners.
 
@@ -1033,7 +1044,7 @@ class StatisticalSettings(AnalysisSettingsBase):
             except Exception:
                 pass
         for attr, key in (("_gap_spin", "bar_gap"), ("_lw_spin", "line_width"),
-                          ("_bins_spin", "histogram_bins"), ("_op_spin", "histogram_opacity"),
+                          ("_bins_spin", "histogram_bins"), ("_op_spin", "histogram_opacity"), ("_bop_spin", "bar_opacity"),
                           ("_dh_spin", "donut_hole"), ("_spin_donut", "donut_hole"),
                           ("_pl_spin", "pull_slices"), ("_spin_pull", "pull_slices"),
                           ("_pr_spin", "pie_rotation"), ("_spin_rot", "pie_rotation"),

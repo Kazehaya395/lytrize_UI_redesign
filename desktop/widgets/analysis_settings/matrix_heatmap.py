@@ -49,6 +49,7 @@ def _plain_combo(items):
 
 
 class MatrixHeatmapSettings(CorrelationSettings):
+    _mask_units = False
     """Generate + Layout + Typography settings for the Matrix Heatmap type."""
 
     def _build(self):
@@ -148,7 +149,22 @@ class MatrixHeatmapSettings(CorrelationSettings):
 
     def _on_index(self, text):
         """Handle the index event."""
-        self._pending['index_col'] = self._clean(text)
+        val = self._clean(text)
+        self._pending['index_col'] = val
+        if getattr(self, 'supports_row_hierarchy', False):
+            hier = list(self._pending.get('row_hierarchy') or [])
+            if val:
+                hier = [val] + [c for c in hier[1:] if c != val]
+            elif hier:
+                hier = hier[1:]
+            self._pending['row_hierarchy'] = hier
+            c0 = getattr(self, '_combo_row_level_0', None)
+            if c0 is not None:
+                want = val or ''
+                if c0.currentText() != want:
+                    c0.blockSignals(True)
+                    c0.setCurrentText(want)
+                    c0.blockSignals(False)
         self._mark_dirty(emit=True)
 
     def _on_columns_col(self, text):

@@ -839,6 +839,26 @@ class AnalysisPage(QWidget):
         self._show_chart_area(False)
         self._update_regen_state()
 
+    def cancel_workers(self) -> None:
+        """Retire all active background QThreads owned by AnalysisPage before teardown."""
+        from desktop.workers import retire_worker
+        for attr in ("_gen_worker", "_descriptive_worker"):
+            w = getattr(self, attr, None)
+            if w is not None:
+                setattr(self, attr, None)
+                try:
+                    retire_worker(w)
+                except Exception:
+                    pass
+        geo_workers = list(getattr(self, "_geo_profile_workers", None) or [])
+        if hasattr(self, "_geo_profile_workers"):
+            self._geo_profile_workers = []
+        for w in geo_workers:
+            try:
+                retire_worker(w)
+            except Exception:
+                pass
+
     def _start_geo_profile_worker(self, ds, rev: object) -> None:
         """Run Map Plot geo profiling on a background thread so UI switching stays instant."""
         inflight_rev = getattr(self, "_geo_profile_inflight_rev", None)
@@ -853,7 +873,7 @@ class AnalysisPage(QWidget):
             ds.frame,
             ds.schema,
             row_id=getattr(ds, "row_id", None),
-            parent=self,
+            parent=None,
         )
         # Keep strong reference until thread finishes so Qt never destroys an active QThread
         workers = getattr(self, "_geo_profile_workers", None)

@@ -268,7 +268,8 @@ EDITOR_JS = r"""
    * own text, so the title card alone may be resized below the chart floor. */
   var TITLE_MIN_H = 24;
   var SLICER_MIN_H = 56;
-  var STORY_MIN_H = 64;
+  var STORY_MIN_H = 32;
+  var STORY_MIN_W = 0.03;
   /* Mirrors canvas_geometry.KPI_MIN_H: a KPI is a label and a number, so it may
    * be resized below the CHART floor. Clamping it to MIN_H is what left a
    * 120px box around 55px of text -- dead bands above and below the value. */
@@ -293,7 +294,10 @@ EDITOR_JS = r"""
   }
 
   function minWidthFor(el) {
-    if (el && el.classList && el.classList.contains('kpi-card')) return KPI_MIN_W;
+    if (el && el.classList) {
+      if (el.classList.contains('kpi-card')) return KPI_MIN_W;
+      if (el.classList.contains('story-card')) return STORY_MIN_W;
+    }
     return MIN_W;
   }
 

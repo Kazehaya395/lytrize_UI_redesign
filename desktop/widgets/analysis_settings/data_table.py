@@ -80,6 +80,7 @@ class DataTableSettings(MatrixTableSettings):
         cap_widget(self._dt_sort_dir, GEN_W)
         self._dt_sort_dir.addItems(DATA_TABLE_SORT_DIRS)
         self._dt_sort_dir.currentTextChanged.connect(self._on_sort_dir_changed)
+        self._dt_sort_dir.setEnabled(False)
         flow.add_section(self._single_section(
             "Sort order", self._dt_sort_dir, "Ascending or descending"
         ))
@@ -133,7 +134,13 @@ class DataTableSettings(MatrixTableSettings):
         self._sync_pending(emit=True)
 
     def _on_sort_col_changed(self, text: str) -> None:
-        self._pending["sort_col"] = self._clean(text)
+        cleaned = self._clean(text)
+        self._pending["sort_col"] = cleaned
+        if getattr(self, "_dt_sort_dir", None) is not None:
+            try:
+                self._dt_sort_dir.setEnabled(bool(cleaned))
+            except RuntimeError:
+                pass
         self._mark_dirty(emit=True)
 
     def _on_sort_dir_changed(self, text: str) -> None:

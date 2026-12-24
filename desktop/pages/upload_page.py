@@ -32,6 +32,7 @@ from desktop.widgets.table_index_header import auto_fit_index_header
 from desktop.widgets.resizable_table import apply_table_defaults, fit_columns_to_content
 from desktop.workers import ImportWorker, DatabaseLoadWorker, DatasetComposeWorker
 from desktop.pages.column_classifier_panel import ColumnClassifierPanel
+from desktop.pages.descriptive_overview_panel import DescriptiveOverviewPanel
 from desktop.pages.column_manager_panel import ColumnManagerPanel
 from desktop.pages.metrics_panel import MetricsPanel
 from desktop.pages.data_cleaner_panel import DataCleanerPanel
@@ -377,6 +378,18 @@ class UploadPage(QWidget):
         self._classifier_panel.classification_confirmed.connect(self._on_classification_confirmed)
         self._transform_tabs.addTab(self._classifier_panel, get_icon("studio.column_classification"), "Column Classification")
 
+        # Descriptive Overview tab -- sits between Column Classification and Column Manager
+        # so users can inspect full summary statistics before cleaning/transformation.
+        self._descriptive_overview_panel = DescriptiveOverviewPanel(self.bridge)
+        self._classifier_panel.classification_changed.connect(
+            self._descriptive_overview_panel.set_classification
+        )
+        self._transform_tabs.addTab(
+            self._descriptive_overview_panel,
+            get_icon("studio.descriptive_overview"),
+            "Descriptive Overview",
+        )
+
         # Column Manager tab
         self._column_manager_panel = ColumnManagerPanel(self.bridge)
         self._column_manager_panel.operation_applied.connect(self._on_operation_applied)
@@ -666,6 +679,7 @@ class UploadPage(QWidget):
                 pass
         from desktop.workers import retire_worker
         for panel_attr in (
+            "_descriptive_overview_panel",
             "_data_cleaner_panel",
             "_column_manager_panel",
             "_dtype_transformer_panel",
@@ -1579,6 +1593,8 @@ class UploadPage(QWidget):
                     self.bridge.set("active_model_table", str(chosen))
         finally:
             self.cmb_model_table.blockSignals(False)
+        if getattr(self, "_descriptive_overview_panel", None) is not None:
+            self._descriptive_overview_panel.sync_tables()
         n_tbl = len(model.tables)
         n_rel = len(getattr(model, "relationships", []) or [])
         self.lbl_model_meta.setText(
@@ -1900,6 +1916,17 @@ class UploadPage(QWidget):
                     self.bridge.set("cat_cols", list(saved_cls.get("categorical", [])))
                     self.bridge.set("dt_cols", list(saved_cls.get("datetime", [])))
             # Load data into all transform panels
+            if getattr(self, "_descriptive_overview_panel", None) is not None:
+                live_cls = (
+                    self._classifier_panel.get_classification()
+                    if self._classifier_panel is not None
+                    else self._saved_classification_for_current_table()
+                )
+                self._descriptive_overview_panel.set_dataframe(
+                    df,
+                    classification=live_cls,
+                    active_table=active_tbl or None,
+                )
             if self._column_manager_panel is not None:
                 self._column_manager_panel.set_dataframe(df)
             if self._data_cleaner_panel is not None:
@@ -1931,6 +1958,11 @@ class UploadPage(QWidget):
             if self._classifier_panel is not None and hasattr(self._classifier_panel, "set_dataframe"):
                 try:
                     self._classifier_panel.set_dataframe(None)
+                except Exception:
+                    pass
+            if getattr(self, "_descriptive_overview_panel", None) is not None:
+                try:
+                    self._descriptive_overview_panel.set_dataframe(None)
                 except Exception:
                     pass
             if self._column_manager_panel is not None and hasattr(self._column_manager_panel, "set_dataframe"):
@@ -2539,6 +2571,8 @@ class UploadPage(QWidget):
                 self._classifier_panel._auto_num = list(saved.get("numeric") or [])
                 self._classifier_panel._auto_cat = list(saved.get("categorical") or [])
                 self._classifier_panel._auto_dt = list(saved.get("datetime") or [])
+                if getattr(self, "_descriptive_overview_panel", None) is not None:
+                    self._descriptive_overview_panel.set_classification(saved)
             except Exception:
                 pass
 
@@ -2579,6 +2613,8 @@ class UploadPage(QWidget):
         self.bridge.set("dt_cols", cleaned["datetime"])
         all_cls[table_key] = cleaned
         self.bridge.set("table_classifications", all_cls)
+        if getattr(self, "_descriptive_overview_panel", None) is not None:
+            self._descriptive_overview_panel.set_classification(cleaned)
         # Record individual per-column classification changes in Applied Steps
         if hasattr(self.bridge, "record_pipeline_step") and self.bridge.df is not None:
             role_labels = {"numeric": "Numeric", "categorical": "Categorical", "datetime": "Date/Time"}

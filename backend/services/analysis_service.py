@@ -28,9 +28,8 @@ from modules.charts import PALETTES
 # ── Analysis options (same as ANALYSIS_OPTIONS in modules/analysis/__init__) ──
 
 ANALYSIS_OPTIONS = [
-    {"id": "descriptive",  "icon": "🗂️", "name": "Descriptive",      "desc": "Summary statistics"},
     {"id": "statistical",  "icon": "📐", "name": "Statistical",       "desc": "Mean, std, min, max"},
-    {"id": "distribution", "icon": "📊", "name": "Distribution",      "desc": "Histograms & boxplots"},
+    {"id": "distribution", "icon": "📊", "name": "Distribution",      "desc": "Histograms"},
     {"id": "correlation",  "icon": "🔗", "name": "Correlation",       "desc": "Correlation matrix"},
     {"id": "categorical",  "icon": "🏷️", "name": "Categorical Bar",   "desc": "Bar charts"},
     {"id": "pie_chart",    "icon": "🍩", "name": "Pie & Donut",       "desc": "Share of total"},
@@ -127,7 +126,6 @@ WIDGET_SPEC = {
     ],
     "correlation": [
         ("x", "x_cols", "list"),
-        ("palette", "palette", "palette"),
     ],
     "categorical": [
         ("x", "x_cols", "list"),
@@ -565,7 +563,7 @@ def build_analysis_config(aid: str, df: pd.DataFrame,
             return None if v in (NONE, None, "") else v
         _mh_sort_map = {
             "Value ↓": "value_desc", "Value ↑": "value_asc",
-            "Category A→Z": "cat_asc", "Category Z→A": "cat_desc",
+            "Category A→Z": "category_asc", "Category Z→A": "category_desc",
         }
         _mh_top_n_v = int(g("top_n_rows", 0) or 0)
         kwargs.update(
@@ -869,7 +867,8 @@ def run_analysis(aid: str, df: pd.DataFrame, roles: Optional[dict] = None,
                 columns = [columns]
             models = builders.build_outlier_charts(
                 dataset, columns, multiplier=float(config.get("multiplier", 1.5)),
-                typography=typography, roles=roles)
+                method=str(config.get("method", "iqr") or "iqr"),
+                layout=layout, typography=typography, roles=roles)
         elif aid == "map_plot":
             model = builders.build_map_plot_chart(
                 dataset, config, layout=layout, typography=typography)

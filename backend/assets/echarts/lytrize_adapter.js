@@ -507,7 +507,11 @@
     var legendTitleWidth = legendTitle && !sideLegend ?
       Math.min(Math.max(42, legendTitle.length * Number(legend.font_size || 11) * 0.62 + 8),
         Math.max(42, width * 0.42)) : 0;
-    var color = display.palette || display.colors;
+    var AUTO_LIGHT_PALETTE = ["#4f46e5", "#0ea5e9", "#10b981", "#f59e0b", "#ef4444", "#8b5cf6", "#ec4899", "#14b8a6"];
+    var AUTO_DARK_PALETTE = ["#818cf8", "#38bdf8", "#34d399", "#fbbf24", "#f87171", "#a78bfa", "#f472b6", "#2dd4bf"];
+    var isDarkTheme = String(display.theme_mode || "").toLowerCase() === "dark" || !!isDarkMap;
+    var useAutoThemePalette = display.palette_mode === "auto" || (!display.palette && !display.colors);
+    var color = useAutoThemePalette ? (isDarkTheme ? AUTO_DARK_PALETTE : AUTO_LIGHT_PALETTE) : (display.palette || display.colors);
     var animEnabled = display.animation !== false;
     var mapBgDefault = (isDarkMap && !satellite) ? "#0f172a" : "transparent";
     var cardBgChoice = (display.chart_background && display.chart_background !== "transparent")
@@ -748,7 +752,7 @@
           Number(typography.value_label_size || typography.axis_tick_size || 11), valueLabelColor),
           {rotate: display.sunburst_label_rotate || "radial", minAngle: 4}),
         levels: [{}, {itemStyle: {borderWidth: 2, borderColor: (option.backgroundColor && option.backgroundColor !== "transparent") ? option.backgroundColor : (autoValueColor === "#111827" ? "#ffffff" : "#1e293b")},
-          label: {rotate: "tangential"}}, {itemStyle: {borderWidth: 1,
+          label: {rotate: display.sunburst_label_rotate || "tangential"}}, {itemStyle: {borderWidth: 1,
           borderColor: (option.backgroundColor && option.backgroundColor !== "transparent") ? option.backgroundColor : (autoValueColor === "#111827" ? "#ffffff" : "#1e293b")}}]}];
     } else if (isSankey) {
       var flow = model.data && model.data.sankey || {};
@@ -781,7 +785,7 @@
         draggable: display.sankey_draggable !== false,
         label: Object.assign(fontStyle(typography, "body",
           Number(typography.value_label_size || typography.axis_tick_size || 11), valueLabelColor), {position: skOrient === "vertical" ? "top" : "right"}),
-        lineStyle: {color: display.sankey_link_color || "gradient", curveness: 0.5, opacity: 0.48},
+        lineStyle: {color: display.sankey_link_color || "gradient", curveness: 0.5, opacity: (function () { var raw = Number(display.sankey_link_opacity); if (!isFinite(raw) || raw <= 0) return 0.48; return raw > 1 ? Math.min(1, raw / 100) : Math.min(1, raw); })()},
         emphasis: {focus: "adjacency"}}];
     } else if (isCalendar) {
       var calendar = model.data && model.data.calendar || {};
@@ -819,8 +823,9 @@
         monthLabel: fontStyle(typography, "body", calLabelSize, calLabelColor),
         dayLabel: Object.assign(fontStyle(typography, "body", Math.max(8, calLabelSize - 1), calLabelColor),
           {firstDay: firstDay})};
+      var calBarTop = String(display.colorbar_position || "bottom").toLowerCase().indexOf("top") >= 0;
       option.visualMap = {min: dateMin, max: dateMax, calculable: false,
-        orient: "horizontal", left: "center", bottom: 4,
+        orient: "horizontal", left: "center", top: calBarTop ? (topTitle ? titleBand : 6) : undefined, bottom: calBarTop ? undefined : 4,
         text: [formatLyValue(dateMax, axisNumberFormat) + (calValLbl ? " " + calValLbl : ""), formatLyValue(dateMin, axisNumberFormat)],
         inRange: {color: display.heatmap_colors || ["#e2e8f0", "#2563eb"]},
         show: showBar,
@@ -829,8 +834,31 @@
         data: values.map(function (point) { return [point[0], cleanNumber(point[1])]; })
           .filter(function (point) { return point[1] !== null; })}];
     } else if (isWaterfall) {
-      var wfSteps = Array.isArray(model.data && model.data.waterfall_steps) && model.data.waterfall_steps.length
+      var wfStepsRaw = Array.isArray(model.data && model.data.waterfall_steps) && model.data.waterfall_steps.length
         ? model.data.waterfall_steps : null;
+      var wfSteps = null;
+      if (wfStepsRaw) {
+        var desiredStart = Number(display.waterfall_start || 0);
+        var firstNonTotal = wfStepsRaw.find(function (s) { return s && !s.is_total; });
+        var bakedStart = firstNonTotal ? Number(firstNonTotal.start || 0) : 0;
+        if (Number.isFinite(desiredStart) && Math.abs(desiredStart - bakedStart) > 1e-9) {
+          var runningLive = desiredStart;
+          wfSteps = wfStepsRaw.map(function (st) {
+            if (!st) return st;
+            var v = Number(st.value || 0);
+            if (st.is_total) {
+              var totEnd = st.step_type === "total" && st.is_computed_total ? runningLive : (Number(st.end || v) + (desiredStart - bakedStart));
+              runningLive = totEnd;
+              return Object.assign({}, st, {start: 0, end: totEnd, value: totEnd});
+            }
+            var s0 = runningLive;
+            runningLive = runningLive + v;
+            return Object.assign({}, st, {start: s0, end: runningLive});
+          });
+        } else {
+          wfSteps = wfStepsRaw;
+        }
+      }
       if (!wfSteps) {
         var runningFb = Number(display.waterfall_start || 0);
         wfSteps = (series[0] && series[0].values || []).map(function (pair) {
@@ -899,7 +927,7 @@
         return prefix + formatLyValue(meta.value, labelNumberFormat);
       };
       option.legend = Object.assign({}, option.legend, {
-        show: display.legend && display.legend.show !== false,
+        show: display.show_legend !== false && (!display.legend || display.legend.show !== false),
         data: ["Increase", "Decrease", "Total"]
       });
       option.tooltip.trigger = "axis";
@@ -1921,7 +1949,10 @@
             : (normAgg === "count") ? "Count"
             : "Total";
         }
-        var totalText = formatLyValue(centerVal, labelNumberFormat);
+        var centerFmt = (display.center_total_precision !== undefined && display.center_total_precision !== null && isFinite(Number(display.center_total_precision)))
+          ? Object.assign({}, labelNumberFormat, {decimals: Math.max(0, Math.min(6, Math.round(Number(display.center_total_precision))))})
+          : labelNumberFormat;
+        var totalText = formatLyValue(centerVal, centerFmt);
         var baseCenterSz = Math.max(8, Math.min(28, Number(display.center_total_size || typography.pie_center_total_size || 12)));
         var maxFitCenterSz = Math.max(9, Math.floor(innerRadius * 0.36));
         var centerSz = Math.min(baseCenterSz, maxFitCenterSz);
@@ -1999,8 +2030,9 @@
             showSymbol: false, symbol: "none", silent: true,
             lineStyle: {color: lineStyle.color || "#ef4444",
               width: Number(display.line_width || lineStyle.width || 2),
-              type: display.line_shape === "dashed" ? "dashed" :
-                (display.line_shape === "dotted" ? "dotted" : (lineStyle.dash || "dashed"))},
+              type: display.line_style === "solid" ? "solid" :
+                (display.line_style === "dotted" ? "dotted" :
+                  (display.line_style === "dashed" ? "dashed" : (lineStyle.dash || "dashed")))},
             areaStyle: display.line_fill && display.line_fill !== "none" ? {opacity: 0.16} : undefined,
             tooltip: {show: false}, z: 4};
         }
@@ -2326,8 +2358,8 @@
             formatter: function (value) { return formatLyValue(value, effectiveAxisFmt); }});
         }
       });
-      var paletteColors = (Array.isArray(display.palette) && display.palette.length) ? display.palette :
-        (Array.isArray(color) && color.length ? color : []);
+      var paletteColors = (Array.isArray(color) && color.length) ? color :
+        ((Array.isArray(display.palette) && display.palette.length) ? display.palette : []);
       var swatchColor = function (index) {
         return paletteColors.length ? paletteColors[index % paletteColors.length] : null;
       };
@@ -2461,18 +2493,29 @@
           barGap: display.histogram_overlay || display.bar_mode === "overlay" ?
             "-100%" : undefined,
           itemStyle: isLine ? (lineColor ? {color: lineColor} : undefined) :
-            (display.histogram_opacity !== undefined ? {opacity: Number(display.histogram_opacity)} : undefined),
+            (display.histogram_opacity !== undefined ? {opacity: Number(display.histogram_opacity)} :
+              (display.bar_mode === "overlay" && display.bar_opacity !== undefined ? {opacity: Math.max(0.2, Math.min(1, Number(display.bar_opacity)))} : undefined)),
           barMaxWidth: (isCategorical || !isLine) ? 48 : undefined,
           labelLayout: series.length >= 3 ? {hideOverlap: true} : {hideOverlap: true, moveOverlap: "shiftY"},
           label: (function () {
             // Collision Detection & Min/Max/First/Last Priority: on crowded or
             // narrow charts, prioritize Min, Max, First, and Last values so
             // key insights stay crisp without overlapping labels.
+            var baseLblSize = Number(labels.font_size || typography.value_label_size || 11);
+            var effLblSize = isCompact ? Math.max(9, baseLblSize - (isTight ? 2 : 1)) : baseLblSize;
             var slotPx = (horizontal ? estPlotH : estPlotW) / Math.max(1, categories.length);
+            // Horizontal bars place each label on its own row to the right of
+            // the bar, so scale font size down to fit tight rows before
+            // suppressing labels with Min/Max/First/Last priority.
+            var tightHorizLabel = horizontal && slotPx < effLblSize + 2;
+            if (tightHorizLabel) {
+              effLblSize = Math.max(8, Math.min(effLblSize, Math.floor(slotPx) - 1));
+            }
+            var minLabelSlot = horizontal ? 9 : 46;
             var crowdedLabels = responsiveOn && categories.length > 4 && (
-              isTight ||
-              slotPx < 46 ||
-              (series.length >= 2 && width < 440)
+              (!horizontal && isTight) ||
+              slotPx < minLabelSlot ||
+              (!horizontal && series.length >= 2 && width < 440)
             );
             var priorityIdx = null;
             if (crowdedLabels) {
@@ -2494,8 +2537,6 @@
               if (minIdx >= 0) priorityIdx[minIdx] = true;
               if (maxIdx >= 0) priorityIdx[maxIdx] = true;
             }
-            var baseLblSize = Number(labels.font_size || typography.value_label_size || 11);
-            var effLblSize = isCompact ? Math.max(9, baseLblSize - (isTight ? 2 : 1)) : baseLblSize;
             return {
               show: axisLabelsVisible && !isUltraCompact,
               position: (labels.position || layout.label_position) === "inside" ? "inside" :
@@ -2503,6 +2544,8 @@
                   (horizontal ? "right" : "top") : ((labels.position || layout.label_position) || "top")),
               color: valueLabelColor,
               fontSize: effLblSize,
+              lineHeight: tightHorizLabel ? effLblSize : undefined,
+              padding: tightHorizLabel ? 0 : undefined,
               fontFamily: String(typography.family || "Inter"),
               fontWeight: String(typography.font_style || "Normal").toLowerCase().indexOf("bold") >= 0 ? 700 : 400,
               fontStyle: String(typography.font_style || "Normal").toLowerCase().indexOf("italic") >= 0 ? "italic" : "normal",

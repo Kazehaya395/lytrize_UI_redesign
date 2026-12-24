@@ -2744,7 +2744,8 @@ class TestAuditRefinementsR70(unittest.TestCase):
         self.assertIn("move_to_end", fs_src)
 
         pp_src = (self.root / "desktop" / "pages" / "profile_page.py").read_text(encoding="utf-8")
-        self.assertIn("gpu_bootstrap", pp_src)
+        mw_src = (self.root / "desktop" / "main_window.py").read_text(encoding="utf-8")
+        self.assertIn("gpu_bootstrap", mw_src)
         self.assertIn("btn_sync_cloud", pp_src)
 
 

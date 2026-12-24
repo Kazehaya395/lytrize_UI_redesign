@@ -472,6 +472,10 @@ class AnalysisConfigPanel(QFrame):
                 self.prefill_layout(pending)
         except Exception:
             log.exception("lazy layout tab build failed for %s", self._active_aid)
+            self._clear_page(self.body_layout)
+            _err = QLabel("Layout options could not be loaded for this analysis.")
+            _err.setStyleSheet("font-size: 13px;")
+            self.body_layout.layout().addWidget(_err)
 
     def _ensure_typo_built(self) -> None:
         """Lazily build the Typography Options tab on first access or chart generation."""
@@ -493,6 +497,10 @@ class AnalysisConfigPanel(QFrame):
                 self.prefill_typography(pending)
         except Exception:
             log.exception("lazy typography tab build failed for %s", self._active_aid)
+            self._clear_page(self.body_typo)
+            _err = QLabel("Typography options could not be loaded for this analysis.")
+            _err.setStyleSheet("font-size: 13px;")
+            self.body_typo.layout().addWidget(_err)
 
     def _on_tab_switched(self, index: int) -> None:
         """Show only the selected setting-group page (building secondary tabs lazily)."""
@@ -597,6 +605,14 @@ class AnalysisConfigPanel(QFrame):
         gen_lay.addStretch()
         # A fresh action row starts from the clean (Re-Generate disabled) state.
         self.set_regenerate_enabled(False)
+        # If _rebuild() was called while Layout or Typography is already active,
+        # populate the visible tab immediately so it never renders blank.
+        cur_tab = self.tab_bar.currentIndex() if hasattr(self, "tab_bar") else 0
+        if self._builder is not None:
+            if cur_tab == 1:
+                self._ensure_layout_built()
+            elif cur_tab == 2:
+                self._ensure_typo_built()
 
     # -- Collapse --------------------------------------------------------
 

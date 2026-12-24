@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
     QTabWidget, QCheckBox, QSpinBox, QDoubleSpinBox, QRadioButton,
     QButtonGroup, QTableWidget, QTableWidgetItem, QHeaderView,
     QProgressBar, QFrame, QGroupBox, QGridLayout, QSplitter, QScrollArea,
+    QSizePolicy,
 )
 
 from services.transform_service import (
@@ -589,8 +590,9 @@ class DataCleanerPanel(QWidget):
         prof_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         prof_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         prof_inner = QWidget()
+        self._prof_inner = prof_inner
         side_layout = QVBoxLayout(prof_inner)
-        side_layout.setContentsMargins(0, 0, 0, 0)
+        side_layout.setContentsMargins(6, 6, 6, 10)
         side_layout.setSpacing(6)
         prof_scroll.setWidget(prof_inner)
         side_inner_lay.addWidget(prof_scroll, 1)
@@ -615,6 +617,7 @@ class DataCleanerPanel(QWidget):
         self.lbl_prof_stats = QLabel("")
         self.lbl_prof_stats.setWordWrap(True)
         self.lbl_prof_stats.setProperty("class", "muted")
+        self.lbl_prof_stats.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
         side_layout.addWidget(self.lbl_prof_stats)
 
         self.btn_prof_refresh = QPushButton("🔄 Refresh Profile")
@@ -1844,6 +1847,8 @@ class DataCleanerPanel(QWidget):
             elif "min_len" in st:
                 stat_lines.append(f"Length min: {st['min_len']} · avg: {st['avg_len']} · max: {st['max_len']}")
         self.lbl_prof_stats.setText("\n".join(stat_lines))
+        if getattr(self, "_prof_inner", None) is not None:
+            self._prof_inner.adjustSize()
 
         self.table_prof_top.setRowCount(len(top_vals))
         for i, row in enumerate(top_vals):

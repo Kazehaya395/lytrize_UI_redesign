@@ -163,7 +163,7 @@ _STYLE_DEFAULTS = _ThemeAwareDefaults()
 _LIVE_STYLE_KEYS = frozenset({
     "ex_bg", "ex_bg_image", "ex_bg_image_opacity", "ex_bg_blend",
     "ex_card", "ex_kpi", "ex_accent", "ex_border", "ex_text",
-    "ex_not_bg", "ex_not_bd", "ex_radius", "ex_meta", "ex_timestamp",
+    "ex_not_bg", "ex_not_bg_opacity", "ex_not_bd", "ex_radius", "ex_meta", "ex_timestamp",
     "ex_kpi_text_color", "ex_kpi_val_size", "ex_kpi_val_color",
     "ex_kpi_label_size", "ex_kpi_label_upper",
     "ex_kpi_pos_color", "ex_kpi_neg_color",
@@ -173,7 +173,7 @@ _LIVE_STYLE_KEYS = frozenset({
     "ex_slicer_value_size", "ex_slicer_value_color",
     "ex_tab_text", "ex_tab_active_text", "ex_tab_active_bg",
     "ex_title_font", "ex_title_style", "ex_title_size", "ex_title_color",
-    "ex_title_align", "ex_title_gap", "ex_title_pad",
+    "ex_title_align", "ex_title_gap", "ex_title_pad", "ex_title_bg_transparent",
     "ex_notes_font", "ex_notes_style", "ex_notes_size", "ex_notes_color",
     "ex_chart_image", "ex_chart_image_opacity", "ex_chart_blend",
     "ex_chart_image_fit", "ex_chart_image_position",
@@ -226,7 +226,7 @@ _NON_COLOUR_STYLE_KEYS = (
     "ex_timestamp",
     "ex_kpi_val_size", "ex_kpi_label_size", "ex_kpi_label_upper",
     "ex_title_font", "ex_title_style", "ex_title_size",
-    "ex_notes_font", "ex_notes_style", "ex_notes_size",
+    "ex_notes_font", "ex_notes_style", "ex_notes_size", "ex_not_bg_opacity",
     "ex_bg_image", "ex_bg_image_opacity", "ex_bg_blend",
     "ex_chart_image", "ex_chart_image_opacity", "ex_chart_blend",
     "ex_chart_image_fit", "ex_chart_image_position",
@@ -1371,7 +1371,7 @@ class DashboardPage(QWidget):
             "Multiply darkens a light card."))
 
         self.ex_card_image_fit = QComboBox()
-        self.ex_card_image_fit.addItems(["Cover", "Contain", "Tile"])
+        self.ex_card_image_fit.addItems(["Cover", "Contain", "Stretch", "Tile"])
         self.ex_card_image_fit.currentTextChanged.connect(
             lambda _v: self._on_card_image_appearance_changed())
         section.add(FieldRow(
@@ -1483,6 +1483,7 @@ class DashboardPage(QWidget):
             self.ex_card_blend.setCurrentIndex(max(0, index))
             fit = str(config.get("fit", "cover") or "cover")
             self.ex_card_image_fit.setCurrentText({"cover": "Cover", "contain": "Contain",
+                                                   "stretch": "Stretch",
                                                    "tile": "Tile"}.get(fit, "Cover"))
             position = str(config.get("position", "center") or "center")
             self.ex_card_image_position.setCurrentText(position.replace("-", " "))
@@ -1554,7 +1555,8 @@ class DashboardPage(QWidget):
 
     def _on_choose_card_image(self) -> None:
         """Handle the choose card image event."""
-        path, _ = QFileDialog.getOpenFileName(
+        from desktop.widgets.image_file_dialog import pick_image_file
+        path = pick_image_file(
             self, "Choose a card background image", str(Path.home()),
             self._BG_FILTER)
         if not path:
@@ -1628,7 +1630,8 @@ class DashboardPage(QWidget):
 
     def _on_choose_bg_image(self) -> None:
         """Handle the choose bg image event."""
-        path, _ = QFileDialog.getOpenFileName(
+        from desktop.widgets.image_file_dialog import pick_image_file
+        path = pick_image_file(
             self, "Choose a background image", str(Path.home()),
             self._BG_FILTER)
         if not path:
@@ -1719,14 +1722,19 @@ class DashboardPage(QWidget):
         group.add(FieldRow("Color", self._make_color_field(color_key)))
 
         if prefix == "ex_title":
-            # Same layout model as the KPI Text section: the heading's
-            # alignment is its own setting, multi-line spacing can collapse
-            # to a single line-height, and the card's inner padding is no
-            # longer fixed.
-            self.ex_title_align = self._make_align_combo("ex_title_align")
+            # Title text is centered vertically and horizontally by default
+            # and fixed; users adjust line gap, inner padding, and surface
+            # transparency directly.
+            self.chk_title_bg_transparent = QCheckBox("Transparent background")
+            self.chk_title_bg_transparent.setChecked(bool(self.bridge.get(
+                "ex_title_bg_transparent",
+                _STYLE_DEFAULTS["ex_title_bg_transparent"])))
+            self.chk_title_bg_transparent.toggled.connect(
+                lambda v: self._on_field_changed("ex_title_bg_transparent", bool(v)))
             group.add(FieldRow(
-                "Title align", self.ex_title_align,
-                "Horizontal alignment of the heading text."))
+                "Card surface", self.chk_title_bg_transparent,
+                "Remove the title card's background fill, border, and shadow "
+                "so it floats cleanly over the dashboard canvas."))
             self.ex_title_gap = QSpinBox()
             self.ex_title_gap.setRange(0, 32)
             self.ex_title_gap.setValue(int(self.bridge.get(
@@ -1786,9 +1794,23 @@ class DashboardPage(QWidget):
                 "Opacity of the title card background image (0% = hidden, 100% = full)."))
 
         if prefix == "ex_notes":
-            for key, label in (("ex_not_bg", "Background"),
-                               ("ex_not_bd", "Border")):
-                group.add(FieldRow(label, self._make_color_field(key)))
+            group.add(FieldRow("Background", self._make_color_field("ex_not_bg")))
+            self.ex_not_bg_opacity = QSpinBox()
+            self.ex_not_bg_opacity.setRange(0, 100)
+            self.ex_not_bg_opacity.setSuffix(" %")
+            _raw_not_op = self.bridge.get("ex_not_bg_opacity")
+            _init_not_op = (
+                int(_STYLE_DEFAULTS.get("ex_not_bg_opacity", 100))
+                if _raw_not_op is None
+                else max(0, min(100, int(_raw_not_op)))
+            )
+            self.ex_not_bg_opacity.setValue(_init_not_op)
+            self.ex_not_bg_opacity.valueChanged.connect(
+                lambda v: self._on_field_changed("ex_not_bg_opacity", int(v)))
+            group.add(FieldRow(
+                "Bg opacity", self.ex_not_bg_opacity,
+                "Opacity of the chart notes background (0% = transparent, 100% = solid)."))
+            group.add(FieldRow("Border", self._make_color_field("ex_not_bd")))
 
         return group
 
@@ -2022,7 +2044,8 @@ class DashboardPage(QWidget):
 
     def _on_choose_title_image(self) -> None:
         """Choose a background image or GIF for the title card."""
-        path, _ = QFileDialog.getOpenFileName(
+        from desktop.widgets.image_file_dialog import pick_image_file
+        path = pick_image_file(
             self, "Choose a title card background image", str(Path.home()),
             self._BG_FILTER)
         if not path:
@@ -2037,11 +2060,12 @@ class DashboardPage(QWidget):
             return
         self.bridge.set("ex_title_image", uri)
         self.bridge.set("ex_title_image_name", str(path))
+        self.bridge.set("ex_title_image_fit", "stretch")
         self.bridge.set("ex_card_image", "")
         self.bridge.set("ex_card_image_groups", "")
         self._refresh_title_image_label()
         self._sync_card_image_controls()
-        if not self._apply_live_style(("ex_title_image", "ex_title_image_opacity")):
+        if not self._apply_live_style(("ex_title_image", "ex_title_image_opacity", "ex_title_image_fit")):
             self._schedule_regen()
 
     def _on_clear_title_image(self) -> None:
@@ -2095,7 +2119,8 @@ class DashboardPage(QWidget):
 
     def _on_choose_tab_image(self) -> None:
         """Choose a background image or GIF for page tab buttons."""
-        path, _ = QFileDialog.getOpenFileName(
+        from desktop.widgets.image_file_dialog import pick_image_file
+        path = pick_image_file(
             self, "Choose a page tab background image or GIF", str(Path.home()),
             self._BG_FILTER)
         if not path:
@@ -2259,13 +2284,20 @@ class DashboardPage(QWidget):
                 size_widget.setValue(int(style.get(
                     f"{prefix}_size", _STYLE_DEFAULTS[f"{prefix}_size"])))
 
-        title_align = getattr(self, "ex_title_align", None)
-        if title_align is not None:
-            _t_align = str(style.get(
-                "ex_title_align",
-                _STYLE_DEFAULTS["ex_title_align"]) or "left").strip().lower().capitalize()
-            title_align.setCurrentText(
-                _t_align if _t_align in ("Left", "Center", "Right") else "Left")
+        chk_t_trans = getattr(self, "chk_title_bg_transparent", None)
+        if chk_t_trans is not None:
+            chk_t_trans.setChecked(bool(style.get(
+                "ex_title_bg_transparent",
+                _STYLE_DEFAULTS["ex_title_bg_transparent"])))
+        w_not_op = getattr(self, "ex_not_bg_opacity", None)
+        if w_not_op is not None:
+            _raw_op = style.get("ex_not_bg_opacity")
+            _val_op = (
+                int(_STYLE_DEFAULTS.get("ex_not_bg_opacity", 100))
+                if _raw_op is None
+                else max(0, min(100, int(_raw_op)))
+            )
+            w_not_op.setValue(_val_op)
         for attr, key in (("ex_title_gap", "ex_title_gap"),
                           ("ex_title_pad", "ex_title_pad")):
             w = getattr(self, attr, None)
@@ -3023,16 +3055,24 @@ class DashboardPage(QWidget):
                             resolved_update: dict = {}
                             dtype = dataset.schema.get(col)
                             if dtype is not None and (dtype.is_temporal() if hasattr(dtype, "is_temporal") else dtype in (pl.Date, pl.Datetime)):
-                                low, high = dataset.frame.select(
+                                _b_lf = dataset.frame.select(
                                     pl.col(col).min().alias("__ly_lo"),
                                     pl.col(col).max().alias("__ly_hi"),
-                                ).collect().row(0)
+                                )
+                                try:
+                                    low, high = _b_lf.collect(engine="streaming").row(0)
+                                except Exception:
+                                    low, high = _b_lf.collect().row(0)
                                 _set_dt_bounds(resolved_update, low, high)
                             elif dtype is not None and dtype.is_numeric():
-                                low, high = dataset.frame.select(
+                                _b_lf = dataset.frame.select(
                                     pl.col(col).min().alias("__ly_lo"),
                                     pl.col(col).max().alias("__ly_hi"),
-                                ).collect().row(0)
+                                )
+                                try:
+                                    low, high = _b_lf.collect(engine="streaming").row(0)
+                                except Exception:
+                                    low, high = _b_lf.collect().row(0)
                                 resolved_update.update({"min": low, "max": high,
                                                         "step": 1 if dtype.is_integer() else 0.01,
                                                         "bounds_kind": "numeric"})
@@ -3689,8 +3729,44 @@ class DashboardPage(QWidget):
                     n = int(dataset.frame.select(pl.len()).collect().item())
                 except Exception:
                     n = 0
+        try:
+            if getattr(dataset, "_row_count", None) is None:
+                setattr(dataset, "_row_count", n)
+        except Exception:
+            pass
         self._row_count_cache = (rev, n)
         return n
+
+    def cancel_workers(self) -> None:
+        """Retire all active background QThreads owned by DashboardPage before teardown."""
+        from desktop.workers import retire_worker
+        for attr in (
+            "_inputs_worker",
+            "_preview_worker",
+            "_pushdown_worker",
+            "_export_inputs_worker",
+            "_export_worker",
+            "_autoload_worker",
+            "_dash_cloud_worker",
+            "_dash_cloud_read_worker",
+            "_dash_compose_worker",
+        ):
+            w = getattr(self, attr, None)
+            if w is not None:
+                setattr(self, attr, None)
+                try:
+                    retire_worker(w)
+                except Exception:
+                    pass
+        for list_attr in ("_payload_col_workers", "_retiring_cloud_workers"):
+            ws = list(getattr(self, list_attr, None) or [])
+            if hasattr(self, list_attr):
+                setattr(self, list_attr, [])
+            for w in ws:
+                try:
+                    retire_worker(w)
+                except Exception:
+                    pass
 
     def _snapshot_inputs(self) -> dict:
         """Cheap bridge reads for the background input assembler.
@@ -4050,7 +4126,7 @@ class DashboardPage(QWidget):
         self._payload_col_token += 1
         worker = PayloadColumnsWorker(
             self._payload_col_token, missing,
-            polars_dataset=dataset, df=df, parent=self,
+            polars_dataset=dataset, df=df, parent=None,
         )
         self._payload_col_workers.append(worker)
         worker.ready.connect(self._on_payload_columns_ready)
@@ -5630,7 +5706,10 @@ class DashboardPage(QWidget):
                 geom_out[uid] = g
                 items.append({
                     "uid": uid,
-                    "html": story_tile_html(card, g, text_color=text_color, z_index=120 + idx),
+                    "html": story_tile_html(
+                        card, g, text_color=text_color, z_index=120 + idx,
+                        card_bg=str(self.bridge.get("ex_card", _STYLE_DEFAULTS["ex_card"])),
+                    ),
                 })
             canvas.run_js(
                 "window.__lytrizeSyncStories&&window.__lytrizeSyncStories("
@@ -7802,7 +7881,7 @@ class DashboardPage(QWidget):
         self._pending_dash_sheet_name = _sheet_name
         self.data_notice.setText("☁️ Applying synced cloud dataset…")
 
-        reader = _DashboardCloudReadWorker(local_path, sheet_name=self._pending_dash_sheet_name, parent=self)
+        reader = _DashboardCloudReadWorker(local_path, sheet_name=self._pending_dash_sheet_name, parent=None)
         reader.loaded.connect(self._on_dash_cloud_frame_loaded)
         reader.failed.connect(self._on_dash_cloud_failed)
         reader.finished.connect(reader.deleteLater)
@@ -7972,7 +8051,7 @@ class DashboardPage(QWidget):
         self._pending_dash_compose_polars = None
         self.data_notice.setText(f"☁️ Re-composing updated cloud sources ({', '.join(changed_names[:3])})…")
 
-        worker = DatasetComposeWorker(rebuilt, self)
+        worker = DatasetComposeWorker(rebuilt, None)
         worker.model_ready.connect(lambda m: setattr(self, "_pending_dash_compose_model", m))
         worker.polars_ready.connect(lambda ds: setattr(self, "_pending_dash_compose_polars", ds))
         worker.finished_ok.connect(self._on_dash_multi_cloud_recompose_done)

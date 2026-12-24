@@ -53,12 +53,19 @@ class StoryCardDialog(QDialog):
             self._existing.get("image_uri") or self._existing.get("data_uri") or ""
         )
         self._custom_bg: str = str(self._existing.get("bg_color") or "")
+        self._bg_opacity: int = (
+            int(self._existing["bg_opacity"])
+            if self._existing.get("bg_opacity") is not None
+            else (0 if self._custom_bg.strip().lower() == "transparent" else 100)
+        )
+        self._bg_opacity = max(0, min(100, self._bg_opacity))
+        self._syncing_bg: bool = False
         self._custom_text: str = str(self._existing.get("text_color") or "")
         self._custom_title: str = str(self._existing.get("title_color") or "")
         self._custom_accent: str = str(self._existing.get("accent_color") or "")
 
         self.setWindowTitle("Edit Story / Visual Card" if existing else "Add Story / Visual Card")
-        self.setMinimumSize(520, 470)
+        self.setMinimumSize(540, 520)
         self._build_ui()
         self._load_existing()
 
@@ -135,6 +142,27 @@ class StoryCardDialog(QDialog):
         tc_row.addStretch()
         tf.addRow("Text colour:", tc_row)
 
+        t_bg_row = QHBoxLayout()
+        self.cmb_text_bg_mode = QComboBox()
+        self.cmb_text_bg_mode.addItems(["Theme Card", "Transparent", "Custom Colour"])
+        self.btn_text_bg_color = QPushButton("Pick…")
+        self.btn_text_bg_color.clicked.connect(self._on_pick_bg_color)
+        self.cmb_text_bg_mode.currentTextChanged.connect(self._on_bg_mode_changed)
+        t_bg_row.addWidget(self.cmb_text_bg_mode)
+        t_bg_row.addWidget(self.btn_text_bg_color)
+        t_bg_row.addStretch()
+        tf.addRow("Background:", t_bg_row)
+
+        t_bg_op_row = QHBoxLayout()
+        self.sld_text_bg_opacity = QSlider(Qt.Horizontal)
+        self.sld_text_bg_opacity.setRange(0, 100)
+        self.sld_text_bg_opacity.setValue(100)
+        self.lbl_text_bg_opacity = QLabel("100%")
+        self.sld_text_bg_opacity.valueChanged.connect(self._on_bg_opacity_changed)
+        t_bg_op_row.addWidget(self.sld_text_bg_opacity, stretch=1)
+        t_bg_op_row.addWidget(self.lbl_text_bg_opacity)
+        tf.addRow("Bg opacity:", t_bg_op_row)
+
         self.tabs.addTab(tab_text, "📝 Text && Typography")
 
         # Tab 2: Background Image & Appearance
@@ -155,7 +183,7 @@ class StoryCardDialog(QDialog):
         vf.addRow("Background image:", img_bar)
 
         self.cmb_fit = QComboBox()
-        self.cmb_fit.addItems(["cover", "contain"])
+        self.cmb_fit.addItems(["stretch", "cover", "contain"])
         vf.addRow("Image fit:", self.cmb_fit)
 
         op_row = QHBoxLayout()
@@ -177,13 +205,21 @@ class StoryCardDialog(QDialog):
         self.cmb_bg_mode.addItems(["Theme Card", "Transparent", "Custom Colour"])
         self.btn_bg_color = QPushButton("Pick…")
         self.btn_bg_color.clicked.connect(self._on_pick_bg_color)
-        self.cmb_bg_mode.currentTextChanged.connect(
-            lambda t: self.btn_bg_color.setEnabled(t == "Custom Colour")
-        )
+        self.cmb_bg_mode.currentTextChanged.connect(self._on_bg_mode_changed)
         bg_row.addWidget(self.cmb_bg_mode)
         bg_row.addWidget(self.btn_bg_color)
         bg_row.addStretch()
         vf.addRow("Card surface:", bg_row)
+
+        bg_op_row = QHBoxLayout()
+        self.sld_bg_opacity = QSlider(Qt.Horizontal)
+        self.sld_bg_opacity.setRange(0, 100)
+        self.sld_bg_opacity.setValue(100)
+        self.lbl_bg_opacity = QLabel("100%")
+        self.sld_bg_opacity.valueChanged.connect(self._on_bg_opacity_changed)
+        bg_op_row.addWidget(self.sld_bg_opacity, stretch=1)
+        bg_op_row.addWidget(self.lbl_bg_opacity)
+        vf.addRow("Bg opacity:", bg_op_row)
 
         ac_row = QHBoxLayout()
         self.btn_accent_color = QPushButton("Custom Accent Colour…")
@@ -239,7 +275,10 @@ class StoryCardDialog(QDialog):
         self.spn_font_size.setValue(int(e.get("font_size", 14) or 14))
         self.cmb_align.setCurrentText(str(e.get("text_align") or "left").lower())
         self.cmb_valign.setCurrentText(str(e.get("valign") or "center").lower())
-        self.cmb_fit.setCurrentText("contain" if str(e.get("image_fit") or "").lower() == "contain" else "cover")
+        raw_fit = str(e.get("image_fit") or "stretch").strip().lower()
+        if raw_fit == "fill":
+            raw_fit = "stretch"
+        self.cmb_fit.setCurrentText(raw_fit if raw_fit in ("stretch", "cover", "contain") else "stretch")
         op = int(e.get("image_opacity", 85) if e.get("image_opacity") is not None else 85)
         self.sld_opacity.setValue(max(5, min(100, op)))
         self.cmb_scrim.setCurrentText(str(e.get("overlay_scrim") or "none").lower())
@@ -249,16 +288,14 @@ class StoryCardDialog(QDialog):
         self.chk_shadow.setChecked(bool(e.get("show_shadow", True)))
 
         bg = str(self._custom_bg or "").strip()
-        if bg.lower() == "transparent":
-            self.cmb_bg_mode.setCurrentText("Transparent")
-            self.btn_bg_color.setEnabled(False)
+        if bg.lower() == "transparent" or self._bg_opacity == 0:
+            mode = "Transparent"
+            self._bg_opacity = 0
         elif bg and bg.lower() != "auto":
-            self.cmb_bg_mode.setCurrentText("Custom Colour")
-            self.btn_bg_color.setEnabled(True)
-            self.btn_bg_color.setStyleSheet(f"background:{bg};")
+            mode = "Custom Colour"
         else:
-            self.cmb_bg_mode.setCurrentText("Theme Card")
-            self.btn_bg_color.setEnabled(False)
+            mode = "Theme Card"
+        self._apply_bg_controls(mode, self._bg_opacity)
         self._refresh_image_status()
         self._refresh_text_color_btn()
         self._refresh_accent_color_btn()
@@ -282,7 +319,8 @@ class StoryCardDialog(QDialog):
 
     def _on_pick_image(self) -> None:
         """Handle the pick image event."""
-        fp, _ = QFileDialog.getOpenFileName(
+        from desktop.widgets.image_file_dialog import pick_image_file
+        fp = pick_image_file(
             self,
             "Choose Card Background Image",
             str(Path.home()),
@@ -301,12 +339,66 @@ class StoryCardDialog(QDialog):
         self._image_uri = ""
         self._refresh_image_status()
 
+    def _apply_bg_controls(self, mode: str, opacity: int) -> None:
+        """Synchronize background mode, colour swatch, and opacity across both tabs."""
+        self._syncing_bg = True
+        try:
+            op = max(0, min(100, int(opacity)))
+            self._bg_opacity = op
+            for cmb in (self.cmb_text_bg_mode, self.cmb_bg_mode):
+                cmb.setCurrentText(mode)
+            is_custom = mode == "Custom Colour"
+            bg_css = (
+                f"background:{self._custom_bg};"
+                if (is_custom and self._custom_bg and self._custom_bg.lower() not in ("auto", "transparent"))
+                else ""
+            )
+            for btn in (self.btn_text_bg_color, self.btn_bg_color):
+                btn.setEnabled(is_custom)
+                btn.setStyleSheet(bg_css)
+            for sld in (self.sld_text_bg_opacity, self.sld_bg_opacity):
+                sld.setValue(op)
+            lbl_text = "0% (Transparent)" if op == 0 else f"{op}%"
+            self.lbl_text_bg_opacity.setText(lbl_text)
+            self.lbl_bg_opacity.setText(lbl_text)
+        finally:
+            self._syncing_bg = False
+
+    def _on_bg_mode_changed(self, mode: str) -> None:
+        """Keep both tabs in sync when background surface mode changes."""
+        if self._syncing_bg:
+            return
+        if mode == "Transparent":
+            self._apply_bg_controls("Transparent", 0)
+            self.chk_shadow.setChecked(False)
+        else:
+            next_op = 100 if self._bg_opacity == 0 else self._bg_opacity
+            self._apply_bg_controls(mode, next_op)
+
+    def _on_bg_opacity_changed(self, value: int) -> None:
+        """Keep both tabs in sync when background opacity slider changes."""
+        if self._syncing_bg:
+            return
+        op = max(0, min(100, int(value)))
+        cur_mode = self.cmb_bg_mode.currentText()
+        if op == 0:
+            self._apply_bg_controls("Transparent", 0)
+            self.chk_shadow.setChecked(False)
+        else:
+            next_mode = (
+                "Custom Colour"
+                if (cur_mode == "Transparent" and self._custom_bg and self._custom_bg.lower() not in ("auto", "transparent"))
+                else ("Theme Card" if cur_mode == "Transparent" else cur_mode)
+            )
+            self._apply_bg_controls(next_mode, op)
+
     def _on_pick_bg_color(self) -> None:
         """Handle the pick bg color event."""
         picked = QColorDialog.getColor(parent=self, title="Choose Card Background Colour")
         if picked.isValid():
             self._custom_bg = picked.name()
-            self.btn_bg_color.setStyleSheet(f"background:{self._custom_bg};")
+            next_op = 100 if self._bg_opacity == 0 else self._bg_opacity
+            self._apply_bg_controls("Custom Colour", next_op)
 
     def _on_pick_text_color(self) -> None:
         """Handle the pick text color event."""
@@ -360,8 +452,10 @@ class StoryCardDialog(QDialog):
     def result_card(self) -> dict[str, Any]:
         """Perform result card."""
         mode = self.cmb_bg_mode.currentText()
-        if mode == "Transparent":
+        bg_op = int(self.sld_bg_opacity.value())
+        if mode == "Transparent" or bg_op == 0:
             bg = "transparent"
+            bg_op = 0
         elif mode == "Custom Colour" and self._custom_bg:
             bg = self._custom_bg
         else:
@@ -376,6 +470,7 @@ class StoryCardDialog(QDialog):
             "image_opacity": int(self.sld_opacity.value()),
             "overlay_scrim": self.cmb_scrim.currentText(),
             "bg_color": bg,
+            "bg_opacity": bg_op,
             "accent_color": self._custom_accent or "auto",
             "text_color": self._custom_text or "auto",
             "title_color": self._custom_title or self._custom_text or "auto",

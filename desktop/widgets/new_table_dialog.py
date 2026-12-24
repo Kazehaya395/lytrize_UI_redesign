@@ -11,15 +11,12 @@ dataset or multi-table ``RelationshipModel`` tables across 6 modes:
   6. Read-Only SQL Query (Polars SQLContext SELECT)
 """
 from __future__ import annotations
-from desktop.widgets import block_signals
 
 import logging
 from typing import Any, Dict, List, Optional, Tuple
 
 from PySide6.QtCore import Qt, QThread, Signal
-from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
-    QSizePolicy,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -47,14 +44,12 @@ from PySide6.QtWidgets import (
 
 from desktop.widgets.code_completer import (
     SchemaCodeCompleter,
-    build_sql_join_starter,
     build_sql_starter_snippet,
     suggest_sql_completions,
 )
 from desktop.widgets.dataframe_model import DataFrameModel
 from desktop.widgets.resizable_table import ResizableTableView
 from services.derived_table_service import (
-    format_sql_error,
     preview_derived_table,
     validate_derived_recipe,
 )
@@ -165,11 +160,12 @@ class _UniqueValuesPickerDialog(QDialog):
 
     def _toggle_visible(self, checked: bool) -> None:
         state = Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
-        with block_signals(self.list_widget):
-            for i in range(self.list_widget.count()):
-                it = self.list_widget.item(i)
-                if not it.isHidden():
-                    it.setCheckState(state)
+        self.list_widget.blockSignals(True)
+        for i in range(self.list_widget.count()):
+            it = self.list_widget.item(i)
+            if not it.isHidden():
+                it.setCheckState(state)
+        self.list_widget.blockSignals(False)
         self._update_count()
 
     def _update_count(self, *_args) -> None:
@@ -306,10 +302,8 @@ class NewTableDialog(QDialog):
                 )
             elif hasattr(frame, "columns") and hasattr(frame, "to_series"):
                 import polars as pl
-                # Bound eager frame scan so high-cardinality tables cannot stall the UI thread.
                 s = (
-                    frame.select(pl.col(column_name))
-                    .head(50_000)
+                    frame.head(50_000)
                     .select(pl.col(column_name).drop_nulls().cast(pl.String).unique().sort())
                     .head(limit + 1)
                     .to_series()
@@ -368,47 +362,22 @@ class NewTableDialog(QDialog):
         self.tabs.addTab(self._build_sql_tab(), "SQL Query (Read-Only)")
         splitter.addWidget(self.tabs)
 
-        # Preview area — clean header, non-overflowing status bar, dedicated wrapped error banner
+        # Preview area
         prev_box = QGroupBox("Live Preview (first 100 rows)")
         p_lay = QVBoxLayout(prev_box)
-        p_lay.setContentsMargins(10, 6, 10, 10)
         p_lay.setSpacing(6)
-
         p_ctrl = QHBoxLayout()
-        p_ctrl.setContentsMargins(0, 0, 0, 0)
-        p_ctrl.setSpacing(10)
         self.btn_preview = QPushButton("Run Preview")
-        self.btn_preview.setProperty("kind", "primary")
-        self.btn_preview.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
-        self.btn_preview.setToolTip("Run live preview of the first 100 rows (Ctrl+Enter)")
         self.btn_preview.clicked.connect(self._on_run_preview)
-        p_ctrl.addWidget(self.btn_preview, 0, Qt.AlignmentFlag.AlignVCenter)
-
-        self.lbl_preview_status = QLabel("Configure the table above and click Run Preview (Ctrl+Enter).")
-        self.lbl_preview_status.setProperty("class", "muted")
-        self.lbl_preview_status.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        self.lbl_preview_status.setWordWrap(False)
-        p_ctrl.addWidget(self.lbl_preview_status, 1, Qt.AlignmentFlag.AlignVCenter)
+        p_ctrl.addWidget(self.btn_preview)
+        self.lbl_preview_status = QLabel("Configure the table above and click Run Preview.")
+        p_ctrl.addWidget(self.lbl_preview_status, 1)
         p_lay.addLayout(p_ctrl)
-
-        self.lbl_preview_error = QLabel("")
-        self.lbl_preview_error.setProperty("class", "warning")
-        self.lbl_preview_error.setWordWrap(True)
-        self.lbl_preview_error.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self.lbl_preview_error.setMaximumHeight(74)
-        self.lbl_preview_error.setVisible(False)
-        p_lay.addWidget(self.lbl_preview_error)
 
         self.preview_table = ResizableTableView()
         self.preview_table.setMinimumHeight(160)
         p_lay.addWidget(self.preview_table, 1)
         splitter.addWidget(prev_box)
-
-        # Ctrl+Enter / Ctrl+Return runs live preview from anywhere in the dialog (including SQL editor)
-        self._sc_run_return = QShortcut(QKeySequence("Ctrl+Return"), self)
-        self._sc_run_return.activated.connect(self._on_run_preview)
-        self._sc_run_enter = QShortcut(QKeySequence("Ctrl+Enter"), self)
-        self._sc_run_enter.activated.connect(self._on_run_preview)
         splitter.setStretchFactor(0, 3)
         splitter.setStretchFactor(1, 2)
         root.addWidget(splitter, 1)
@@ -818,22 +787,6 @@ class NewTableDialog(QDialog):
         )
 
     def _insert_sql_starter(self, kind: str) -> None:
-        if kind == "join" and len(self._table_names) >= 2:
-            lt, rt, lk, rk = self._table_names[0], self._table_names[1], "", ""
-            for rel in (getattr(self._model, "relationships", None) or []):
-                if getattr(rel, "active", True) and rel.from_table in self._table_names and rel.to_table in self._table_names:
-                    lt, rt = rel.from_table, rel.to_table
-                    lk, rk = str(rel.from_col or ""), str(rel.to_col or "")
-                    break
-            if not lk:
-                lcols = {c.lower(): c for c in self._columns_for(lt)}
-                for rc in self._columns_for(rt):
-                    if rc.lower() in lcols:
-                        lk, rk = lcols[rc.lower()], rc
-                        break
-            self.sql_editor.setPlainText(build_sql_join_starter(lt, rt, lk, rk))
-            self.sql_editor.setFocus()
-            return
         default_tbl = self._default_source or (self._table_names[0] if self._table_names else "Dataset")
         cols = self._sql_table_columns().get(default_tbl, [])
         self.sql_editor.setPlainText(build_sql_starter_snippet(kind, default_tbl, cols))
@@ -855,21 +808,18 @@ class NewTableDialog(QDialog):
         starter_lbl = QLabel("Quick Starters:")
         starter_lbl.setProperty("class", "muted")
         starter_row.addWidget(starter_lbl)
-        starter_specs = [
+        for label, kind in (
             ("Group && Sum", "group_sum"),
             ("Top 20", "top_n"),
             ("Filter Rows", "filter"),
             ("Distinct Values", "distinct"),
-        ]
-        if len(self._table_names) >= 2:
-            starter_specs.append(("Join Tables", "join"))
-        for label, kind in starter_specs:
+        ):
             btn = QPushButton(label)
             btn.setProperty("kind", "ghost")
             btn.clicked.connect(lambda _chk=False, k=kind: self._insert_sql_starter(k))
             starter_row.addWidget(btn)
         starter_row.addStretch(1)
-        tip_lbl = QLabel("Ctrl+Space: suggestions · Ctrl+Enter: run preview")
+        tip_lbl = QLabel("Type or press Ctrl+Space for table & column suggestions")
         tip_lbl.setProperty("class", "muted")
         starter_row.addWidget(tip_lbl)
         lay.addLayout(starter_row)
@@ -983,7 +933,6 @@ class NewTableDialog(QDialog):
                 }
             return {
                 "mode": "join",
-                "tables": [self.rel_left.currentText(), self.rel_right.currentText()],
                 "left_table": self.rel_left.currentText(),
                 "right_table": self.rel_right.currentText(),
                 "how": self.rel_how.currentText(),
@@ -1113,23 +1062,11 @@ class NewTableDialog(QDialog):
 
     # -- Preview & Accept ---------------------------------------------------
 
-    def _show_preview_error(self, msg: str) -> None:
-        clean = format_sql_error(Exception(msg))
-        self.lbl_preview_status.setText("Preview failed — see details below.")
-        self.lbl_preview_error.setText(clean)
-        self.lbl_preview_error.setToolTip(str(msg))
-        self.lbl_preview_error.setVisible(True)
-
-    def _clear_preview_error(self) -> None:
-        self.lbl_preview_error.clear()
-        self.lbl_preview_error.setVisible(False)
-
     def _on_run_preview(self) -> None:
-        self._clear_preview_error()
         try:
             recipe = validate_derived_recipe(self._build_recipe())
         except Exception as exc:
-            self._show_preview_error(f"Validation error: {exc}")
+            self.lbl_preview_status.setText(f"Validation error: {exc}")
             return
         self.btn_preview.setEnabled(False)
         self.lbl_preview_status.setText("Computing preview...")
@@ -1166,20 +1103,19 @@ class NewTableDialog(QDialog):
         self.btn_preview.setEnabled(True)
         self._preview_worker = None
         try:
-            self._clear_preview_error()
             self.preview_table.setModel(DataFrameModel(df))
             self.lbl_preview_status.setText(
                 f"Preview ready: showing {df.height:,} of {total_rows:,} rows × {len(df.columns)} columns."
             )
         except Exception as exc:
-            self._show_preview_error(f"Preview render error: {exc}")
+            self.lbl_preview_status.setText(f"Preview render error: {exc}")
 
     def _on_preview_failed(self, err: str, worker: Any = None) -> None:
         if worker is not None and worker is not self._preview_worker:
             return
         self.btn_preview.setEnabled(True)
         self._preview_worker = None
-        self._show_preview_error(str(err))
+        self.lbl_preview_status.setText(f"Preview failed: {err}")
 
     def _on_accept(self) -> None:
         name = self.ed_name.text().strip()

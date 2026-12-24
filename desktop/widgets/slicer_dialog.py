@@ -562,8 +562,9 @@ class SlicerDialog(QDialog):
 
     def _pick_bg_image(self) -> None:
         """Open a picker to select bg image."""
-        fp, _ = QFileDialog.getOpenFileName(
-            self, "Choose Slicer Background Image", "",
+        from desktop.widgets.image_file_dialog import pick_image_file
+        fp = pick_image_file(
+            self, "Choose Slicer Background Image", str(Path.home()),
             "Images (*.png *.jpg *.jpeg *.webp *.gif *.bmp *.svg);;All Files (*)",
         )
         if not fp:

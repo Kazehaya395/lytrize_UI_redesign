@@ -39,7 +39,10 @@ class TestPackagingAndDocsHygiene(unittest.TestCase):
         self.assertIn("polars_runtime_compat", spec)
 
     def test_ai_agent_context_references_real_metrics_panel(self) -> None:
-        ctx = (REPO_ROOT / "docs" / "AI_AGENT_CODEBASE_CONTEXT.md").read_text(encoding="utf-8")
+        ctx_path = REPO_ROOT / "docs" / "AI_AGENT_CODEBASE_CONTEXT.md"
+        if not ctx_path.is_file():
+            ctx_path = REPO_ROOT / "docs" / "DEVELOPER_GUIDE.md"
+        ctx = ctx_path.read_text(encoding="utf-8")
         self.assertNotIn("metrics_studio_panel.py", ctx)
         self.assertIn("metrics_panel.py", ctx)
         self.assertTrue((REPO_ROOT / "desktop" / "pages" / "metrics_panel.py").is_file())
@@ -516,12 +519,13 @@ class TestColorPalettesR11(unittest.TestCase):
             "desktop/widgets/analysis_settings/line_area.py",
             "desktop/widgets/analysis_settings/time_series.py",
             "desktop/widgets/analysis_settings/pie_chart.py",
-            "desktop/widgets/analysis_settings/distribution.py",
             "desktop/widgets/analysis_settings/statistical.py",
             "desktop/widgets/analysis_settings/advanced.py",
         ):
             s = (REPO_ROOT / rel).read_text(encoding="utf-8")
             self.assertIn("apply_palette_swatches", s, f"Missing swatch wiring in {rel}")
+        dist_src = (REPO_ROOT / "desktop/widgets/analysis_settings/distribution.py").read_text(encoding="utf-8")
+        self.assertIn("_build_palette_row", dist_src)
 
 
 

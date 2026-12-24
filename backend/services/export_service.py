@@ -150,7 +150,7 @@ EXPORT_DEFAULTS = {
     "ex_kpi_image_fit": "cover", "ex_kpi_image_position": "center",
     "ex_title_image": "", "ex_title_image_opacity": 35,
     "ex_title_blend": "normal",
-    "ex_title_image_fit": "cover", "ex_title_image_position": "center",
+    "ex_title_image_fit": "stretch", "ex_title_image_position": "center",
     "ex_card_image": "", "ex_card_image_opacity": 35, "ex_card_blend": "normal",
     "ex_card_image_groups": "charts,kpi,title",
     "ex_title_font": "Inter", "ex_title_style": "Normal",
@@ -158,9 +158,11 @@ EXPORT_DEFAULTS = {
     # Title card layout, same model as the KPI: separate text alignment, a
     # line gap (0 = single line-height for multi-line titles), and the
     # card's inner padding.
-    "ex_title_align": "left", "ex_title_gap": 0, "ex_title_pad": 8,
+    "ex_title_align": "center", "ex_title_gap": 0, "ex_title_pad": 8,
+    "ex_title_bg_transparent": False,
     "ex_notes_font": "Inter", "ex_notes_style": "Italic",
     "ex_notes_size": 14, "ex_notes_color": "#e4e4e7",
+    "ex_not_bg_opacity": 100,
     # Page tab button appearance & export placement (multi-page HTML export).
     "ex_tab_position": "top-left",
     "ex_tab_style": "pills",
@@ -838,6 +840,7 @@ def build_export_theme(state: dict) -> dict:
         "card_border":    g("ex_border"),
         "text_color":     g("ex_text"),
         "notes_bg":       g("ex_not_bg"),
+        "notes_bg_opacity": g("ex_not_bg_opacity"),
         "notes_border":   g("ex_not_bd"),
         "card_radius":    g("ex_radius"),
         "gap":            density["gap"],
@@ -887,6 +890,9 @@ def build_export_theme(state: dict) -> dict:
         "title_style":    g("ex_title_style"),
         "title_size":     g("ex_title_size"),
         "title_color":    g("ex_title_color"),
+        "title_gap":      g("ex_title_gap"),
+        "title_pad":      g("ex_title_pad"),
+        "title_bg_transparent": bool(g("ex_title_bg_transparent")),
         "notes_font":     g("ex_notes_font"),
         "notes_style":    g("ex_notes_style"),
         "notes_size":     g("ex_notes_size"),
@@ -909,7 +915,7 @@ def _native_board(*, charts, kpis, slicers, slicer_values,
     board_w, board_h = 1600.0, 900.0
     from modules.canvas_geometry import (
         TITLE_UID, GAP_PX, DEFAULT_H, MIN_W, DEFAULT_W, MIN_H, SLICER_MIN_H,
-        KPI_DEFAULT_H, KPI_MIN_H, KPI_MIN_W, STORY_MIN_H,
+        KPI_DEFAULT_H, KPI_MIN_H, KPI_MIN_W, STORY_MIN_H, STORY_MIN_W,
         SLICER_DEFAULT_W, auto_place, canvas_height, clamp_all, ensure_title_band,
         from_grid, is_grid_shaped, title_band_height)
     from modules.board_model import make_board
@@ -998,7 +1004,7 @@ def _native_board(*, charts, kpis, slicers, slicer_values,
                   if isinstance(c, dict) and c.get("uid")]
     merged = auto_place([u for u in story_uids if u not in merged],
                         existing=merged, gap_px=gap, w=0.48, h=180.0,
-                        min_h=STORY_MIN_H,
+                        min_h=STORY_MIN_H, min_w=STORY_MIN_W,
                         floor_px=canvas_height(merged, gap))
     merged = clamp_all(merged)
 
@@ -1102,10 +1108,13 @@ def _native_board(*, charts, kpis, slicers, slicer_values,
                        "image": theme.get("ex_title_image", ""),
                        "opacity": theme.get("ex_title_image_opacity", 35),
                        "blend": theme.get("ex_title_blend", "normal"),
-                       "fit": theme.get("ex_title_image_fit", "cover"),
+                       "fit": theme.get("ex_title_image_fit", "stretch"),
                        "position": theme.get("ex_title_image_position", "center"),
                    },
                },
+               "title_bg_transparent": bool(theme.get("ex_title_bg_transparent", False)),
+               "title_gap": int(theme.get("ex_title_gap", 0) or 0),
+               "title_pad": int(theme.get("ex_title_pad", 8) if theme.get("ex_title_pad") is not None else 8),
                "card_blend": theme.get("ex_card_blend", "normal")},
         background={"color": theme.get("ex_bg", "#121a2e"),
                     "image_data_uri": theme.get("ex_bg_image") or ""},

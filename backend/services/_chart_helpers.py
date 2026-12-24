@@ -51,16 +51,27 @@ def _numeric_values_expr(name: str, schema) -> "pl.Expr":
             .cast(pl.Float64, strict=False).fill_nan(None))
 
 
-def _palette(name: Any) -> list[str]:
-    """Perform palette."""
+def _is_auto_palette(name: Any) -> bool:
+    """True when no explicit named palette was chosen (follow Light/Dark theme)."""
+    return name in (None, "", "Auto (Theme)", "auto", "Auto")
+
+
+def _palette(name: Any, theme_mode: str = "light") -> list[str]:
+    """Resolve a named palette or return the theme-synced default palette."""
     if isinstance(name, (list, tuple)) and name:
         return [str(c) for c in name if c]
     try:
-        from modules.charts import COLORS, PALETTES
-        return list(PALETTES.get(str(name), COLORS))
+        from modules.charts import PALETTES, theme_palette
+        if _is_auto_palette(name):
+            return theme_palette(theme_mode)
+        found = PALETTES.get(str(name))
+        return list(found) if found else theme_palette(theme_mode)
     except Exception:
-        return ["#6163df", "#8566fc", "#3390c8", "#f59e0b",
-                "#ef4444", "#10b981", "#ec4899", "#f97316"]
+        if str(theme_mode or "").strip().lower() == "dark":
+            return ["#818cf8", "#38bdf8", "#34d399", "#fbbf24",
+                    "#f87171", "#a78bfa", "#f472b6", "#2dd4bf"]
+        return ["#4f46e5", "#0ea5e9", "#10b981", "#f59e0b",
+                "#ef4444", "#8b5cf6", "#ec4899", "#14b8a6"]
 
 
 def _robust_colour_bounds(values: list[float]) -> tuple[float, float]:
@@ -210,6 +221,7 @@ def _number_format(layout: Optional[dict]) -> dict:
 __all__ = [
     "_AGGREGATIONS",
     "_numeric_values_expr",
+    "_is_auto_palette",
     "_palette",
     "_robust_colour_bounds",
     "_heatmap_palette",

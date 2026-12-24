@@ -24,6 +24,8 @@ from PySide6.QtWidgets import (
     QComboBox,
     QFileDialog,
     QFormLayout,
+    QFrame,
+    QGridLayout,
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
@@ -35,6 +37,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QScrollArea,
     QSpinBox,
     QSizePolicy,
     QSplitter,
@@ -197,7 +200,7 @@ class _AdaptiveTabWidget(QTabWidget):
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
-        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Maximum)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         self.currentChanged.connect(self._on_tab_changed)
 
     def _on_tab_changed(self, _idx: int) -> None:
@@ -217,8 +220,10 @@ class _AdaptiveTabWidget(QTabWidget):
 
     def minimumSizeHint(self):  # type: ignore[override]
         base = super().minimumSizeHint()
+        cur = self.currentWidget()
         bar_h = self.tabBar().sizeHint().height() if self.tabBar() else 30
-        return base.__class__(base.width(), max(bar_h + 48, 80))
+        cur_h = cur.sizeHint().height() if cur is not None else 48
+        return base.__class__(base.width(), max(bar_h + cur_h + 12, 80))
 
 
 class MetricsPanel(QWidget):
@@ -328,12 +333,15 @@ class MetricsPanel(QWidget):
         # Guided vs Formula tabs (adaptive height follows active tab)
         self._mode_tabs = _AdaptiveTabWidget()
 
-        # Tab 1: Composable Guided Builder (Base + Optional Filter + Optional Modifier)
+        # Tab 1: Composable Guided Builder (3-column row-wise grid — zero single-column waste)
         guided_tab = QWidget()
-        g_lay = QFormLayout(guided_tab)
+        g_lay = QGridLayout(guided_tab)
         g_lay.setContentsMargins(8, 6, 8, 6)
-        g_lay.setVerticalSpacing(4)
-        g_lay.setHorizontalSpacing(8)
+        g_lay.setVerticalSpacing(8)
+        g_lay.setHorizontalSpacing(12)
+        g_lay.setColumnStretch(0, 1)
+        g_lay.setColumnStretch(1, 1)
+        g_lay.setColumnStretch(2, 1)
 
         self._last_auto_metric_name: str = ""
         recipes_wrap = QWidget()
@@ -356,7 +364,13 @@ class MetricsPanel(QWidget):
             )
             recipes_lay.addWidget(btn_r)
         recipes_lay.addStretch(1)
-        g_lay.addRow("Quick Recipes:", recipes_wrap)
+        recipes_bar = QWidget()
+        rb_lay = QHBoxLayout(recipes_bar)
+        rb_lay.setContentsMargins(0, 0, 0, 0)
+        rb_lay.setSpacing(8)
+        rb_lay.addWidget(QLabel("Quick Recipes:"))
+        rb_lay.addWidget(recipes_wrap, 1)
+        g_lay.addWidget(recipes_bar, 0, 0, 1, 3)
 
         self._cb_base_agg = QComboBox()
         self._cb_base_agg.setToolTip("Pick an aggregation or reuse an existing saved metric as your starting measure.")
@@ -449,10 +463,13 @@ class MetricsPanel(QWidget):
         self._sp_periods.setToolTip("Number of trailing days/periods included in the rolling window.")
         self._sp_periods.valueChanged.connect(self._update_guided_preview)
 
-        # Plain-English summary + live formula preview inside Guided Builder
-        self._lbl_guided_explain = QLabel("")
-        self._lbl_guided_explain.setWordWrap(True)
+        # Compact hover-tooltip info badge (full plain-English explanation shown on hover, zero clipping)
+        self._lbl_guided_explain = QLabel("ⓘ")
         self._lbl_guided_explain.setProperty("class", "muted")
+        self._lbl_guided_explain.setCursor(Qt.WhatsThisCursor)
+        self._lbl_guided_explain.setStyleSheet(
+            "font-size: 13px; font-weight: 700; padding: 0 4px;"
+        )
 
         self._lbl_guided_formula = QLabel("")
         self._lbl_guided_formula.setWordWrap(True)
@@ -466,27 +483,105 @@ class MetricsPanel(QWidget):
         self._btn_apply_guided.setToolTip("Send this generated formula to the Formula Editor and run an instant preview.")
         self._btn_apply_guided.clicked.connect(self._apply_guided_template)
 
-        g_lay.addRow("Base Calculation:", self._cb_base_agg)
+        self._lbl_guided_formula.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
+
+        def _make_cell() -> tuple[QWidget, QVBoxLayout]:
+            w = QWidget()
+            v = QVBoxLayout(w)
+            v.setContentsMargins(0, 0, 0, 0)
+            v.setSpacing(3)
+            return w, v
+
+        # Row 1 (3 columns): Base Calculation | Column / Base Metric | Comparison / Time
+        c10, v10 = _make_cell()
+        v10.addWidget(QLabel("Base Calculation:"))
+        v10.addWidget(self._cb_base_agg)
+        g_lay.addWidget(c10, 1, 0, Qt.AlignTop)
+
+        c11, v11 = _make_cell()
         self._lbl_col_a = QLabel("Column:")
-        g_lay.addRow(self._lbl_col_a, self._cb_col_a)
         self._lbl_base_metric = QLabel("Base Metric:")
-        g_lay.addRow(self._lbl_base_metric, self._cb_base_metric)
-        g_lay.addRow("", self._chk_filter)
-        self._lbl_cond1 = QLabel("Where:")
-        g_lay.addRow(self._lbl_cond1, self._cond1_wrap)
-        g_lay.addRow("", self._chk_filter2)
-        self._lbl_cond2 = QLabel("And:")
-        g_lay.addRow(self._lbl_cond2, self._cond2_wrap)
-        g_lay.addRow("Comparison / Time:", self._cb_modifier)
+        hdr11 = QHBoxLayout()
+        hdr11.setContentsMargins(0, 0, 0, 0)
+        hdr11.setSpacing(0)
+        hdr11.addWidget(self._lbl_col_a)
+        hdr11.addWidget(self._lbl_base_metric)
+        hdr11.addStretch(1)
+        v11.addLayout(hdr11)
+        ctrl11 = QHBoxLayout()
+        ctrl11.setContentsMargins(0, 0, 0, 0)
+        ctrl11.setSpacing(4)
+        ctrl11.addWidget(self._cb_col_a, 1)
+        ctrl11.addWidget(self._cb_base_metric, 1)
+        v11.addLayout(ctrl11)
+        g_lay.addWidget(c11, 1, 1, Qt.AlignTop)
+
+        c12, v12 = _make_cell()
+        v12.addWidget(QLabel("Comparison / Time:"))
+        v12.addWidget(self._cb_modifier)
+        g_lay.addWidget(c12, 1, 2, Qt.AlignTop)
+
+        # Row 2 (3 columns): Conditional Modifier Target | Optional WHERE Filter | Generated Formula + Hover Info + Apply
+        c20, v20 = _make_cell()
         self._lbl_denom = QLabel("Divide By:")
-        g_lay.addRow(self._lbl_denom, self._denom_wrap)
         self._lbl_date_col = QLabel("Date Column:")
-        g_lay.addRow(self._lbl_date_col, self._cb_date_col)
         self._lbl_periods = QLabel("Window (days):")
-        g_lay.addRow(self._lbl_periods, self._sp_periods)
-        g_lay.addRow("What this does:", self._lbl_guided_explain)
-        g_lay.addRow("Generated Formula:", self._lbl_guided_formula)
-        g_lay.addRow("", self._btn_apply_guided)
+        hdr20 = QHBoxLayout()
+        hdr20.setContentsMargins(0, 0, 0, 0)
+        hdr20.setSpacing(4)
+        hdr20.addWidget(self._lbl_denom)
+        hdr20.addWidget(self._lbl_date_col)
+        hdr20.addStretch(1)
+        v20.addLayout(hdr20)
+        ctrl20 = QHBoxLayout()
+        ctrl20.setContentsMargins(0, 0, 0, 0)
+        ctrl20.setSpacing(6)
+        ctrl20.addWidget(self._denom_wrap, 1)
+        ctrl20.addWidget(self._cb_date_col, 1)
+        ctrl20.addWidget(self._lbl_periods)
+        ctrl20.addWidget(self._sp_periods)
+        v20.addLayout(ctrl20)
+        g_lay.addWidget(c20, 2, 0, Qt.AlignTop)
+
+        c21, v21 = _make_cell()
+        self._lbl_cond1 = QLabel("Where:")
+        self._lbl_cond2 = QLabel("And:")
+        f_top = QHBoxLayout()
+        f_top.setContentsMargins(0, 0, 0, 0)
+        f_top.setSpacing(6)
+        f_top.addWidget(self._chk_filter)
+        f_top.addWidget(self._chk_filter2)
+        f_top.addStretch(1)
+        v21.addLayout(f_top)
+        f_c1 = QHBoxLayout()
+        f_c1.setContentsMargins(0, 0, 0, 0)
+        f_c1.setSpacing(4)
+        f_c1.addWidget(self._lbl_cond1)
+        f_c1.addWidget(self._cond1_wrap, 1)
+        v21.addLayout(f_c1)
+        f_c2 = QHBoxLayout()
+        f_c2.setContentsMargins(0, 0, 0, 0)
+        f_c2.setSpacing(4)
+        f_c2.addWidget(self._lbl_cond2)
+        f_c2.addWidget(self._cond2_wrap, 1)
+        v21.addLayout(f_c2)
+        g_lay.addWidget(c21, 2, 1, Qt.AlignTop)
+
+        c22, v22 = _make_cell()
+        hdr22 = QHBoxLayout()
+        hdr22.setContentsMargins(0, 0, 0, 0)
+        hdr22.setSpacing(4)
+        hdr22.addWidget(QLabel("Generated Formula:"))
+        hdr22.addWidget(self._lbl_guided_explain)
+        hdr22.addStretch(1)
+        v22.addLayout(hdr22)
+        fa_lay = QHBoxLayout()
+        fa_lay.setContentsMargins(0, 0, 0, 0)
+        fa_lay.setSpacing(6)
+        fa_lay.addWidget(self._lbl_guided_formula, 1)
+        fa_lay.addWidget(self._btn_apply_guided)
+        v22.addLayout(fa_lay)
+        g_lay.addWidget(c22, 2, 2, Qt.AlignTop)
         self._mode_tabs.addTab(guided_tab, "Guided Builder")
 
         # Tab 2: Formula Editor
@@ -554,11 +649,19 @@ class MetricsPanel(QWidget):
 
         right_lay.addWidget(self._mode_tabs)
 
-        # Formatting defaults
-        fmt_box = QGroupBox("Default Formatting")
+        # Formatting defaults — bordered QFrame with title strictly inside the container
+        fmt_box = QFrame()
+        fmt_box.setObjectName("metrics_fmt_box")
+        fmt_box.setStyleSheet(
+            "QFrame#metrics_fmt_box { background: palette(alternate-base); "
+            "border: 1px solid palette(mid); border-radius: 8px; }"
+        )
         fmt_row = QHBoxLayout(fmt_box)
-        fmt_row.setContentsMargins(8, 2, 8, 6)
-        fmt_row.setSpacing(6)
+        fmt_row.setContentsMargins(10, 6, 10, 6)
+        fmt_row.setSpacing(8)
+        fmt_title = QLabel("Default Formatting")
+        fmt_title.setStyleSheet("font-weight: 700; background: transparent; border: none; padding-right: 4px;")
+        fmt_row.addWidget(fmt_title)
 
         self._cb_fmt = QComboBox()
         for code, lbl in (
@@ -603,7 +706,15 @@ class MetricsPanel(QWidget):
         fmt_row.addWidget(self._le_prefix)
         fmt_row.addWidget(self._le_suffix)
         right_lay.addWidget(fmt_box)
-        right_splitter.addWidget(right)
+        right_lay.addStretch(1)
+        self._right_scroll = QScrollArea()
+        self._right_scroll.setWidgetResizable(True)
+        self._right_scroll.setFrameShape(QFrame.NoFrame)
+        self._right_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self._right_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self._right_scroll.setMinimumHeight(140)
+        self._right_scroll.setWidget(right)
+        right_splitter.addWidget(self._right_scroll)
 
         # Bottom pane of vertical splitter: actions + status + spacious live preview table
         preview_pane = QWidget()
@@ -642,7 +753,8 @@ class MetricsPanel(QWidget):
         self._tbl_preview = QTableWidget(0, 2)
         self._tbl_preview.setHorizontalHeaderLabels(["Group", "Preview Value"])
         self._tbl_preview.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
-        self._tbl_preview.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
+        self._tbl_preview.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        self._tbl_preview.horizontalHeader().setDefaultAlignment(Qt.AlignCenter)
         self._tbl_preview.verticalHeader().setVisible(False)
         self._tbl_preview.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self._tbl_preview.setSelectionBehavior(QAbstractItemView.SelectRows)
@@ -655,6 +767,7 @@ class MetricsPanel(QWidget):
         right_splitter.addWidget(preview_pane)
         right_splitter.setStretchFactor(0, 0)
         right_splitter.setStretchFactor(1, 1)
+        right_splitter.setSizes([340, 220])
         splitter.addWidget(right_splitter)
         splitter.setStretchFactor(0, 1)
         splitter.setStretchFactor(1, 2)
@@ -1109,8 +1222,11 @@ class MetricsPanel(QWidget):
 
     def _update_guided_preview(self) -> None:
         formula, _fmt = self._compose_guided_formula()
+        desc = self._describe_guided_metric()
         if hasattr(self, "_lbl_guided_explain"):
-            self._lbl_guided_explain.setText(self._describe_guided_metric())
+            self._lbl_guided_explain.setToolTip(desc)
+        if hasattr(self, "_lbl_guided_formula"):
+            self._lbl_guided_formula.setToolTip(desc)
         if formula:
             self._lbl_guided_formula.setText(formula)
         else:
@@ -1539,7 +1655,8 @@ class MetricsPanel(QWidget):
                 self._tbl_preview.setRowCount(len(rows) + 1)
                 it_ov_k = QTableWidgetItem("Overall (All Rows)")
                 it_ov_v = QTableWidgetItem(formatted)
-                it_ov_v.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                it_ov_k.setTextAlignment(Qt.AlignCenter)
+                it_ov_v.setTextAlignment(Qt.AlignCenter)
                 f_bold = it_ov_k.font()
                 f_bold.setBold(True)
                 it_ov_k.setFont(f_bold)
@@ -1549,14 +1666,16 @@ class MetricsPanel(QWidget):
                 for r_idx, (grp_val, m_val) in enumerate(rows, start=1):
                     it_k = QTableWidgetItem("(Blank)" if grp_val is None else str(grp_val))
                     it_v = QTableWidgetItem(_fmt(m_val))
-                    it_v.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                    it_k.setTextAlignment(Qt.AlignCenter)
+                    it_v.setTextAlignment(Qt.AlignCenter)
                     self._tbl_preview.setItem(r_idx, 0, it_k)
                     self._tbl_preview.setItem(r_idx, 1, it_v)
             else:
                 self._tbl_preview.setRowCount(1)
                 it_k = QTableWidgetItem("Overall (All Rows)")
                 it_v = QTableWidgetItem(formatted)
-                it_v.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                it_k.setTextAlignment(Qt.AlignCenter)
+                it_v.setTextAlignment(Qt.AlignCenter)
                 self._tbl_preview.setItem(0, 0, it_k)
                 self._tbl_preview.setItem(0, 1, it_v)
             self._tbl_preview.setVisible(True)

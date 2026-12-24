@@ -177,19 +177,18 @@ class _MultiSelectPopup(QWidget):
         self.show()
 class MultiSelectCombo(QComboBox):
     selection_changed = Signal(list)
-    # Shown when nothing is selected. Intentionally EMPTY: a sentence like
-    # "Dropdown with checkboxes; click to expand" is instruction text, not a
-    # value, and reading it as the current selection was confusing -- it
-    # looked like a real choice sitting in the field.
-    PLACEHOLDER = ''
-    def __init__(self, items=None, parent=None):
+    PLACEHOLDER = 'Select…'
+    def __init__(self, items=None, parent=None, placeholder=None):
         """Initialize the instance and its state."""
         super().__init__(parent)
         self._items = list(items or [])
         self._popup = None
+        self._placeholder = self.PLACEHOLDER if placeholder is None else str(placeholder)
         self.setEditable(False)
         try:
             self.setInsertPolicy(QComboBox.NoInsert)
+            if hasattr(self, 'setPlaceholderText'):
+                self.setPlaceholderText(self._placeholder)
         except Exception:
             pass
         self._update_text()
@@ -263,16 +262,21 @@ class MultiSelectCombo(QComboBox):
         try:
             self.clear()
             if not sel:
-                self.addItem(self.PLACEHOLDER)
+                ph = getattr(self, '_placeholder', self.PLACEHOLDER)
+                if hasattr(self, 'setPlaceholderText') and ph:
+                    self.setPlaceholderText(ph)
+                    self.setCurrentIndex(-1)
+                else:
+                    self.addItem(ph)
             elif len(sel) <= 3:
                 self.addItem(', '.join(sel))
             else:
                 self.addItem(f'{len(sel)} selected')
         except Exception:
             pass
-def multi_select_combo(items):
+def multi_select_combo(items, placeholder=None):
     """Perform multi select combo."""
-    return MultiSelectCombo(list(items or []))
+    return MultiSelectCombo(list(items or []), placeholder=placeholder)
 def page_root():
     """Perform page root."""
     root = QWidget()
@@ -296,13 +300,15 @@ def section_box(title, body, hint=''):
     wl.setContentsMargins(12, 4, 12, 4)
     wl.setSpacing(HINT_GAP)
     wl.addWidget(section_label(title))
-    hint_w = hint_label(hint)
+    hint_text = str(hint or '').strip()
+    hint_w = hint_label(hint_text)
     try:
-        # Two lines' worth, measured from the actual hint font so it stays
-        # correct across theme/scale changes rather than being a magic number.
         hint_w.setFixedHeight(hint_w.fontMetrics().height() * HINT_ROW_LINES)
     except Exception:
         pass
+    hint_w.setVisible(bool(hint_text))
+    wrap._hint_label = hint_w
+    wrap._has_hint = bool(hint_text)
     wl.addWidget(hint_w)
     wl.addWidget(body)
     return wrap
@@ -455,17 +461,32 @@ class FlowGrid(QWidget):
         for c in range(max(prev_cols, cols)):
             self._grid.setColumnStretch(c, 1 if c < cols else 0)
 
+        row_buckets = {}
         for idx, w in enumerate(items):
             r = idx // cols
             c = idx % cols
             w.show()
             self._grid.addWidget(w, r, c)
+            row_buckets.setdefault(r, []).append(w)
+        # Collapse hint slots on rows where every sibling has an empty hint;
+        # keep uniform hint height on rows where any sibling has a hint.
+        for row_widgets in row_buckets.values():
+            any_hint = any(bool(getattr(w, '_has_hint', False)) for w in row_widgets)
+            for w in row_widgets:
+                hl = getattr(w, '_hint_label', None)
+                if hl is not None:
+                    try:
+                        hl.setVisible(any_hint)
+                    except Exception:
+                        pass
 
 
-def grid_row(label, widget, label_w=120):
+def grid_row(label, widget, label_w=120, row_key=None):
     """Perform grid row."""
     row = QWidget()
     row.setProperty('grid_row', True)
+    if row_key:
+        row.setProperty('row_key', str(row_key))
     hl = QHBoxLayout(row)
     hl.setContentsMargins(0, 0, 0, 0)
     hl.setSpacing(ROW_SPACING)
@@ -516,7 +537,7 @@ def legend_position_row(layout_opts, on_change, label='Legend position',
                      'horizontal band above / below the plot.')
     combo.currentTextChanged.connect(lambda t: on_change(legend_position=t))
     cap_widget(combo, width)
-    return grid_row(label, combo), combo
+    return grid_row(label, combo, row_key='legend_position'), combo
 
 
 def legend_orientation_row(layout_opts, on_change, label='Legend layout',
@@ -559,7 +580,7 @@ def legend_orientation_row(layout_opts, on_change, label='Legend layout',
     order.currentTextChanged.connect(lambda t: on_change(legend_order=t))
     wrap._orient = orient
     wrap._order = order
-    row = grid_row(label, wrap)
+    row = grid_row(label, wrap, row_key='legend_layout')
 
     # The click action gets its OWN row: three combos plus a label do not fit a
     # 240px control column, and squeezing them in is what produced the cramped,
@@ -582,14 +603,14 @@ def legend_orientation_row(layout_opts, on_change, label='Legend layout',
     click.currentTextChanged.connect(
         lambda t: on_change(legend_itemclick=ckeys[citems.index(t)]))
     click_wrap._click = click
-    click_row = grid_row('Click', click_wrap)
+    click_row = grid_row('Click', click_wrap, row_key='legend_click')
     return row, orient, order, click, click_row
 
 
 _CB_ORIENTS = ('Auto', 'Vertical', 'Horizontal')
 
 
-def colorbar_position_row(layout_opts, on_change, label='Colorbar pos',
+def colorbar_position_row(layout_opts, on_change, label='Colorbar position',
                           width=COMPACT_W):
     """Colour-bar placement (Right / Left / Top / Bottom) + its orientation.
 
@@ -627,7 +648,7 @@ def colorbar_position_row(layout_opts, on_change, label='Colorbar pos',
         lambda t: on_change(discrete=True, colorbar_orientation=t))
     wrap._pos = pos
     wrap._orient = orient
-    return grid_row(label, wrap), pos, orient
+    return grid_row(label, wrap, row_key='colorbar_position'), pos, orient
 
 def exp_slider_with_readout(maximum, value, k=2.0, readout_width=60, decimals=2):
     """A non-linear slider whose response is an exponential approach curve.
@@ -963,6 +984,17 @@ class AnalysisSettingsBase(QWidget):
         """
         wanted = {str(t).strip() for t in labels}
         seen = set()
+        for w in list(root.findChildren(QWidget)):
+            try:
+                rk = w.property('row_key')
+                if not rk or str(rk).strip() not in wanted:
+                    continue
+                if id(w) in seen:
+                    continue
+                seen.add(id(w))
+                self._detach_row(w)
+            except Exception:
+                continue
         for lbl in list(root.findChildren(QLabel)):
             try:
                 if (str(lbl.property('theme_role')) != 'section'

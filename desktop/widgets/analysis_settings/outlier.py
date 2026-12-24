@@ -105,8 +105,22 @@ class OutlierSettings(StatisticalSettings):
             pass
         ml.addWidget(mult)
         ml.addStretch()
-        flow.add_section(section_box('IQR multiplier', mbody,
-                                     'Fences at Q1 − k×IQR and Q3 + k×IQR'))
+        flow.add_section(section_box('Threshold multiplier', mbody,
+                                     'Fence multiplier k (IQR: 1.5, Z-Score/MAD: 3.0)'))
+        # -- Detection method (IQR / Z-Score / MAD) -------------------------
+        meth_body = QWidget()
+        mel = QVBoxLayout(meth_body)
+        mel.setContentsMargins(0, 0, 0, 0)
+        mel.setSpacing(HINT_GAP)
+        self._combo_method = QComboBox()
+        cap_widget(self._combo_method, GEN_W)
+        self._combo_method.addItems(['IQR', 'Z-Score', 'MAD'])
+        cur_om = str(self._pending.get('method') or 'IQR')
+        self._combo_method.setCurrentText(cur_om if cur_om in ('IQR', 'Z-Score', 'MAD') else 'IQR')
+        self._combo_method.currentTextChanged.connect(lambda t: (self._pending.__setitem__('method', t), self._mark_dirty(emit=True)))
+        mel.addWidget(self._combo_method)
+        mel.addStretch()
+        flow.add_section(section_box('Method', meth_body, 'IQR fences, Z-Score, or robust MAD'))
         rl.addWidget(flow)
         rl.addStretch()
         return root
@@ -144,6 +158,7 @@ class OutlierSettings(StatisticalSettings):
         mult = max(MULTIPLIER_RANGE[0], min(MULTIPLIER_RANGE[1], mult))
         return {'columns': list(p.get('columns') or []),
                 'multiplier': mult,
+                'method': str(p.get('method') or 'IQR'),
                 'render_mode': str(self._layout_opts.get('render_mode', 'svg'))}
 
     def prefill(self, values):
@@ -240,7 +255,7 @@ class OutlierSettings(StatisticalSettings):
     def build_layout(self):
         """The shared Layout tab minus the bar/value-label rows, plus markers."""
         root = super().build_layout()
-        self._mask_rows(root, ("Bar mode", "Bar gap",
-                               "Show value labels", "Label pos"))
+        self._mask_rows(root, ("bar_mode", "bar_gap", "bar_opacity", "palette",
+                               "show_value_labels", "label_position"))
         self._add_outlier_rows(root)
         return root

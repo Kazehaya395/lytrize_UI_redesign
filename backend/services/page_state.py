@@ -48,7 +48,7 @@ MAX_PAGE_NAME = 80
 PAGE_THEME_KEYS: tuple[str, ...] = (
     "ex_bg", "ex_bg_image", "ex_bg_image_opacity", "ex_bg_blend",
     "ex_card", "ex_kpi", "ex_accent", "ex_border", "ex_text",
-    "ex_not_bg", "ex_not_bd",
+    "ex_not_bg", "ex_not_bg_opacity", "ex_not_bd",
     "ex_title_color", "ex_notes_color",
     "ex_kpi_text_color", "ex_kpi_val_color", "ex_kpi_pos_color", "ex_kpi_neg_color",
     "ex_slicer_bg", "ex_slicer_bd", "ex_slicer_text", "ex_slicer_accent",

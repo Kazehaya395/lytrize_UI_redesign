@@ -129,10 +129,7 @@ class PieChartSettings(StatisticalSettings):
             PIE_SORTS, PIE_SORTS[0], self._on_sort)
         flow.add_section(box)
 
-        pals = list(self._palette_names or ['Default'])
-        box, self._combo_palette = self._combo_section(
-            '\U0001f3a8 Palette', '', pals, pals[0], self._on_palette)
-        flow.add_section(box)
+        self._pending.setdefault('palette', self._layout_opts.get('palette') or 'Auto (Theme)')
 
         tbox = QWidget()
         tl = QVBoxLayout(tbox)
@@ -145,7 +142,7 @@ class PieChartSettings(StatisticalSettings):
         self._spin_topn.valueChanged.connect(self._on_topn)
         tl.addWidget(self._spin_topn)
         tl.addStretch()
-        flow.add_section(section_box('Top N', tbox, 'Max slices (0 = Auto, folds the rest into Other)'))
+        flow.add_section(section_box('Top N', tbox, 'Max slices (0 = show all; > 0 folds rest into Other)'))
 
         rl.addWidget(flow)
         rl.addStretch()
@@ -159,7 +156,7 @@ class PieChartSettings(StatisticalSettings):
             self._on_metric(self._combo_metric.currentText())
             self._on_agg(self._combo_agg.currentText())
             self._on_sort(self._combo_sort.currentText())
-            self._on_palette(self._combo_palette.currentText())
+            self._sync_pie_generate_controls()
             self._on_topn(int(self._spin_topn.value()))
         except Exception:
             pass
@@ -173,6 +170,7 @@ class PieChartSettings(StatisticalSettings):
     def _on_metric(self, text):
         """Handle the metric event."""
         self._pending['y'] = None if str(text or '') in ('', NONE_SENTINEL) else str(text)
+        self._sync_pie_generate_controls()
         self._mark_dirty(emit=True)
 
     def _on_agg(self, text):
@@ -327,20 +325,64 @@ class PieChartSettings(StatisticalSettings):
             lambda t: self._set_layout(pie_direction=t))
         self._add_option_row(root, grid_row('Direction', self._cb_pdir))
 
-        # Slice typography belongs in Typography, not Layout. Keep old saved
-        # layout keys as migration fallbacks in the renderer.
-        self._mask_rows(root, ("Show border",))
+        self._sb_center_prec = QSpinBox()
+        self._sb_center_prec.setRange(0, 6)
+        self._sb_center_prec.setValue(int(self._layout_opts.get("center_total_precision", 2)))
+        self._sb_center_prec.setToolTip("Decimal places for the donut center total")
+        cap_widget(self._sb_center_prec, 120)
+        self._sb_center_prec.valueChanged.connect(
+            lambda v: self._set_layout(center_total_precision=int(v)))
+        self._add_option_row(root, grid_row('Center decimals', self._sb_center_prec, row_key='center_total_precision'))
+
+
+    def _sync_pie_generate_controls(self):
+        """Enable Aggregation only when a Metric column is selected."""
+        cb_agg = getattr(self, '_combo_agg', None)
+        if cb_agg is not None:
+            try:
+                cb_agg.setEnabled(bool(self._pending.get('y')))
+            except RuntimeError:
+                pass
+
+    def _sync_value_label_controls(self):
+        super()._sync_value_label_controls()
+        ck = getattr(self, '_ck_vals', None)
+        ti = getattr(self, '_cb_textinfo', None)
+        if ck is not None and ti is not None:
+            try:
+                ti.setEnabled(bool(ck.isChecked()))
+            except RuntimeError:
+                pass
 
     def _sync_center_total_enabled(self, *_args):
-        """Only offer the center-total toggle while the chart has a hole."""
+        """Only offer center-total toggle & typography while the chart has a hole."""
         checkbox = getattr(self, '_cb_center_total', None)
         spin = getattr(self, '_dh_spin', None)
-        if checkbox is None or spin is None:
-            return
-        try:
-            checkbox.setEnabled(float(spin.value()) > 0)
-        except (TypeError, ValueError):
-            checkbox.setEnabled(False)
+        has_hole = False
+        if spin is not None:
+            try:
+                has_hole = float(spin.value()) > 0
+            except (TypeError, ValueError, RuntimeError):
+                has_hole = False
+        if checkbox is not None:
+            try:
+                checkbox.setEnabled(has_hole)
+            except RuntimeError:
+                pass
+        center_checked = bool(self._layout_opts.get('donut_center_total', False))
+        if checkbox is not None:
+            try:
+                center_checked = bool(checkbox.isChecked())
+            except RuntimeError:
+                pass
+        typo_on = has_hole and center_checked
+        for attr in ('_sb_center_prec', '_pie_center_size', '_pie_center_color', '_ck_center_auto', '_pie_center_font', '_pie_center_style'):
+            w = getattr(self, attr, None)
+            if w is not None:
+                try:
+                    w.setEnabled(typo_on)
+                except RuntimeError:
+                    pass
 
     _mask_number_format = False
 
@@ -349,17 +391,39 @@ class PieChartSettings(StatisticalSettings):
         root = super().build_layout()
         # A pie has no axes and no bars, so those controls are removed rather
         # than left in place doing nothing.
-        masked = ("X-axis", "Y-axis", "Bar mode", "Bar gap", "Show grid", "Show border")
+        masked = ("X-axis", "Y-axis", "Bar mode", "Bar gap", "bar_opacity", "Show grid", "Show border")
         if self._mask_number_format:
             masked = masked + ("Units", "Decimals")
         self._mask_rows(root, masked)
         self._add_pie_rows(root)
+        self._sync_value_label_controls()
+        self._sync_center_total_enabled()
         return root
 
     def prefill_layout(self, values):
         """Restore layout and synchronize Donut center-total enabled state."""
         super().prefill_layout(values)
+        sb = getattr(self, '_sb_center_prec', None)
+        if sb is not None:
+            try:
+                sb.blockSignals(True)
+                sb.setValue(int(self._layout_opts.get("center_total_precision", 2)))
+                sb.blockSignals(False)
+            except Exception:
+                pass
         self._sync_center_total_enabled()
+
+    def collect_layout(self):
+        """Collect pie layout including donut center precision."""
+        opts = super().collect_layout()
+        sb = getattr(self, '_sb_center_prec', None)
+        if sb is not None:
+            try:
+                opts["center_total_precision"] = int(sb.value())
+            except Exception:
+                pass
+        self._layout_opts.update(opts)
+        return dict(self._layout_opts)
 
     def build_typography(self):
         """Shared Typography tab, minus the rows a pie cannot render.
@@ -370,7 +434,7 @@ class PieChartSettings(StatisticalSettings):
         legend is genuinely always drawn.
         """
         root = super().build_typography()
-        self._mask_rows(root, ("Title size", "Title color", "Axis size", "Axis color"))
+        self._mask_rows(root, ("axis_title_size", "axis_title_color", "axis_tick_size", "axis_tick_color"))
         from .base import grid_row, section_label, slider_with_readout
         label = section_label("Slice values")
         # Typography controls live in the first option column. Inserting
@@ -397,10 +461,8 @@ class PieChartSettings(StatisticalSettings):
         self._pie_center_size = center_size._as_spin
         self._pie_center_size.valueChanged.connect(
             lambda value: self._set_typo(pie_center_total_size=int(value)))
-        center_color = color_swatch(str(self._typo_opts.get(
-            "pie_center_total_color", self._layout_opts.get("pie_value_color", "auto"))),
-            lambda color: self._set_typo(pie_center_total_color=color))
-        self._pie_center_color = center_color
+        center_color_row, self._ck_center_auto, self._pie_center_color = (
+            self._auto_color_control('pie_center_total_color', 'Donut total color', label_w=120))
         from .statistical import FSTYLES, _fonts
         fonts = _fonts()
         center_font = QComboBox()
@@ -437,12 +499,13 @@ class PieChartSettings(StatisticalSettings):
             grid_row("Slice size", slice_size, 120),
             slice_color_row,
             grid_row("Donut total size", center_size, 120),
-            grid_row("Donut total color", center_color, 120),
+            center_color_row,
             grid_row("Donut total font", center_font, 120),
             grid_row("Donut total style", center_style, 120),
         ):
             layout.insertWidget(insert_at, widget)
             insert_at += 1
+        self._sync_center_total_enabled()
         return root
 
     def prefill_typography(self, values):

@@ -18,7 +18,7 @@ class TestMapControlsAndColorbarR119(unittest.TestCase):
         for label in ('"Annotations"', '"Ann size"', '"Ann color"', '"Precision"'):
             self.assertIn(label, src)
         self.assertIn("def build_typography(self):", src)
-        for label in ('"Title size"', '"Title color"', '"Axis size"', '"Axis color"'):
+        for label in ('"axis_title_size"', '"axis_title_color"', '"axis_tick_size"', '"axis_tick_color"'):
             self.assertIn(label, src)
         self.assertIn("def _sync_colorbar_controls_enabled(self)", src)
         self.assertIn("self._ck_cbar.toggled.connect(self._on_cbar_toggled)", src)

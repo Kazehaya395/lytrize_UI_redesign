@@ -35,7 +35,6 @@ desktop.ini
 session.token
 launcher_prefs.json
 browser-profiles/
-streamlit.log
 backend/services/cloud_connectors/app_credentials.py
 docs/AI_AGENT_CODEBASE_CONTEXT.md
 .agent
@@ -52,10 +51,8 @@ extra/
 Old codebase(Do not delete)/
 extra(Do Not read⁄touch this folder)
 log-journal
-docs/AI_AGENT_CODEBASE_CONTEXT.md
 
 # --- Secrets & OAuth Credentials (CRITICAL) ---
-backend/services/cloud_connectors/app_credentials.py
 *.pem
 *.key
 *.p8
@@ -68,20 +65,8 @@ log-journal/
 lytrize.db*
 
 # --- Python / Pytest / Build Artifacts ---
-__pycache__/
-*.py[cod]
-*$py.class
 .pytest_cache/
-.venv/
-venv/
-build/
-dist/
-*.egg-info/
 *.spec.bak
 
 
 # --- OS / IDE ---
-.DS_Store
-Thumbs.db
-.vscode/
-.idea/

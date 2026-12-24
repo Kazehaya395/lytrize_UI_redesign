@@ -422,8 +422,8 @@ QTabBar::tab:selected {{ color: {t["text_bright"]}; border-bottom: 2px solid {AC
 def _groupbox_qss():
     """Perform groupbox qss."""
     return """
-QGroupBox { background: palette(alternate-base); border: 1px solid palette(mid); border-radius: 8px; margin-top: 2px; padding-top: 26px; font-weight: 700; color: palette(window-text); }
-QGroupBox::title { subcontrol-origin: padding; subcontrol-position: top left; top: 8px; left: 12px; padding: 0 2px; background: transparent; color: palette(window-text); }
+QGroupBox { background: palette(alternate-base); border: 1px solid palette(mid); border-radius: 8px; margin-top: 10px; padding-top: 8px; font-weight: 700; color: palette(window-text); }
+QGroupBox::title { subcontrol-origin: margin; left: 12px; padding: 0 6px; color: palette(window-text); }
 """
 
 

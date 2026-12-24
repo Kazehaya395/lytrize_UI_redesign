@@ -17,7 +17,7 @@ from .data_table import DataTableSettings
 from .map_plot import MapPlotSettings
 from .outlier import OutlierSettings
 from .advanced import (SankeySettings, SunburstSettings, CalendarHeatmapSettings,
-                       GlobeMapSettings, WaterfallSettings, FunnelSettings,
+                       WaterfallSettings, FunnelSettings,
                        RadialGaugeSettings, RoseSettings)
 
 # Every analysis type the old app declared, in ``chart_settings.py`` order. The

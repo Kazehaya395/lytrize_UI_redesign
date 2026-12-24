@@ -1019,8 +1019,24 @@ def _tile_image_css_vars(image_style):
             f"--tile-image-position:{image_style['position'].replace('-', ' ')};")
 
 
+def _hex_to_rgba(hex_color: str, alpha: float) -> str:
+    """Convert a #RGB/#RRGGBB hex color + 0..1 alpha into a CSS rgba() string."""
+    h = str(hex_color or "").strip().lstrip("#")
+    if len(h) == 3:
+        h = "".join(ch * 2 for ch in h)
+    if len(h) >= 6:
+        try:
+            r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+            a = max(0.0, min(1.0, float(alpha)))
+            return f"rgba({r},{g},{b},{a:.3f})"
+        except ValueError:
+            pass
+    return hex_color
+
+
 def _story_card_render(obj_id: str, props: dict, style_attr: str,
-                       text_color: str, color_fn) -> tuple[str, str, str]:
+                       text_color: str, color_fn,
+                       card_bg: str = "#ffffff") -> tuple[str, str, str]:
     """Build style_attr additions, data attributes, and inner HTML for a story card."""
     title = str(props.get("title") or "").strip()
     body = str(props.get("text") or "")
@@ -1031,7 +1047,16 @@ def _story_card_render(obj_id: str, props: dict, style_attr: str,
     show_border = props.get("show_border", False)
     show_shadow = props.get("show_shadow", True)
     scrim = str(props.get("overlay_scrim") or "none").strip().lower()
-    fit = "contain" if str(props.get("image_fit") or "").strip().lower() == "contain" else "cover"
+    raw_fit = str(props.get("image_fit") or "stretch").strip().lower()
+    fit = {"stretch": "fill", "fill": "fill", "contain": "contain", "cover": "cover"}.get(raw_fit, "fill")
+    _raw_bg_op = props.get("bg_opacity")
+    if _raw_bg_op is None:
+        bg_opacity = 0 if bg_color.lower() == "transparent" else 100
+    else:
+        try:
+            bg_opacity = max(0, min(100, int(_raw_bg_op)))
+        except (TypeError, ValueError):
+            bg_opacity = 0 if bg_color.lower() == "transparent" else 100
     align = str(props.get("text_align") or "left").strip().lower()
     if align not in ("left", "center", "right"):
         align = "left"
@@ -1059,13 +1084,18 @@ def _story_card_render(obj_id: str, props: dict, style_attr: str,
         img_op = 0.85
 
     extra_attrs = f' data-uid="{escape(str(obj_id))}" data-story="{escape(str(obj_id))}"'
-    if bg_color.lower() == "transparent":
+    if bg_color.lower() == "transparent" or bg_opacity <= 0:
         style_attr += "background:transparent;"
         extra_attrs += ' data-ly-nostyle="1" data-ly-nostyle-bg="1"'
     elif bg_color and bg_color.lower() != "auto":
         safe_bg_col = _safe_color(bg_color, "")
         if safe_bg_col:
-            style_attr += f"background:{escape(safe_bg_col)};"
+            bg_css = _hex_to_rgba(safe_bg_col, bg_opacity / 100.0) if bg_opacity < 100 else safe_bg_col
+            style_attr += f"background:{escape(bg_css)};"
+        extra_attrs += ' data-ly-nostyle="1" data-ly-nostyle-bg="1"'
+    elif bg_opacity < 100:
+        safe_theme_bg = _safe_color(card_bg, "#ffffff")
+        style_attr += f"background:{escape(_hex_to_rgba(safe_theme_bg, bg_opacity / 100.0))};"
         extra_attrs += ' data-ly-nostyle="1" data-ly-nostyle-bg="1"'
     if not show_border:
         style_attr += "border:none;"
@@ -1077,6 +1107,8 @@ def _story_card_render(obj_id: str, props: dict, style_attr: str,
     extra_attrs += ' data-ly-nostyle-radius="1"'
     if show_shadow:
         style_attr += "box-shadow:0 6px 22px rgba(15,23,42,.16);"
+    else:
+        style_attr += "box-shadow:none;"
 
     parts: list[str] = []
     raw_uri = props.get("image_uri") or props.get("data_uri") or ""
@@ -1121,7 +1153,8 @@ def _story_card_render(obj_id: str, props: dict, style_attr: str,
 
 
 def story_tile_html(card: dict, geom: dict, *, width: float = 1600.0,
-                    text_color: str = "#f5f7ff", z_index: int = 120) -> str:
+                    text_color: str = "#f5f7ff", z_index: int = 120,
+                    card_bg: str = "#ffffff") -> str:
     """Render one standalone story/image card tile for live DOM patching."""
     cid = str(card.get("uid") or "")
     px_geom = {
@@ -1136,6 +1169,7 @@ def story_tile_html(card: dict, geom: dict, *, width: float = 1600.0,
         lambda v, fb: v if isinstance(v, str) and re.fullmatch(
             r"#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})", v
         ) else fb,
+        card_bg=card_bg,
     )
     return f'<section class="tile story-card"{story_attrs} style="{style_attr}">{content}</section>'
 
@@ -2114,10 +2148,15 @@ window.__lytrizeApplyDashboardStyle=function(s,changed){
     if(el.classList.contains('kpi-card'))bg=s.ex_kpi;
     if(el.classList.contains('slicer-card')){bg=s.ex_slicer_bg||s.ex_kpi;bd=s.ex_slicer_bd||s.ex_border;ink=s.ex_slicer_text||s.ex_kpi_text_color||s.ex_text;}
     if(el.classList.contains('text-card')){bg=s.ex_not_bg||s.ex_card;bd=s.ex_not_bd||s.ex_border;ink=s.ex_notes_color||s.ex_text;}
+    var isTitleTrans=el.classList.contains('title-card')&&!!s.ex_title_bg_transparent;
+    if(el.classList.contains('title-card')){
+      if(isTitleTrans){el.style.backgroundColor='transparent';el.style.borderColor='transparent';el.style.boxShadow='none';bg=null;}
+      else{el.style.removeProperty('box-shadow');}
+    }
     if(el.hasAttribute('data-ly-nostyle'))bg=null;
     if(el.hasAttribute('data-ly-nostyle-bg'))bg=null;
-    if(!el.hasAttribute('data-ly-nostyle-bd'))put(el,'borderColor',lyContrastBorder(bd,s.ex_bg));
-    put(el,'backgroundColor',bg);
+    if(!isTitleTrans&&!el.hasAttribute('data-ly-nostyle-bd'))put(el,'borderColor',lyContrastBorder(bd,s.ex_bg));
+    if(!isTitleTrans)put(el,'backgroundColor',bg);
     var tileRgb=lyHex(bg||s.ex_card||s.ex_bg);
     if(tileRgb){el.setAttribute('data-ly-card-theme',lyLum(tileRgb)>0.45?'light':'dark');}
     if(!el.hasAttribute('data-ly-nostyle-color'))put(el,'color',ink);
@@ -2158,7 +2197,35 @@ window.__lytrizeApplyDashboardStyle=function(s,changed){
       }
     });
   }
-  document.querySelectorAll('.notes').forEach(function(el){put(el,'backgroundColor',s.ex_not_bg);put(el,'borderColor',s.ex_not_bd);put(el,'color',s.ex_notes_color||s.ex_text);put(el,'fontSize',Number(s.ex_notes_size||12)+'px');put(el,'fontFamily',s.ex_notes_font);var st=String(s.ex_notes_style||'').toLowerCase();el.style.fontWeight=st.indexOf('bold')>=0?'700':'400';el.style.fontStyle=st.indexOf('italic')>=0?'italic':'normal';});
+  function noteBgWithOpacity(col,opVal){
+    var op=opVal==null?100:Math.max(0,Math.min(100,Number(opVal)));
+    if(isNaN(op))op=100;
+    if(op<=0)return 'transparent';
+    var raw=String(col||'').trim();
+    if(!raw)return '';
+    if(op>=100)return raw;
+    var m=raw.match(/^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/);
+    if(m){
+      var h=m[1];if(h.length===3)h=h[0]+h[0]+h[1]+h[1]+h[2]+h[2];
+      var r=parseInt(h.slice(0,2),16),g=parseInt(h.slice(2,4),16),b=parseInt(h.slice(4,6),16);
+      return 'rgba('+r+','+g+','+b+','+(op/100).toFixed(3)+')';
+    }
+    return raw;
+  }
+  var resolvedNoteBg=noteBgWithOpacity(s.ex_not_bg,s.ex_not_bg_opacity);
+  var resolvedNoteBd=String(s.ex_not_bd||'').trim();
+  document.querySelectorAll('.notes').forEach(function(el){
+    if(resolvedNoteBg==='transparent'){el.style.backgroundColor='transparent';}
+    else if(resolvedNoteBg){el.style.backgroundColor=resolvedNoteBg;}
+    else{el.style.removeProperty('background-color');}
+    if(resolvedNoteBd&&resolvedNoteBd.toLowerCase()!=='transparent'&&resolvedNoteBd.toLowerCase()!=='none'){
+      el.style.borderStyle='solid';el.style.borderWidth='1px';el.style.borderColor=resolvedNoteBd;
+    }else{
+      el.style.borderWidth='0';el.style.borderColor='transparent';
+    }
+    put(el,'color',s.ex_notes_color||s.ex_text);put(el,'fontSize',Number(s.ex_notes_size||12)+'px');put(el,'fontFamily',s.ex_notes_font);
+    var st=String(s.ex_notes_style||'').toLowerCase();el.style.fontWeight=st.indexOf('bold')>=0?'700':'400';el.style.fontStyle=st.indexOf('italic')>=0?'italic':'normal';
+  });
   /* Per-card note overrides run AFTER the global pass, by uid, so one card's
      note can differ (its own background, its own colour, or no background at
      all so the card/canvas shows through). Before this, every .notes node was
@@ -2174,10 +2241,10 @@ window.__lytrizeApplyDashboardStyle=function(s,changed){
         .filter(function(el){return el.getAttribute('data-note-uid')===uid;})
         .forEach(function(el){
         var mode=String(cfg.background_mode||(cfg.bg? 'custom':'inherit')).toLowerCase();
-        if(mode==='none'||mode==='transparent'){el.style.backgroundColor='transparent';el.style.borderColor='transparent';el.style.boxShadow='none';}
+        if(mode==='none'||mode==='transparent'){el.style.backgroundColor='transparent';el.style.borderWidth='0';el.style.borderColor='transparent';el.style.boxShadow='none';}
         else if(mode==='custom'){
           if(cfg.bg)el.style.backgroundColor=cfg.bg;
-          if(cfg.border)el.style.borderColor=cfg.border;
+          if(cfg.border){el.style.borderStyle='solid';el.style.borderWidth='1px';el.style.borderColor=cfg.border;}
         }
         if(cfg.color)el.style.color=cfg.color;
         if(cfg.size)el.style.fontSize=Number(cfg.size)+'px';
@@ -2186,13 +2253,12 @@ window.__lytrizeApplyDashboardStyle=function(s,changed){
       });
     });
   })();
-  var titleAlign=['left','center','right'].indexOf(String(s.ex_title_align||'left'))>=0?String(s.ex_title_align||'left'):'left';
   var titleGap=Math.max(0,Number(s.ex_title_gap||0));
   var titlePad=Math.max(0,Number(s.ex_title_pad==null?8:s.ex_title_pad));
-  document.querySelectorAll('.title-card .text-object').forEach(function(el){put(el,'color',s.ex_title_color||s.ex_text);put(el,'fontSize',Number(s.ex_title_size||28)+'px');put(el,'fontFamily',s.ex_title_font);var st=String(s.ex_title_style||'').toLowerCase();el.style.fontWeight=st.indexOf('bold')>=0?'700':'600';el.style.fontStyle=st.indexOf('italic')>=0?'italic':'normal';put(el,'textAlign',titleAlign);el.style.lineHeight=titleGap>0?('calc(1.25em + '+titleGap+'px)'):'1.25';el.style.padding=titlePad+'px 14px';});
+  document.querySelectorAll('.title-card .text-object').forEach(function(el){put(el,'color',s.ex_title_color||s.ex_text);put(el,'fontSize',Number(s.ex_title_size||28)+'px');put(el,'fontFamily',s.ex_title_font);var st=String(s.ex_title_style||'').toLowerCase();el.style.fontWeight=st.indexOf('bold')>=0?'700':'600';el.style.fontStyle=st.indexOf('italic')>=0?'italic':'normal';el.style.display='flex';el.style.flexDirection='column';el.style.alignItems='center';el.style.justifyContent='center';el.style.textAlign='center';el.style.lineHeight=titleGap>0?('calc(1em + '+titleGap+'px)'):'1';el.style.padding=titlePad+'px';});
   var changedSet=Object.create(null);(changed||[]).forEach(function(k){changedSet[k]=true;});
   var chartOverrideIds=Object.create(null);(s.ex_chart_image_override_ids||[]).forEach(function(id){chartOverrideIds[String(id)]=true;});
-  function cardImage(group,prefix){if(!boards.length)return; boards.forEach(function(board){var key=prefix+'_image',prop='--ly-'+group+'-tile-image';if(changedSet[key]){var uri=s[key]||'';board.style.setProperty(prop,uri?'url("'+uri+'")':'none');}key=prefix+'_image_opacity';if(changedSet[key])put(board,'--ly-'+group+'-tile-image-opacity',Number(s[key]||0)/100);key=prefix+'_blend';if(changedSet[key])put(board,'--ly-'+group+'-tile-image-blend',s[key]||'normal');key=prefix+'_image_fit';if(changedSet[key]){put(board,'--ly-'+group+'-tile-image-fit',s[key]==='tile'?'auto':(s[key]||'cover'));put(board,'--ly-'+group+'-tile-image-repeat',s[key]==='tile'?'repeat':'no-repeat');}key=prefix+'_image_position';if(changedSet[key])put(board,'--ly-'+group+'-tile-image-position',String(s[key]||'center').replace(/-/g,' '));});}
+  function cardImage(group,prefix){if(!boards.length)return; boards.forEach(function(board){var key=prefix+'_image',prop='--ly-'+group+'-tile-image';if(changedSet[key]){var uri=s[key]||'';board.style.setProperty(prop,uri?'url("'+uri+'")':'none');}key=prefix+'_image_opacity';if(changedSet[key])put(board,'--ly-'+group+'-tile-image-opacity',Number(s[key]||0)/100);key=prefix+'_blend';if(changedSet[key])put(board,'--ly-'+group+'-tile-image-blend',s[key]||'normal');key=prefix+'_image_fit';if(changedSet[key]){var rawFit=s[key]||(group==='title'?'stretch':'cover');var cssFit=rawFit==='stretch'?'100% 100%':(rawFit==='tile'?'auto':rawFit);put(board,'--ly-'+group+'-tile-image-fit',cssFit);put(board,'--ly-'+group+'-tile-image-repeat',rawFit==='tile'?'repeat':'no-repeat');}key=prefix+'_image_position';if(changedSet[key])put(board,'--ly-'+group+'-tile-image-position',String(s[key]||'center').replace(/-/g,' '));});}
   if(changedSet.ex_chart_image_overrides)document.querySelectorAll('.chart-card[data-ly-image-override]').forEach(function(el){var uid=String(el.getAttribute('data-uid')||'');if(chartOverrideIds[uid])return;['--tile-image','--tile-image-opacity','--tile-image-blend','--tile-image-fit','--tile-image-repeat','--tile-image-position'].forEach(function(key){el.style.removeProperty(key);});el.removeAttribute('data-ly-image-override');});
   cardImage('chart','ex_chart');cardImage('kpi','ex_kpi');cardImage('title','ex_title');
   if(changedSet.ex_chart_image_overrides||changedSet.ex_chart_image_override_appearance){var target=String(s.ex_chart_image_target||''),override=s.ex_chart_image_override||{};if(chartOverrideIds[target])document.querySelectorAll('.chart-card[data-uid]').forEach(function(el){if(String(el.getAttribute('data-uid'))!==target)return;el.setAttribute('data-ly-image-override','true');if(changedSet.ex_chart_image_overrides){var uri=override.image||'';el.style.setProperty('--tile-image',uri?'url("'+uri+'")':'none');}put(el,'--tile-image-opacity',Number(override.opacity==null?35:override.opacity)/100);put(el,'--tile-image-blend',override.blend||'normal');put(el,'--tile-image-fit',override.fit==='tile'?'auto':(override.fit||'cover'));put(el,'--tile-image-repeat',override.fit==='tile'?'repeat':'no-repeat');put(el,'--tile-image-position',String(override.position||'center').replace(/-/g,' '));});}
@@ -2284,7 +2350,6 @@ _CARD_RESPONSIVE_CSS = (
     ".slicer-body{margin-top:0 !important;flex:1 1 auto !important;align-items:center !important}"
     "}"
     "@container (max-height:64px),(max-width:210px){"
-    ".title-card .text-object{padding:3px 8px !important;line-height:1.15 !important}"
     ".story-card .story-content{padding:6px 8px !important;gap:3px !important}"
     ".ly-timestamp{padding:2px 6px !important}"
     "}"
@@ -3006,6 +3071,7 @@ def _page_tiles(board, *, width, text_color, index_offset=0, page_id=None,
         elif kind == "story":
             style_attr, story_attrs, content = _story_card_render(
                 str(obj["id"]), props, style_attr, text_color, color,
+                card_bg=card_bg,
             )
             edit_attrs = story_attrs
             class_name = "story-card"
@@ -3522,11 +3588,13 @@ def board_to_html(document: dict = None, *, editor: bool = False,
         if blend not in {"normal", "multiply", "screen", "overlay", "soft-light",
                          "luminosity", "darken", "lighten"}:
             blend = "normal"
+        default_fit = "stretch" if group == "title" else "cover"
+        raw_fit = config.get("fit", default_fit)
         prepared_card_images[group] = {
             "image": _optional_image_uri(image, f"{group} card background") if image else "",
             "opacity": opacity,
             "blend": blend,
-            "fit": config.get("fit", "cover") if config.get("fit") in {"cover", "contain", "tile"} else "cover",
+            "fit": raw_fit if raw_fit in {"cover", "contain", "tile", "stretch"} else default_fit,
             "position": config.get("position", "center") if config.get("position") in {
                 "center", "top", "bottom", "left", "right", "top-left",
                 "top-right", "bottom-left", "bottom-right"} else "center",
@@ -3544,7 +3612,8 @@ def board_to_html(document: dict = None, *, editor: bool = False,
         # its bytes out of the file entirely (same rule as the page layer).
         image_value = (f"url('{config['image']}')"
                        if config["image"] and config["opacity"] > 0 else "none")
-        fit_value = "auto" if config["fit"] == "tile" else config["fit"]
+        fit_value = ("100% 100%" if config["fit"] == "stretch"
+                     else ("auto" if config["fit"] == "tile" else config["fit"]))
         repeat_value = "repeat" if config["fit"] == "tile" else "no-repeat"
         board_card_image_css.extend((
             f"--ly-{css_group}-tile-image:{image_value};",
@@ -3555,6 +3624,23 @@ def board_to_html(document: dict = None, *, editor: bool = False,
             f"--ly-{css_group}-tile-image-position:{config['position'].replace('-', ' ')};",
         ))
     board_card_image_css = "".join(board_card_image_css)
+
+    title_bg_transparent = bool(
+        raw_style.get("ex_title_bg_transparent", style.get("title_bg_transparent", False))
+    )
+    try:
+        _t_pad = max(0, int(raw_style.get("ex_title_pad", style.get("title_pad", 8))))
+    except (TypeError, ValueError):
+        _t_pad = 8
+    try:
+        _t_gap = max(0, int(raw_style.get("ex_title_gap", style.get("title_gap", 0))))
+    except (TypeError, ValueError):
+        _t_gap = 0
+    title_line_height = f"calc(1em + {_t_gap}px)" if _t_gap > 0 else "1"
+    title_transparent_css = (
+        ".title-card{background:transparent;border-color:transparent;box-shadow:none}"
+        if title_bg_transparent else ""
+    )
 
     has_bg_layer = bool(bg_uri) and bg_opacity > 0
     background_css = ""
@@ -3798,6 +3884,22 @@ def board_to_html(document: dict = None, *, editor: bool = False,
             f"{json.dumps(initial_changed)});"
         )
     style_patch_script = "<script>" + _LIVE_STYLE_JS + initial_style_script + "</script>"
+    _raw_not_bd = str((report_style or {}).get("ex_not_bd") or "").strip()
+    notes_border_css = _raw_not_bd if _raw_not_bd else border
+    _raw_not_bg = str((report_style or {}).get("ex_not_bg") or "").strip()
+    _raw_not_op = (report_style or {}).get("ex_not_bg_opacity")
+    try:
+        _not_op = 100 if _raw_not_op is None else max(0, min(100, int(_raw_not_op)))
+    except (TypeError, ValueError):
+        _not_op = 100
+    if _not_op <= 0:
+        notes_bg_css = "background:transparent;"
+    elif _raw_not_bg and _not_op < 100:
+        notes_bg_css = f"background:{_hex_to_rgba(_raw_not_bg, _not_op / 100.0)};"
+    elif _raw_not_bg:
+        notes_bg_css = f"background:{_raw_not_bg};"
+    else:
+        notes_bg_css = ""
     print_css = _PRINT_CSS
     print_script = _PRINT_REFIT_JS
     return f'''<!doctype html><html lang="en"><head><meta charset="utf-8">
@@ -3812,9 +3914,9 @@ def board_to_html(document: dict = None, *, editor: bool = False,
 .ly-canvas{{{board_card_image_css}transition:background-color 160ms ease,color 160ms ease}}
 {background_layer_css}
 .tile{{position:absolute;overflow:hidden;border:1px solid {border};border-radius:10px;background:{card_bg};color:{text_color};box-shadow:0 1px 3px rgba(15,23,42,0.08);transition:background-color 160ms ease,border-color 160ms ease,color 160ms ease}}.tile::before{{content:'';position:absolute;inset:0;z-index:0;pointer-events:none;background-image:var(--tile-image);background-size:var(--tile-image-fit,cover);background-position:var(--tile-image-position,center);background-repeat:var(--tile-image-repeat,no-repeat);opacity:var(--tile-image-opacity,0);mix-blend-mode:var(--tile-image-blend,normal)}}.tile>*{{position:relative;z-index:1}}.tile.ly-focus-tile{{z-index:900!important}}.ly-focus-card{{z-index:900!important}}
-.chart-card{{--tile-image:var(--ly-chart-tile-image,none);--tile-image-opacity:var(--ly-chart-tile-image-opacity,0);--tile-image-blend:var(--ly-chart-tile-image-blend,normal);--tile-image-fit:var(--ly-chart-tile-image-fit,cover);--tile-image-repeat:var(--ly-chart-tile-image-repeat,no-repeat);--tile-image-position:var(--ly-chart-tile-image-position,center)}}.kpi-card{{--tile-image:var(--ly-kpi-tile-image,none);--tile-image-opacity:var(--ly-kpi-tile-image-opacity,0);--tile-image-blend:var(--ly-kpi-tile-image-blend,normal);--tile-image-fit:var(--ly-kpi-tile-image-fit,cover);--tile-image-repeat:var(--ly-kpi-tile-image-repeat,no-repeat);--tile-image-position:var(--ly-kpi-tile-image-position,center)}}.title-card{{--tile-image:var(--ly-title-tile-image,none);--tile-image-opacity:var(--ly-title-tile-image-opacity,0);--tile-image-blend:var(--ly-title-tile-image-blend,normal);--tile-image-fit:var(--ly-title-tile-image-fit,cover);--tile-image-repeat:var(--ly-title-tile-image-repeat,no-repeat);--tile-image-position:var(--ly-title-tile-image-position,center)}}
-.chart{{width:100%;height:100%;min-height:0}}.chart-card{{display:flex;flex-direction:column;padding:8px}}.chart-card.ly-map-card{{padding:10px}}.chart-card .chart{{flex:1;min-height:0}}.notes{{max-height:24%;overflow:auto;padding:4px 8px;font-size:12px}}
-.slicer,.text-object{{height:100%;width:100%;padding:14px;display:flex;flex-direction:column;justify-content:center;overflow:hidden;min-width:0;min-height:0}}.ly-range{{position:relative;--ly-range-h:24px;--ly-range-thumb:16px;height:var(--ly-range-h);display:block;margin:2px 0;flex:0 0 auto;min-height:var(--ly-range-h);width:100%;max-width:100%;box-sizing:border-box}}.ly-range-ends{{flex:0 0 auto}}.ly-range::before{{content:'';position:absolute;left:0;right:0;top:50%;height:3px;margin-top:-1.5px;border-radius:3px;background:rgba(148,163,184,.45)}}.ly-range-fill{{position:absolute;top:50%;height:4px;margin-top:-2px;border-radius:4px;background:var(--ly-range-accent,{accent});pointer-events:none}}.ly-range input[type=range]{{position:absolute;left:0;top:0;width:100%;height:var(--ly-range-h);margin:0;padding:0;border:0;min-height:0;box-sizing:border-box;background:transparent;-webkit-appearance:none;appearance:none;pointer-events:none}}.ly-range input[type=range]::-webkit-slider-runnable-track{{background:transparent;border:none;height:var(--ly-range-h)}}.ly-range input[type=range]::-moz-range-track{{background:transparent;border:none;height:var(--ly-range-h)}}.ly-range input[type=range]::-webkit-slider-thumb{{-webkit-appearance:none;appearance:none;pointer-events:auto;width:var(--ly-range-thumb);height:var(--ly-range-thumb);border-radius:50%;margin-top:calc((var(--ly-range-h) - var(--ly-range-thumb))/2);background:var(--ly-range-accent,{accent});border:2px solid #fff;box-shadow:0 1px 3px rgba(15,23,42,.35);cursor:grab}}.ly-range input[type=range]::-moz-range-thumb{{pointer-events:auto;width:var(--ly-range-thumb);height:var(--ly-range-thumb);border-radius:50%;background:var(--ly-range-accent,{accent});border:2px solid #fff;box-shadow:0 1px 3px rgba(15,23,42,.35);cursor:grab}}.ly-range input[type=range][data-ly-role=low]{{z-index:2}}.ly-range input[type=range][data-ly-role=high]{{z-index:3}}.ly-range-body{{flex-direction:column;align-items:stretch;overflow:visible;min-width:0;max-width:100%}}.ly-range-ends{{display:flex;gap:8px;margin:0 0 2px;flex:0 0 auto}}.ly-range-ends .ly-range-date{{flex:1 1 0;min-width:0;font:inherit;font-size:11px;font-variant-numeric:tabular-nums;padding:2px 5px;border-radius:5px;border:1px solid var(--ly-range-border,rgba(148,163,184,.55));background:var(--ly-range-box,transparent);color:inherit;text-align:center;box-sizing:border-box;height:22px}}.ly-range-ends .ly-range-date:focus{{outline:none;border-color:var(--ly-range-accent,#6163df)}}.ly-range-ends .ly-range-date.ly-range-date-tight{{padding:2px 2px;font-size:10px}}.ly-range-ends .ly-range-date.ly-range-date-tight::-webkit-calendar-picker-indicator{{display:none}}.ly-range-dates{{display:none}}.kpi{{height:100%;width:100%;padding:5px;row-gap:0;display:flex;flex-direction:column;justify-content:flex-start;overflow:hidden;min-width:0;min-height:0}}.title-card .text-object{{padding:8px 14px;font-weight:600}}.timestamp-card{{display:flex;align-items:center;justify-content:center}}.ly-timestamp{{width:100%;height:100%;display:flex;align-items:center;justify-content:center;text-align:center;font-variant-numeric:tabular-nums;letter-spacing:.01em;opacity:.92;padding:4px 10px;box-sizing:border-box}}
+.chart-card{{--tile-image:var(--ly-chart-tile-image,none);--tile-image-opacity:var(--ly-chart-tile-image-opacity,0);--tile-image-blend:var(--ly-chart-tile-image-blend,normal);--tile-image-fit:var(--ly-chart-tile-image-fit,cover);--tile-image-repeat:var(--ly-chart-tile-image-repeat,no-repeat);--tile-image-position:var(--ly-chart-tile-image-position,center)}}.kpi-card{{--tile-image:var(--ly-kpi-tile-image,none);--tile-image-opacity:var(--ly-kpi-tile-image-opacity,0);--tile-image-blend:var(--ly-kpi-tile-image-blend,normal);--tile-image-fit:var(--ly-kpi-tile-image-fit,cover);--tile-image-repeat:var(--ly-kpi-tile-image-repeat,no-repeat);--tile-image-position:var(--ly-kpi-tile-image-position,center)}}.title-card{{--tile-image:var(--ly-title-tile-image,none);--tile-image-opacity:var(--ly-title-tile-image-opacity,0);--tile-image-blend:var(--ly-title-tile-image-blend,normal);--tile-image-fit:var(--ly-title-tile-image-fit,100% 100%);--tile-image-repeat:var(--ly-title-tile-image-repeat,no-repeat);--tile-image-position:var(--ly-title-tile-image-position,center)}}{title_transparent_css}
+.chart{{width:100%;height:100%;min-height:0}}.chart-card{{display:flex;flex-direction:column;padding:8px}}.chart-card.ly-map-card{{padding:10px}}.chart-card .chart{{flex:1;min-height:0}}.notes{{max-height:24%;overflow:auto;padding:4px 8px;font-size:12px;border:1px solid {notes_border_css};border-radius:6px;{notes_bg_css}}}
+.slicer,.text-object{{height:100%;width:100%;padding:14px;display:flex;flex-direction:column;justify-content:center;overflow:hidden;min-width:0;min-height:0}}.ly-range{{position:relative;--ly-range-h:24px;--ly-range-thumb:16px;height:var(--ly-range-h);display:block;margin:2px 0;flex:0 0 auto;min-height:var(--ly-range-h);width:100%;max-width:100%;box-sizing:border-box}}.ly-range-ends{{flex:0 0 auto}}.ly-range::before{{content:'';position:absolute;left:0;right:0;top:50%;height:3px;margin-top:-1.5px;border-radius:3px;background:rgba(148,163,184,.45)}}.ly-range-fill{{position:absolute;top:50%;height:4px;margin-top:-2px;border-radius:4px;background:var(--ly-range-accent,{accent});pointer-events:none}}.ly-range input[type=range]{{position:absolute;left:0;top:0;width:100%;height:var(--ly-range-h);margin:0;padding:0;border:0;min-height:0;box-sizing:border-box;background:transparent;-webkit-appearance:none;appearance:none;pointer-events:none}}.ly-range input[type=range]::-webkit-slider-runnable-track{{background:transparent;border:none;height:var(--ly-range-h)}}.ly-range input[type=range]::-moz-range-track{{background:transparent;border:none;height:var(--ly-range-h)}}.ly-range input[type=range]::-webkit-slider-thumb{{-webkit-appearance:none;appearance:none;pointer-events:auto;width:var(--ly-range-thumb);height:var(--ly-range-thumb);border-radius:50%;margin-top:calc((var(--ly-range-h) - var(--ly-range-thumb))/2);background:var(--ly-range-accent,{accent});border:2px solid #fff;box-shadow:0 1px 3px rgba(15,23,42,.35);cursor:grab}}.ly-range input[type=range]::-moz-range-thumb{{pointer-events:auto;width:var(--ly-range-thumb);height:var(--ly-range-thumb);border-radius:50%;background:var(--ly-range-accent,{accent});border:2px solid #fff;box-shadow:0 1px 3px rgba(15,23,42,.35);cursor:grab}}.ly-range input[type=range][data-ly-role=low]{{z-index:2}}.ly-range input[type=range][data-ly-role=high]{{z-index:3}}.ly-range-body{{flex-direction:column;align-items:stretch;overflow:visible;min-width:0;max-width:100%}}.ly-range-ends{{display:flex;gap:8px;margin:0 0 2px;flex:0 0 auto}}.ly-range-ends .ly-range-date{{flex:1 1 0;min-width:0;font:inherit;font-size:11px;font-variant-numeric:tabular-nums;padding:2px 5px;border-radius:5px;border:1px solid var(--ly-range-border,rgba(148,163,184,.55));background:var(--ly-range-box,transparent);color:inherit;text-align:center;box-sizing:border-box;height:22px}}.ly-range-ends .ly-range-date:focus{{outline:none;border-color:var(--ly-range-accent,#6163df)}}.ly-range-ends .ly-range-date.ly-range-date-tight{{padding:2px 2px;font-size:10px}}.ly-range-ends .ly-range-date.ly-range-date-tight::-webkit-calendar-picker-indicator{{display:none}}.ly-range-dates{{display:none}}.kpi{{height:100%;width:100%;padding:5px;row-gap:0;display:flex;flex-direction:column;justify-content:flex-start;overflow:hidden;min-width:0;min-height:0}}.title-card .text-object{{padding:{_t_pad}px;font-weight:600;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;line-height:{title_line_height}}}.timestamp-card{{display:flex;align-items:center;justify-content:center}}.ly-timestamp{{width:100%;height:100%;display:flex;align-items:center;justify-content:center;text-align:center;font-variant-numeric:tabular-nums;letter-spacing:.01em;opacity:.92;padding:4px 10px;box-sizing:border-box}}
 .kpi strong{{font-size:clamp(20px,4vw,52px);color:{accent};overflow-wrap:anywhere}}.slicer{{justify-content:flex-start;padding:10px 12px}}.slicer-head{{display:flex;align-items:center;justify-content:space-between;gap:6px;flex:0 0 auto;min-width:0}}.slicer-title{{display:block;flex:1 1 auto;min-width:0;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}.slicer-clear{{appearance:none;border:none;background:rgba(148,163,184,.18);color:inherit;border-radius:4px;width:20px;height:20px;display:inline-flex;align-items:center;justify-content:center;cursor:pointer;font-size:12px;line-height:1;padding:0;flex:0 0 auto;opacity:.75;transition:opacity .15s,background-color .15s}}.slicer-clear:hover{{opacity:1;background:rgba(148,163,184,.34)}}body.ly-editing .slicer-clear{{display:none}}.slicer-body{{display:flex;flex:1 1 auto;min-height:0;min-width:0;margin-top:6px;overflow:auto}}.slicer-select{{display:block;width:100%;min-width:0;min-height:30px;max-height:100%;border:1px solid {border};border-radius:5px;padding:5px 8px;background:transparent;color:inherit;font:inherit;color-scheme:{"light" if _hex_luminance(page_bg) > 0.5 else "dark"}}}.slicer-select option{{background:{card_bg};color:{text_color}}}.slicer-select[multiple]{{height:100%;overflow:auto}}.ly-static-status{{position:fixed;left:8px;bottom:8px;z-index:50;padding:4px 8px;border-radius:4px;background:{card_bg};color:{text_color};font-size:11px;opacity:.8}}.image{{display:block;width:100%;height:100%}}.story-card{{display:flex;flex-direction:column;overflow:hidden}}.story-card .story-bg{{position:absolute;inset:0;width:100%;height:100%;z-index:0;pointer-events:none}}.story-card .story-scrim{{position:absolute;inset:0;z-index:0;pointer-events:none}}.story-card .story-content{{position:relative;z-index:1;width:100%;height:100%;display:flex;flex-direction:column;gap:6px;overflow:auto;min-width:0;min-height:0;box-sizing:border-box}}.story-card .story-heading{{font-weight:700;line-height:1.25;word-break:break-word}}.story-card .story-body{{line-height:1.45;word-break:break-word;opacity:.94}}</style>
 {f'<style>{editor_css_block}</style>' if editor_css_block else ''}{mapgl_css}<style>.kpi-sparkline{{display:block;width:100%;max-width:100%;height:32px;margin-top:5px;overflow:visible}}.kpi-delta{{font-size:13px;font-weight:700}}.kpi-delta.up{{color:#059669}}.kpi-delta.down{{color:#dc2626}}html[style*="--ly-kpi-up"] .kpi-delta.up{{color:var(--ly-kpi-up)}}html[style*="--ly-kpi-down"] .kpi-delta.down{{color:var(--ly-kpi-down)}}.slicer-search{{width:100%;box-sizing:border-box;padding:5px 8px;border:1px solid {border};border-radius:6px;background:transparent;color:inherit;outline:none}}.slicer-search:focus{{border-color:{accent};box-shadow:0 0 0 2px rgba(99,102,241,0.22)}}input[type="range"]:focus-visible{{outline:2px solid {accent};outline-offset:2px}}.slicer-list{{display:flex;flex-direction:column;gap:4px;overflow:auto;width:100%}}.slicer-list.slicer-list-horizontal{{flex-direction:row;flex-wrap:wrap;column-gap:12px;row-gap:4px;align-content:flex-start}}.slicer-list.slicer-list-horizontal label{{white-space:nowrap;flex:0 0 auto}}.slicer-list label{{display:flex;gap:7px;align-items:center;min-height:24px;cursor:pointer}}.slicer-list input{{accent-color:{accent}}}</style><style>{_CARD_RESPONSIVE_CSS}</style><style>{print_css}</style></head>
 <body{body_class}>{body_boards}

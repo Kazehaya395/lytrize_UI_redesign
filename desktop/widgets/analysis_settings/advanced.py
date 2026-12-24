@@ -25,15 +25,15 @@ class AdvancedChartSettings(CategoricalSettings):
     def _palette_choices(self):
         """Perform palette choices."""
         pals = [str(p) for p in (getattr(self, "_palette_names", None) or []) if str(p).strip()]
-        if pals:
-            return pals
-        try:
-            from modules.charts import PALETTES
-            if PALETTES:
-                return list(PALETTES.keys())
-        except Exception:
-            pass
-        return list(_DFLT_PALS)
+        if not pals:
+            try:
+                from modules.charts import PALETTES
+                if PALETTES:
+                    pals = list(PALETTES.keys())
+            except Exception:
+                pass
+        pals = pals or list(_DFLT_PALS)
+        return ['Auto (Theme)'] + [p for p in pals if p != 'Auto (Theme)']
 
     def _choices(self):
         """Perform choices."""
@@ -45,18 +45,18 @@ class AdvancedChartSettings(CategoricalSettings):
             return [("source_col", dims, dims[0] if dims else ""),
                     ("target_col", dims, dims[1] if len(dims) > 1 else ""),
                     ("stage3_col", ["None"] + dims, "None"),
+                    ("stage4_col", ["None"] + dims, "None"),
                     ("value_col", ["Row count"] + nums, nums[0] if nums else "Row count"),
                     ("agg", ADV_AGGS, "Sum"),
                     ("entity_col", ["None"] + all_cols, "None"),
-                    ("top_n", ["30", "60", "120", "250", "All"], "120"),
-                    ("palette", pals, pals[0])]
+                    ("top_n", ["30", "60", "120", "250", "All"], "120")]
         if self.family == "sunburst":
             return [("path_cols", dims, dims[:3]),
                     ("value_col", ["Row count"] + nums, nums[0] if nums else "Row count"),
                     ("agg", ADV_AGGS, "Sum"),
+                    ("entity_col", ["None"] + all_cols, "None"),
                     ("null_policy", ["exclude", "unknown"], "exclude"),
-                    ("top_n", ["10", "15", "25", "50", "All"], "15"),
-                    ("palette", pals, pals[0])]
+                    ("top_n", ["10", "15", "25", "50", "All"], "15")]
         if self.family == "calendar_heatmap":
             dt = list(self._dt_cols or [])
             dates = dt + [c for c in dims if c not in dt]
@@ -64,8 +64,7 @@ class AdvancedChartSettings(CategoricalSettings):
                     ("value_col", ["Row count"] + nums, nums[0] if nums else "Row count"),
                     ("agg", ADV_AGGS, "Sum"),
                     ("missing_policy", ["blank", "zero"], "blank"),
-                    ("color_scale_mode", ["minmax", "robust"], "minmax"),
-                    ("heatmap_colorscale", list(COLORSCALES_ALL), "Blues")]
+                    ("color_scale_mode", ["minmax", "robust"], "minmax")]
         if self.family == "globe_extruded_map":
             return [("location_col", dims, dims[0] if dims else ""),
                     ("value_col", ["Row count"] + nums, nums[0] if nums else "Row count")]
@@ -77,8 +76,7 @@ class AdvancedChartSettings(CategoricalSettings):
                     ("order_col", ["None"] + all_cols, "None"),
                     ("step_type_col", ["None"] + dims, "None"),
                     ("breakdown_col", ["None"] + dims, "None"),
-                    ("top_n", ["25", "60", "120", "All"], "60"),
-                    ("palette", pals, pals[0])]
+                    ("top_n", ["25", "60", "120", "All"], "60")]
         if self.family == "funnel":
             return [("x", dims, dims[0] if dims else ""),
                     ("value_col", ["Row count"] + nums, nums[0] if nums else "Row count"),
@@ -87,16 +85,14 @@ class AdvancedChartSettings(CategoricalSettings):
                     ("order_col", ["None"] + all_cols, "None"),
                     ("entity_col", ["None"] + all_cols, "None"),
                     ("segment_col", ["None"] + dims, "None"),
-                    ("top_n", ["20", "60", "120", "All"], "60"),
-                    ("palette", pals, pals[0])]
+                    ("top_n", ["20", "60", "120", "All"], "60")]
         if self.family == "radial_gauge":
             return [("value_col", ["Row count"] + nums, nums[0] if nums else "Row count"),
                     ("agg", ADV_AGGS, "Avg"),
                     ("target_mode", ["None", "Manual number", "Column aggregation"], "None"),
                     ("target_value", "__line_edit__", ""),
                     ("target_col", ["None", "Row count"] + all_cols, "None"),
-                    ("target_agg", ADV_AGGS, "Avg"),
-                    ("palette", pals, pals[0])]
+                    ("target_agg", ADV_AGGS, "Avg")]
         return []
 
     def _build_advanced_generate(self):
@@ -117,6 +113,7 @@ class AdvancedChartSettings(CategoricalSettings):
             'source_col': ('Source column', 'Where the flow starts'),
             'target_col': ('Target column', 'Where the flow goes'),
             'stage3_col': ('Stage 3 column', 'Optional 3rd flow stage'),
+            'stage4_col': ('Stage 4 column', 'Optional 4th flow stage'),
             'value_col': ('Value column', 'Flow or step metric (or Row count)'),
             'agg': ('Aggregation', 'Sum, Avg, Median, Count, or Distinct'),
             'entity_col': ('Entity ID (Distinct)', 'ID column for Distinct Count'),
@@ -125,7 +122,7 @@ class AdvancedChartSettings(CategoricalSettings):
             'top_n': ('Max items / cap', 'Limit items kept per level'),
             'date_col': ('Date column', 'Calendar date column'),
             'missing_policy': ('Missing days', 'Leave blank or zero-fill days'),
-            'color_scale_mode': ('Colour scale range', 'Full Min-Max or Robust P5-P95'),
+            'color_scale_mode': ('Color scale range', 'Full Min-Max or Robust P5-P95'),
             'location_col': ('Location column', 'Column holding place names'),
             'x': ('Category / Stage', 'Steps or stages in sequence'),
             'order_mode': ('Step / stage order', 'Keep source order or sort'),
@@ -137,8 +134,8 @@ class AdvancedChartSettings(CategoricalSettings):
             'target_value': ('Manual target value', 'Numeric benchmark (when Target source = Manual number)'),
             'target_col': ('Target column', 'Any column to aggregate as goal / benchmark'),
             'target_agg': ('Target aggregation', 'Aggregation for Target column (Sum, Avg, Count, …)'),
-            'palette': ('Colour palette', 'Palette for chart elements'),
-            'heatmap_colorscale': ('Colour scale', 'Continuous day intensity ramp'),
+            'palette': ('Color palette', 'Palette for chart elements'),
+            'heatmap_colorscale': ('Color scale', 'Continuous day intensity ramp'),
         }
         for key, choices, default in self._choices():
             want = self._pending.get(key, default)
@@ -184,8 +181,26 @@ class AdvancedChartSettings(CategoricalSettings):
         self._sync_radial_target_controls()
         return root
 
+    def _sync_advanced_generate_controls(self):
+        """Enable entity_col only for Distinct Count and order_col only for order_mode=='order_col'."""
+        agg = str(self._pending.get("agg") or "").strip().lower()
+        w_ent = self._extra_fields.get("entity_col")
+        if w_ent is not None:
+            try:
+                w_ent.setEnabled(agg == "distinct count")
+            except RuntimeError:
+                pass
+        om = str(self._pending.get("order_mode") or "").strip().lower()
+        w_ord = self._extra_fields.get("order_col")
+        if w_ord is not None:
+            try:
+                w_ord.setEnabled(om == "order_col")
+            except RuntimeError:
+                pass
+
     def _sync_radial_target_controls(self):
         """Enable only the active Radial Gauge target controls matching Target source."""
+        self._sync_advanced_generate_controls()
         if self.family != "radial_gauge":
             return
         mode = str(self._pending.get("target_mode") or "None").strip().lower()
@@ -216,6 +231,8 @@ class AdvancedChartSettings(CategoricalSettings):
     def _on_extra(self, key, value):
         """Handle the extra event."""
         self._pending[key] = list(value) if key == "path_cols" else value
+        if key in {"agg", "order_mode", "target_mode"}:
+            self._sync_radial_target_controls()
         if key in {"palette", "heatmap_colorscale"}:
             self._layout_opts[key] = self._pending[key]
             lw = self._extra_layout_fields.get(key)
@@ -429,7 +446,9 @@ class AdvancedChartSettings(CategoricalSettings):
                        ("sankey_link_color", "Link color", ["gradient", "source", "target"], "How flow ribbons are coloured"),
                        ("sankey_node_gap", "Node gap (px)", [], "Vertical gap between nodes"),
                        ("sankey_node_width", "Node width (px)", [], "Width of node bars"),
-                       ("sankey_iterations", "Layout iterations", [], "Edge-crossing relaxation passes")],
+                       ("sankey_iterations", "Layout iterations", [], "Edge-crossing relaxation passes"),
+                       ("sankey_link_opacity", "Link opacity (%)", [], "Ribbon opacity percentage (10-100)"),
+                       ("sankey_draggable", "Draggable nodes", "bool", "Allow dragging nodes interactively")],
             "sunburst": [("palette", "Color palette", pals, "Hierarchical slice palette"),
                          ("sunburst_node_click", "Drill behavior", ["rootToNode", "link", "false"], "Click zooms in or disables drill"),
                          ("sunburst_inner_radius", "Inner radius (%)", [], "Center hole size in percent"),
@@ -439,13 +458,18 @@ class AdvancedChartSettings(CategoricalSettings):
                                  ("calendar_orient", "Orientation", ["horizontal", "vertical"], "Calendar strip direction"),
                                  ("calendar_week_start", "Week starts on", ["Monday", "Sunday"], "First day of each week"),
                                  ("calendar_cell_height", "Cell height (px)", [], "Day cell size in pixels"),
-                                 ("show_colorbar", "Color scale bar", "bool", "Show continuous colour scale")],
-            "waterfall": [("increase_color", "Increase color", "color", "Positive step bar colour"),
+                                 ("show_colorbar", "Color scale bar", "bool", "Show continuous color scale"),
+                                 ("colorbar_position", "Colorbar position", ["Bottom", "Top"], "Place continuous scale bar at bottom or top"),
+                                 ("calendar_year_label", "Show year label", "bool", "Display the year title beside the calendar")],
+            "waterfall": [("palette", "Color palette", pals, "Preset colour palette synced to Increase/Decrease/Total"),
+                          ("increase_color", "Increase color", "color", "Positive step bar colour"),
                           ("decrease_color", "Decrease color", "color", "Negative step bar colour"),
                           ("total_color", "Total color", "color", "Start, subtotal & total bar colour"),
                           ("waterfall_start", "Starting value", [], "Opening baseline before step 1"),
                           ("waterfall_connectors", "Connector lines", "bool", "Draw dashed bridge connectors"),
-                          ("waterfall_labels", "Show step labels", "bool", "Show formatted values on bars")],
+                          ("waterfall_labels", "Show step labels", "bool", "Show formatted values on bars"),
+                          ("show_legend", "Show legend", "bool", "Show Increase / Decrease / Total legend"),
+                          ("legend_position", "Legend position", ["Top Right", "Top Left", "Top Center", "Bottom Center", "Bottom Left", "Bottom Right", "Left", "Right"], "Where the waterfall legend sits")],
             "funnel": [("palette", "Color palette", pals, "Stage slice colour palette"),
                        ("funnel_border_color", "Stage border", "color", "Border colour around stages"),
                        ("funnel_sort", "Stage order", ["none", "descending", "ascending"], "Keep sequence or sort by size"),
@@ -454,13 +478,15 @@ class AdvancedChartSettings(CategoricalSettings):
                        ("funnel_label_position", "Label placement", ["inside", "insideLeft", "insideRight", "outside"], "Where stage labels appear"),
                        ("funnel_gap", "Stage gap (px)", [], "Gap between stages"),
                        ("funnel_min_size", "Minimum width (%)", [], "Narrowest stage percentage"),
-                       ("funnel_max_size", "Maximum width (%)", [], "Widest stage percentage")],
+                       ("funnel_max_size", "Maximum width (%)", [], "Widest stage percentage"),
+                       ("funnel_border_width", "Stage border width", [], "Border thickness around stages (px)"),
+                       ("show_value_labels", "Show stage labels", "bool", "Display values and conversion ratios on stages")],
             "radial_gauge": [("palette", "Color palette", pals, "Gauge accent & zone colour palette"),
                              ("gauge_style", "Gauge style", ["progress", "zones", "speedometer"], "Progress arc, Red/Amber/Green zones, or Speedometer"),
                              ("gauge_arc", "Arc sweep (°)", ["220", "180", "270", "300"], "Sweep angle of the radial dial"),
                              ("gauge_min", "Min value", "float", "Scale minimum (leave blank for Auto)"),
                              ("gauge_max", "Max value", "float", "Scale maximum (leave blank for Auto)"),
-                             ("gauge_target", "Target value", "float", "Optional goal marker value (overrides Target column)"),
+                             # Legacy "gauge_target" removed from Layout to avoid duplicating Generate Target source/value.
                              ("gauge_value_color", "Accent color", "color_auto", "Progress arc & pointer colour (Auto follows Colour palette)"),
                              ("gauge_target_color", "Target color", "color_auto", "Goal marker pin colour (Auto follows Colour palette)"),
                              ("gauge_show_pointer", "Show needle pointer", "bool", "Display dial needle pointing to current value"),
@@ -471,6 +497,7 @@ class AdvancedChartSettings(CategoricalSettings):
         self._extra_layout_fields = {}
         self._extra_layout_defaults = {}
         bool_defaults = {"show_colorbar": True, "waterfall_connectors": True, "waterfall_labels": True,
+                         "sankey_draggable": True, "calendar_year_label": True, "show_legend": True, "show_value_labels": True,
                          "gauge_show_pointer": True, "gauge_show_progress": True, "gauge_show_ticks": True}
         color_defaults = {"increase_color": "#10b981", "decrease_color": "#ef4444",
                           "total_color": "#6366f1", "funnel_border_color": "#ffffff",
@@ -479,7 +506,7 @@ class AdvancedChartSettings(CategoricalSettings):
                             "sankey_iterations": 32,
                             "sunburst_inner_radius": 0, "waterfall_start": 0,
                             "calendar_cell_height": 18, "funnel_gap": 2,
-                            "funnel_min_size": 0, "funnel_max_size": 100}
+                            "funnel_min_size": 0, "funnel_max_size": 100, "sankey_link_opacity": 48, "funnel_border_width": 1}
 
         built_rows = []
         for key, label, spec, hint_txt in extras:
@@ -560,9 +587,13 @@ class AdvancedChartSettings(CategoricalSettings):
                 cap_widget(widget, 200)
                 if key == "sunburst_inner_radius":
                     widget.setRange(0, 70)
+                elif key == "sankey_link_opacity":
+                    widget.setRange(10, 100)
                 elif key.startswith("sankey_"):
                     widget.setRange(0 if key.endswith("iterations") else 4,
                                     64 if key.endswith("iterations") else 80)
+                elif key == "funnel_border_width":
+                    widget.setRange(0, 8)
                 elif key == "calendar_cell_height":
                     widget.setRange(8, 48)
                 elif key in {"funnel_min_size", "funnel_max_size"}:
@@ -575,7 +606,17 @@ class AdvancedChartSettings(CategoricalSettings):
                 default = self._layout_opts.get(key, dflt)
                 widget.setValue(int(default))
                 widget.setToolTip(hint_txt)
-                widget.valueChanged.connect(lambda v, k=key: self._set_extra_layout(k, v))
+                def _on_int_extra(v, k=key):
+                    if k == "funnel_min_size":
+                        max_w = self._extra_layout_fields.get("funnel_max_size")
+                        if max_w is not None and int(v) > int(max_w.value()):
+                            max_w.setValue(int(v))
+                    elif k == "funnel_max_size":
+                        min_w = self._extra_layout_fields.get("funnel_min_size")
+                        if min_w is not None and int(v) < int(min_w.value()):
+                            min_w.setValue(int(v))
+                    self._set_extra_layout(k, v)
+                widget.valueChanged.connect(_on_int_extra)
                 self._extra_layout_defaults[key] = dflt
                 row_w = grid_row(label, widget)
             self._extra_layout_fields[key] = widget
@@ -609,12 +650,19 @@ class AdvancedChartSettings(CategoricalSettings):
     _value_size_default = 11
     _value_size_range = (8, 36)
     _value_section_title = "Data values"
-    _masked_typo_rows = {"Title size", "Title color", "Axis size", "Axis color",
-                         "Legend size", "Legend color"}
+    _masked_typo_rows = {"axis_title_size", "axis_title_color", "axis_tick_size", "axis_tick_color",
+                         "legend_item_size", "legend_item_color"}
 
     def build_typography(self):
         """Build typography with global Data values (Value size & Value color) controls."""
         root = super().build_typography()
+        # CategoricalSettings adds Value label size/color; AdvancedChartSettings
+        # renders its own Data values (Value size / Value color) section with
+        # per-family bounds, so mask the inherited duplicates.
+        self._mask_rows(root, ("value_label_size", "value_label_color"))
+        self._vls_spin = None
+        self._ck_vl_auto = None
+        self._sw_vl_col = None
         if self._masked_typo_rows:
             self._mask_rows(root, self._masked_typo_rows)
         from .base import grid_row, section_label, slider_with_readout
@@ -716,9 +764,9 @@ class AdvancedChartSettings(CategoricalSettings):
     def _gauge_palette_color(self, key: str) -> str:
         """Return the preview swatch hex for a gauge auto-colour from the active palette."""
         try:
-            from services.chart_service import PALETTES
+            from modules.charts import PALETTES, theme_palette
             pal_name = str(self._layout_opts.get("palette") or self._pending.get("palette") or "")
-            colors = PALETTES.get(pal_name)
+            colors = PALETTES.get(pal_name) or theme_palette()
             if isinstance(colors, (list, tuple)) and colors:
                 if key == "gauge_target_color":
                     return str(colors[2] if len(colors) > 2 else colors[-1])
@@ -783,7 +831,6 @@ class AdvancedChartSettings(CategoricalSettings):
 class SankeySettings(AdvancedChartSettings): family = "sankey"
 class SunburstSettings(AdvancedChartSettings): family = "sunburst"
 class CalendarHeatmapSettings(AdvancedChartSettings): family = "calendar_heatmap"
-class GlobeMapSettings(AdvancedChartSettings): family = "globe_extruded_map"
 class WaterfallSettings(AdvancedChartSettings):
     family = "waterfall"
     _masked_typo_rows = set()
@@ -793,7 +840,7 @@ class RadialGaugeSettings(AdvancedChartSettings):
     family = "radial_gauge"
     _value_size_default = 24
     _value_size_range = (8, 48)
-    _masked_typo_rows = {"Title size", "Title color", "Legend size", "Legend color"}
+    _masked_typo_rows = {"axis_title_size", "axis_title_color", "legend_item_size", "legend_item_color"}
 class RoseSettings(PieChartSettings):
     family = "nightingale_rose"
     _mask_number_format = False
@@ -801,7 +848,10 @@ class RoseSettings(PieChartSettings):
     def build_layout(self):
         """Build layout."""
         root = super().build_layout()
-        self._mask_rows(root, {"Donut", "Centre total"})
+        self._mask_rows(root, {"Donut", "Center value", "center_total_precision"})
+        self._dh_spin = None
+        self._cb_center_total = None
+        self._sb_center_prec = None
         self._layout_opts["donut_hole"] = 0.0
         self._layout_opts["donut_center_total"] = False
         choices = ["area", "radius"]
@@ -813,12 +863,21 @@ class RoseSettings(PieChartSettings):
         widget.currentTextChanged.connect(lambda value: self._set_layout(discrete=True, rose_type=value))
         self._rose_mode = widget
         self._add_option_row(root, grid_row("Rose mode", widget))
+        self._ck_rose_legend = QCheckBox("Show legend")
+        self._ck_rose_legend.setChecked(bool(self._layout_opts.get("show_legend", True)))
+        self._ck_rose_legend.toggled.connect(lambda v: self._set_layout(discrete=True, show_legend=bool(v)))
+        self._add_option_row(root, self._check_row(self._ck_rose_legend, row_key="show_legend"))
         return root
 
     def build_typography(self):
         """Build typography."""
         root = super().build_typography()
         self._mask_rows(root, {"Donut total size", "Donut total color", "Donut total font", "Donut total style"})
+        self._pie_center_size = None
+        self._ck_center_auto = None
+        self._pie_center_color = None
+        self._pie_center_font = None
+        self._pie_center_style = None
         return root
 
     def prefill_layout(self, values):

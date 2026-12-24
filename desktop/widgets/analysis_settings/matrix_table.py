@@ -55,6 +55,8 @@ class MatrixTableSettings(MatrixHeatmapSettings):
     """Generate + Layout + Typography settings for the Pivot Table type."""
 
     supports_row_hierarchy = True
+    _mask_units = False
+    _mask_decimals_for_precision = False
 
     def _build(self):
         """Build the widget."""
@@ -165,6 +167,8 @@ class MatrixTableSettings(MatrixHeatmapSettings):
                 table_style_mode=mode_key,
                 table_heat_enabled=(mode_key == "heat"),
             )
+            if getattr(self, "_sw_heat", None) is not None:
+                self._sw_heat.setEnabled(mode_key != "clean")
 
         style_cb.currentTextChanged.connect(_on_style_mode)
         self._cb_style_mode = style_cb
@@ -175,6 +179,7 @@ class MatrixTableSettings(MatrixHeatmapSettings):
             lambda c: self._set_layout(table_heat_color=c),
         )
         self._sw_heat = heat_sw
+        heat_sw.setEnabled(init_mode != "clean")
         self._add_option_row(root, grid_row("Accent color", heat_sw))
 
         # -- Pivot-specific Matrix features -----------------------------------
@@ -216,8 +221,8 @@ class MatrixTableSettings(MatrixHeatmapSettings):
         self._mask_rows(root, (
             "Colorscale", "CB title", "CB tick sz",
             "CB tick clr", "CB title sz", "CB title clr",
-            "Colorbar pos", "Annotations", "Ann size",
-            "Precision", "Ann color", "Label pos",
+            "colorbar_position", "Colorbar position", "Colorbar pos", "Annotations", "Ann size",
+            "Precision", "Ann color", "label_position",
         ))
         self._drop_empty_option_columns(root)
         self._add_table_rows(root)
@@ -394,8 +399,9 @@ class MatrixTableSettings(MatrixHeatmapSettings):
         """Typography for Pivot / Data Tables: font, header, and rich tooltips."""
         root = super().build_typography()
         self._mask_rows(root, (
-            "Title size", "Title color", "Axis size",
-            "Axis color", "Legend size", "Legend color",
+            "font_style",
+            "axis_title_size", "axis_title_color", "axis_tick_size",
+            "axis_tick_color", "legend_item_size", "legend_item_color",
         ))
         self._drop_empty_option_columns(root)
         return root
