@@ -62,8 +62,10 @@ _FORBIDDEN_SQL_RE = re.compile(
 
 _FORBIDDEN_SQL_FILE_FN_RE = re.compile(
     r"\b(READ_CSV_AUTO|READ_CSV|READ_PARQUET|READ_NDJSON_AUTO|READ_NDJSON|"
-    r"READ_JSON_AUTO|READ_JSON|READ_IPC|READ_AVRO|READ_EXCEL|READ_TEXT|READ_BLOB|"
-    r"SCAN_CSV_AUTO|SCAN_CSV|SCAN_PARQUET|SCAN_NDJSON|SCAN_IPC|GLOB)\s*\(",
+    r"READ_JSON_AUTO|READ_JSON|READ_IPC|READ_AVRO|READ_EXCEL|READ_XLSX|READ_TEXT|READ_BLOB|"
+    r"ST_READ|PARQUET_SCAN|PARQUET_METADATA|PARQUET_SCHEMA|ICEBERG_SCAN|DELTA_SCAN|"
+    r"SQLITE_SCAN|POSTGRES_SCAN|MYSQL_SCAN|SNIFF_CSV|"
+    r"SCAN_CSV_AUTO|SCAN_CSV|SCAN_PARQUET|SCAN_NDJSON|SCAN_IPC|GLOB|INSTALL|LOAD)\b",
     re.IGNORECASE,
 )
 
@@ -117,6 +119,20 @@ def validate_derived_recipe(recipe: Optional[dict]) -> dict:
     elif mode == "sql":
         sql_text = validate_readonly_sql(str(out.get("sql") or ""))
         out["sql"] = sql_text
+
+    raw_limit = out.get("limit")
+    if raw_limit not in (None, ""):
+        if isinstance(raw_limit, bool):
+            raise ValueError("Derived table 'limit' must be a positive integer.")
+        try:
+            lim_val = int(raw_limit)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Derived table 'limit' must be an integer, got {raw_limit!r}.") from exc
+        if str(raw_limit).strip() != str(lim_val) and not isinstance(raw_limit, int):
+            raise ValueError(f"Derived table 'limit' must be an integer, got {raw_limit!r}.")
+        if lim_val < 0:
+            raise ValueError("Derived table 'limit' cannot be negative.")
+        out["limit"] = lim_val
     return out
 
 
@@ -656,6 +672,37 @@ def _resolve_base_with_related(
 # Mode Executors
 # ---------------------------------------------------------------------------
 
+_SHORTHAND_COND_RE = re.compile(r"^\s*(>=|<=|!=|==|<>|>|<|=)\s*(.+)$")
+
+
+def normalize_agg_condition(cond_formula: str, column: str = "") -> str:
+    """Expand operator-only shorthand (e.g. ``>559``, ``= 'Berlin'``, ``>= 100``)
+    against *column* into a valid boolean formula for ``compile_formula``.
+
+    Full boolean expressions (e.g. ``sunshine_duration_s > 559 and city == 'Berlin'``)
+    are returned unchanged.
+    """
+    raw = str(cond_formula or "").strip()
+    if not raw:
+        return ""
+    m = _SHORTHAND_COND_RE.match(raw)
+    if not m:
+        return raw
+    col = str(column or "").strip()
+    if not col:
+        raise ValueError(
+            f"Shorthand condition '{raw}' requires a Column to be selected "
+            "(or enter a full formula like 'col_name > 559')."
+        )
+    op, rhs = m.group(1), m.group(2).strip()
+    if op == "=":
+        op = "=="
+    elif op == "<>":
+        op = "!="
+    lhs = col if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", col) else f"[{col}]"
+    return f"{lhs} {op} {rhs}"
+
+
 def _exec_summarize(model: Any, recipe: dict) -> "pl.DataFrame":
     from services.expression_engine import compile_formula
 
@@ -681,7 +728,6 @@ def _exec_summarize(model: Any, recipe: dict) -> "pl.DataFrame":
     # Pre-compile conditional aggregation predicates into boolean helper columns
     # so Polars executes COUNT_IF / SUM_IF / AVG_IF / PCT_IF in one vectorized pass.
     agg_exprs: List[Any] = []
-    temp_cond_cols: List[str] = []
     for idx, spec in enumerate(aggs_spec):
         if not isinstance(spec, dict):
             continue
@@ -694,13 +740,12 @@ def _exec_summarize(model: Any, recipe: dict) -> "pl.DataFrame":
             out_name = f"{op}_{col}" if col else f"{op}_{idx + 1}"
 
         if op in CONDITIONAL_AGG_OPS:
-            cond_formula = str(spec.get("condition") or "").strip()
+            cond_formula = normalize_agg_condition(str(spec.get("condition") or ""), col)
             if not cond_formula:
                 raise ValueError(f"Conditional aggregation '{out_name}' ({op}) requires a condition formula.")
             cond_expr, _refs, _meta = compile_formula(cond_formula, df)
             cond_col = f"__ly_cond_{idx}"
             df = df.with_columns(cond_expr.cast(pl.Boolean, strict=False).fill_null(False).alias(cond_col))
-            temp_cond_cols.append(cond_col)
 
             if op == "count_if":
                 agg_exprs.append(pl.col(cond_col).cast(pl.Int64).sum().alias(out_name))
@@ -1104,6 +1149,78 @@ def promote_single_table_to_model(
     )
     model.default_table = clean_name
     return model
+
+
+def unique_table_name(existing_names: Iterable[str], raw_name: str, default: str = "Table") -> str:
+    """Return a sanitized, collision-free table name against *existing_names*."""
+    base = re.sub(r"[^A-Za-z0-9_ ]+", "_", str(raw_name or default)).strip() or default
+    existing_lower = {str(n).strip().lower() for n in (existing_names or ())}
+    if base.lower() not in existing_lower:
+        return base
+    suffix = 2
+    while f"{base}_{suffix}".lower() in existing_lower:
+        suffix += 1
+    return f"{base}_{suffix}"
+
+
+def append_table_to_session_model(
+    *,
+    existing_model: Any,
+    existing_df: Any,
+    existing_table_name: str = "Dataset",
+    existing_source_path: str = "",
+    existing_sheet_name: Optional[str] = None,
+    existing_cloud_ref: Optional[dict] = None,
+    existing_semantic_catalog: Any = None,
+    new_df: Any,
+    new_table_name: str = "Table",
+    new_source_path: str = "",
+    new_sheet_name: Optional[str] = None,
+    new_cloud_ref: Optional[dict] = None,
+    new_role: str = "fact",
+) -> Tuple[Any, str, bool]:
+    """Append *new_df* as a standalone table in the active session's ``RelationshipModel``.
+
+    If the session currently holds only a single DataFrame (``existing_model is None``),
+    promotes it to a 1-table ``RelationshipModel`` first (carrying over any existing
+    single-table ``SemanticCatalog`` metrics) and then registers the new table with a
+    collision-free name.
+
+    Returns ``(model, added_table_name, promoted_from_single)``.
+    """
+    promoted = False
+    model = existing_model
+    if model is None or not getattr(model, "tables", None):
+        if existing_df is None:
+            raise ValueError("Cannot append to an empty session.")
+        model = promote_single_table_to_model(
+            existing_df,
+            table_name=existing_table_name or "Dataset",
+            source_path=str(existing_source_path or ""),
+            sheet_name=existing_sheet_name,
+            cloud_ref=dict(existing_cloud_ref) if isinstance(existing_cloud_ref, dict) else None,
+        )
+        if existing_semantic_catalog is not None and hasattr(existing_semantic_catalog, "to_dict"):
+            try:
+                from services.semantic_model import SemanticCatalog
+
+                cat_dict = existing_semantic_catalog.to_dict()
+                if isinstance(cat_dict, dict) and cat_dict.get("metrics"):
+                    model.semantic_catalog = SemanticCatalog.from_dict(cat_dict)
+            except Exception:
+                pass
+        promoted = True
+
+    added_name = unique_table_name(model.tables.keys(), new_table_name)
+    model.add_table(
+        added_name,
+        new_df,
+        role=new_role if new_role in ("fact", "dim") else "fact",
+        source_path=str(new_source_path or ""),
+        sheet_name=new_sheet_name,
+        cloud_ref=dict(new_cloud_ref) if isinstance(new_cloud_ref, dict) else None,
+    )
+    return model, added_name, promoted
 
 
 def apply_derived_table(
